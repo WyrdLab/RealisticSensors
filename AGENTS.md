@@ -41,7 +41,7 @@ cross-sensor fusion, splat/3DGS export, HDF5/timestamp tools) now lives in its o
 standalone repo, RealisticSensorsForge.
 It consumes captures via the fixed capture-input contract and does **not** depend on
 this plugin's code, so clone it separately and use the `rsforge` CLI (e.g.
-`uv run rsforge run-all <capture_dir> -o <out_dir>`). Requires git-lfs (test fixtures).
+`uv run rsforge run-all <capture_dir> -o <out_dir>`).
 
 ## C++ Architecture
 

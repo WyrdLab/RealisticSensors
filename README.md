@@ -15,10 +15,7 @@ purpose: anything can change from one commit to the next, names, layouts and fil
 ## Clone
 
 ```bash
-git lfs install                  # once per machine: this repo keeps its binary files in Git LFS
-git clone <repo URL> RealisticSensors
-cd RealisticSensors
-git lfs pull
+git clone https://github.com/WyrdLab/RealisticSensors.git
 ```
 
 In a host project it sits at `Plugins/RealisticSensors/`, usually as a submodule pinned to a commit.
