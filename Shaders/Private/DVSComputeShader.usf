@@ -1,0 +1,215 @@
+// RealisticSensors/Shaders/Private/DVSComputeShader.usf
+// RealisticSensors Plugin - DVS Event Generation Compute Shader
+// Copyright (c) 2024. All Rights Reserved.
+//
+// This shader implements the core DVS (Dynamic Vision Sensor) algorithm:
+// 1. Convert RGB to luminance
+// 2. Apply log transform: L = log(epsilon + I)
+// 3. Compare to reference and generate events if delta exceeds threshold
+// 4. Update reference luminance
+//
+// Per-pixel threshold mismatch models real DVS sensor manufacturing variations.
+// The mismatch buffer is generated once at initialization and remains fixed.
+//
+// The output is per-pixel event count and polarity, which is assembled
+// into final events on the CPU (for timestamp generation and refractory period).
+
+#include "/Engine/Public/Platform.ush"
+
+// Thread group size (set via ModifyCompilationEnvironment)
+#ifndef THREADGROUP_SIZE_X
+#define THREADGROUP_SIZE_X 16
+#endif
+#ifndef THREADGROUP_SIZE_Y
+#define THREADGROUP_SIZE_Y 16
+#endif
+
+// ============================================================================
+// Shader Parameters (must match FDVSComputeShaderParameters in C++)
+// ============================================================================
+
+// Image dimensions
+uint ImageWidth;
+uint ImageHeight;
+
+// Contrast thresholds (base values)
+float PositiveThreshold;
+float NegativeThreshold;
+
+// Threshold mismatch sigma (0 = no per-pixel variation)
+float SigmaPositive;
+float SigmaNegative;
+
+// Log intensity parameters
+float LogEpsilon;
+uint bUseLogIntensity;
+
+// HDR mode flag
+uint bIsHDR;
+
+// Padding for alignment
+uint Padding0;
+
+// Input texture (current frame)
+Texture2D<float4> InputTexture;
+
+// Reference luminance buffer (persistent across frames)
+RWStructuredBuffer<float> ReferenceLuminanceBuffer;
+
+// Per-pixel threshold mismatch buffer (generated once at init)
+// Values are samples from N(0,1). Actual threshold = Base + Sigma * Mismatch[pixel]
+StructuredBuffer<float> ThresholdMismatchBuffer;
+
+// Per-pixel output buffer
+// Format: bits [7:0] = EventCount, bits [15:8] = Polarity, bits [31:16] = reserved
+RWStructuredBuffer<uint> PixelOutputBuffer;
+
+// ============================================================================
+// Utility Functions
+// ============================================================================
+
+/**
+ * Convert RGB to grayscale luminance.
+ * Uses Rec. 709 coefficients for HDR, Rec. 601 for LDR.
+ */
+float RGBToLuminance(float3 Color)
+{
+    if (bIsHDR)
+    {
+        // Rec. 709 (linear/HDR)
+        return dot(Color, float3(0.2126, 0.7152, 0.0722));
+    }
+    else
+    {
+        // Rec. 601 (gamma-encoded/LDR)
+        return dot(Color, float3(0.299, 0.587, 0.114));
+    }
+}
+
+/**
+ * Compute log-luminance from linear luminance.
+ * L = log(epsilon + I)
+ */
+float ComputeLogLuminance(float Luminance)
+{
+    if (bUseLogIntensity)
+    {
+        return log(LogEpsilon + Luminance);
+    }
+    else
+    {
+        return Luminance;
+    }
+}
+
+/**
+ * Pack event count and polarity into a single uint32.
+ * Format: [31:16] reserved, [15:8] polarity, [7:0] event count
+ */
+uint PackPixelOutput(uint EventCount, uint Polarity)
+{
+    return (Polarity << 8) | (EventCount & 0xFF);
+}
+
+// ============================================================================
+// Main Compute Shader
+// ============================================================================
+
+[numthreads(THREADGROUP_SIZE_X, THREADGROUP_SIZE_Y, 1)]
+void MainCS(
+    uint3 DispatchThreadId : SV_DispatchThreadID,
+    uint3 GroupThreadId : SV_GroupThreadID,
+    uint3 GroupId : SV_GroupID)
+{
+    // Bounds check
+    if (DispatchThreadId.x >= ImageWidth || DispatchThreadId.y >= ImageHeight)
+    {
+        return;
+    }
+
+    uint PixelIndex = DispatchThreadId.y * ImageWidth + DispatchThreadId.x;
+
+    // Load current frame (direct texel fetch, no filtering needed)
+    float4 Color = InputTexture.Load(int3(DispatchThreadId.xy, 0));
+
+    // Convert to luminance and log-luminance
+    float Luminance = RGBToLuminance(Color.rgb);
+    float CurrentLogLum = ComputeLogLuminance(Luminance);
+
+#if FIRST_FRAME_INIT
+    // First frame: just initialize reference, no events
+    ReferenceLuminanceBuffer[PixelIndex] = CurrentLogLum;
+    PixelOutputBuffer[PixelIndex] = PackPixelOutput(0, 255); // 255 = no events marker
+#else
+    // Normal processing: compare to reference and generate events
+
+    // Read reference luminance
+    float RefLogLum = ReferenceLuminanceBuffer[PixelIndex];
+
+    // Compute change
+    float DeltaL = CurrentLogLum - RefLogLum;
+    float AbsDeltaL = abs(DeltaL);
+
+    // Determine polarity and compute threshold with per-pixel mismatch
+    bool bPositive = DeltaL > 0.0;
+    float BaseThreshold = bPositive ? PositiveThreshold : NegativeThreshold;
+    float Sigma = bPositive ? SigmaPositive : SigmaNegative;
+    
+    // Read fixed per-pixel mismatch (N(0,1) value generated at init)
+    float Mismatch = ThresholdMismatchBuffer[PixelIndex];
+    
+    // Apply mismatch: threshold = base + sigma * mismatch
+    float Threshold = max(0.01, BaseThreshold + Sigma * Mismatch);
+
+    // Check if change exceeds threshold
+    if (AbsDeltaL < Threshold)
+    {
+        PixelOutputBuffer[PixelIndex] = PackPixelOutput(0, 255);
+        return;
+    }
+
+    // Calculate number of events
+    uint NumEvents = (uint)floor(AbsDeltaL / Threshold);
+    NumEvents = min(NumEvents, 10); // Cap events per pixel per frame
+
+    // Update reference luminance
+    // Move reference by the number of events times threshold in the direction of change
+    float Sign = bPositive ? 1.0 : -1.0;
+    float NewRefLogLum = RefLogLum + (float)NumEvents * Threshold * Sign;
+    ReferenceLuminanceBuffer[PixelIndex] = NewRefLogLum;
+
+    // Output event count and polarity
+    uint Polarity = bPositive ? 1 : 0;
+    PixelOutputBuffer[PixelIndex] = PackPixelOutput(NumEvents, Polarity);
+#endif
+}
+
+// ============================================================================
+// First Frame Initialization Shader (separate entry point)
+// ============================================================================
+
+[numthreads(THREADGROUP_SIZE_X, THREADGROUP_SIZE_Y, 1)]
+void FirstFrameCS(
+    uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    // Bounds check
+    if (DispatchThreadId.x >= ImageWidth || DispatchThreadId.y >= ImageHeight)
+    {
+        return;
+    }
+
+    uint PixelIndex = DispatchThreadId.y * ImageWidth + DispatchThreadId.x;
+
+    // Load current frame (direct texel fetch, no filtering needed)
+    float4 Color = InputTexture.Load(int3(DispatchThreadId.xy, 0));
+
+    // Convert to luminance and log-luminance
+    float Luminance = RGBToLuminance(Color.rgb);
+    float CurrentLogLum = ComputeLogLuminance(Luminance);
+
+    // Initialize reference
+    ReferenceLuminanceBuffer[PixelIndex] = CurrentLogLum;
+    
+    // No events on first frame
+    PixelOutputBuffer[PixelIndex] = PackPixelOutput(0, 255);
+}

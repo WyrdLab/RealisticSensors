@@ -1,0 +1,58 @@
+// ThermalHeatSources.ush — M3.10.5
+//
+// Per-pixel additive thermal contribution from up to N nearby positional heat
+// sources, packed by UThermalSensor each capture into a small data texture
+// (one per material-mode actor binding):
+//   row 0, texel i: float4(pos.x, pos.y, pos.z, T_K)  -- source world position in cm, temperature in Kelvin
+//   row 1, texel i: float4(visibility, 0, 0, 0)        -- per-(source, this receiver) occlusion factor [0..1]
+// A slot with T_K < 1, or index >= NumSrc, is empty (skipped). NumSrc is the
+// count UThermalWorldSubsystem::CollectTopHeatSources reported.
+//
+// Included from the M_ThermalPass material via a Custom node:
+//     #include "/RealisticSensors/Private/ThermalHeatSources.ush"
+//     return RsThermalAccumHeatSources(HeatSrcTex, NumSrc, WorldPos, WorldNormal,
+//                                      Eps, TpixelC, Strength, KGain, DMin);
+//
+// Pure function — references no Material/View globals — so it can be reused
+// from a compute shader later (e.g. Phase F's UV-space diffusion) unchanged.
+
+#ifndef RS_THERMAL_HEAT_SOURCES_USH
+#define RS_THERMAL_HEAT_SOURCES_USH
+
+// Returns a temperature delta (deg C) to add to the pixel's current value.
+float RsThermalAccumHeatSources(
+    Texture2D HeatSrcTex,
+    int       NumSrc,        // valid source slots in the texture (>= 0)
+    float3    WorldPos,      // pixel world position, cm
+    float3    WorldNormal,   // pixel world normal (need not be unit-length)
+    float     Eps,           // pixel emissivity [0..1]
+    float     TpixelC,       // pixel temperature accumulated so far, deg C
+    float     Strength,      // SurfaceVariationStrength multiplier (0 disables)
+    float     KGain,         // visual-impact gain on the 1/d^2 term
+    float     DMin)          // distance floor in cm (clamps the 1/d^2)
+{
+    const float SIGMA = 5.670374419e-8;   // Stefan-Boltzmann, W m^-2 K^-4
+
+    float  TpK = TpixelC + 273.15;
+    float  Tp4 = TpK * TpK * TpK * TpK;
+    float  Acc = 0.0;
+    float3 Nrm = normalize(WorldNormal);
+
+    [loop]
+    for (int i = 0; i < NumSrc; ++i)
+    {
+        float4 PosTemp = HeatSrcTex.Load(int3(i, 0, 0));
+        if (PosTemp.w < 1.0) { continue; }            // empty / sub-1K slot
+
+        float  Vis = HeatSrcTex.Load(int3(i, 1, 0)).x;
+        float3 L   = PosTemp.xyz - WorldPos;          // cm
+        float  d   = max(length(L), DMin);
+        float  ct  = saturate(dot(Nrm, L / d));
+        float  Ts  = PosTemp.w;
+        float  Ts4 = Ts * Ts * Ts * Ts;
+        Acc += Eps * SIGMA * KGain * ct * Vis * (Ts4 - Tp4) / (d * d);
+    }
+    return Acc * Strength;
+}
+
+#endif // RS_THERMAL_HEAT_SOURCES_USH

@@ -1,0 +1,60 @@
+# render_api is not a package: it is plain Python run as `python run_workflow.py` (host half) and by the
+# editor's embedded Python (sequence.py, keyframes.py). This file holds its Python floor, what its tests
+# need, and its tool configs.
+[project]
+name = "render_api"
+version = "0.0.0"
+# 3.11: UE 5.8's embedded Python, which runs the engine half.
+requires-python = ">=3.11"
+dependencies = []   # stdlib only (the engine half imports `unreal`, the editor's own module)
+
+[dependency-groups]
+# What the tests import: `uv run pytest`. The docs gate's tools are pinned: tests/test_docs_gate.py fails on
+# any other ruff or pydoclint version.
+dev = ["pytest>=8", "ruff==0.17.0", "pydoclint==0.11.1"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The modules under test: render_api's own, and the plugin's Content/Python (tag_actor_names.py).
+pythonpath = [".", "../../Content/Python"]
+addopts = "--strict-markers -p no:cacheprovider"
+
+# The docs gate: tests/test_docs_gate.py runs `ruff check .` and `pydoclint .` from this folder with this
+# configuration and fails on any finding (testbed 2.1i).
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# Explicit, so the set does not move with ruff's own defaults: the classic
+# defaults (E4, E7, E9, F) plus the docstring rules.
+select = ["E4", "E7", "E9", "F", "D", "D401"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+# tests/ keep their layout idioms: one-line setups (`c = _ok_base(); c[...] = ...`), section-local imports,
+# the sys.path pin of a manual editor probe. The F rules still apply there.
+"tests/**" = ["D", "E401", "E402", "E702"]
+# Deliberate: the sibling imports follow the sys.path pin that makes them importable in the editor, and each is
+# importlib.reload-ed so a re-run inside one editor session picks up edits.
+"sequence.py" = ["E402"]
+
+# Public names only; a prose-only docstring is checked, not skipped (at the
+# default it would report 0 on a tree with no NumPy sections at all).
+[tool.pydoclint]
+style = "numpy"
+skip-checking-short-docstrings = false
+skip-checking-private-functions = true
+ignore-private-args = true
+# Types in both places, matched textually; Returns name their type in prose.
+arg-type-hints-in-signature = true
+arg-type-hints-in-docstring = true
+check-return-types = false
+# pydoclint `re.search`es each file's path as walked from the path it was given (`pydoclint .` walks
+# `tests/test_x.py`: pathlib drops the `./`), so tests/ is anchored: unanchored, `tests` also skipped any module
+# whose path merely contained the word (a top-level `latests_probe.py` was skipped).
+exclude = "^tests/|(^|/)\\.venv/"

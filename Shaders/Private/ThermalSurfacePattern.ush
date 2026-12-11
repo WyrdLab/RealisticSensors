@@ -1,0 +1,111 @@
+// ThermalSurfacePattern.ush — Task 9 (the one surface-pattern convention)
+//
+// The per-pixel thermal PATTERN, in one place. C++ owns the LEVEL (BaseT_C /
+// Land_BaseT_C, including the mean solar share) and pushes the pattern's own mean
+// beside it (PatternMean per mesh MID, Land_PatternMean per capture); the material
+// adds only a zero-mean deviation about that level.
+//   Contract: docs/THERMAL_SURFACE_STATE.md §3 (composition) and §9 (the material
+//   side) in the thermal host project; plan:
+//   docs/plans/2026-08-31-thermal-execution-plan.md.
+//
+// Referee: the S14_LevelPattern stage — an untagged sphere (mesh path) and a flat
+// plane (landscape path) must read mean surface-T == their pushed level.
+//
+// Included from MF_ThermalCore's two Custom nodes:
+//     #include "/RealisticSensors/Private/ThermalSurfacePattern.ush"
+//     return RsThermalSunPattern(N, SunDir, SunVis, ShadowVis, GainC, PatternMean);
+//     return RsThermalMicroVariation(N, WorldPos, CurvatureGain, NoiseScale, NoiseAmplitude_C);
+// (the mapping is AddShaderSourceDirectoryMapping(TEXT("/RealisticSensors"), ...) in
+// RealisticSensors.cpp:28). Pure functions — no Material/View globals — except that
+// RsThermalCurvature uses fwidth and is therefore pixel-shader only; it lives behind
+// the SEPARATE MicroVar Custom node so a caller that consumes only the sun pattern
+// (the landscape) never compiles a derivative.
+//
+// DEBT: two residuals are accepted here —
+//   1. PAID for per-actor bindings; class-shared MIDs keep 0.25 (RS 2c397ae).
+//      The sun pattern is exactly zero-mean only when the pushed PatternMean equals
+//      the geometry's true mean of saturate(dot(N, SunDirToward)) * ShadowVis. Three
+//      producers now, all in C++:
+//        * a PER-ACTOR MID measures its own — the area-weighted mean over its static-mesh
+//          LOD0 face normals (UThermalWorldSubsystem::ComputeActorSunPatternMean), pushed
+//          every capture because it follows the sun. A flat plane measures sin(elevation);
+//          a sphere measures back to 0.25. ShadowVis is taken as 1 in that mean, so a mesh
+//          under a cast shadow reads level - PatternMean*GainC*SunVis, the coldest deviation
+//          exactly as the header below says.
+//        * the LANDSCAPE is MEASURED per capture over the actual terrain
+//          (ComputeLandscapeSunPatternMean), shadow-aware when the sensor renders the sun
+//          depth map. Flat, unshadowed ground reduces that measurement to sin(elevation).
+//        * a CLASS-SHARED MID (palette class / material type / ambient / inline) keeps the
+//          isotropic 0.25: one MID serves many meshes, so no single geometry's mean exists
+//          to push. That residual is the remainder of this debt; the proper version is a
+//          per-mesh inline MID. The untagged S14 sphere referee rides this path, where 0.25
+//          is exactly right.
+//   2. RsThermalCurvature is 0 on flats (the old node's `- 0.5` cooled every flat
+//      pixel by half the gain — #95) but strictly >= 0, so it carries a residual
+//      positive bias of (crease fraction x CurvatureGain) over a creased mesh.
+//      Zero on S14's sphere and plane, which is what the referee measures.
+//      DEBT: the proper version subtracts the mesh's OWN mean curvature response the
+//      way the sun pattern subtracts PatternMean — i.e. C++ measures
+//      E[saturate(4*|fwidth N|)] per geometry key and pushes it as `CurvatureMean`,
+//      and this returns CurvatureGain * (saturate(...) - CurvatureMean). That needs a
+//      per-key geometry pass that does not exist yet; until it does, keep
+//      CurvatureGain small enough that (crease fraction x gain) stays under the
+//      measurement tolerance, and know that a creased mesh reads slightly warm.
+
+#ifndef RS_THERMAL_SURFACE_PATTERN_USH
+#define RS_THERMAL_SURFACE_PATTERN_USH
+
+// The sun pattern, zero-mean about the level: the shadow factor gates the INCIDENT
+// term only, so a cast shadow is the coldest deviation (level - PatternMean*GainC*SunVis)
+// rather than exactly the level. Ref: contract §3.
+//   N            pixel/vertex world normal (unit length)
+//   SunDirToward unit vector from the surface TOWARD the sun (MPC Sun_Direction_Toward)
+//   SunVis       global sun visibility [0,1] (MPC Sun_Visibility; 0 at night)
+//   ShadowVis    per-pixel cast-shadow visibility [0,1], 1 = lit (MF_SunShadowVis)
+//   GainC        peak solar gain in deg C: alpha*SolarGain_C (mesh) or Land_SolarGain_C
+//   PatternMean  the mean of saturate(dot(N, SunDirToward)) * ShadowVis for this geometry
+//                class, pushed from C++ (0.25 isotropic mesh / the measured terrain mean
+//                for the landscape, which is sin(elev) on flat, unshadowed ground)
+float RsThermalSunPattern(float3 N, float3 SunDirToward, float SunVis, float ShadowVis,
+                          float GainC, float PatternMean)
+{
+    return GainC * SunVis * (saturate(dot(N, SunDirToward)) * ShadowVis - PatternMean);
+}
+
+// Curvature layer: exactly 0 on flat pixels, positive in creases. See DEBT 2 above.
+float RsThermalCurvature(float3 N, float CurvatureGain)
+{
+    return CurvatureGain * saturate(length(fwidth(N)) * 4.0);
+}
+
+// World-position value noise, already zero-mean: amp * (2a - 1), a in [0,1].
+// Body carried verbatim from the M_ThermalPass "WorldPosNoise" Custom node it replaces.
+float RsThermalNoise(float3 WP, float NoiseScale, float NoiseAmplitude)
+{
+    if (NoiseScale <= 0.0 || NoiseAmplitude <= 0.0) return 0.0;
+    float3 p = WP * NoiseScale;
+    float3 ip = floor(p);
+    float3 fp = p - ip;
+    float3 sm = fp * fp * (3.0 - 2.0 * fp);
+    float h000 = frac(sin(dot(ip + float3(0,0,0), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h100 = frac(sin(dot(ip + float3(1,0,0), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h010 = frac(sin(dot(ip + float3(0,1,0), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h110 = frac(sin(dot(ip + float3(1,1,0), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h001 = frac(sin(dot(ip + float3(0,0,1), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h101 = frac(sin(dot(ip + float3(1,0,1), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h011 = frac(sin(dot(ip + float3(0,1,1), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float h111 = frac(sin(dot(ip + float3(1,1,1), float3(127.1, 311.7, 74.7))) * 43758.5453);
+    float a = lerp(lerp(lerp(h000,h100,sm.x), lerp(h010,h110,sm.x), sm.y),
+                   lerp(lerp(h001,h101,sm.x), lerp(h011,h111,sm.x), sm.y), sm.z);
+    return NoiseAmplitude * (a * 2.0 - 1.0);
+}
+
+// The micro-variation layers, summed. Applies on EVERY temperature path (fixed,
+// texture, level) — which is why it is a separate output from the sun pattern.
+float RsThermalMicroVariation(float3 N, float3 WP, float CurvatureGain,
+                              float NoiseScale, float NoiseAmplitude)
+{
+    return RsThermalCurvature(N, CurvatureGain) + RsThermalNoise(WP, NoiseScale, NoiseAmplitude);
+}
+
+#endif // RS_THERMAL_SURFACE_PATTERN_USH

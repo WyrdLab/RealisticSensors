@@ -1,0 +1,49 @@
+# RS's Python suites in hosted CI (testbed plan 2.4 step 1), as the testbed's tools/lanes/fast_lane.sh runs them in
+# its RS-only venv: the ADR reference check, rs_client and render_api pytest (rs_client's suite holds its mypy gate,
+# tests/test_mypy_gate.py, and its docs gate, tests/test_docs_gate.py), and pytest over tests/. No engine: the C++
+# suite runs in the testbed.
+# TODO(2.4 step 6): call the org's reusable scan workflow once the org exists
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    env:
+      # The engine-launch guard (rs_client tests/conftest.py) points RS_UE_DEFAULT_EXE at a non-engine itself and
+      # watches tasklist.exe, which a Linux runner does not have; no engine is installed here.
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The fast lane's pins (fast_lane.sh, the RS-only venv); move them together.
+      - name: Install
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install pytest numpy opencv-python-headless OpenEXR mypy==2.4.0 \
+            ruff==0.17.0 pydoclint==0.11.1 docstring-parser-fork==0.0.16
+      - name: adr-refs
+        run: '"$RUNNER_TEMP/venv/bin/python" -I -B tests/check_adr_references.py'
+      - name: rs_client
+        working-directory: ExternalAssets/rs_client
+        run: >-
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" PYTHONPATH="$GITHUB_WORKSPACE/ExternalAssets/rs_client"
+          python -m pytest -q -p no:cacheprovider tests
+      - name: render_api
+        working-directory: ExternalAssets/render_api
+        run: >-
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" PYTHONPATH="$GITHUB_WORKSPACE/ExternalAssets/rs_client"
+          python -m pytest -q -p no:cacheprovider tests
+      - name: rs_tests
+        working-directory: tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider .'

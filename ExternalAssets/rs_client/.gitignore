@@ -1,0 +1,4 @@
+# Pip editable-install bookkeeping (regenerated on every `pip install -e .`)
+*.egg-info/
+__pycache__/
+*.pyc

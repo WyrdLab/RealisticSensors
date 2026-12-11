@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thermal Depth-Shift Allowance</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column; the interactive side view sits high, summary before detail,
+   reference tables after. Cool instrument-paper neutrals, one amber accent for "the kept range". */
+:root {
+  --bg: #eef1f4;
+  --surface: #ffffff;
+  --ink: #17212b;
+  --muted: #55636f;
+  --line: #cdd5dc;
+  --accent: #b45309;
+  --accent-soft: rgba(217, 119, 6, 0.20);
+  --ok: #0f766e;
+  --bad: #b91c1c;
+  --leaf: #2f855a;
+  --object: #4c51bf;
+  --wall: #97a3af;
+  --void: #0b0f14;
+  --void-line: #6b7785;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #10161c; --surface: #18212a; --ink: #e6edf3; --muted: #9eabb8; --line: #2d3945;
+    --accent: #f59e0b; --accent-soft: rgba(245, 158, 11, 0.24);
+    --ok: #2dd4bf; --bad: #f87171;
+    --leaf: #48bb78; --object: #8b93f8; --wall: #5d6975; --void: #000000; --void-line: #7c8996;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #10161c; --surface: #18212a; --ink: #e6edf3; --muted: #9eabb8; --line: #2d3945;
+  --accent: #f59e0b; --accent-soft: rgba(245, 158, 11, 0.24);
+  --ok: #2dd4bf; --bad: #f87171;
+  --leaf: #48bb78; --object: #8b93f8; --wall: #5d6975; --void: #000000; --void-line: #7c8996;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.55;
+}
+main { max-width: 960px; margin: 0 auto; padding: 28px 18px 64px; display: flex; flex-direction: column; gap: 28px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; line-height: 1.15; }
+h1 { font-size: 2.1rem; font-weight: 600; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; font-weight: 600; }
+h3 { font-size: 1.1rem; font-weight: 600; }
+p { margin: 0; max-width: 68ch; }
+code, .mono { font-family: var(--font-mono); font-size: 0.9em; }
+code { background: color-mix(in srgb, var(--line) 45%, transparent); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.eyebrow { font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+header { display: flex; flex-direction: column; gap: 10px; }
+.lede { font-size: 1.1rem; }
+section { display: flex; flex-direction: column; gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+
+.short { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.short > div { background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 6px; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }
+.short b { font-family: var(--font-display); font-size: 1.02rem; }
+.short span { color: var(--muted); font-size: 0.95rem; }
+
+/* the stage */
+.stage { display: flex; flex-direction: column; gap: 14px; }
+.stepbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.stepbar .dots { display: flex; gap: 6px; flex-wrap: wrap; }
+button {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 6px; padding: 7px 12px; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.dot { width: 30px; height: 30px; padding: 0; border-radius: 50%; font-family: var(--font-mono); font-size: 0.85rem; }
+.dot[aria-current="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.scene-title { font-family: var(--font-display); font-size: 1.25rem; font-weight: 600; }
+.scene-text { min-height: 6.2em; }
+.tag { display: inline-block; font-family: var(--font-mono); font-size: 0.74rem; border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; color: var(--muted); vertical-align: middle; margin-left: 6px; white-space: nowrap; }
+
+.view { display: grid; grid-template-columns: minmax(0, 1fr) 190px; gap: 16px; align-items: start; }
+.diagram-wrap { overflow-x: auto; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.diagram-wrap svg { display: block; width: 100%; min-width: 600px; height: auto; }
+.pics { display: flex; flex-direction: column; gap: 10px; }
+.pics figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.pics figcaption { font-size: 0.86rem; color: var(--muted); }
+.pics svg { width: 100%; max-width: 190px; height: auto; border: 1px solid var(--line); border-radius: 6px; display: block; }
+@media (max-width: 720px) {
+  .view { grid-template-columns: 1fr; }
+  .pics { flex-direction: row; }
+  .pics figure { flex: 1; min-width: 0; }
+}
+
+/* svg classes */
+.t { font-family: var(--font-body); font-size: 13px; fill: var(--ink); }
+.t.small { font-size: 12px; fill: var(--muted); }
+.t.monot { font-family: var(--font-mono); font-size: 11.5px; fill: var(--muted); }
+.ray { stroke: var(--ink); stroke-width: 1.6; fill: none; }
+.axis { stroke: var(--muted); stroke-width: 1; }
+.leafc { stroke: var(--leaf); }
+.leaff { fill: var(--leaf); }
+.objf { fill: var(--object); }
+.wallf { fill: var(--wall); }
+.voidf { fill: var(--void); }
+.band { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; stroke-dasharray: 2 3; }
+.meas { fill: var(--surface); stroke: var(--ink); stroke-width: 2; }
+.okf { fill: var(--ok); } .badf { fill: var(--bad); }
+.oks { stroke: var(--ok); } .bads { stroke: var(--bad); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.86rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; display: inline-block; border: 1px solid var(--line); }
+
+.results { display: grid; gap: 8px; }
+.row { display: grid; grid-template-columns: 150px 1fr 1fr auto; gap: 8px 12px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 0.95rem; }
+.row .who { font-weight: 600; }
+.row .lab { color: var(--muted); font-size: 0.82rem; display: block; }
+.pill { font-family: var(--font-mono); font-size: 0.8rem; padding: 2px 9px; border-radius: 999px; color: #fff; white-space: nowrap; }
+.pill.ok { background: var(--ok); } .pill.bad { background: var(--bad); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pill { color: #0b0f14; } }
+:root[data-theme="dark"] .pill { color: #0b0f14; }
+@media (max-width: 620px) { .row { grid-template-columns: 1fr 1fr; } .row .who { grid-column: 1 / -1; } }
+.verdict { font-weight: 600; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line); border-left: 4px solid var(--ok); background: var(--surface); }
+.verdict.bad { border-left-color: var(--bad); }
+
+.controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px 20px; }
+.ctl { display: flex; flex-direction: column; gap: 4px; }
+.ctl label { font-size: 0.92rem; display: flex; justify-content: space-between; gap: 8px; }
+.ctl output { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
+input[type="range"] { width: 100%; accent-color: var(--accent); }
+.check { flex-direction: row; align-items: center; gap: 8px; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 0.95rem; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--font-display); font-weight: 600; color: var(--muted); font-size: 0.9rem; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+ul, ol { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; max-width: 68ch; }
+.note { color: var(--muted); font-size: 0.92rem; }
+.logline { font-family: var(--font-mono); font-size: 0.84rem; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre; }
+footer { color: var(--muted); font-size: 0.88rem; border-top: 1px solid var(--line); padding-top: 14px; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="eyebrow">RealisticSensors · thermal camera · material mode</div>
+  <h1>The depth-shift allowance</h1>
+  <p class="lede">Some leaf materials tell the engine that their surface is farther away than it really is. The thermal camera checks every pixel against the scene's real distances, so it drops those leaves. The depth-shift allowance is the setting that brings them back. It has a price, and this page shows both.</p>
+</header>
+
+<section aria-label="In short">
+  <div class="short">
+    <div><b>What it is</b><span>One setting, off by default: <code>rs.Thermal.TrueDepth.DepthShiftAllowanceCm</code>. A distance in centimetres.</span></div>
+    <div><b>When you need it</b><span>Leaves show in the colour picture and are missing from the thermal picture, and their material uses a Pixel Depth Offset.</span></div>
+    <div><b>What it does</b><span>It lets such a surface count as "in the right place" up to that many centimetres behind where it really is.</span></div>
+    <div><b>What it costs</b><span>Within that distance the card can hide what is behind it: holes fill in, and a nearer object can be covered.</span></div>
+  </div>
+</section>
+
+<section class="card stage" aria-label="Side view">
+  <div class="eyebrow">See it from the side</div>
+  <div class="stepbar">
+    <button id="prev" type="button" aria-label="Previous scene">‹ Back</button>
+    <button id="play" type="button" class="primary">▶ Play the six scenes</button>
+    <button id="next" type="button" aria-label="Next scene">Next ›</button>
+    <div class="dots" id="dots" role="group" aria-label="Scenes"></div>
+  </div>
+  <div>
+    <div class="scene-title" id="sceneTitle"></div>
+    <p class="scene-text" id="sceneText"></p>
+  </div>
+
+  <div class="view">
+    <div class="diagram-wrap"><svg id="diagram" viewBox="0 0 720 350" role="img" aria-label="Side view of a camera looking at a leaf card with something behind it"></svg></div>
+    <div class="pics">
+      <figure><svg id="picColour" viewBox="0 0 160 160" role="img" aria-label="What the colour camera shows"></svg><figcaption>Colour camera (what is really visible)</figcaption></figure>
+      <figure><svg id="picThermal" viewBox="0 0 160 160" role="img" aria-label="What the thermal camera draws"></svg><figcaption>Thermal camera (what it draws)</figcaption></figure>
+    </div>
+  </div>
+
+  <div class="legend" aria-label="Legend">
+    <span><i class="sw" style="background:var(--leaf)"></i>leaf card</span>
+    <span><i class="sw" style="background:var(--object)"></i>object behind</span>
+    <span><i class="sw" style="background:var(--wall)"></i>wall, far away</span>
+    <span><i class="sw" style="background:var(--void)"></i>background value (nothing drawn)</span>
+    <span><i class="sw" style="background:var(--accent-soft);border-color:var(--accent)"></i>kept range: a card pixel is kept if the measured distance falls in it</span>
+    <span>◇ distance measured with the scene's own materials</span>
+    <span>┆ dashed green: where the material reports the leaf</span>
+    <span>○ card kept on this pixel · ✕ card dropped</span>
+  </div>
+
+  <div class="results" id="results" aria-live="polite"></div>
+  <div class="verdict" id="verdict"></div>
+
+  <div class="controls">
+    <div class="ctl"><label for="s">How far the material pushes its depth <output id="sOut"></output></label><input id="s" type="range" min="0" max="30" step="1" value="0"></div>
+    <div class="ctl"><label for="A">Allowance <output id="AOut"></output></label><input id="A" type="range" min="0" max="40" step="1" value="0"></div>
+    <div class="ctl"><label for="g">Object stands behind the card by <output id="gOut"></output></label><input id="g" type="range" min="2" max="40" step="1" value="10"></div>
+    <div class="ctl check"><input id="obj" type="checkbox"><label for="obj">Put an object behind the card</label></div>
+  </div>
+  <p class="note">Drag the sliders to try your own case. The diagram follows the rule the plugin uses; the pictures on the right show a card with a chequer pattern of leaf and hole.</p>
+</section>
+
+<section>
+  <h2>What is going on</h2>
+  <p>A <b>leaf card</b> is a flat piece of geometry with a picture of leaves on it. Where the picture has no leaf, the card has a hole and you see through it. Trees and grass in most scenes are built from many such cards.</p>
+  <p>Before the thermal camera draws anything, it measures how far away the visible surface is at every pixel, using the scene's own materials. Then it draws each surface with a thermal material and keeps a pixel only where that surface sits at the measured distance. This is how a card keeps its holes: in a hole the measurement reaches whatever is behind, so the card is dropped there.</p>
+  <p>A <b>Pixel Depth Offset</b> is a feature of Unreal materials. It reports the surface as farther from the camera than the geometry is. Foliage materials often use it to soften the lines where cards cross each other. With it, the measurement and the real card no longer agree, and the thermal camera drops the leaf. A dropped leaf gets the background value, because nothing else is at the measured distance either.</p>
+</section>
+
+<section>
+  <h2>How to tell that your scene is affected</h2>
+  <ol>
+    <li><b>The picture.</b> The thermal picture has patches with the background value where the colour picture shows leaves. Whole cards go missing, not only their edges.</li>
+    <li><b>The engine log.</b> Each thermal camera reports how many material slots have a depth offset wired up:</li>
+  </ol>
+  <div class="logline">ThermalSensor[&lt;owner&gt;.&lt;component&gt;]: &lt;n&gt; depth-shifting slot(s): their own material has a Pixel Depth
+Offset; the check gives them rs.Thermal.TrueDepth.DepthShiftAllowanceCm (ADR-0055)</div>
+  <p class="note">The count includes a material whose offset is wired up but currently 0. A count above 0 means "could be affected", not "is affected".</p>
+  <ol start="3">
+    <li><b>The material.</b> In the material editor the <i>Pixel Depth Offset</i> input of the material has something connected to it.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Choosing a value</h2>
+  <ul>
+    <li><b>Large enough:</b> at least as far as the material pushes its depth. A push larger than the allowance still loses the leaves.</li>
+    <li><b>Small enough:</b> less than the distance from the card to the nearest thing behind it that must stay visible. Anything closer than the allowance can be hidden by the card.</li>
+    <li><b>When both cannot hold:</b> in a dense tree crown, leaves sit a few centimetres behind other leaves. If the push is larger than that spacing, no value keeps the leaves and the holes. Pick the error you can live with, or remove the cause (below).</li>
+  </ul>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Your choice</th><th>What you get</th><th>What you give up</th></tr></thead>
+      <tbody>
+        <tr><td>Leave the allowance at <span class="mono">0</span> (default)</td><td>Everything else in the picture is exact.</td><td>Surfaces whose material pushes its depth are missing from thermal.</td></tr>
+        <tr><td>Set an allowance</td><td>Those surfaces are drawn.</td><td>Within that distance behind them, holes can fill and nearer objects can be covered.</td></tr>
+        <tr><td>Disconnect the Pixel Depth Offset in the material</td><td>The cause is gone. No allowance is needed.</td><td>The colour picture loses whatever the offset was there for.</td></tr>
+        <tr><td>Switch the whole check off, <code>rs.Thermal.TrueDepth 0</code></td><td>No surface is ever dropped.</td><td>Every leaf card is drawn as a solid rectangle, in the whole scene.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>What was measured</h2>
+  <p>These results come from the plugin's own test scene, in three thermal cameras: one facing the cards, one looking at them from an angle, and one orthographic. The tree material there can be set to push its depth by a chosen amount.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Material pushes</th><th>Behind the card</th><th>Allowance</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td class="num">1, 5 or 20 cm</td><td>wall, far</td><td class="num">0</td><td>Every leaf pixel lost.</td></tr>
+        <tr><td class="num">1, 5 or 20 cm</td><td>wall, far</td><td class="num">25 cm</td><td>Every leaf pixel kept. The holes show the wall.</td></tr>
+        <tr><td class="num">50 cm</td><td>wall, far</td><td class="num">25 cm</td><td>Every leaf pixel lost: the push is larger than the allowance.</td></tr>
+        <tr><td class="num">5 cm</td><td>flat object, 10 cm</td><td class="num">0 or 5 cm</td><td>Every hole shows the object. Right.</td></tr>
+        <tr><td class="num">5 cm</td><td>flat object, 10 cm</td><td class="num">25 or 100 cm</td><td>Every hole shows the card. Wrong: the holes are filled.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">Scene 5 above, where the card covers an object that stands in front of the pushed depth, follows from the same rule. It has not yet been run in a test scene.</p>
+</section>
+
+<section>
+  <h2>Details</h2>
+  <ul>
+    <li>The check keeps a pixel when the measured distance is within the <b>tolerance</b> of the surface: 0.5 cm, or 0.05 % of the distance if that is larger (5 mm at 10 m). The allowance is added to the tolerance on the far side only. On the near side nothing changes.</li>
+    <li>Only materials that use a Pixel Depth Offset get the allowance. Every other surface keeps the plain tolerance, whatever the allowance is.</li>
+    <li>A material whose offset is wired up but 0 also gets it. With an allowance above 0 its holes can fill too.</li>
+    <li>Only the material's own offset is seen. A surface moved by wind or by displacement gets no allowance.</li>
+    <li>It is one value for the whole scene, read at every picture. A negative value reads as 0.</li>
+    <li>The value in force is written to the engine log, not to the recording's settings files. Note it yourself if a recording depends on it.</li>
+    <li>See-through materials, such as glass, are never checked, with or without an allowance.</li>
+  </ul>
+</section>
+
+<footer>Applies to the thermal camera of the RealisticSensors plugin in material mode, from the version that adds the true-depth check. The diagram is a model of the rule, drawn to scale along the viewing direction only.</footer>
+
+</main>
+
+<script>
+/*MODEL-START*/
+var TOL = 0.5; // cm, the check's plain tolerance
+// st: {s: material's push in cm, g: object's distance behind the card in cm, A: allowance in cm, obj: object present}
+function model(st) {
+  var shifting = st.s > 0;
+  var far = TOL + (shifting ? st.A : 0);          // far edge of the kept range, cm behind the card
+  var objInFront = st.obj && st.g < st.s;          // the object hides the pushed leaf in the scene's own view
+  var measLeaf = objInFront ? st.g : st.s;         // measured distance on a leaf pixel, cm behind the card
+  var colourLeaf = objInFront ? 'object' : 'leaf';
+  var cardKeptLeaf = measLeaf <= far;
+  var thermLeaf = cardKeptLeaf ? 'leaf' : (objInFront ? 'object' : 'void');
+  var measHole = st.obj ? st.g : Infinity;         // in a hole the measurement reaches what is behind
+  var colourHole = st.obj ? 'object' : 'wall';
+  var cardKeptHole = measHole <= far;
+  var thermHole = cardKeptHole ? 'card' : colourHole;
+  return { far: far, shifting: shifting, measLeaf: measLeaf, measHole: measHole,
+           colourLeaf: colourLeaf, thermLeaf: thermLeaf, cardKeptLeaf: cardKeptLeaf,
+           colourHole: colourHole, thermHole: thermHole, cardKeptHole: cardKeptHole };
+}
+/*MODEL-END*/
+
+var SCENES = [
+  { title: '1. An ordinary leaf card', tag: '',
+    text: 'The thermal camera first measures how far away the visible surface is (◇). It keeps a card pixel only if that measurement falls in the narrow kept range around the card. On a leaf it does, so the leaf is drawn. In a hole the measurement reaches the wall, so the card is dropped there and the wall is drawn.',
+    st: { s: 0, g: 10, A: 0, obj: false } },
+  { title: '2. A material that pushes its depth', tag: 'measured',
+    text: 'This material reports its leaves 20 cm farther away than the card really is (dashed). The measurement lands outside the kept range, so the leaf is dropped. Nothing else is at the measured distance, so the pixel gets the background value. The leaves are missing.',
+    st: { s: 20, g: 10, A: 0, obj: false } },
+  { title: '3. The allowance brings the leaves back', tag: 'measured',
+    text: 'The allowance stretches the kept range backwards, for materials that push their depth. With 25 cm, a measurement up to 25 cm behind the card still counts as the card. The leaves are drawn again, and the holes still show the wall.',
+    st: { s: 20, g: 10, A: 25, obj: false } },
+  { title: '4. Price one: holes fill in', tag: 'measured',
+    text: 'In a hole the measurement reaches whatever is behind the card. Here an object stands 10 cm behind. That is inside the stretched range, so the card is kept in the hole too and hides the object. Every hole is filled.',
+    st: { s: 5, g: 10, A: 25, obj: true } },
+  { title: '5. Price two: the card covers a nearer object', tag: 'from the rule, not yet run',
+    text: 'The material pushes its leaves 20 cm back, and an object stands only 10 cm behind the card. The colour camera shows the object, in front of the pushed leaves. The thermal camera draws the card over it, because the object lies inside the stretched range. Set the allowance to 0 here and the thermal picture is right.',
+    st: { s: 20, g: 10, A: 25, obj: true } },
+  { title: '6. A value that fits', tag: '',
+    text: 'Keep the allowance as small as the material needs. This material pushes 5 cm and the object is 10 cm behind. An allowance of 5 cm keeps the leaves and leaves the holes open.',
+    st: { s: 5, g: 10, A: 5, obj: true } }
+];
+
+var state = { s: 0, g: 10, A: 0, obj: false };
+var scene = 0, playing = false, playTimer = null, raf = null;
+var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+function $(id) { return document.getElementById(id); }
+
+var X0 = 220, PX = 7.5, XWALL = 650, YL = 112, YH = 232; // card x, px per cm, wall x, the two pixel rows
+function X(cm) { return X0 + cm * PX; }
+var NAME = { leaf: 'the leaf', card: 'the card (hole filled)', object: 'the object', wall: 'the wall', void: 'background value' };
+var FILL = { leaf: 'leaff', card: 'leaff', object: 'objf', wall: 'wallf', void: 'voidf' };
+
+function drawDiagram(m) {
+  var s = state.s, g = state.g, o = '';
+  // kept range
+  var bx0 = X(-TOL), bx1 = Math.min(X(m.far), 560);
+  o += '<rect class="band" x="' + bx0 + '" y="46" width="' + (bx1 - bx0) + '" height="250" rx="2"/>';
+  o += '<text class="t small" x="' + (bx0 + 2) + '" y="343">kept range: ' + (m.shifting && state.A > 0 ? '0.5 cm + ' + state.A + ' cm allowance behind the card' : '0.5 cm either side of the card') + '</text>';
+  // axis
+  o += '<line class="axis" x1="' + X(0) + '" y1="308" x2="' + X(40) + '" y2="308"/>';
+  [0, 10, 20, 30, 40].forEach(function (c) {
+    o += '<line class="axis" x1="' + X(c) + '" y1="304" x2="' + X(c) + '" y2="312"/><text class="t monot" text-anchor="middle" x="' + X(c) + '" y="325">' + (c === 0 ? '0' : c + ' cm') + '</text>';
+  });
+  o += '<text class="t monot" x="' + (X(40) + 26) + '" y="312">⋯ far</text>';
+  // wall
+  o += '<rect class="wallf" x="' + XWALL + '" y="46" width="12" height="250" rx="2"/><text class="t small" text-anchor="middle" x="' + (XWALL + 6) + '" y="36">wall</text>';
+  // object
+  if (state.obj) {
+    o += '<rect class="objf" x="' + (X(g) - 4) + '" y="46" width="8" height="250" rx="2"/><text class="t small" text-anchor="middle" x="' + X(g) + '" y="20">object</text>';
+  }
+  // where the material says the leaf is
+  if (s > 0) {
+    o += '<line class="leafc" x1="' + X(s) + '" y1="56" x2="' + X(s) + '" y2="182" stroke-width="5" stroke-dasharray="5 5" opacity="0.75"/>';
+    o += '<line class="leafc" x1="' + X(s) + '" y1="276" x2="' + X(s) + '" y2="294" stroke-width="5" stroke-dasharray="5 5" opacity="0.75"/>';
+    if (s >= 3) o += '<line class="leafc" x1="' + (X0 + 6) + '" y1="66" x2="' + (X(s) - 6) + '" y2="66" stroke-width="1.4" marker-end="url(#ar)"/>';
+    o += '<text class="t small" text-anchor="end" x="' + (X0 - 10) + '" y="70">pushed ' + Math.round(s) + ' cm →</text>';
+  }
+  // the card: leaf, hole, leaf
+  o += '<line class="leafc" x1="' + X0 + '" y1="56" x2="' + X0 + '" y2="182" stroke-width="7" stroke-linecap="round"/>';
+  o += '<line class="leafc" x1="' + X0 + '" y1="276" x2="' + X0 + '" y2="294" stroke-width="7" stroke-linecap="round"/>';
+  o += '<line class="leafc" x1="' + (X0 - 3) + '" y1="190" x2="' + (X0 - 3) + '" y2="268" stroke-width="1" stroke-dasharray="2 4"/><line class="leafc" x1="' + (X0 + 3) + '" y1="190" x2="' + (X0 + 3) + '" y2="268" stroke-width="1" stroke-dasharray="2 4"/>';
+  o += '<text class="t small" text-anchor="middle" x="' + X0 + '" y="36">leaf card</text>';
+  // camera
+  o += '<rect x="26" y="158" width="30" height="24" rx="4" fill="var(--ink)"/><path d="M56 163 L70 156 L70 184 L56 177 Z" fill="var(--ink)"/><text class="t small" x="22" y="202">camera</text>';
+  o += '<path class="axis" d="M70 170 L84 ' + YL + ' M70 170 L84 ' + YH + '"/>';
+  // the two pixels
+  [[YL, m.measLeaf, m.cardKeptLeaf, m.thermLeaf === m.colourLeaf, 'a pixel on a leaf'],
+   [YH, m.measHole, m.cardKeptHole, m.thermHole === m.colourHole, 'a pixel in a hole']].forEach(function (r) {
+    var y = r[0], xm = isFinite(r[1]) ? X(r[1]) : XWALL, kept = r[2], right = r[3];
+    o += '<text class="t small" x="86" y="' + (y - 9) + '">' + r[4] + '</text>';
+    o += '<line class="ray" x1="84" y1="' + y + '" x2="' + xm + '" y2="' + y + '"/>';
+    // the card's own point on this pixel: kept (dot) or dropped (cross)
+    var cls = right ? 'ok' : 'bad';
+    if (kept) o += '<circle class="' + cls + 's" cx="' + X0 + '" cy="' + y + '" r="13" stroke-width="3.5" fill="none"/>';
+    else o += '<path class="' + cls + 's" d="M' + (X0 - 9) + ' ' + (y - 9) + ' L' + (X0 + 9) + ' ' + (y + 9) + ' M' + (X0 + 9) + ' ' + (y - 9) + ' L' + (X0 - 9) + ' ' + (y + 9) + '" stroke-width="3.5" fill="none"/>';
+    // the measured distance
+    o += '<path class="meas" d="M' + xm + ' ' + (y - 8) + ' L' + (xm + 8) + ' ' + y + ' L' + xm + ' ' + (y + 8) + ' L' + (xm - 8) + ' ' + y + ' Z"/>';
+    o += '<text class="t small" x="86" y="' + (y + 18) + '">card ' + (kept ? 'kept' : 'dropped') + ' here</text>';
+  });
+  o += '<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" class="leaff"/></marker></defs>';
+  $('diagram').innerHTML = o;
+}
+
+function drawPic(id, leafKind, holeKind) {
+  var o = '<defs><pattern id="h_' + id + '" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="voidf"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--void-line)" stroke-width="1.2"/></pattern></defs>';
+  o += '<rect class="wallf" width="160" height="160"/>';
+  if (state.obj) o += '<rect class="objf" x="16" y="16" width="128" height="128"/>';
+  for (var i = 0; i < 4; i++) for (var j = 0; j < 4; j++) {
+    var kind = (i + j) % 2 === 0 ? leafKind : holeKind;
+    var fill = kind === 'void' ? ' fill="url(#h_' + id + ')"' : ' class="' + FILL[kind] + '"';
+    o += '<rect x="' + (30 + i * 25) + '" y="' + (30 + j * 25) + '" width="25" height="25"' + fill + '/>';
+  }
+  $(id).innerHTML = o;
+}
+
+function render() {
+  var m = model(state);
+  drawDiagram(m);
+  drawPic('picColour', m.colourLeaf, m.colourHole);
+  drawPic('picThermal', m.thermLeaf, m.thermHole);
+  var leafOk = m.thermLeaf === m.colourLeaf, holeOk = m.thermHole === m.colourHole;
+  function row(who, c, t, ok) {
+    return '<div class="row"><span class="who">' + who + '</span><span><span class="lab">colour camera sees</span>' + NAME[c] + '</span><span><span class="lab">thermal camera draws</span>' + NAME[t] + '</span><span class="pill ' + (ok ? 'ok' : 'bad') + '">' + (ok ? 'matches' : 'differs') + '</span></div>';
+  }
+  $('results').innerHTML = row('A pixel on a leaf', m.colourLeaf, m.thermLeaf, leafOk) + row('A pixel in a hole', m.colourHole, m.thermHole, holeOk);
+  var msg = [];
+  if (!leafOk && m.thermLeaf === 'void') msg.push('The leaves are missing from the thermal picture.');
+  if (!leafOk && m.thermLeaf === 'leaf') msg.push('The card is drawn over an object that the colour camera sees in front of it.');
+  if (!holeOk) msg.push('The holes are filled: the card hides the object behind it.');
+  var v = $('verdict');
+  v.className = 'verdict' + (msg.length ? ' bad' : '');
+  v.textContent = msg.length ? msg.join(' ') : 'The thermal picture shows what the colour camera shows.';
+  $('s').value = Math.round(state.s); $('A').value = Math.round(state.A); $('g').value = Math.round(state.g); $('obj').checked = state.obj;
+  $('sOut').textContent = Math.round(state.s) + ' cm'; $('AOut').textContent = Math.round(state.A) + ' cm';
+  $('gOut').textContent = state.obj ? Math.round(state.g) + ' cm' : 'no object';
+  $('g').disabled = !state.obj;
+}
+
+function showScene(i, animate) {
+  scene = (i + SCENES.length) % SCENES.length;
+  var sc = SCENES[scene];
+  $('sceneTitle').innerHTML = sc.title + (sc.tag ? '<span class="tag">' + sc.tag + '</span>' : '');
+  $('sceneText').textContent = sc.text;
+  Array.prototype.forEach.call($('dots').children, function (d, k) { d.setAttribute('aria-current', k === scene ? 'true' : 'false'); });
+  var from = { s: state.s, g: state.g, A: state.A }, to = sc.st;
+  state.obj = to.obj;
+  if (raf) cancelAnimationFrame(raf);
+  if (!animate || reduced) { state.s = to.s; state.g = to.g; state.A = to.A; render(); return; }
+  var t0 = null, D = 800;
+  function step(ts) {
+    if (t0 === null) t0 = ts;
+    var k = Math.min(1, (ts - t0) / D), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    state.s = from.s + (to.s - from.s) * e; state.g = from.g + (to.g - from.g) * e; state.A = from.A + (to.A - from.A) * e;
+    if (k >= 1) { state.s = to.s; state.g = to.g; state.A = to.A; }
+    render();
+    if (k < 1) raf = requestAnimationFrame(step);
+  }
+  raf = requestAnimationFrame(step);
+}
+
+function stopPlay() {
+  playing = false; clearTimeout(playTimer);
+  $('play').textContent = '▶ Play the six scenes';
+}
+function tick() {
+  if (!playing) return;
+  if (scene >= SCENES.length - 1) { stopPlay(); return; }
+  showScene(scene + 1, true);
+  playTimer = setTimeout(tick, 6500);
+}
+$('play').addEventListener('click', function () {
+  if (playing) { stopPlay(); return; }
+  playing = true; $('play').textContent = '❚❚ Pause';
+  showScene(0, true);
+  playTimer = setTimeout(tick, 6500);
+});
+$('prev').addEventListener('click', function () { stopPlay(); showScene(scene - 1, true); });
+$('next').addEventListener('click', function () { stopPlay(); showScene(scene + 1, true); });
+SCENES.forEach(function (sc, k) {
+  var b = document.createElement('button');
+  b.type = 'button'; b.className = 'dot'; b.textContent = String(k + 1); b.setAttribute('aria-label', 'Scene ' + sc.title);
+  b.addEventListener('click', function () { stopPlay(); showScene(k, true); });
+  $('dots').appendChild(b);
+});
+['s', 'A', 'g'].forEach(function (id) {
+  $(id).addEventListener('input', function () { stopPlay(); if (raf) cancelAnimationFrame(raf); state[id] = Number($(id).value); render(); });
+});
+$('obj').addEventListener('change', function () { stopPlay(); if (raf) cancelAnimationFrame(raf); state.obj = $('obj').checked; render(); });
+showScene(0, false);
+</script>
+</body>
+</html>
