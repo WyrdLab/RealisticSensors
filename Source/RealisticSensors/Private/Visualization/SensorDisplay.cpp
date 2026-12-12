@@ -454,6 +454,15 @@ UTextureRenderTarget2D* ASensorDisplay::GetSourceRenderTarget() const
     }
 }
 
+namespace
+{
+    /** Is what this target holds a screen-encoded picture (its display gamma is the tonemapper's curve)? */
+    bool IsScreenEncoded(const UTextureRenderTarget2D* Target)
+    {
+        return Target && Target->GetDisplayGamma() > 1.0f;
+    }
+}
+
 void ASensorDisplay::ApplyTextureToMaterial(UTextureRenderTarget2D* Texture)
 {
     if (DynamicMaterial)
@@ -466,10 +475,9 @@ void ASensorDisplay::ApplyTextureToMaterial(UTextureRenderTarget2D* Texture)
         DynamicMaterial->SetScalarParameterValue(TEXT("IsHDRSource"), bIsHDR ? 1.0f : 0.0f);
 
         // The material samples the texture as light, so a screen-encoded picture must be decoded first (RS ADR-0056).
-        // Asked of the SOURCE: a snapshot holds its bytes, but is itself a plain linear target.
-        const UTextureRenderTarget2D* Source = GetSourceRenderTarget();
-        DynamicMaterial->SetScalarParameterValue(TEXT("IsEncodedSource"),
-            Source && Source->GetDisplayGamma() > 1.0f ? 1.0f : 0.0f);
+        // A snapshot is a plain linear target: whether its picture is encoded was kept when it was copied.
+        const bool bIsEncoded = Texture && Texture == SnapshotRT ? bSnapshotIsEncoded : IsScreenEncoded(Texture);
+        DynamicMaterial->SetScalarParameterValue(TEXT("IsEncodedSource"), bIsEncoded ? 1.0f : 0.0f);
     }
 }
 
@@ -555,6 +563,12 @@ void ASensorDisplay::CopyToSnapshotRT()
     }
     
     UKismetRenderingLibrary::EndDrawCanvasToRenderTarget(World, Context);
+
+    bSnapshotIsEncoded = IsScreenEncoded(SourceRT);   // the canvas copies the bytes as they are
+    if (UpdateMode != ESensorDisplayUpdateMode::Live)
+    {
+        ApplyTextureToMaterial(SnapshotRT);
+    }
 }
 
 void ASensorDisplay::UpdateMaterialBinding()

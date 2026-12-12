@@ -489,7 +489,8 @@ consequences: frames are **not photometrically comparable across a sequence**, b
 each one is scaled by its own auto-exposure; and selecting EXR for a `SourceRGB` lane
 yields an EXR containing 8-bit tone-mapped data, not scene radiance. Do not use
 `SourceRGB` as the intensity ground truth in an event-reconstruction comparison — capture
-an RGB or EXR lane from a separate camera sensor for that.
+an RGB lane from a separate camera sensor for that and decode its sRGB first (ADR-0056), or an EXR lane from
+one with an HDR `CaptureSource` (`SCS_FinalColorHDR`).
 
 **DVS2 binary layout** (little-endian, matches the host):
 

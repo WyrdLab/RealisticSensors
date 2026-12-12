@@ -50,11 +50,13 @@ protected:
     /** A frame dropped by the session's backlog policy: its Outputs copy goes with the base's. */
     virtual void ReleaseFrameSettings(int64 Frame) override;
     virtual void TeardownSensor() override;
-    /** An 8-bit picture is sRGB (RS ADR-0056).
-     *  @return RS::ScreenGamma when the render target is 8-bit (RTF_RGBA8); 0 for a float one, which holds light. */
+    /** The finished 8-bit picture is sRGB (RS ADR-0056).
+     *  @return RS::ScreenGamma for SCS_FinalColorLDR; 0 for every other CaptureSource, which the engine does not
+     *          encode. */
     virtual float GetRenderTargetGamma() const override;
-    /** @return RS::ScreenGamma: the live view shows the saved 8-bit picture, or an HDR frame's tonemap, which
-     *          FPixelProcessingUtils::ExtractRGBFromHDR encodes. */
+    /** The live view shows the saved 8-bit picture, or an HDR frame's tonemap, which
+     *  FPixelProcessingUtils::ExtractRGBFromHDR encodes. Read after the render target is made (it sets bIsHDR).
+     *  @return RS::ScreenGamma for an HDR target; else the render target's gamma. */
     virtual float GetVisualizationGamma() const override;
 
     // Visualization (pass-through of captured image)

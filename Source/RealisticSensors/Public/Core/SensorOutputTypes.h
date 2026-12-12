@@ -75,7 +75,7 @@ struct REALISTICSENSORS_API FImageOutputConfig
     FString Subfolder = TEXT("rgb");
 
     /** The image file format. EXR keeps HDR values only from an HDR capture; an 8-bit capture is
-     *  written as 0-1 floats. */
+     *  written as its 8-bit values over 255: for a colour picture those are sRGB codes, not light (RS ADR-0056). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Output")
     EImageExportFormat Format = EImageExportFormat::PNG;
 

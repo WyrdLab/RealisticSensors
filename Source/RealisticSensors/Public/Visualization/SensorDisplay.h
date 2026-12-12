@@ -222,6 +222,8 @@ protected:
     float CachedAspectRatio = 16.0f / 9.0f;
     float TimeSinceLastUpdate = 0.0f;
     int32 SnapshotWidth = 0;
+    /** Whether the picture SnapshotRT holds is screen-encoded: that of the source it was copied from. */
+    bool bSnapshotIsEncoded = false;
     int32 SnapshotHeight = 0;
 
     void InitializeDisplay();

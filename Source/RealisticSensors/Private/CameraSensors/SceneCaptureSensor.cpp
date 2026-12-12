@@ -27,12 +27,14 @@ void USceneCaptureSensor::ApplyRecommendedDefaults()
 
 float USceneCaptureSensor::GetRenderTargetGamma() const
 {
-    return GetRenderTargetFormat() == ETextureRenderTargetFormat::RTF_RGBA8 ? RS::ScreenGamma : 0.0f;
+    // NOTE: by source, not by format: SCS_BaseColor, SCS_Normal and others also give an 8-bit target, and the
+    // engine never encodes those (RS ADR-0056).
+    return CaptureSource == ESceneCaptureSource::SCS_FinalColorLDR ? RS::ScreenGamma : 0.0f;
 }
 
 float USceneCaptureSensor::GetVisualizationGamma() const
 {
-    return RS::ScreenGamma;
+    return bIsHDR ? RS::ScreenGamma : GetRenderTargetGamma();
 }
 
 void USceneCaptureSensor::ReleaseFrameSettings(int64 Frame)

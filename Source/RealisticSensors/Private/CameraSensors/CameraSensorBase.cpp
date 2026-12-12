@@ -1824,7 +1824,8 @@ void UCameraSensorBase::ApplyLumenSettings()
         // NOTE: Log, not Warning: whether the picture suffers depends on the MAP (a post-process
         // volume that fixes the exposure makes this harmless), and every byte-exact test camera
         // sets the switch off on purpose. MEASURED 2026-11-16 on a sunlit outdoor map: mean
-        // brightness 1 of 255 with no view state, 89 with one, 28-111 with a fixed exposure.
+        // brightness 1 of 255 with no view state, 89 with one, 28-111 with a fixed exposure (all before
+        // RS ADR-0056: the pictures were not screen-encoded yet).
         if (bAlwaysPersistRenderingState)
         {
             UE_LOG(LogRealisticSensors, Log,

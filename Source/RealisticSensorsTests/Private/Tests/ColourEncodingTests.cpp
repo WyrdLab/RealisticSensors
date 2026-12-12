@@ -10,7 +10,8 @@
 //       six faces; the colour camera's HDR target and a depth target stay linear; the display is told to decode.
 //   ColourEncoding.KnownGreysReadAsSrgb
 //       A real render: an unlit surface of a known linear grey, at exposure 1 with local exposure, bloom and the tone curve off, reads
-//       its sRGB value (IEC 61966-2-1, computed here) in both cameras. Needs a REAL RHI: under -nullrhi it
+//       its sRGB value (IEC 61966-2-1, computed here) in both cameras, and in a film of the in-world display
+//       showing the colour camera, live and from a snapshot. Needs a REAL RHI: under -nullrhi it
 //       says "NOT RUN" in a warning (the full lane's cpp-gpu step fails a NOT RUN).
 
 #include "Misc/AutomationTest.h"
@@ -128,9 +129,15 @@ bool FRSColourEncodingOneEncodingPerTargetTest::RunTest(const FString& Parameter
         Display->SetTargetSensor(Sensor);
         UStaticMeshComponent* Mesh = Display->FindComponentByClass<UStaticMeshComponent>();
         const UMaterialInstanceDynamic* Material = Mesh ? Cast<UMaterialInstanceDynamic>(Mesh->GetMaterial(0)) : nullptr;
+        // Asked of the PARENT: a dynamic instance keeps any name it is given, whether the material has it or not.
         float Value = -1.0f;
-        TestTrue(TEXT("the display's material has the IsEncodedSource input"),
-            Material && Material->GetScalarParameterValue(FName(TEXT("IsEncodedSource")), Value));
+        TestTrue(TEXT("the display's material asset has the IsEncodedSource input"),
+            Material && Material->Parent && Material->Parent->GetScalarParameterValue(FName(TEXT("IsEncodedSource")), Value));
+        Value = -1.0f;
+        if (Material)
+        {
+            Material->GetScalarParameterValue(FName(TEXT("IsEncodedSource")), Value);
+        }
         return Value;
     };
     TestEqual(TEXT("the display decodes the colour camera"), DisplayDecodes(Colour), 1.0f);
@@ -140,6 +147,15 @@ bool FRSColourEncodingOneEncodingPerTargetTest::RunTest(const FString& Parameter
     Colour->CaptureSource = SCS_FinalColorHDR;
     Colour->InitializeSensor();
     TestEqual(TEXT("the colour camera's HDR target is linear"), Colour->GetRenderTarget()->GetDisplayGamma(), 1.0f);
+
+    CheckEncodedOnce(*this, TEXT("its live view, the encoded tonemap"), Colour->GetVisualizationRenderTarget());
+
+    // An 8-bit target the engine never encodes: the surface's own colour, not the finished picture.
+    static_cast<ISensorInterface*>(Colour)->ShutdownSensor();
+    Colour->CaptureSource = SCS_BaseColor;
+    Colour->InitializeSensor();
+    TestEqual(TEXT("an 8-bit base-colour target is not marked encoded"), Colour->GetRenderTarget()->GetDisplayGamma(), 1.0f);
+    TestEqual(TEXT("nor is its live view"), Colour->GetVisualizationRenderTarget()->GetDisplayGamma(), 1.0f);
 
     UDepthSensor* Depth = AddSensor<UDepthSensor>(Fx.HostActor, TEXT("Depth"));
     Depth->InitializeSensor();
@@ -223,16 +239,40 @@ bool FRSColourEncodingKnownGreysReadAsSrgbTest::RunTest(const FString& Parameter
         return false;
     }
 
-    int64 ColourNs = INDEX_NONE, CubeNs = INDEX_NONE;
+    // The in-world display shows the colour camera, 20 m up, and a second camera films the display: a display that
+    // did not decode would film too bright. Live first, then (the last two greys) from its snapshot.
+    const FVector Above(0, 0, 2000);
+    ASensorDisplay* Display = Fx.World->SpawnActor<ASensorDisplay>(Above, FRotator::ZeroRotator);
+    Display->SetDisplayWidth(1000.0f);
+    Display->SetTargetSensor(Colour);
+    AActor* FilmHost = Fx.World->SpawnActor<AActor>();
+    USceneCaptureSensor* Film = AddSensor<USceneCaptureSensor>(FilmHost, TEXT("Film"));
+    Film->SetWorldLocationAndRotation(Above + FVector(0, 0, 100), FRotator(-90, 0, 0));
+    Film->Outputs.bEnabled = false;
+    Film->ImageWidth = Film->ImageHeight = 64;
+    ShowLinearColour(Film->PostProcessSettings);
+    Film->InitializeSensor();
+
+    int64 ColourNs = INDEX_NONE, CubeNs = INDEX_NONE, FilmNs = INDEX_NONE;
     int32 Frame = 0;
     for (const double Linear : { 0.02, 0.06, 0.2, 0.6 })
     {
         Grey->SetVectorParameterValue(TEXT("Color"), FLinearColor(Linear, Linear, Linear));
         Colour->PerformCapture(FSensorTimingInfo::AtCapture(Frame, 1.0 + Frame, ColourNs));
         Cube->PerformCapture(FSensorTimingInfo::AtCapture(Frame, 1.0 + Frame, CubeNs));
+        if (Linear == 0.2)
+        {
+            Display->SetUpdateMode(ESensorDisplayUpdateMode::Manual);
+        }
+        if (Linear >= 0.2)
+        {
+            Display->CaptureSnapshot();
+        }
+        Film->PerformCapture(FSensorTimingInfo::AtCapture(Frame, 1.0 + Frame, FilmNs));
         ++Frame;
         const TPair<const TCHAR*, UTextureRenderTarget2D*> Targets[] = {
-            { TEXT("colour camera"), Colour->GetRenderTarget() }, { TEXT("cube face"), PosX } };
+            { TEXT("colour camera"), Colour->GetRenderTarget() }, { TEXT("cube face"), PosX },
+            { TEXT("display, filmed"), Film->GetRenderTarget() } };
         for (const TPair<const TCHAR*, UTextureRenderTarget2D*>& Target : Targets)
         {
             TArray<FColor> Pixels;
@@ -251,6 +291,7 @@ bool FRSColourEncodingKnownGreysReadAsSrgbTest::RunTest(const FString& Parameter
             }
         }
     }
+    static_cast<ISensorInterface*>(Film)->ShutdownSensor();
     static_cast<ISensorInterface*>(Cube)->ShutdownSensor();
     static_cast<ISensorInterface*>(Colour)->ShutdownSensor();
     return true;

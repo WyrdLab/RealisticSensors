@@ -64,7 +64,7 @@ Lumen off (the project's lighting method stays), it makes the camera keep no vie
 is what makes its pictures repeat byte for byte. The engine's auto exposure adapts from that state, so with
 the switch off the finished picture (`SCS_FinalColorLDR`, the default) is never adapted, and on a map that
 relies on auto exposure it can come out black, with no message beyond one Log line at the sensor's start.
-Measured on a sunlit outdoor map, mean brightness of 255: switch off 1; switch on 89; switch off with the
+Measured on a sunlit outdoor map, mean brightness of 255 (before ADR-0056, whose pictures are brighter): switch off 1; switch on 89; switch off with the
 exposure fixed on the sensor (`PostProcessSettings`: `AutoExposureMethod` Manual and an `AutoExposureBias`
 chosen for the map) 28 to 111 over the values tried. So on such a map either leave the switch on (and discard
 the three captures after a camera move, the known defect its tooltip names) or fix the exposure on the sensor.
