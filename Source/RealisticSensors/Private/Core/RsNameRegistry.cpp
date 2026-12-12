@@ -189,7 +189,7 @@ namespace
      * only then, for every actor of the world, whatever the sensor's control mode), and the actor
      * carries that prefix's tag and has a mesh component (CarriesThermalTagOnAMesh).
      * NOTE: an OVER-approximation where the play world decides — ApplyThermalOverrideToActor
-     * allocates nothing for a tag value that does not parse, for a mesh whose stencil is set and
+     * allocates nothing for a tag value that gives stencil mode nothing to draw, for a mesh whose stencil is set and
      * unique (it is reused), or once the 255 stencil ids are spent; a sensor with bAutoLabelOnInit
      * false does not Rescan at init (UThermalSensor::InitializeSensor), so only a later rescan of
      * the actor allocates; a sensor that is never initialized allocates nothing. Over is the safe

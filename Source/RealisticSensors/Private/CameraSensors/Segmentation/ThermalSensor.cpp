@@ -576,8 +576,8 @@ const TSharedPtr<const UThermalSensor::FThermalStencilTable>& UThermalSensor::Re
         // NOTE: the values a tag leaves out come from the class the value stands for, and for an unlabelled mesh's
         // private number from the data asset's entry at that number, as before the world held the labels.
         const uint8 Fallback = ClassID != 0 ? ClassID : static_cast<uint8>(Stencil);
-        Table->Temperature[Stencil] = Override->Temperature;
-        Table->Fixed[Stencil] = Override->bFixed;
+        Table->Temperature[Stencil] = Override->bHasTemperature ? Override->Temperature : ClassValues.Temperature[Fallback];
+        Table->Fixed[Stencil] = Override->bHasTemperature ? Override->bFixed : ClassValues.Fixed[Fallback];
         Table->Emissivity[Stencil] = Override->Emissivity >= 0.0f ? Override->Emissivity : ClassValues.Emissivity[Fallback];
         Table->SolarAbsorptivity[Stencil] = Override->SolarAbsorptivity >= 0.0f
             ? Override->SolarAbsorptivity : ClassValues.SolarAbsorptivity[Fallback];
@@ -2138,6 +2138,7 @@ namespace
     using FTagValueToldPerActor = TMap<TWeakObjectPtr<const AActor>, FString>;
     FTagValueToldPerActor GSkyViewInertWarned;   // `skyview=` where it has no effect
     FTagValueToldPerActor GTagValueRejected;     // a value that is not a number
+    FTagValueToldPerActor GStencilTagTold;       // stencil mode: a key it cannot draw, or nothing it can
 
     /** True the first time for this actor and tag value, and again when the value has changed. */
     bool FirstTimeForActorTag(FTagValueToldPerActor& Told, const AActor* Actor, const FString& TagValue)
@@ -2244,6 +2245,8 @@ bool UThermalSensor::ParseMaterialThermalOverride(const FString& Value,
                     *Val);
                 return false;
             }
+            OutSet.OtherKeys.AddUnique(TEXT("tau"));
+            OutSet.bOtherKeysAct = true;
             return true;
         }
 
@@ -2326,6 +2329,12 @@ bool UThermalSensor::ParseMaterialThermalOverride(const FString& Value,
             case EField::K:          InOut.Conductivity_W_per_mK  = Number; break;
             case EField::Unknown:    break;   // returned above
         }
+        if (Field != EField::Temp && Field != EField::Eps && Field != EField::Alpha)
+        {
+            const bool bZeroIsNone = Field == EField::Offset || Field == EField::Curv || Field == EField::NoiseAmp;
+            OutSet.OtherKeys.AddUnique(K);
+            OutSet.bOtherKeysAct |= !(bZeroIsNone && Number == 0.0f);
+        }
         return true;
     };
 
@@ -2366,6 +2375,7 @@ bool UThermalSensor::ParseMaterialThermalOverride(const FString& Value,
         if (i == 0 && TryParsePresetName(Tok, Preset))
         {
             InOut = GetThermalPresetProperties(Preset);
+            OutSet.bPreset = true;
             OutSet.bFixedTemperature = InOut.bFixedTemperature;
             // A preset name REPLACES the whole struct, so it authored eps and alpha
             // as deliberately as `eps=`/`alpha=` would have — the tag owns them
@@ -3688,51 +3698,36 @@ bool UThermalSensor::ApplyThermalOverrideToActor(AActor* Actor)
         return false;
     }
 
-    // Parse the override value (preset name or numeric).
-    // DEBT(thermal): stencil mode parses only the legacy positional subset
-    // (temp, eps, alpha). The broadened ADR-0010 grammar (key=value, tau, offset,
-    // curv/noise micro-var) lives in ParseMaterialThermalOverride and applies to
-    // *material* mode only — stencil mode is a flat per-class LUT with no
-    // per-pixel normal, so curvature/noise/sky-view have nowhere to render, and
-    // this path's -1 "not specified, defer to per-mesh class" sentinels don't
-    // map onto FMaterialThermal's concrete defaults. Unify only if a real need
-    // for tau/offset on stencil overrides appears.
-    EThermalMaterialPreset Preset;
-    const bool bIsPreset = TryParsePresetName(ValueStr, Preset);
-
-    float OverrideTemp = 20.0f;
-    float OverrideEmissivity = -1.0f;
-    float OverrideSolarAbsorptivity = -1.0f;
-    bool OverrideFixed = false;
-
-    if (bIsPreset)
+    // The one tag grammar (ADR-0010), read as material mode reads it. Stencil mode draws three of its values: the
+    // temperature, the emissivity and the absorptivity. The others need a surface normal or a thermal level of the
+    // actor's own, which a value per stencil number has no place for.
+    // Test: RealisticSensors.Labels.Numbers.StencilOverrideReadsTheTagGrammar.
+    FMaterialThermal Resolved;
+    FThermalOverrideSetFlags TagSet;
+    ParseMaterialThermalOverride(ValueStr, Resolved, TagSet, Actor);
+    const bool bTagGivesTemperature = TagSet.bFixedTemperature || TagSet.bPreset;
+    const bool bDrawn = bTagGivesTemperature || TagSet.bEmissivity || TagSet.bAbsorptivity;
+    if ((TagSet.OtherKeys.Num() > 0 || !bDrawn) && FirstTimeForActorTag(GStencilTagTold, Actor, ValueStr))
     {
-        const FMaterialThermal Props = GetThermalPresetProperties(Preset);
-        OverrideTemp = Props.FixedTemperature_C;
-        OverrideEmissivity = Props.Emissivity;
-        OverrideSolarAbsorptivity = Props.SolarAbsorptivity;
-        OverrideFixed = Props.bFixedTemperature;
-    }
-    else
-    {
-        TArray<FString> Parts;
-        ValueStr.ParseIntoArray(Parts, TEXT(","), true);
-        if (Parts.Num() >= 1)
+        if (TagSet.OtherKeys.Num() > 0)
         {
-            OverrideTemp = FCString::Atof(*Parts[0]);
-            OverrideFixed = true;
-            if (Parts.Num() >= 2) { OverrideEmissivity = FCString::Atof(*Parts[1]); }
-            if (Parts.Num() >= 3) { OverrideSolarAbsorptivity = FCString::Atof(*Parts[2]); }
+            const FString Line = FString::Printf(
+                TEXT("RS_Thermal: tag value '%s' on actor '%s': stencil mode cannot draw `%s` — it draws `temp`, `eps` and "
+                     "`alpha` only; material mode draws the rest. Said once per actor and tag value."),
+                *ValueStr, *Actor->GetName(), *FString::Join(TagSet.OtherKeys, TEXT(", ")));
+            if (TagSet.bOtherKeysAct) { UE_LOG(LogRealisticSensors, Warning, TEXT("%s"), *Line); }
+            else                      { UE_LOG(LogRealisticSensors, Log, TEXT("%s"), *Line); }
         }
-        else
+        if (!bDrawn)
         {
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor: Could not parse RS_Thermal value '%s' on actor '%s'. "
-                     "Expected preset name (e.g., Concrete) or numeric value (e.g., 45.0)."),
+                TEXT("ThermalSensor: Could not parse RS_Thermal value '%s' on actor '%s' into a temperature, an emissivity or "
+                     "an absorptivity: the actor is drawn as if it had no such tag. Expected a preset name (Concrete), "
+                     "numbers (45.0,0.9) or keys (temp=45,eps=0.9)."),
                 *ValueStr, *Actor->GetName());
-            return false;
         }
     }
+    if (!bDrawn) { return false; }
 
     // The override is held by actor (RS ADR-0051): the stencil table gives it to every value the world says the actor
     // owns, each mesh's private number. A value the tag leaves out is the class's that value stands for, and on an
@@ -3742,10 +3737,11 @@ bool UThermalSensor::ApplyThermalOverrideToActor(AActor* Actor)
     // entry when a dispatched RescanActor reaches it; with its own bAutoLabelOnInit false the entry is not cleared at
     // start.
     FThermalActorOverride& Override = ActorOverrides.FindOrAdd(FObjectKey(Actor));
-    Override.Temperature = OverrideTemp;
-    Override.bFixed = OverrideFixed;
-    Override.Emissivity = OverrideEmissivity;
-    Override.SolarAbsorptivity = OverrideSolarAbsorptivity;
+    Override.bHasTemperature = bTagGivesTemperature;
+    Override.Temperature = Resolved.FixedTemperature_C;
+    Override.bFixed = Resolved.bFixedTemperature;
+    Override.Emissivity = TagSet.bEmissivity ? Resolved.Emissivity : -1.0f;
+    Override.SolarAbsorptivity = TagSet.bAbsorptivity ? Resolved.SolarAbsorptivity : -1.0f;
     bStencilTableStale = true;
 
     // Every mesh takes a private number from the world (RS ADR-0051, commit 5: also where its class number was
@@ -3786,11 +3782,8 @@ bool UThermalSensor::ApplyThermalOverrideToActor(AActor* Actor)
         bAppliedAny = true;
 
         UE_LOG(LogRealisticSensors, Verbose,
-            TEXT("ThermalSensor: '%s' stencil=%d (override: %s, "
-                 "T=%.1f°C, ε=%.2f, fixed=%d)"),
-            *Actor->GetName(), EffectiveStencil,
-            bIsPreset ? *ValueStr : TEXT("numeric"),
-            OverrideTemp, OverrideEmissivity, OverrideFixed);
+            TEXT("ThermalSensor: '%s' stencil=%d (override: %s)"),
+            *Actor->GetName(), EffectiveStencil, *ValueStr);
     }
     return bAppliedAny;
 }

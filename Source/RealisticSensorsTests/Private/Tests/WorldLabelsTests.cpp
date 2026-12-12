@@ -116,6 +116,10 @@
 //   Labels.Numbers.OverrideFallbackIsTheActorsClass
 //       an override with no emissivity in its tag, on an actor of a tagged and an untagged mesh, takes on the tagged
 //       mesh's private number the emissivity of the class it stands for, never of the last mesh's private slot.
+//   Labels.Numbers.StencilOverrideReadsTheTagGrammar
+//       stencil mode reads an RS_Thermal tag by the grammar material mode reads: named keys, bare numbers and preset
+//       names each give what they say, a value the tag leaves out (the temperature too) is the class's, a tag with
+//       nothing stencil mode can draw gives no override, and the keys it cannot draw are named once.
 //   Labels.Numbers.PrivateNumberSkipsATaggedClassOutsideTheAsset
 //       a private number is not a class a tagged mesh holds, also one outside the data asset that no stencil shows
 //       while its mesh wears its own private number.
@@ -235,6 +239,7 @@
 //     -ExecCmds="Automation RunTests RealisticSensors.Labels;Quit"
 
 #include "Misc/AutomationTest.h"
+#include "../ActorNameTestHelpers.h"
 #include "../TestRpcHelpers.h"
 #include "../TestWorldHelpers.h"
 #include "Api/SensorApiSubsystem.h"
@@ -2056,6 +2061,82 @@ bool FRSLabelsOverrideFallbackTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the number reads the override's temperature"), Values.Temperature, 45.0f);
     TestEqual(TEXT("...and, with none in the tag, the emissivity of its mesh's class (7)"), Values.Emissivity, 0.50f);
     TestEqual(TEXT("...and its absorptivity"), Values.SolarAbsorptivity, 0.30f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSLabelsStencilOverrideGrammarTest,
+    "RealisticSensors.Labels.Numbers.StencilOverrideReadsTheTagGrammar", TestFlags)
+
+bool FRSLabelsStencilOverrideGrammarTest::RunTest(const FString& Parameters)
+{
+    // Stencil mode had a parser of its own that took Atof of the first three parts: `temp=26`, `eps=0.5` and `abc` each
+    // pinned the actor at 0 degC with no word in the log.
+    AddExpectedErrorPlain(TEXT("is not a number"), EAutomationExpectedErrorFlags::Contains, 0);
+    RealisticSensorsTests::FControllerFixture Fx;
+    FLabelsRig Rig(Fx, TEXT("StencilOverrideGrammar"));
+    USemanticPaletteAsset* Palette = ThermalPalette();   // class 8: fixed 30 C, e 0.70, a 0.60
+    Palette->Classes[2].Thermal.bFixedTemperature = false;   // class 9: not fixed, e 0.80, a 0.90
+    FString Why;
+    if (!Rig.WS || !TestTrue(TEXT("precondition: the world takes the asset"), Rig.WS->SetLabelDefinition(Palette, TEXT("RS_Seg="), Why)))
+    {
+        return false;
+    }
+    const FMaterialThermal Skin = GetThermalPresetProperties(EThermalMaterialPreset::Skin);
+    const FMaterialThermal Concrete = GetThermalPresetProperties(EThermalMaterialPreset::Concrete);
+    if (!TestTrue(TEXT("precondition: Skin fixes a temperature, Concrete does not"), Skin.bFixedTemperature && !Concrete.bFixedTemperature)) { return false; }
+
+    // Undrawn: the keys the log names as ones stencil mode cannot draw.
+    struct FCase { const TCHAR* Tag; int32 Class; bool bOverride; bool bFixed; float T; float Eps; float Alpha; const TCHAR* Undrawn; UStaticMeshComponent* Mesh = nullptr; };
+    FCase Cases[] = {
+        { TEXT("temp=26"), 8, true, true, 26.0f, 0.70f, 0.60f, nullptr },
+        { TEXT("fixed=-20"), 9, true, true, -20.0f, 0.80f, 0.90f, nullptr },
+        { TEXT("26"), 8, true, true, 26.0f, 0.70f, 0.60f, nullptr },
+        { TEXT("-5"), 8, true, true, -5.0f, 0.70f, 0.60f, nullptr },
+        { TEXT("45,0.9,0.8"), 8, true, true, 45.0f, 0.90f, 0.80f, nullptr },
+        { TEXT("eps=0.5"), 8, true, true, 30.0f, 0.50f, 0.60f, nullptr },    // the class's temperature, fixed as the class is
+        { TEXT("eps=0.5"), 9, true, false, 50.0f, 0.50f, 0.90f, nullptr },   // ...and not fixed as the class is not
+        { TEXT("temp=26,eps=0.5"), 8, true, true, 26.0f, 0.50f, 0.60f, nullptr },
+        { TEXT("temp=abc,eps=0.5"), 8, true, true, 30.0f, 0.50f, 0.60f, nullptr },
+        { TEXT("Skin"), 8, true, true, Skin.FixedTemperature_C, Skin.Emissivity, Skin.SolarAbsorptivity, nullptr },
+        { TEXT("Concrete"), 8, true, false, Concrete.FixedTemperature_C, Concrete.Emissivity, Concrete.SolarAbsorptivity, nullptr },
+        { TEXT("Concrete,temp=26"), 8, true, true, 26.0f, Concrete.Emissivity, Concrete.SolarAbsorptivity, nullptr },
+        { TEXT("26,1,0,curv=0,noiseamp=0"), 8, true, true, 26.0f, 1.0f, 0.0f, TEXT("`curv, noiseamp`") },
+        { TEXT("26,tau=fast"), 8, true, true, 26.0f, 0.70f, 0.60f, TEXT("`tau`") },
+        // nothing stencil mode can draw: as if untagged, the class's own values
+        { TEXT("abc"), 8, false, true, 30.0f, 0.70f, 0.60f, nullptr },
+        { TEXT("Concret"), 8, false, true, 30.0f, 0.70f, 0.60f, nullptr },
+        { TEXT("offset=15"), 8, false, true, 30.0f, 0.70f, 0.60f, TEXT("`offset`") },
+    };
+    for (FCase& C : Cases)
+    {
+        C.Mesh = Rig.Spawn(*FString::Printf(TEXT("RS_Seg=%d"), C.Class));
+        if (!C.Mesh) { AddError(TEXT("rig setup failed")); return false; }
+        C.Mesh->GetOwner()->Tags.Add(FName(*(FString(TEXT("RS_Thermal=")) + C.Tag)));
+    }
+    RsNameTestHelpers::FLineCapture Told({ TEXT("stencil mode cannot draw") });
+    UThermalSensor* Thermal = Rig.AddThermal(TEXT("Thermal"), EThermalSourceMode::Stencil);
+    FLabelsRig::Init(Thermal);
+    Thermal->Rescan();   // a second reading of the same tags says nothing again
+
+    for (const FCase& C : Cases)
+    {
+        const FString What = FString::Printf(TEXT("RS_Thermal=%s on class %d"), C.Tag, C.Class);
+        const AActor* Actor = C.Mesh->GetOwner();
+        TestEqual(What + TEXT(": an override"), FRSThermalLabelsTestAccess::HoldsOverride(Thermal, Actor), C.bOverride);
+        const FRsMeshLabel* Rec = Rig.WS->FindMeshLabel(C.Mesh);
+        TestEqual(What + TEXT(": a private number"), Rec && Rec->PrivateStencil != 0, C.bOverride);
+        const FRSThermalLabelsTestAccess::FValues V = FRSThermalLabelsTestAccess::Next(Thermal, C.Mesh->CustomDepthStencilValue);
+        TestEqual(What + TEXT(": its temperature"), V.Temperature, C.T);
+        TestEqual(What + TEXT(": fixed"), V.bFixed, C.bFixed);
+        TestEqual(What + TEXT(": its emissivity"), V.Emissivity, C.Eps);
+        TestEqual(What + TEXT(": its absorptivity"), V.SolarAbsorptivity, C.Alpha);
+        TArray<FString> Lines = Told.Lines.FilterByPredicate([Actor](const FString& L) { return L.Contains(FString::Printf(TEXT("'%s'"), *Actor->GetName())); });
+        TestEqual(What + TEXT(": lines that name a key stencil mode cannot draw"), Lines.Num(), C.Undrawn ? 1 : 0);
+        if (C.Undrawn && Lines.Num() > 0)
+        {
+            TestTrue(FString::Printf(TEXT("%s: the line names %s (it says: %s)"), *What, C.Undrawn, *Lines[0]), Lines[0].Contains(C.Undrawn));
+        }
+    }
     return true;
 }
 

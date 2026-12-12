@@ -83,10 +83,10 @@ Note:
 Each mesh of an overridden actor gets a private stencil number from the world (ADR-0051), so overrides are per-actor,
 not per-class; the override itself is held by actor. Each frame resolves a pixel's stencil through a table built
 from the data asset's class values, the world's tables (the class and the actor each number stands for) and the
-overrides: a number of an overridden actor (its private numbers) reads the override, and a value the tag leaves out (emissivity, absorptivity) is the class's
+overrides: a number of an overridden actor (its private numbers) reads the override, and a value the tag leaves out (temperature and whether it is fixed, emissivity, absorptivity) is the class's
 that number stands for; on an unlabelled mesh's private number it is the data asset's entry at that number. A
 rescan (`rescan_world`, `rescan_sensor`) reads every override again from the tags, and a private number is held only
-while an override is held: an actor whose tag was removed, or edited to a value the sensor refuses (`RS_Thermal=`),
+while an override is held: an actor whose tag was removed, or edited to a value with nothing stencil mode can draw (`RS_Thermal=`),
 without telling RS loses its override and its private numbers with it. A mesh another stencil-mode thermal sensor
 still holds keeps its number until that sensor is rescanned too (`rescan_world` rescans both).
 The table is built again only when a label or an override changes, and each capture keeps the one it drew with, so
@@ -101,6 +101,12 @@ often.
 | `RS_Thermal=45.0,0.3` | Fixed 45°C + emissivity 0.3 |
 | `RS_Thermal=45.0,0.3,0.8` | Fixed 45°C + emissivity 0.3 + solar absorptivity 0.8 |
 | `RS_Thermal=eps=0.9,skyview=1.0` | Named keys (any order, after any positional values): `temp`/`fixed`, `eps`, `alpha`, `tau` (`fast`\|`medium`\|`slow`), `offset`, `curv`, `noisescale`, `noiseamp`, `rho`, `cp`, `k`, `skyview` |
+
+Both source modes read this one grammar. Stencil mode draws three of its values, `temp`, `eps` and `alpha`: it has one
+value per stencil number, with no surface normal and no thermal level of the actor's own for the rest. A tag that
+gives any other key (`offset=15`, `curv=0`) has its drawable values applied and the others named in the log, once per
+actor and tag value: a Warning, or a Log line where each is an `offset`, `curv` or `noiseamp` of 0. A tag that gives
+none of the three leaves the actor as if it had no such tag, with a Warning.
 
 `skyview` is the sky-view factor of the actor's own thermal level (`FMaterialThermal::SkyViewFactor`): the
 fraction of its long-wave exchange that goes to the sky rather than to air-temperature surroundings, 0..1

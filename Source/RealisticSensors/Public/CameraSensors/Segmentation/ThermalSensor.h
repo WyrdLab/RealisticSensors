@@ -364,7 +364,9 @@ struct REALISTICSENSORS_API FThermalConfig
      *  Preset name:     "RS_Thermal=Concrete"
      *  Fixed temp:      "RS_Thermal=45.0"
      *  Fixed + ε:       "RS_Thermal=45.0,0.3"
-     *  Fixed + ε + α_s: "RS_Thermal=45.0,0.3,0.8" */
+     *  Fixed + ε + α_s: "RS_Thermal=45.0,0.3,0.8"
+     *  Named keys:      "RS_Thermal=temp=45,eps=0.3"
+     *  Both source modes read the same grammar (ADR-0010); stencil mode draws temp, eps and alpha only. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Labeling")
     FString ThermalTagPrefix = TEXT("RS_Thermal=");
 
@@ -561,6 +563,13 @@ struct FThermalOverrideSetFlags
     /** The patch wrote `skyview=`. Read by ApplyMaterialModeBindingToActor to say so, once, when
      *  the key has no effect on the actor (WarnOnceSkyViewInert). */
     bool bSkyView          = false;
+    /** The patch begins with a preset name. A preset gives a temperature also where it does not fix one, which
+     *  bFixedTemperature cannot say. Read by stencil mode (ApplyThermalOverrideToActor). */
+    bool bPreset           = false;
+    /** The keys the patch wrote beside temp, eps and alpha: the ones stencil mode cannot draw, named in its log. */
+    TArray<FString> OtherKeys;
+    /** One of OtherKeys changes a material-mode picture: false where each is an offset, curv or noiseamp of 0. */
+    bool bOtherKeysAct     = false;
 };
 
 /**
@@ -824,6 +833,7 @@ struct FThermalPooledSlot
  *     RS_Thermal=45.0               Fixed temperature at 45°C
  *     RS_Thermal=45.0,0.3           Fixed temp + emissivity
  *     RS_Thermal=45.0,0.3,0.8       Fixed temp + emissivity + solar absorptivity
+ *     RS_Thermal=eps=0.3            Named keys: what the tag leaves out stays the class's
  *   Each RS_Thermal actor gets a unique auto-allocated stencil ID so overrides
  *   are per-actor, not per-class. Original stencils are restored on shutdown.
  */
@@ -1269,7 +1279,7 @@ protected:
     /** Stencil mode: the stencil table in force, built again first when the world's label generation moved or this
      *  sensor's overrides changed since it was built; never per frame otherwise, and never a world walk. For each value:
      *  the override of its owner (OwnerOfStencil) when this sensor holds one, with, where the tag names none, the
-     *  emissivity and absorptivity of the class it stands for, or for an unlabelled mesh's private number (class 0)
+     *  temperature, emissivity and absorptivity of the class it stands for, or for an unlabelled mesh's private number (class 0)
      *  the data asset's entry at that number; else the values of the class it stands for (ClassOfStencil).
      *  @return The table, valid until the next change. */
     const TSharedPtr<const FThermalStencilTable>& RefreshStencilTable();
@@ -1929,6 +1939,10 @@ private:
      *  follows the actor wherever its numbers move and never stays on a number another actor takes. */
     struct FThermalActorOverride
     {
+        /** The tag gives the temperature (a number or a preset). False: the temperature, and whether it is fixed, are
+         *  those of the class the value stands for (for an unlabelled mesh's private number, the data asset's entry at
+         *  that number). */
+        bool bHasTemperature = false;
         float Temperature = 20.0f;
         bool bFixed = false;
         /** Negative: not in the tag, the emissivity of the class the value stands for (for an unlabelled mesh's

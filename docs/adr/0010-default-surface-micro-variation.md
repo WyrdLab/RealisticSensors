@@ -198,6 +198,11 @@ are tagged `RS_Thermal=…` at runtime). P1 noise Δstd, P2 dynamic offset Δmea
   per-class LUT with no per-pixel normal, so curvature/noise/sky-view have nowhere to
   render, and its `-1` "defer to per-mesh class" sentinels don't map onto `FMaterialThermal`
   defaults. Marked `DEBT(thermal)` at the line.
+  **Amended 2026-12-12:** stencil mode reads the same grammar now. Its own parser took a named tag for a number:
+  `RS_Thermal=temp=26` drew the actor at 0 °C with no word in the log. Curvature, noise and the rest still have
+  nowhere to render there: it applies `temp`, `eps` and `alpha`, names the other keys in the log, and a value the tag
+  leaves out, the temperature included, is the class's
+  (`RealisticSensors.Labels.Numbers.StencilOverrideReadsTheTagGrammar`).
 - **Diurnal sweep — steady snapshots SHIPPED, continuous-transient deferred.** S07 now
   also sweeps the clock (02→22 h) and asserts the class path feels the diurnal forcing
   (14:00 − 02:00 cluster mean = 8.3 °C swing; verified — rocks read cyan at night, green
