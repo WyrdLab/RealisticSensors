@@ -2818,8 +2818,8 @@ void UThermalSensor::BuildMaterialTypeMIDs()
         {
             // ADR-0023: stamp this type's categorical id (2 + raw Types index).
             // Constant per type → set once here (not per-frame). Consumed only in the
-            // gated id pass (MF_ThermalEncode floods emissive with MaterialTypeId when
-            // bEmitMaterialId=1); harmless no-op until that material edit lands.
+            // gated id pass: with bEmitMaterialId=1, M_ThermalPass writes MaterialTypeId
+            // to emissive in place of the result of MF_ThermalEncode.
             SetPassScalar(MID, TEXT("MaterialTypeId"),
                 (float)RS::MaterialTypeId::EncodeLibraryIndex(TypeIdx));
             MaterialTypeMIDs.Add(Entry.TypeName, MID);
@@ -3360,10 +3360,10 @@ EThermalBindOutcome UThermalSensor::ApplyMaterialModeBindingToActor(AActor* Acto
             // (S12_Radiometry authors the tag and the source at 40, so its plates see
             // no difference).
             //
-            // This is the ONE read of FThermalOverrideSetFlags::bFixedTemperature, and
-            // why the flag is not dead: `Resolved.bFixedTemperature` cannot answer it —
-            // an RS_Seg=Person palette class default and a `temp=` patch are the same
-            // bool once merged, and a palette default must NOT beat a live component.
+            // Read from FThermalOverrideSetFlags::bFixedTemperature, because
+            // `Resolved.bFixedTemperature` cannot answer it: an RS_Seg=Person palette class
+            // default and a `temp=` patch are the same bool once merged, and a palette
+            // default must NOT beat a live component.
         }
         else if (ThermalComp->bSkipDynamics)
         {
@@ -5252,8 +5252,8 @@ bool UThermalSensor::WantsMaterialIdPass() const
 
 // ADR-0023: flip bEmitMaterialId across ALL five material-mode MID pools (there is no
 // unified list) so the id pass renders MaterialTypeId into emissive, and back to 0
-// after. Setting a param the material lacks (before the MF_ThermalEncode edit) is a
-// harmless no-op.
+// after. Both scalars are M_ThermalPass's own; on a pass material that lacks them
+// setting one is a harmless no-op.
 void UThermalSensor::SetEmitMaterialIdOnAllMIDs(float Value)
 {
     for (const TPair<uint8, TObjectPtr<UMaterialInstanceDynamic>>& Pair : ClassFallbackMIDs)
@@ -5831,12 +5831,14 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // ADR-0023: gated material-id pass. Materials are still swapped and the landscape
     // pass still active, so re-capturing with bEmitMaterialId=1 renders each slot's
     // MaterialTypeId (flat emissive) into a second RT. Off by default → zero extra
-    // pass. Inert until MF_ThermalEncode is wired (the scalar sets are no-ops).
-    // NOTE: only the swapped MIDs carry bEmitMaterialId; geometry driven by a material
-    // that doesn't use MF_ThermalEncode (e.g. landscape via M_ThermalLandscape) emits
-    // its normal thermal R=ε in this pass, so it decodes to background/untyped (0/1) —
-    // acceptable (no library material type), but not a true "untyped" tag. Wire those
-    // materials through MF_ThermalEncode if a scene needs them id-tagged.
+    // pass.
+    // NOTE: the id is written by M_ThermalPass, not by MF_ThermalEncode: its scalar
+    // bEmitMaterialId puts MaterialTypeId in place of that function's result, and only
+    // the swapped MIDs carry it. A landscape (M_ThermalLandscape) goes through
+    // MF_ThermalEncode too but has neither scalar, so it draws its normal thermal R=ε in
+    // this pass: untyped (1) where ε is 0.5 or more, else background (0). Acceptable (it
+    // has no library material type), but not a true "untyped" tag. Give its material the
+    // two scalars if a scene needs it id-tagged.
     if (ThermalIdRT && ThermalIdAsyncReadback && WantsMaterialIdPass())
     {
         {

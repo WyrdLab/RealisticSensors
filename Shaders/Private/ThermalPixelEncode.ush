@@ -12,7 +12,7 @@
 
 //   Eps      longwave emissivity, [0,1]
 //   T_C      surface temperature, deg C
-//   SkyView  F_sky, [0,1]: saturated by the caller, because the decode reads the sign of T_C from B >= 2
+//   SkyView  F_sky, [0,1]: saturated by the caller, because the decode reads the sign of T_C from B
 float3 RsThermalEncodePixel(float Eps, float T_C, float SkyView)
 {
     return float3(Eps, abs(T_C), T_C < 0.0 ? SkyView + 2.0 : SkyView);

@@ -102,6 +102,10 @@ often.
 | `RS_Thermal=45.0,0.3,0.8` | Fixed 45°C + emissivity 0.3 + solar absorptivity 0.8 |
 | `RS_Thermal=eps=0.9,skyview=1.0` | Named keys (any order, after any positional values): `temp`/`fixed`, `eps`, `alpha`, `tau` (`fast`\|`medium`\|`slow`), `offset`, `curv`, `noisescale`, `noiseamp`, `rho`, `cp`, `k`, `skyview` |
 
+`eps` and `alpha` are clamped to 0..1, named or bare, in both source modes: a negative one is 0. `RS_Thermal=45,-1,0.8`
+is therefore emissivity 0, not "the class's", which is what stencil mode took a negative bare value for until
+2026-12-12. To keep the class's value, leave the key out: `RS_Thermal=temp=45,alpha=0.8`.
+
 Both source modes read this one grammar. Stencil mode draws three of its values, `temp`, `eps` and `alpha`: it has one
 value per stencil number, with no surface normal and no thermal level of the actor's own for the rest. A tag that
 gives any other key (`offset=15`, `curv=0`) has its drawable values applied and the others named in the log, once per

@@ -34,6 +34,9 @@ namespace RS::Thermal
      * offset on T because the target is half float: T + 100 would keep a quarter of the precision of an
      * ordinary temperature. So a surface at 0 deg C or above keeps the bytes it always had, and one below
      * has its F_sky to 1/512.
+     * The decode takes the sign at B >= 1.5, the middle of the gap between the two ranges (F_sky is at most
+     * 1, F_sky + 2 at least 2), and not at 2.0: a landscape's material blends its own look with the thermal
+     * one, and a 2.0 that comes out of a blend or a half float a step low would read as a surface above 0.
      * A material that writes the channels without that encode keeps the engine's cut: its surfaces below
      * 0 deg C read 0.
      * Test: RealisticSensors.Thermal.PixelDecode.BelowZero.
@@ -65,7 +68,7 @@ namespace RS::Thermal
      *
      * @param Px  One texel of the material-pass readback.
      * @return Background (bBackground true, Eps 0, T_C NaN, FSky 0) when A < 0.5 or R, G
-     *         and B are all 0. Otherwise Eps = R; where B >= 2, T_C = -G and FSky = B - 2; else
+     *         and B are all 0. Otherwise Eps = R; where B >= 1.5, T_C = -G and FSky = B - 2; else
      *         T_C = G and FSky = B. Eps and FSky are clamped to [0, 1] (a NaN channel reads 1: UE's
      *         Clamp returns the maximum for NaN), T_C in °C is not clamped. A NaN A is not < 0.5, so
      *         it decodes as a surface.
@@ -82,7 +85,7 @@ namespace RS::Thermal
             Out.FSky = 0.0f;
             return Out;
         }
-        const bool bBelowZero = (Px.B >= 2.0f);
+        const bool bBelowZero = (Px.B >= 1.5f);
         Out.Eps  = FMath::Clamp(Px.R, 0.0f, 1.0f);
         Out.T_C  = bBelowZero ? -Px.G : Px.G;
         Out.FSky = FMath::Clamp(bBelowZero ? Px.B - 2.0f : Px.B, 0.0f, 1.0f);

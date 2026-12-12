@@ -60,7 +60,7 @@ bool FRSThermalPixelDecodeTest::RunTest(const FString& Parameters)
     {
         // Out-of-range R / B are clamped; G (a temperature) is not.
         const RS::Thermal::FDecodedPixel D =
-            RS::Thermal::DecodeMaterialPassPixel(FLinearColor(1.4f, 400.0f, 1.5f, 1.0f));
+            RS::Thermal::DecodeMaterialPassPixel(FLinearColor(1.4f, 400.0f, 1.4f, 1.0f));
         TestFalse(TEXT("still a surface"), D.bBackground);
         TestEqual(TEXT("eps clamped to 1"),   D.Eps,  1.0f, 1e-6f);
         TestEqual(TEXT("F_sky clamped to 1"), D.FSky, 1.0f, 1e-6f);
@@ -119,6 +119,9 @@ bool FRSThermalPixelDecodeBelowZeroTest::RunTest(const FString& Parameters)
             TestEqual(What + TEXT(": eps untouched"), D.Eps, 0.95f, 0.001f);
         }
     }
+
+    // F_sky 0 below 0 C is B = 2; a blended material may round that down. Read from B >= 2, this was +5 C.
+    TestEqual(TEXT("B = 1.999 is still below 0 C"), Decode(0.95f, 5.0f, 1.999f).T_C, -5.0f, 0.0f);
 
     // 0 C and above: the bytes are what they always were, up to an F_sky of exactly 1.
     {

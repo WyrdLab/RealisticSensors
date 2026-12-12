@@ -5,9 +5,10 @@
 // The material-type id is produced by a GATED SECOND capture pass (seg-style
 // dual-pass), NOT by riding the main thermal pass: `M_ThermalPass` is Opaque and
 // emissive-only, so the main RGBA16f pass has no material-writable free channel
-// (RGB = ε/T/F_sky; A is emergent coverage). When the channel is requested, the
-// shared `MF_ThermalEncode` floods emissive with the id (dynamic scalar
-// `bEmitMaterialId`) into a second RT; the C++ reads that RT's R channel:
+// (RGB = ε/T/F_sky; A is emergent coverage). When the channel is requested,
+// `M_ThermalPass` itself writes the id to emissive in place of the result of
+// `MF_ThermalEncode` (its scalars `bEmitMaterialId` and `MaterialTypeId`) into a
+// second RT; the C++ reads that RT's R channel:
 //
 //   round(R) = 0 -> 0  Background   (the id RT clears to 0 — the id encodes validity)
 //   round(R) = 1 -> 1  Untyped      (valid, but no library material type:
