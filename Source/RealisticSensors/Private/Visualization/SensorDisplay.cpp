@@ -464,6 +464,12 @@ void ASensorDisplay::ApplyTextureToMaterial(UTextureRenderTarget2D* Texture)
         bool bIsHDR = (DisplaySource == ESensorDisplaySource::RenderTarget) &&
             CachedSensor.IsValid() && CachedSensor->IsHDR();
         DynamicMaterial->SetScalarParameterValue(TEXT("IsHDRSource"), bIsHDR ? 1.0f : 0.0f);
+
+        // The material samples the texture as light, so a screen-encoded picture must be decoded first (RS ADR-0056).
+        // Asked of the SOURCE: a snapshot holds its bytes, but is itself a plain linear target.
+        const UTextureRenderTarget2D* Source = GetSourceRenderTarget();
+        DynamicMaterial->SetScalarParameterValue(TEXT("IsEncodedSource"),
+            Source && Source->GetDisplayGamma() > 1.0f ? 1.0f : 0.0f);
     }
 }
 

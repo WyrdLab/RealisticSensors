@@ -151,7 +151,8 @@ public:
     float DisplayWidth = 100.0f;
 
     /** Base material for display. Must have the texture parameter TextureParameterName; the
-     *  display also sets its scalars EmissiveParameterName and IsHDRSource. Default
+     *  display also sets its scalars EmissiveParameterName, IsHDRSource and IsEncodedSource (1: the
+     *  texture is screen-encoded, decode it). Default
      *  MI_SensorDisplay; null: the engine's default material, which shows no sensor image. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors")
     TObjectPtr<UMaterialInterface> BaseMaterial;

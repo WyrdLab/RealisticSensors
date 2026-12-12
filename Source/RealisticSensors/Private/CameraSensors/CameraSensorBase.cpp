@@ -1780,6 +1780,7 @@ void UCameraSensorBase::CreateRenderTarget()
     }
 
     RenderTarget->RenderTargetFormat = Format;
+    RenderTarget->TargetGamma = GetRenderTargetGamma();   // set on every creation: the object is reused
     RenderTarget->InitAutoFormat(ImageWidth, ImageHeight);
     RenderTarget->UpdateResourceImmediate(true);
 
@@ -1962,6 +1963,7 @@ void UCameraSensorBase::CreateVisualizationRT()
 
     VisualizationRT = NewObject<UTextureRenderTarget2D>(this, TEXT("VisualizationRT"));
     VisualizationRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA8;
+    VisualizationRT->TargetGamma = GetVisualizationGamma();
     VisualizationRT->InitAutoFormat(ImageWidth, ImageHeight);
     VisualizationRT->UpdateResourceImmediate(true);
 

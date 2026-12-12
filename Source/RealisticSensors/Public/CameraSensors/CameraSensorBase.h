@@ -578,6 +578,16 @@ public:
      *          SCS_SceneColorSceneDepth; R32f for SCS_SceneDepth and SCS_DeviceDepth; RGBA8 for
      *          every other CaptureSource. */
     virtual ETextureRenderTargetFormat GetRenderTargetFormat() const;
+    /** The TargetGamma of the sensor's render target, read each time the target is created: the curve the
+     *  tonemapper applies to the pixels it writes.
+     *  @return The base: 0, the engine's choice by format, which is no curve for every format
+     *          GetRenderTargetFormat gives. A sensor whose pixels are a picture to look at returns
+     *          RS::ScreenGamma (RS ADR-0056); one whose pixels are data must not. */
+    virtual float GetRenderTargetGamma() const { return 0.0f; }
+    /** The TargetGamma of the live view's target. Nothing draws into that target (the pixels are uploaded), so the
+     *  value changes no pixel: it only tells ASensorDisplay whether they are screen-encoded (RS ADR-0056).
+     *  @return The base: 0, shown as they are; RS::ScreenGamma has the display decode them. */
+    virtual float GetVisualizationGamma() const { return 0.0f; }
     /** Called after the render target is created (each InitializeSensor), before the readback
      *  queues and the config are; the base does nothing. */
     virtual void OnRenderTargetCreated() {}

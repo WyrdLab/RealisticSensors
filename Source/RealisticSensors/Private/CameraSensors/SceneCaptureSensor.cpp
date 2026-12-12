@@ -1,5 +1,6 @@
 #include "CameraSensors/SceneCaptureSensor.h"
 #include "Core/PixelProcessingUtils.h"
+#include "Core/ScreenGamma.h"
 #include "Core/SensorMetadata.h"
 #include "Core/LogCategories.h"
 #include "Core/RecycledArrays.h"   // RS::RecycledArrays::TGiveOnExit — the widened pixels (testbed perf 4 step 2)
@@ -22,6 +23,16 @@ void USceneCaptureSensor::ApplyRecommendedDefaults()
     Outputs.Subfolder = TEXT("rgb");
     Outputs.Format = EImageExportFormat::PNG;
     Outputs.Quality = 90;
+}
+
+float USceneCaptureSensor::GetRenderTargetGamma() const
+{
+    return GetRenderTargetFormat() == ETextureRenderTargetFormat::RTF_RGBA8 ? RS::ScreenGamma : 0.0f;
+}
+
+float USceneCaptureSensor::GetVisualizationGamma() const
+{
+    return RS::ScreenGamma;
 }
 
 void USceneCaptureSensor::ReleaseFrameSettings(int64 Frame)

@@ -5,6 +5,7 @@
 #include "Core/SensorMetadata.h"
 #include "Core/LogCategories.h"
 #include "Core/MainViewportSwitch.h"
+#include "Core/ScreenGamma.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Dom/JsonObject.h"
@@ -196,7 +197,9 @@ void USceneCaptureCubeSensor::CreateFaceCaptures()
         // Create render target
         UTextureRenderTarget2D* RT = NewObject<UTextureRenderTarget2D>(this);
         RT->RenderTargetFormat = RTF_RGBA8;
-        RT->InitCustomFormat(FaceResolution, FaceResolution, PF_B8G8R8A8, false);
+        // Screen-encoded once, by the tonemapper: a linear target with the screen's gamma (RS ADR-0056).
+        RT->TargetGamma = RS::ScreenGamma;
+        RT->InitCustomFormat(FaceResolution, FaceResolution, PF_B8G8R8A8, /*bInForceLinearGamma*/ true);
         RT->UpdateResourceImmediate(true);
         FaceRenderTargets[Face] = RT;
 
