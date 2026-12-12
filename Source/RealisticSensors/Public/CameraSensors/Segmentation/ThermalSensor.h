@@ -1298,8 +1298,8 @@ protected:
     // Material Mode (M3.10) — runtime artifacts
     // ========================================================================
 
-    /** Render target for the material-mode dual pass. RGBA16f; material emits
-     *  R=ε, G=T_surface(°C), B=F_sky, A=validity (1=valid, 0=no thermal data). */
+    /** Render target for the material-mode dual pass. RGBA16f: ε, T_surface (°C), F_sky and
+     *  validity, in the layout Thermal/ThermalPixelDecode.h states. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> ThermalDataRT;
 
@@ -2151,7 +2151,7 @@ private:
         const FThermalPooledSlot& ActorPooled = FThermalPooledSlot(),
         FThermalPooledSlot* OutPooled = nullptr);
 
-    // Material-mode RGBA decode (M3.10): R=ε, G=T_surface(°C), A=validity
+    // Material-mode RGBA decode (M3.10), by RS::Thermal::DecodeMaterialPassPixel
     void DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA);
 
     // ADR-0023: gated material-id pass. WantsMaterialIdPass = a material_type output

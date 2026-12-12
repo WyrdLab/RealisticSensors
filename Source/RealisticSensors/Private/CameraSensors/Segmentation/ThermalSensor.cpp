@@ -1291,7 +1291,7 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
     // The landscape carries a PERMANENT M_ThermalLandscape. Instead the
     // landscape carries a PERMANENT M_ThermalLandscape that gates its output on the MPC
     // scalar ThermalPassActive: 0 → its normal visible look; 1 → thermal-encoded
-    // emissive (R=ε, G=T_°C, B=SkyView, A=valid — matching DecodeMaterialPassPixels),
+    // emissive (the layout of Thermal/ThermalPixelDecode.h, through MF_ThermalEncode),
     // sourcing the flat terrain state from the MPC scalars set here. See ADR-0010
     // (2026-05-21 landscape addendum) and task #96.
     UWorld* World = GetWorld();
@@ -6174,18 +6174,19 @@ void UThermalSensor::PopulatePerPixelFromLUT()
 // Per-Pixel Population (material mode → RGBA decode)
 // ============================================================================
 //
-// Material output spec (set in M_ThermalPass):
-//   R = Emissivity (0–1)
-//   G = T_surface  (°C; computed in shader via texture sample or
+// What M_ThermalPass renders (how the four channels carry it, the sign of T_surface in
+// particular: Thermal/ThermalPixelDecode.h):
+//   Emissivity (0–1), in R
+//   T_surface  (°C; computed in shader via texture sample or
 //                   Lerp(BaseT_C + α_s·SolarGain_C·sunShade, FixedTemperature_C, IsFixed),
 //                   where BaseT_C / SolarGain_C are per-actor MID scalars set from
 //                   GetEnvironmentAt(actor centroid) and sunShade = max(0, n·SunDir)·SunVisibility)
-//   B = F_sky  (M3.10.7 Task C: the per-pixel sky-view factor
+//   F_sky      (M3.10.7 Task C: the per-pixel sky-view factor
 //               min(saturate((1 + n·up)/2), SkyOpenness) — drives the (1-ε) reflected
 //               term in ComputeTemperatureField below. If the material hasn't been
-//               updated yet it writes 0 here, in which case low-emissivity surfaces
+//               updated yet it writes 0 in B, in which case low-emissivity surfaces
 //               reflect at air temperature rather than the cold sky — see EDITOR_TODO Task C.)
-//   A = validity   (1 = a pixel M_ThermalPass rendered; 0 = nothing rendered here)
+//   validity, in A (1 = a pixel M_ThermalPass rendered; 0 = nothing rendered here)
 //
 // BACKGROUND IS NOT "A == 0". Measured on the M1 map (probe session
 // `BgProbe_1788219251`, frame 1): all 72,105 sky pixels arrive VALID and ALL-ZERO —

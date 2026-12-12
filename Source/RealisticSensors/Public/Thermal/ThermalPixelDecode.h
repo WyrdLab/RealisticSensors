@@ -20,8 +20,23 @@ namespace RS::Thermal
     };
 
     /**
-     * Decode one RGBA16f material-pass texel (R = emissivity, G = T_surface deg C,
-     * B = per-pixel F_sky, A = validity).
+     * Decode one RGBA16f material-pass texel.
+     *
+     * THE LAYOUT, stated here only (the material writes it with Shaders/Private/ThermalPixelEncode.ush):
+     *   R = emissivity
+     *   G = |T_surface|, deg C
+     *   B = per-pixel F_sky where T_surface >= 0; F_sky + 2 where T_surface < 0
+     *   A = validity
+     * The temperature cannot carry its own sign: the engine cuts a material's emissive colour at 0
+     * (MaterialTemplate.ush, GetMaterialEmissive), so a negative G arrived as 0 and every surface below
+     * 0 deg C read exactly 0. The material property that lifts the cut (Allow Negative Emissive Color)
+     * exists for unlit materials only, and the landscape's is lit. The sign rides in B and not as an
+     * offset on T because the target is half float: T + 100 would keep a quarter of the precision of an
+     * ordinary temperature. So a surface at 0 deg C or above keeps the bytes it always had, and one below
+     * has its F_sky to 1/512.
+     * A material that writes the channels without that encode keeps the engine's cut: its surfaces below
+     * 0 deg C read 0.
+     * Test: RealisticSensors.Thermal.PixelDecode.BelowZero.
      *
      * BACKGROUND TEST — both halves are load-bearing:
      *   A < 0.5                     : nothing was rendered into this texel at all.
@@ -50,9 +65,10 @@ namespace RS::Thermal
      *
      * @param Px  One texel of the material-pass readback.
      * @return Background (bBackground true, Eps 0, T_C NaN, FSky 0) when A < 0.5 or R, G
-     *         and B are all 0. Otherwise Eps = R and FSky = B, each clamped to [0, 1] (a NaN
-     *         channel reads 1: UE's Clamp returns the maximum for NaN), and T_C = G in °C,
-     *         unclamped. A NaN A is not < 0.5, so it decodes as a surface.
+     *         and B are all 0. Otherwise Eps = R; where B >= 2, T_C = -G and FSky = B - 2; else
+     *         T_C = G and FSky = B. Eps and FSky are clamped to [0, 1] (a NaN channel reads 1: UE's
+     *         Clamp returns the maximum for NaN), T_C in °C is not clamped. A NaN A is not < 0.5, so
+     *         it decodes as a surface.
      */
     FORCEINLINE FDecodedPixel DecodeMaterialPassPixel(const FLinearColor& Px)
     {
@@ -66,9 +82,10 @@ namespace RS::Thermal
             Out.FSky = 0.0f;
             return Out;
         }
+        const bool bBelowZero = (Px.B >= 2.0f);
         Out.Eps  = FMath::Clamp(Px.R, 0.0f, 1.0f);
-        Out.T_C  = Px.G;
-        Out.FSky = FMath::Clamp(Px.B, 0.0f, 1.0f);
+        Out.T_C  = bBelowZero ? -Px.G : Px.G;
+        Out.FSky = FMath::Clamp(bBelowZero ? Px.B - 2.0f : Px.B, 0.0f, 1.0f);
         return Out;
     }
 }

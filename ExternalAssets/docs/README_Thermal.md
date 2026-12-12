@@ -367,7 +367,10 @@ Or in the editor: `Config → Source → SourceMode = Material`.
    creases and noise on every path, and the pattern of nearby heat sources on an actor's own MID.
 5. **Output**, RGBA on a 16-bit float render target: **R = ε, G = T_surface (°C), B = the pixel's sky-view factor,
    A = validity**. B is `min(SkyOpenness, saturate((1 + N·up) / 2))`: how much sky a surface tilted like this pixel
-   sees, capped by the environment's openness (RS ADR-0032). The landscape's material writes into the same
+   sees, capped by the environment's openness (RS ADR-0032). The engine cuts a material's emissive colour at 0, so
+   the sign of a temperature below 0 °C is carried in B (the exact layout: `Thermal/ThermalPixelDecode.h`).
+   `MF_ThermalEncode` writes it, for both plugin materials; a material of your own that fills the channels without
+   that function reads 0 °C for every surface below 0 °C. The landscape's material writes into the same
    channels from the collection's `Land_*` values; its B is one value for the whole landscape (`Land_SkyView`, the
    environment's sky openness), not a per-pixel tilt.
 6. **On the CPU**, each pixel is decoded (`Thermal/ThermalPixelDecode.h`) and its apparent temperature computed: its

@@ -15,6 +15,7 @@
 //   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal; Quit"
 
+#include "Math/Float16.h"
 #include "Misc/AutomationTest.h"
 #include "Thermal/ThermalPixelDecode.h"
 
@@ -59,11 +60,11 @@ bool FRSThermalPixelDecodeTest::RunTest(const FString& Parameters)
     {
         // Out-of-range R / B are clamped; G (a temperature) is not.
         const RS::Thermal::FDecodedPixel D =
-            RS::Thermal::DecodeMaterialPassPixel(FLinearColor(1.4f, -12.0f, 2.5f, 1.0f));
+            RS::Thermal::DecodeMaterialPassPixel(FLinearColor(1.4f, 400.0f, 1.5f, 1.0f));
         TestFalse(TEXT("still a surface"), D.bBackground);
         TestEqual(TEXT("eps clamped to 1"),   D.Eps,  1.0f, 1e-6f);
         TestEqual(TEXT("F_sky clamped to 1"), D.FSky, 1.0f, 1e-6f);
-        TestEqual(TEXT("a below-zero temperature is NOT clamped"), D.T_C, -12.0f, 1e-6f);
+        TestEqual(TEXT("a temperature is NOT clamped"), D.T_C, 400.0f, 1e-6f);
     }
 
     // (d) background carries NO SURFACE: the surface fields are the sentinels every
@@ -87,6 +88,58 @@ bool FRSThermalPixelDecodeTest::RunTest(const FString& Parameters)
         TestFalse(TEXT("its surface T is a real number"), FMath::IsNaN(D.T_C));
     }
 
+    return true;
+}
+
+// The sign of the temperature travels in B (ThermalPixelDecode.h): the engine cuts a material's emissive colour at 0,
+// so G holds |T| and a surface below 0 C has 2 added to its F_sky. Read without that, every such surface was 0.0 C.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalPixelDecodeBelowZeroTest,
+    "RealisticSensors.Thermal.PixelDecode.BelowZero",
+    TestFlags)
+bool FRSThermalPixelDecodeBelowZeroTest::RunTest(const FString& Parameters)
+{
+    const auto Decode = [](float R, float G, float B)
+    {
+        // Through the 16-bit float the render target holds.
+        return RS::Thermal::DecodeMaterialPassPixel(FLinearColor(
+            FFloat16(R).GetFloat(), FFloat16(G).GetFloat(), FFloat16(B).GetFloat(), 1.0f));
+    };
+
+    // Below 0 C: the material wrote (eps, |T|, F_sky + 2).
+    for (const float T : { -0.01f, -0.3f, -5.0f, -5.99f, -20.0f, -45.0f })
+    {
+        for (const float FSky : { 0.0f, 0.3f, 1.0f })
+        {
+            const RS::Thermal::FDecodedPixel D = Decode(0.95f, -T, FSky + 2.0f);
+            const FString What = FString::Printf(TEXT("T %.2f C, F_sky %.1f"), T, FSky);
+            TestFalse(What + TEXT(": a surface"), D.bBackground);
+            TestEqual(What + TEXT(": T keeps its sign"), D.T_C, T, 0.016f);
+            TestEqual(What + TEXT(": F_sky to half a step of 1/512"), D.FSky, FSky, 0.001f);
+            TestEqual(What + TEXT(": eps untouched"), D.Eps, 0.95f, 0.001f);
+        }
+    }
+
+    // 0 C and above: the bytes are what they always were, up to an F_sky of exactly 1.
+    {
+        const RS::Thermal::FDecodedPixel D = Decode(0.95f, 0.0f, 0.5f);
+        TestFalse(TEXT("0 C is a surface"), D.bBackground);
+        TestEqual(TEXT("0 C reads 0"), D.T_C, 0.0f, 0.0f);
+        TestEqual(TEXT("0 C: F_sky passes through"), D.FSky, 0.5f, 0.0f);
+    }
+    {
+        const RS::Thermal::FDecodedPixel D = Decode(0.95f, 21.5f, 1.0f);
+        TestEqual(TEXT("B = 1 is an open sky over a surface above 0 C"), D.T_C, 21.5f, 0.0f);
+        TestEqual(TEXT("B = 1: F_sky 1"), D.FSky, 1.0f, 0.0f);
+    }
+
+    // A material that writes the channels itself (no MF_ThermalEncode) decodes as before: what the engine's cut
+    // leaves of a surface below 0 C, G = 0 beside a plain F_sky, is 0 C.
+    {
+        const RS::Thermal::FDecodedPixel D = Decode(0.95f, 0.0f, 0.7f);
+        TestEqual(TEXT("an old-layout pixel cut at 0 reads 0"), D.T_C, 0.0f, 0.0f);
+        TestEqual(TEXT("an old-layout pixel: F_sky passes through"), D.FSky, 0.7f, 0.001f);
+    }
     return true;
 }
 
