@@ -281,6 +281,7 @@ def test_no_foreign_sys_path_and_every_script_pins_this_rs_client():
 
 # The checker itself, shown failing on what it must refuse (and passing on the idiom).
 _SCRIPT = RS_CLIENT_ROOT / "scripts" / "example_check.py"
+_ABOVE = list(_SCRIPT.parents).index(REPO.parent)              # parents[_ABOVE]: the folder holding the checkout
 _PIN = "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
 
 
@@ -289,7 +290,9 @@ _PIN = "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file
      "outside this checkout"),
     ('import sys\nsys.path.append("lib")\n', "relative to the working directory"),
     ('import os, sys\nsys.path.insert(0, os.environ["X"])\n', "not derived from __file__"),
-    ("import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parents[9]))\n",
+    # _ABOVE: the folder that holds the checkout, at any depth. A fixed parents[9] does not exist on a short path
+    # such as a hosted runner's, and the checker then says "not derived from __file__" instead.
+    (f"import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve().parents[{_ABOVE}]))\n",
      "outside this checkout"),
     ("import rs_client\n", "does not first pin"),
     ("from rs_client import RsClient\n" + _PIN, "does not first pin"),                   # pin after
