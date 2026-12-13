@@ -258,6 +258,17 @@ Decisions 7 to 13 are the building session's (13's default is the owner's to set
   landscape, under either hold; dense Nanite geometry against the new depth read; the setting's sweep cost on a large
   scene.
 
+- **Addendum, 2026-12-13: the material swap itself takes Lumen's bounce light from a colour camera in the same
+  world.** Decision 9 called a shared lighting cache "a guess". It was measured since: every `SetMaterial` of the
+  swap and of the restore re-creates the mesh's render state (`UMeshComponent::SetMaterial` marks it dirty), the
+  primitive is removed from and added back to the scene, and Lumen frees its cards. On a small test scene the
+  colour picture's mean fell by 5 to 7 levels of 255 for as long as a material-mode thermal sensor captured, and
+  not at all with Lumen's diffuse indirect lighting off or with the swap skipped. Not seen on a large outdoor
+  scene; why is not known. Switching the thermal capture's own lighting off (decision 9) does not prevent it. No
+  golden can show it: both sides of a comparison record with thermal on. The remedy is to stop swapping, which is
+  the subject of the next decision record on how the thermal camera draws; this record's checks stay as they are
+  until then.
+
 ## What was tried and did not work
 
 - **An opacity mask on the pass material** (the clean way: mask out a pixel whose distance does not match) had no

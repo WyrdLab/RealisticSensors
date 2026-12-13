@@ -635,6 +635,16 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
 | Stencil pool exhaustion (>240 RS_Thermal overrides) | N/A | yes |
 | Capture passes per frame | 2 (the distance picture and the temperature picture; 1 with `rs.Thermal.TrueDepth 0`); one more for the material-type picture, one more for the sun's depth picture | 1 |
 | Custom Depth-Stencil pass required | optional (StencilClass fallback uses it) | required |
+| A colour camera recording in the same world | ⚠ loses Lumen's bounce light while the thermal sensor captures (known fault, below) | no material swap, so the cause is absent (not measured) |
+
+**Known fault: a colour camera in the same world loses Lumen's bounce light.** Material mode sets every visible
+mesh's material before each capture and restores it after. Each `SetMaterial` re-creates the mesh's render state,
+and Lumen then discards the lighting it had cached for that mesh, so its indirect lighting never builds up while
+the thermal sensor captures. Measured on 2026-12-13 on a small test scene (UE 5.8, 1024 x 1024): the colour
+picture's mean fell by 5 to 7 levels of 255 and the meshes in view by 28 to 39; it recovered within two captures
+of detaching the thermal sensor; with `r.Lumen.DiffuseIndirect.Allow 0` there was no difference at all. A large
+outdoor scene showed no change, and why is not known. The thermal picture itself is not affected. Until the
+swap is replaced (planned), the ways around it are stencil mode, or recording colour in a session of its own.
 
 **Shaders before the first frame (editor runs).** In an editor run a thermal sensor, like a segmentation sensor, waits
 before a recording's first frame until the engine has built the shaders of every material it will draw, so frame 0 is

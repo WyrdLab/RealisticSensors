@@ -5353,6 +5353,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // pixels differed from a run without thermal, where two runs of one build differ on 86,362; with them off, 125,540,
     // the level of the thermal camera before the change. The thermal picture itself was the same on every pixel either
     // way. Which flag matters was not separated (a lighting cache both renders share is a guess, not measured).
+    // Measured since (2026-12-13): the swap's SetMaterial calls are the cause, not these flags (the FIXME at the swap).
     ShowFlags.SetDeferredLighting(false);
     ShowFlags.SetGlobalIllumination(false);
     ShowFlags.SetLumenGlobalIllumination(false);
@@ -5678,6 +5679,10 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
             {
                 if (Swap.PassMaterials[i])
                 {
+                    // FIXME: every SetMaterial here and in the restore re-creates the mesh's render state, and Lumen then
+                    // frees the mesh's cards: a colour camera in the same world loses its bounce light while this sensor
+                    // captures (measured 2026-12-13; README_Thermal.md, "Known fault"; ADR-0055, addendum). The remedy is
+                    // to stop swapping.
                     Mesh->SetMaterial(i, Swap.PassMaterials[i]);
                     ++StageClock.SetMaterials;
                 }
