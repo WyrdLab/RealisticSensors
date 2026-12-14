@@ -136,6 +136,49 @@ namespace
         return Original && Original->GetCachedExpressionData().IsPropertyConnected(MP_PixelDepthOffset);
     }
 
+    /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
+     *  thermal side), so lighting, shadows, anti-aliasing, post-processing and every lighting feature are off. One
+     *  list for material mode and branch mode.
+     *  @param Flags  The capture's show flags, changed in place. */
+    void SetThermalPassShowFlags(FEngineShowFlags& Flags)
+    {
+        Flags.SetLighting(false);
+        Flags.SetTemporalAA(false);
+        Flags.SetAntiAliasing(false);
+        Flags.SetPostProcessing(false);
+        Flags.SetDynamicShadows(false);
+        Flags.SetFog(false);
+        Flags.SetVolumetricFog(false);
+        Flags.SetAtmosphere(false);
+        Flags.SetBloom(false);
+        Flags.SetToneCurve(false);
+        Flags.SetEyeAdaptation(false);
+        Flags.SetColorGrading(false);
+        Flags.SetMotionBlur(false);
+        Flags.SetVignette(false);
+        // NOTE: and none of the lighting the pass never uses (ADR-0055). The pass material is unlit; with these features
+        // on, the two-sided pass material changed the COLOUR camera's picture of the same world: 440,745 of 1,048,576
+        // pixels differed from a run without thermal, where two runs of one build differ on 86,362; with them off, 125,540,
+        // the level of the thermal camera before the change. The thermal picture itself was the same on every pixel either
+        // way. Which flag matters was not separated (a lighting cache both renders share is a guess, not measured).
+        // Measured since (2026-12-13): the swap's SetMaterial calls are the cause, not these flags (the FIXME at the swap).
+        Flags.SetDeferredLighting(false);
+        Flags.SetGlobalIllumination(false);
+        Flags.SetLumenGlobalIllumination(false);
+        Flags.SetLumenReflections(false);
+        Flags.SetReflectionEnvironment(false);
+        Flags.SetScreenSpaceReflections(false);
+        Flags.SetAmbientOcclusion(false);
+        Flags.SetScreenSpaceAO(false);
+        Flags.SetDistanceFieldAO(false);
+        Flags.SetContactShadows(false);
+        Flags.SetCapsuleShadows(false);
+        Flags.SetRayTracedDistanceFieldShadows(false);
+        Flags.SetSkyLighting(false);
+        Flags.SetLightFunctions(false);
+        Flags.SetMegaLights(false);
+    }
+
     FString ThermalUsageName(EMaterialUsage Usage)
     {
         if (const UEnum* En = StaticEnum<EMaterialUsage>())
@@ -5334,41 +5377,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // Configure for thermal pass: same flags as instance pass — Unlit material,
     // no lighting/shadows/AA/PP. Hide mode swaps to PRM_UseShowOnlyList so
     // untagged meshes are excluded from rendering entirely.
-    ShowFlags.SetLighting(false);
-    ShowFlags.SetTemporalAA(false);
-    ShowFlags.SetAntiAliasing(false);
-    ShowFlags.SetPostProcessing(false);
-    ShowFlags.SetDynamicShadows(false);
-    ShowFlags.SetFog(false);
-    ShowFlags.SetVolumetricFog(false);
-    ShowFlags.SetAtmosphere(false);
-    ShowFlags.SetBloom(false);
-    ShowFlags.SetToneCurve(false);
-    ShowFlags.SetEyeAdaptation(false);
-    ShowFlags.SetColorGrading(false);
-    ShowFlags.SetMotionBlur(false);
-    ShowFlags.SetVignette(false);
-    // NOTE: and none of the lighting the pass never uses (ADR-0055). The pass material is unlit; with these features
-    // on, the two-sided pass material changed the COLOUR camera's picture of the same world: 440,745 of 1,048,576
-    // pixels differed from a run without thermal, where two runs of one build differ on 86,362; with them off, 125,540,
-    // the level of the thermal camera before the change. The thermal picture itself was the same on every pixel either
-    // way. Which flag matters was not separated (a lighting cache both renders share is a guess, not measured).
-    // Measured since (2026-12-13): the swap's SetMaterial calls are the cause, not these flags (the FIXME at the swap).
-    ShowFlags.SetDeferredLighting(false);
-    ShowFlags.SetGlobalIllumination(false);
-    ShowFlags.SetLumenGlobalIllumination(false);
-    ShowFlags.SetLumenReflections(false);
-    ShowFlags.SetReflectionEnvironment(false);
-    ShowFlags.SetScreenSpaceReflections(false);
-    ShowFlags.SetAmbientOcclusion(false);
-    ShowFlags.SetScreenSpaceAO(false);
-    ShowFlags.SetDistanceFieldAO(false);
-    ShowFlags.SetContactShadows(false);
-    ShowFlags.SetCapsuleShadows(false);
-    ShowFlags.SetRayTracedDistanceFieldShadows(false);
-    ShowFlags.SetSkyLighting(false);
-    ShowFlags.SetLightFunctions(false);
-    ShowFlags.SetMegaLights(false);
+    SetThermalPassShowFlags(ShowFlags);
 
     PrimitiveRenderMode = bHideUntagged
         ? ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList
