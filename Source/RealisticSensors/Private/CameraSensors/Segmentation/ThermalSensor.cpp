@@ -6193,6 +6193,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     MemberComponentsThisWalk.Reset();
     int32 Components = 0, Numbered = 0, Rewritten = 0, Hidden = 0, Unswitched = 0, Conflicts = 0, Full = 0;
     TArray<FString> UnswitchedNames;
+    TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
     {
         FLevelColdStartDeferral ColdStartDeferral(this);
         for (TActorIterator<AActor> It(&World); It; ++It)
@@ -6231,7 +6232,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 const int32 NumMats = Mesh->GetNumMaterials();
                 for (int32 i = 0; i < NumMats; ++i)
                 {
-                    const UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
+                    UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
                     float ColumnValue = 0.0f;
                     if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
                                                                       ColumnValue))
@@ -6240,6 +6241,19 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         ++Unswitched;
                         if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
                         continue;
+                    }
+                    // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage flag
+                    // the slot's own material lacks is drawn with the engine's DEFAULT material, which has no switch.
+                    // A pure read of the flag (GetUsageByFlag), never CheckMaterialUsage, which edits it in an editor;
+                    // and, as there, silence in an editor build is no proof (the engine may set the flag at the draw).
+                    {
+                        EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
+                        const UMaterial* const BaseMat = SlotMat->GetMaterial();
+                        if (BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
+                        {
+                            ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
+                                                                     *ThermalUsageName(NeededUsage)));
+                        }
                     }
                     FThermalPooledSlot SlotPooled;
                     UMaterialInstanceDynamic* SlotMID = (ActorMID || Config.MaterialLibrary)
@@ -6321,6 +6335,19 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         UE_LOG(LogRealisticSensors, Warning,
             TEXT("ThermalSensor[branch] %s: %d component(s) give two slots of one column different value sets; the ")
             TEXT("first slot's is drawn on both."), *GetName(), Conflicts);
+    }
+    for (const TPair<FString, int32>& Pair : MissingUsage)
+    {
+        if (BranchReported.Contains(TEXT("usage:") + Pair.Key)) { continue; }
+        BranchReported.Add(TEXT("usage:") + Pair.Key);
+        FString MaterialPath, UsageName;
+        Pair.Key.Split(TEXT("|"), &MaterialPath, &UsageName);
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[branch] %s: %d visible component(s) need material usage '%s', which '%s' does not ")
+            TEXT("declare. UE draws those with the DEFAULT material, which carries no thermal switch, so their pixels in ")
+            TEXT("the thermal picture are MEANINGLESS. Enable that usage on the material and save it (the scene tool, ")
+            TEXT("Content/Python/thermal_branch_scene.py, sets the flags a map needs); the permutation is cook-time, so ")
+            TEXT("a runtime fix is not possible."), *GetName(), Pair.Value, *UsageName, *MaterialPath);
     }
     if (LinesLost > 0)
     {
@@ -6498,6 +6525,22 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // engine's blend.
     const int32 Bit = GetDefault<URsThermalBranchSettings>()->ViewUserFlagBit;
     const bool bSwitchOn = CVarThermalBranchSwitch.GetValueOnGameThread() != 0;
+    if (bSwitchOn == bBranchSwitchOffLogged)   // the switch changed since the last line
+    {
+        bBranchSwitchOffLogged = !bSwitchOn;
+        if (bSwitchOn)
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: rs.Thermal.Branch.Switch is 1 again: the thermal side is drawn."), *GetName());
+        }
+        else
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: rs.Thermal.Branch.Switch is 0: the capture leaves its thermal bit off, so ")
+                TEXT("its pictures are the scene materials' own unlit look and hold no thermal value (a negative ")
+                TEXT("control)."), *GetName());
+        }
+    }
     PostProcessSettings.UserFlags = RS::Thermal::Branch::BranchViewUserFlags(
         VolumeUserFlagsAt(*World, GetComponentLocation()), SavedOverrideUserFlags != 0, SavedUserFlags,
         SavedBlendWeight, Bit, bSwitchOn);

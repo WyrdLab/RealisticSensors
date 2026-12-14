@@ -2234,7 +2234,10 @@ private:
     TObjectPtr<UTextureRenderTarget2D> BranchValuesRT;
     /** 1 = usable, 0 = not loaded yet, -1 = refused (logged once). */
     int32 BranchTablesState = 0;
-    /** One-line reports already given (unswitched materials, textures, heat sources, Hide, a full table). */
+    /** True while rs.Thermal.Branch.Switch is 0 and its one line has been given (a line again when it goes back to 1). */
+    bool bBranchSwitchOffLogged = false;
+    /** One-line reports already given (unswitched materials, usage flags, textures and heat sources per object, Hide,
+     *  library columns, a refusal). */
     TSet<FString> BranchReported;
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the
