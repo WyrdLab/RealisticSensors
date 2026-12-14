@@ -1883,8 +1883,10 @@ private:
     /** Drives BuildMaterialTypeMIDs, RefreshMaterialTypeReverseMap and ResolvePerSlotMID
      *  without an initialized sensor (the -nullrhi world has no render target). */
     friend class FRSMatLibLateMaterialResolvesTest;
-    /** Branch mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched). */
+    /** Branch mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched),
+     *  and the launch switch (RealisticSensors.Thermal.BranchMode.LaunchSwitch). */
     friend class FRSThermalBranchLeavesOutUnswitchedTest;
+    friend class FRSThermalBranchLaunchSwitchTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2191,6 +2193,13 @@ private:
 
     /** Forget this sensor's rows and lines: the next capture resolves them afresh and writes the tables whole. */
     void ResetBranchRows();
+
+    /** The test switch rs.Thermal.Branch.ReplacesMaterialMode: while it is 1, a sensor whose source mode is Material is
+     *  set to Branch, with one Warning each time. Called at the start (before anything reads the mode) and at every
+     *  capture (a mode written on a started sensor). TODO(thermal-branch): deleted when branch mode replaces material
+     *  mode.
+     *  @return True when it changed the mode. */
+    bool ApplyBranchLaunchSwitch();
 
     /** A refused sensor's capture: its pictures cleared to 0 (background) and read back, so its frames export whole
      *  and show nothing of another sensor's rows.

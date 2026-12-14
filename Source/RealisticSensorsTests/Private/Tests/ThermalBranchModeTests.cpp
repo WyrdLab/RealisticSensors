@@ -5,6 +5,8 @@
 //     whose material carries it: a surface without the switch would draw its own look, which decodes as a plausible
 //     temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
 //     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
+//   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
+//     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -18,6 +20,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/StaticMesh.h"
+#include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "UObject/Package.h"
@@ -106,6 +109,38 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     // The tables gone: rows reset, the list with them.
     Sensor->ResetBranchRows();
     TestEqual(TEXT("ResetBranchRows empties the list"), Sensor->BranchLeftOut.Num(), 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLaunchSwitchTest,
+    "RealisticSensors.Thermal.BranchMode.LaunchSwitch",
+    TestFlags)
+bool FRSThermalBranchLaunchSwitchTest::RunTest(const FString& Parameters)
+{
+    IConsoleVariable* Switch = IConsoleManager::Get().FindConsoleVariable(TEXT("rs.Thermal.Branch.ReplacesMaterialMode"));
+    if (!TestNotNull(TEXT("the switch exists"), Switch)) { return false; }
+    const int32 Before = Switch->GetInt();
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(GetTransientPackage());
+
+    Switch->Set(0, ECVF_SetByCode);
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    TestFalse(TEXT("off: material mode is left alone"), Sensor->ApplyBranchLaunchSwitch());
+    TestTrue(TEXT("off: still material mode"), Sensor->Config.SourceMode == EThermalSourceMode::Material);
+
+    Switch->Set(1, ECVF_SetByCode);
+    AddExpectedMessagePlain(TEXT("rs.Thermal.Branch.ReplacesMaterialMode=1 runs it in branch mode"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 2);
+    TestTrue(TEXT("on: material mode is replaced"), Sensor->ApplyBranchLaunchSwitch());
+    TestTrue(TEXT("on: now branch mode"), Sensor->Config.SourceMode == EThermalSourceMode::Branch);
+    TestFalse(TEXT("on: branch mode stays, no second line"), Sensor->ApplyBranchLaunchSwitch());
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;   // set again later, as configure_sensor would
+    TestTrue(TEXT("on: a mode set to material again is replaced again"), Sensor->ApplyBranchLaunchSwitch());
+    Sensor->Config.SourceMode = EThermalSourceMode::Stencil;
+    TestFalse(TEXT("on: stencil mode is left alone"), Sensor->ApplyBranchLaunchSwitch());
+    TestTrue(TEXT("on: still stencil mode"), Sensor->Config.SourceMode == EThermalSourceMode::Stencil);
+
+    Switch->Set(Before, ECVF_SetByCode);
     return true;
 }
 

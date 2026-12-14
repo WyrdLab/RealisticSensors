@@ -93,6 +93,15 @@ namespace
         TEXT("materials' thermal side on (the default); 0 = it does not, so the picture is the materials' own unlit look. ")
         TEXT("0 is a negative control for tests: such a picture holds no thermal value."),
         ECVF_Default);
+    // TODO(thermal-branch): a test switch; delete it when branch mode replaces material mode.
+    TAutoConsoleVariable<int32> CVarThermalBranchReplacesMaterial(
+        TEXT("rs.Thermal.Branch.ReplacesMaterialMode"),
+        0,
+        TEXT("A test switch for branch mode: 1 = every thermal sensor that asks for material mode runs in branch mode ")
+        TEXT("instead, at its start and whenever its source mode is set to material later, with one line in the log each ")
+        TEXT("time; 0 = off (the default). For running scenes saved in material mode in branch mode from the engine's start: ")
+        TEXT("-ini:Engine:[ConsoleVariables]:rs.Thermal.Branch.ReplacesMaterialMode=1 on the launch line."),
+        ECVF_Default);
     TAutoConsoleVariable<float> CVarThermalTrueDepthAbsTolCm(
         TEXT("rs.Thermal.TrueDepth.AbsTolCm"),
         0.5f,
@@ -269,6 +278,8 @@ void UThermalSensor::ApplyRecommendedDefaults()
 
 void UThermalSensor::InitializeSensor()
 {
+    ApplyBranchLaunchSwitch();   // before anything reads the mode, sensor_config.json included
+
     // NOTE: FIRST, before the base writes sensor_config.json and before any stencil is written, so a refused start has
     // nothing to undo (RS ADR-0051).
     if (!bIsInitialized && !JoinWorldLabels())
@@ -4534,6 +4545,7 @@ void UThermalSensor::WarnOnLiveVertexMotionChange()
 
 bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
 {
+    ApplyBranchLaunchSwitch();   // a source mode set to material on a started sensor (configure_sensor)
     WarnOnLiveVertexMotionChange();
     StageClock.Reset();
     const UWorld* World = GetWorld();
@@ -5985,6 +5997,19 @@ namespace
         }
         return Flags;
     }
+}
+
+bool UThermalSensor::ApplyBranchLaunchSwitch()
+{
+    if (Config.SourceMode != EThermalSourceMode::Material || CVarThermalBranchReplacesMaterial.GetValueOnGameThread() == 0)
+    {
+        return false;
+    }
+    Config.SourceMode = EThermalSourceMode::Branch;
+    UE_LOG(LogRealisticSensors, Warning,
+        TEXT("ThermalSensor[branch] %s: asked for material mode; rs.Thermal.Branch.ReplacesMaterialMode=1 runs it in ")
+        TEXT("branch mode instead (a test switch)."), *GetName());
+    return true;
 }
 
 void UThermalSensor::ResetBranchRows()
