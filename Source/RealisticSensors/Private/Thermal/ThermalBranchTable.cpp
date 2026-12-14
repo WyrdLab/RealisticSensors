@@ -65,6 +65,27 @@ namespace RS::Thermal::Branch
         return Line;
     }
 
+    float VolumeWeightAt(bool bEnabled, bool bUnbound, float BlendWeight, float BlendRadius, float DistanceToPoint)
+    {
+        if (!bEnabled) { return 0.0f; }
+        float Weight = FMath::Clamp(BlendWeight, 0.0f, 1.0f);
+        if (bUnbound) { return Weight; }
+        if (DistanceToPoint < 0.0f || DistanceToPoint > BlendRadius) { return 0.0f; }   // cannot tell, or outside
+        if (BlendRadius >= 1.0f)
+        {
+            Weight *= 1.0f - DistanceToPoint / BlendRadius;
+        }
+        return (Weight >= 0.0f && Weight <= 1.0f) ? Weight : 0.0f;   // the engine drops a weight out of range
+    }
+
+    int32 BranchViewUserFlags(int32 VolumeFlags, bool bCaptureOverrides, int32 CaptureFlags, float CaptureWeight,
+                              int32 Bit, bool bOn)
+    {
+        const int32 Base = (bCaptureOverrides && CaptureWeight > 0.0f) ? CaptureFlags : VolumeFlags;
+        const int32 Mask = 1 << FMath::Clamp(Bit, 0, 30);
+        return bOn ? (Base | Mask) : (Base & ~Mask);
+    }
+
     void FIndexBuilder::SetDefault(int32 Column, int32 Line)
     {
         if (Column >= 0 && Column < IndexColumns)

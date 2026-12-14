@@ -5945,10 +5945,10 @@ namespace
     const TCHAR* const BranchValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
 
     /** The user flags a view at At takes from the world's post-process volumes, before a capture's own settings:
-     *  the engine's blend sets the field from each enabled volume that overrides it, in ascending priority order (the
-     *  order the world keeps them in), so the last one that covers the point wins (FSceneView::
-     *  OverridePostProcessSettings, SET_PP).
-     *  NOTE: read in the engine, not run against a real volume (the stage scenes have none).
+     *  the engine's blend sets the field from each volume whose weight at the view is above 0 and that overrides it, in
+     *  ascending priority order (the order the world keeps them in), so the last such one wins (UWorld.cpp,
+     *  DoPostProcessVolume; FSceneView::OverridePostProcessSettings, SET_PP). A bound volume counts inside and within
+     *  its blend radius outside, as in the engine (RS::Thermal::Branch::VolumeWeightAt).
      *  @param World  The capture's world.
      *  @param At     The capture's location.
      *  @return The user flags the volumes give a view there (0 with none). */
@@ -5958,8 +5958,14 @@ namespace
         for (IInterface_PostProcessVolume& Volume : World.GetPostProcessVolumeIterator())
         {
             const FPostProcessVolumeProperties P = Volume.GetProperties();
-            if (!P.bIsEnabled || !P.Settings || !P.Settings->bOverride_UserFlags || P.BlendWeight <= 0.0f) { continue; }
-            if (!P.bIsUnbound && !Volume.EncompassesPoint(At, 0.0f, nullptr)) { continue; }
+            if (!P.Settings || !P.Settings->bOverride_UserFlags) { continue; }
+            float Distance = 0.0f;
+            if (P.bIsEnabled && !P.bIsUnbound) { Volume.EncompassesPoint(At, 0.0f, &Distance); }
+            if (RS::Thermal::Branch::VolumeWeightAt(P.bIsEnabled, P.bIsUnbound, P.BlendWeight, P.BlendRadius, Distance)
+                <= 0.0f)
+            {
+                continue;
+            }
             Flags = P.Settings->UserFlags;
         }
         return Flags;
@@ -6314,19 +6320,26 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     TArray<FWeightedBlendable> SavedBlendables = PostProcessSettings.WeightedBlendables.Array;
     const uint32 SavedOverrideUserFlags = PostProcessSettings.bOverride_UserFlags;
     const int32 SavedUserFlags = PostProcessSettings.UserFlags;
+    const float SavedBlendWeight = PostProcessBlendWeight;
 
     SetThermalPassShowFlags(ShowFlags);
     PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
     TextureTarget = ThermalDataRT;
     PostProcessSettings.WeightedBlendables.Array.Empty();
     // The switch: this view's own user flags with the thermal bit ADDED, never replaced, so a level's own bits stay as
-    // they are. The capture's own setting wins over the volumes' when it has one, as in
-    // the engine's blend.
+    // they are. The capture's own setting wins over the volumes' when it has one at a weight above 0, as in the
+    // engine's blend.
     const int32 Bit = GetDefault<URsThermalBranchSettings>()->ViewUserFlagBit;
-    const int32 BaseFlags = SavedOverrideUserFlags ? SavedUserFlags : VolumeUserFlagsAt(*World, GetComponentLocation());
+    const bool bSwitchOn = CVarThermalBranchSwitch.GetValueOnGameThread() != 0;
+    PostProcessSettings.UserFlags = RS::Thermal::Branch::BranchViewUserFlags(
+        VolumeUserFlagsAt(*World, GetComponentLocation()), SavedOverrideUserFlags != 0, SavedUserFlags,
+        SavedBlendWeight, Bit, bSwitchOn);
     PostProcessSettings.bOverride_UserFlags = true;
-    PostProcessSettings.UserFlags = CVarThermalBranchSwitch.GetValueOnGameThread() != 0 ? (BaseFlags | (1 << Bit))
-                                                                                        : (BaseFlags & ~(1 << Bit));
+    // NOTE: the engine drops a capture's own post-process settings at a blend weight of 0, the thermal bit with them
+    // (SceneCaptureRendering.cpp: OverridePostProcessSettings(..., PostProcessBlendWeight), which returns at 0). At 0
+    // the pass takes the smallest weight the engine applies: the user flags are set whole at any weight above 0, and
+    // the blended settings move by a ten-thousandth.
+    if (PostProcessBlendWeight <= 0.0f) { PostProcessBlendWeight = KINDA_SMALL_NUMBER; }
 
     PushLandscapePassScalarsToMPC(/*bActive=*/true);   // the landscape's own permanent material, as in material mode
     DrainGpuIntoStage(RS::Thermal::EStage::GpuPre);
@@ -6381,6 +6394,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     PostProcessSettings.WeightedBlendables.Array = MoveTemp(SavedBlendables);
     PostProcessSettings.bOverride_UserFlags = SavedOverrideUserFlags;
     PostProcessSettings.UserFlags = SavedUserFlags;
+    PostProcessBlendWeight = SavedBlendWeight;
 }
 
 // ============================================================================

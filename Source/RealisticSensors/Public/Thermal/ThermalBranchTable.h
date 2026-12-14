@@ -84,6 +84,37 @@ namespace RS::Thermal::Branch
      */
     REALISTICSENSORS_API FLine PackSceneLine(const FSceneValues& Scene);
 
+    /**
+     * The weight one post-process volume has at a view, as the engine's blend computes it (UWorld.cpp,
+     * DoPostProcessVolume): an unbound volume has its blend weight; a bound one has it inside, fades to 0 at
+     * BlendRadius outside, and has 0 beyond. A volume adds to the view only above 0 (FSceneView::
+     * OverridePostProcessSettings returns at 0), and then its user flags are SET, not blended (SET_PP).
+     * @param bEnabled         The volume is enabled.
+     * @param bUnbound         The volume covers the whole world.
+     * @param BlendWeight      Its blend weight (clamped to [0, 1], as the engine does).
+     * @param BlendRadius      Its blend radius, cm.
+     * @param DistanceToPoint  What EncompassesPoint gave for the view's location: 0 inside, the distance outside, below
+     *                         0 for a volume that cannot tell. Not read for an unbound volume.
+     * @return The weight, [0, 1].
+     */
+    REALISTICSENSORS_API float VolumeWeightAt(bool bEnabled, bool bUnbound, float BlendWeight, float BlendRadius,
+                                              float DistanceToPoint);
+
+    /**
+     * The user flags the branch capture's view carries: the flags the view would have without it (the capture's own,
+     * which the engine applies after the volumes, when it overrides them at a weight above 0; else the volumes'), with
+     * the thermal bit added or taken out. The other bits are never changed: a level's own use of them stays.
+     * @param VolumeFlags     The flags the volumes give the view (0 with none).
+     * @param bCaptureOverrides  The capture's own settings override the user flags.
+     * @param CaptureFlags    The capture's own user flags.
+     * @param CaptureWeight   The capture's post-process blend weight.
+     * @param Bit             The thermal bit, [0, 30].
+     * @param bOn             True adds the bit, false takes it out.
+     * @return The flags to set on the capture for its thermal pass.
+     */
+    REALISTICSENSORS_API int32 BranchViewUserFlags(int32 VolumeFlags, bool bCaptureOverrides, int32 CaptureFlags,
+                                                   float CaptureWeight, int32 Bit, bool bOn);
+
     /** A column of an object row: the column and the line it reads. */
     struct FCell
     {

@@ -180,4 +180,33 @@ bool FRSThermalBranchTableIndexFullTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableViewFlagsTest,
+    "RealisticSensors.Thermal.BranchTable.ViewFlags",
+    TestFlags)
+bool FRSThermalBranchTableViewFlagsTest::RunTest(const FString& Parameters)
+{
+    // A volume's weight at the view, as UWorld.cpp's DoPostProcessVolume computes it.
+    TestEqual(TEXT("disabled"), VolumeWeightAt(false, true, 1.0f, 0.0f, 0.0f), 0.0f);
+    TestEqual(TEXT("unbound: its weight"), VolumeWeightAt(true, true, 0.5f, 0.0f, -1.0f), 0.5f);
+    TestEqual(TEXT("unbound, weight 0"), VolumeWeightAt(true, true, 0.0f, 0.0f, 0.0f), 0.0f);
+    TestEqual(TEXT("weight above 1 is clamped"), VolumeWeightAt(true, true, 3.0f, 0.0f, 0.0f), 1.0f);
+    TestEqual(TEXT("bound, inside"), VolumeWeightAt(true, false, 1.0f, 100.0f, 0.0f), 1.0f);
+    TestEqual(TEXT("bound, inside the blend radius"), VolumeWeightAt(true, false, 1.0f, 100.0f, 25.0f), 0.75f);
+    TestEqual(TEXT("bound, beyond the blend radius"), VolumeWeightAt(true, false, 1.0f, 100.0f, 100.5f), 0.0f);
+    TestEqual(TEXT("bound, no blend radius, outside"), VolumeWeightAt(true, false, 1.0f, 0.0f, 10.0f), 0.0f);
+    TestEqual(TEXT("bound, cannot tell"), VolumeWeightAt(true, false, 1.0f, 100.0f, -1.0f), 0.0f);
+
+    // The branch view's flags: the bit is added to, or taken out of, what the view would have; other bits stay.
+    TestEqual(TEXT("no volume, no own flags: the bit alone"), BranchViewUserFlags(0, false, 0, 1.0f, 7, true), 128);
+    TestEqual(TEXT("a volume's bit 3 stays"), BranchViewUserFlags(8, false, 0, 1.0f, 7, true), 8 | 128);
+    TestEqual(TEXT("the capture's own flags win over the volume's"), BranchViewUserFlags(8, true, 2, 1.0f, 7, true),
+              2 | 128);
+    TestEqual(TEXT("own flags at weight 0 are dropped: the volume's"), BranchViewUserFlags(8, true, 2, 0.0f, 7, true),
+              8 | 128);
+    TestEqual(TEXT("off takes only the bit out"), BranchViewUserFlags(8 | 128, false, 0, 1.0f, 7, false), 8);
+    TestEqual(TEXT("off with own flags holding the bit"), BranchViewUserFlags(0, true, 128 | 1, 1.0f, 7, false), 1);
+    return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
