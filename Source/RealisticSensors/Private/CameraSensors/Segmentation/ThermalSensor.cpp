@@ -5995,6 +5995,7 @@ void UThermalSensor::ResetBranchRows()
     BranchLineOf.Reset();
     BranchFreeLines.Reset();
     BranchPendingIndexTexels.Reset();
+    BranchLeftOut.Reset();
     bBranchRowsDirty = true;
     bBranchWriteWholeValues = true;
 }
@@ -6191,19 +6192,93 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
     // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
     MemberComponentsThisWalk.Reset();
-    int32 Components = 0, Numbered = 0, Rewritten = 0, Hidden = 0, Unswitched = 0, Conflicts = 0, Full = 0;
-    TArray<FString> UnswitchedNames;
+    BranchLeftOut.Reset();
+    int32 Components = 0, Numbered = 0, Rewritten = 0, Hidden = 0, Conflicts = 0, Full = 0;
+    TArray<FString> UnswitchedNames;     // the first materials with no switch, by path
+    TArray<FString> LeftOutNames;        // the first components left out, as actor.component
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
+    auto LeaveOut = [this, &LeftOutNames, RowSlot, &Rewritten](UPrimitiveComponent* Prim)
+    {
+        BranchLeftOut.Add(Prim);
+        if (LeftOutNames.Num() < 8)
+        {
+            LeftOutNames.Add(FString::Printf(TEXT("%s.%s"), *GetNameSafe(Prim->GetOwner()), *Prim->GetName()));
+        }
+        // A left-out component holds no row: it is not drawn, and a row it kept would block that row's reuse.
+        const TArray<float>& Data = Prim->GetCustomPrimitiveData().Data;
+        if (Data.IsValidIndex(RowSlot) && Data[RowSlot] != 0.0f)
+        {
+            Prim->SetCustomPrimitiveDataFloat(RowSlot, 0.0f);
+            ++Rewritten;
+        }
+    };
     {
         FLevelColdStartDeferral ColdStartDeferral(this);
         for (TActorIterator<AActor> It(&World); It; ++It)
         {
-            TArray<UMeshComponent*> Meshes;
-            (*It)->GetComponents<UMeshComponent>(Meshes);
+            TArray<UPrimitiveComponent*> Prims;
+            (*It)->GetComponents<UPrimitiveComponent>(Prims);
             const bool bActorBound = ActorNameToMID.Contains(It->GetName());
-            for (UMeshComponent* Mesh : Meshes)
+            for (UPrimitiveComponent* Prim : Prims)
             {
-                if (!Mesh) { continue; }
+                if (!Prim) { continue; }
+                // The landscape draws its own permanent thermal material (#96, CaptureThermalPass), as in material
+                // mode; not drawn through the switch yet. (A landscape's Nanite component is a mesh component.)
+                if (Prim->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
+
+                // An unswitched surface is left out of the thermal picture, never drawn as numbers: a material with no
+                // switch draws its own look there, which decodes as a plausible temperature. So is a component drawn
+                // with the engine's default material for a usage flag its material lacks (that one has no switch
+                // either), and a slot with no material at all. Checked whether the component is visible or not, so one
+                // shown again before the next resolve is still left out. One slot is enough: a component is drawn
+                // whole or not at all.
+                // DEBT: a component added to the world after the resolve is not on the list until the next resolve
+                // (the walk runs when RS is told of a change). The proper version marks the rows stale on every
+                // component the world registers. And a left-out surface shows what is behind it, not background; the
+                // proper version draws it as one look-up value where a labelled mesh is under it.
+                UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
+                {
+                    TArray<UMaterialInterface*> Mats;
+                    if (Mesh)
+                    {
+                        for (int32 i = 0; i < Mesh->GetNumMaterials(); ++i) { Mats.Add(Mesh->GetMaterial(i)); }
+                    }
+                    else
+                    {
+                        Prim->GetUsedMaterials(Mats);
+                    }
+                    bool bUnswitched = false;
+                    for (UMaterialInterface* SlotMat : Mats)
+                    {
+                        float Ignored = 0.0f;
+                        if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
+                                                                          Ignored))
+                        {
+                            bUnswitched = true;
+                            if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
+                            continue;
+                        }
+                        // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage
+                        // flag the slot's own material lacks is drawn with the engine's DEFAULT material. A pure read of
+                        // the flag (GetUsageByFlag), never CheckMaterialUsage, which edits it in an editor. An editor may
+                        // set the flag at the draw, but a left-out component is never drawn: the scene tool sets it.
+                        EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
+                        const UMaterial* const BaseMat = SlotMat->GetMaterial();
+                        if (Mesh && BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
+                        {
+                            bUnswitched = true;
+                            ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
+                                                                     *ThermalUsageName(NeededUsage)));
+                        }
+                    }
+                    if (bUnswitched)
+                    {
+                        LeaveOut(Prim);
+                        continue;
+                    }
+                }
+                if (!Mesh) { continue; }   // every material it draws carries the switch: it draws row 0, its kind's
+
                 // The swap walk's own skip: a hidden mesh mints no member level, as in material mode. It keeps the
                 // row it holds, unchanged (FIndexBuilder::KeepRow), so when it is shown again it draws its own values
                 // of its last resolve, never another object's; a row no other row holds goes back to 0, its kind's.
@@ -6222,8 +6297,6 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     ++Hidden;
                     continue;
                 }
-                // The landscape draws its own permanent thermal material (#96, CaptureThermalPass); not drawn through the switch yet.
-                if (Mesh->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
                 ++Components;
                 FThermalPooledSlot ActorPooled;
                 UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, ActorNameToMID, &ActorPooled);
@@ -6234,27 +6307,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 {
                     UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
                     float ColumnValue = 0.0f;
-                    if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
-                                                                      ColumnValue))
-                    {
-                        // No switch in this material: it draws its own look into the thermal picture.
-                        ++Unswitched;
-                        if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
-                        continue;
-                    }
-                    // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage flag
-                    // the slot's own material lacks is drawn with the engine's DEFAULT material, which has no switch.
-                    // A pure read of the flag (GetUsageByFlag), never CheckMaterialUsage, which edits it in an editor;
-                    // and, as there, silence in an editor build is no proof (the engine may set the flag at the draw).
-                    {
-                        EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
-                        const UMaterial* const BaseMat = SlotMat->GetMaterial();
-                        if (BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
-                        {
-                            ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
-                                                                     *ThermalUsageName(NeededUsage)));
-                        }
-                    }
+                    SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
                     FThermalPooledSlot SlotPooled;
                     UMaterialInstanceDynamic* SlotMID = (ActorMID || Config.MaterialLibrary)
                         ? ResolvePerSlotMID(Mesh, i, ActorMID, ActorPooled, &SlotPooled) : nullptr;
@@ -6313,19 +6366,24 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 
     UE_LOG(LogRealisticSensors, Log,
         TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d rows), %d hidden (rows kept), ")
-        TEXT("%d rewritten, %d lines; row slot %d."), *GetName(), Components, Numbered, Index.NumRows() - 1, Hidden,
-        Rewritten, BranchLineMIDs.Num() - BranchFreeLines.Num(), RowSlot);
-    if (Unswitched > 0)
+        TEXT("%d left out, %d rewritten, %d lines; row slot %d."), *GetName(), Components, Numbered,
+        Index.NumRows() - 1, Hidden, BranchLeftOut.Num(), Rewritten, BranchLineMIDs.Num() - BranchFreeLines.Num(),
+        RowSlot);
+    if (BranchLeftOut.Num() > 0)
     {
-        const FString Key = FString::Printf(TEXT("unswitched:%s"), *FString::Join(UnswitchedNames, TEXT(",")));
+        const FString Key = FString::Printf(TEXT("leftout:%d:%s:%s"), BranchLeftOut.Num(),
+                                            *FString::Join(UnswitchedNames, TEXT(",")), *FString::Join(LeftOutNames, TEXT(",")));
         if (!BranchReported.Contains(Key))
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: %d material slot(s) have no thermal switch (no '%s' parameter) and draw ")
-                TEXT("their own look into the thermal picture, which then decodes as meaningless numbers. Run the scene ")
-                TEXT("tool (Content/Python/thermal_branch_scene.py) on them. First ones: %s"),
-                *GetName(), Unswitched, *ColumnParameterName().ToString(), *FString::Join(UnswitchedNames, TEXT(", ")));
+                TEXT("ThermalSensor[branch] %s: %d component(s) left out of the thermal picture: a material they draw has ")
+                TEXT("no thermal switch (no '%s' parameter), or a usage flag it lacks would draw them with the engine's ")
+                TEXT("default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
+                TEXT("scene tool (Content/Python/thermal_branch_scene.py) on them. First components: %s. First ")
+                TEXT("materials: %s"),
+                *GetName(), BranchLeftOut.Num(), *ColumnParameterName().ToString(),
+                *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
         }
     }
     if (Conflicts > 0)
@@ -6343,9 +6401,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         FString MaterialPath, UsageName;
         Pair.Key.Split(TEXT("|"), &MaterialPath, &UsageName);
         UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[branch] %s: %d visible component(s) need material usage '%s', which '%s' does not ")
-            TEXT("declare. UE draws those with the DEFAULT material, which carries no thermal switch, so their pixels in ")
-            TEXT("the thermal picture are MEANINGLESS. Enable that usage on the material and save it (the scene tool, ")
+            TEXT("ThermalSensor[branch] %s: %d component(s) need material usage '%s', which '%s' does not ")
+            TEXT("declare. UE draws those with the DEFAULT material, which carries no thermal switch, so they are left out ")
+            TEXT("of the thermal picture. Enable that usage on the material and save it (the scene tool, ")
             TEXT("Content/Python/thermal_branch_scene.py, sets the flags a map needs); the permutation is cook-time, so ")
             TEXT("a runtime fix is not possible."), *GetName(), Pair.Value, *UsageName, *MaterialPath);
     }
@@ -6515,10 +6573,12 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     const uint32 SavedOverrideUserFlags = PostProcessSettings.bOverride_UserFlags;
     const int32 SavedUserFlags = PostProcessSettings.UserFlags;
     const float SavedBlendWeight = PostProcessBlendWeight;
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
 
     SetThermalPassShowFlags(ShowFlags);
     PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
     TextureTarget = ThermalDataRT;
+    HiddenComponents.Append(BranchLeftOut);   // the surfaces with no switch: not drawn (ResolveBranchRows)
     PostProcessSettings.WeightedBlendables.Array.Empty();
     // The switch: this view's own user flags with the thermal bit ADDED, never replaced, so a level's own bits stay as
     // they are. The capture's own setting wins over the volumes' when it has one at a weight above 0, as in the
@@ -6605,6 +6665,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     PostProcessSettings.bOverride_UserFlags = SavedOverrideUserFlags;
     PostProcessSettings.UserFlags = SavedUserFlags;
     PostProcessBlendWeight = SavedBlendWeight;
+    HiddenComponents = MoveTemp(SavedHidden);
 }
 
 // ============================================================================

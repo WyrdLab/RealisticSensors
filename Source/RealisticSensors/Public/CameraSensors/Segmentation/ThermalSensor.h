@@ -54,8 +54,8 @@ enum class EThermalSourceMode : uint8
     /** No swap: the scene's own materials carry a switch and a thermal side (the scene tool,
      *  Content/Python/thermal_branch_scene.py, adds them), which this sensor's own view turns on with a post-process
      *  user flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h). The per-actor and pooled
-     *  value sets are material mode's, unchanged; only the way they reach the pixel differs. A surface whose material
-     *  has no switch draws its own look into the thermal picture (reported once).
+     *  value sets are material mode's, unchanged; only the way they reach the pixel differs. A component that draws a
+     *  material with no switch is left out of the thermal picture (counted and named once in the log).
      *  TODO(thermal-branch): a working name; the final name is chosen before this mode replaces Material. */
     Branch     UMETA(DisplayName = "Branch (scene materials switch on the thermal view; no swap)"),
 };
@@ -1883,6 +1883,8 @@ private:
     /** Drives BuildMaterialTypeMIDs, RefreshMaterialTypeReverseMap and ResolvePerSlotMID
      *  without an initialized sensor (the -nullrhi world has no render target). */
     friend class FRSMatLibLateMaterialResolvesTest;
+    /** Branch mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched). */
+    friend class FRSThermalBranchLeavesOutUnswitchedTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2239,6 +2241,9 @@ private:
     /** One-line reports already given (unswitched materials, usage flags, textures and heat sources per object, Hide,
      *  library columns, a refusal). */
     TSet<FString> BranchReported;
+    /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, or
+     *  lacks a usage flag their type needs (ResolveBranchRows). Hidden from the branch capture only. */
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchLeftOut;
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the
      *  FMaterialThermal that key was registered with (ADR-0027 2b). No-ops on a null out-param,

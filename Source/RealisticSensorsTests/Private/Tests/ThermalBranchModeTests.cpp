@@ -1,0 +1,112 @@
+// ThermalBranchModeTests.cpp — branch mode's walk and its test switch (UThermalSensor, EThermalSourceMode::Branch).
+//
+//   .LeavesOutUnswitched — the resolve walk (ResolveBranchRows) leaves out of the thermal picture every component
+//     that draws a material with no switch, a mesh and a component of another kind alike, and keeps a component
+//     whose material carries it: a surface without the switch would draw its own look, which decodes as a plausible
+//     temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
+//     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
+//
+// HOW TO RUN
+//   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
+//     -ExecCmds="Automation RunTests RealisticSensors.Thermal.BranchMode; Quit"
+
+#include "Misc/AutomationTest.h"
+#include "../TestWorldHelpers.h"
+#include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Thermal/ThermalBranchTable.h"
+#include "Thermal/ThermalBranchSettings.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/TextRenderComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "UObject/Package.h"
+
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+
+namespace
+{
+    constexpr EAutomationTestFlags TestFlags =
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
+
+    /** A material that carries the switch, as far as the walk can tell: the column parameter the scene tool adds. */
+    UMaterial* MakeSwitchedMaterial()
+    {
+        UMaterial* Mat = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestSwitched"), RF_Transient);
+        UMaterialExpressionScalarParameter* Column = NewObject<UMaterialExpressionScalarParameter>(Mat);
+        Column->ParameterName = RS::Thermal::Branch::ColumnParameterName();
+        Column->DefaultValue = 0.0f;
+        Mat->GetExpressionCollection().AddExpression(Column);
+        Mat->UpdateCachedExpressionData();
+        return Mat;
+    }
+
+    UStaticMeshComponent* AddCube(AActor* Owner, UMaterialInterface* Material)
+    {
+        UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Owner);
+        Mesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+        if (Material) { Mesh->SetMaterial(0, Material); }
+        Owner->AddInstanceComponent(Mesh);
+        Mesh->RegisterComponent();
+        return Mesh;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLeavesOutUnswitchedTest,
+    "RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched",
+    TestFlags)
+bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    UMaterial* Switched = MakeSwitchedMaterial();
+    float Column = -1.0f;
+    if (!TestTrue(TEXT("precondition: the test material carries the column parameter"),
+            Switched->GetScalarParameterValue(FHashedMaterialParameterInfo(RS::Thermal::Branch::ColumnParameterName()),
+                                              Column)))
+    {
+        return false;
+    }
+
+    AActor* Plain = Fx.World->SpawnActor<AActor>();
+    AActor* Edited = Fx.World->SpawnActor<AActor>();
+    AActor* Text = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* PlainMesh = AddCube(Plain, nullptr);       // the engine's own material: no switch
+    UStaticMeshComponent* EditedMesh = AddCube(Edited, Switched);
+    UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Text);   // not a mesh, its own text material
+    Text->AddInstanceComponent(Label);
+    Label->RegisterComponent();
+    if (!TestNotNull(TEXT("precondition: the cube mesh loaded"), PlainMesh->GetStaticMesh().Get())) { return false; }
+    // One planted row on the plain cube: a left-out component gives up any row it held.
+    const int32 RowSlot = GetDefault<URsThermalBranchSettings>()->RowSlot;
+    PlainMesh->SetCustomPrimitiveDataFloat(RowSlot, 7.0f);
+
+    AddExpectedMessagePlain(TEXT("left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+
+    auto LeftOut = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchLeftOut.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W)
+        {
+            return W.Get() == C;
+        });
+    };
+    TestTrue(TEXT("a mesh whose material has no switch is left out"), LeftOut(PlainMesh));
+    TestTrue(TEXT("a component that is not a mesh, drawing a material with no switch, is left out"), LeftOut(Label));
+    TestFalse(TEXT("a mesh whose material carries the switch is drawn"), LeftOut(EditedMesh));
+    const TArray<float>& Data = PlainMesh->GetCustomPrimitiveData().Data;
+    TestEqual(TEXT("a left-out mesh holds row 0"), Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f, 0.0f);
+
+    // The tables gone: rows reset, the list with them.
+    Sensor->ResetBranchRows();
+    TestEqual(TEXT("ResetBranchRows empties the list"), Sensor->BranchLeftOut.Num(), 0);
+    return true;
+}
+
+#endif
