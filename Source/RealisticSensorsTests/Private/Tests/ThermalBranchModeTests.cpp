@@ -2,10 +2,12 @@
 //
 //   .LeavesOutUnswitched — the resolve walk (ResolveBranchRows) leaves out of the thermal picture every component
 //     that draws a material with no switch, a mesh and a component of another kind alike, and keeps a component whose
-//     material carries it, a see-through one included (the branch capture draws no translucency, so only its see-through
-//     slots are missing; not covered here, a capture needs a GPU): a surface without the switch would draw its own
-//     look, which decodes as a plausible temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
-//     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
+//     material carries it: a surface without the switch would draw its own look, which decodes as a plausible
+//     temperature. A see-through slot does not leave its mesh out, switch or not: a mesh with one opaque switched slot
+//     and one slot on an unswitched see-through material (the case the scene tool leaves: it refuses see-through
+//     materials) is kept, its see-through slot named in a Warning. That the capture then draws the opaque slot and
+//     leaves the see-through one empty (it draws no translucency) is not covered here: a capture needs a GPU. Driven
+//     without a render target: the walk is called directly, as the capture calls it.
 //   .LeavesOutConstantPins — a material that carries the switch but whose switched pin still compiles its constant
 //     (the "use constant" flag beside a wire, Thermal/ThermalBranchPins.h) is left out and named once, and is drawn
 //     after ClearConstantOnSwitchedPins; that call clears the flag on wired switched pins only. Editor builds (the flag
@@ -52,6 +54,19 @@ namespace
         return Mat;
     }
 
+    /** A mesh of two slots, (Solid, Glass), with no render data: the walk reads its slots only. */
+    UStaticMeshComponent* AddTwoSlotMesh(AActor* Owner, UMaterialInterface* Solid, UMaterialInterface* Glass)
+    {
+        UStaticMesh* TwoSlots = NewObject<UStaticMesh>(GetTransientPackage(), TEXT("RsBranchTestTwoSlots"), RF_Transient);
+        TwoSlots->GetStaticMaterials().Add(FStaticMaterial(Solid, TEXT("Solid")));
+        TwoSlots->GetStaticMaterials().Add(FStaticMaterial(Glass, TEXT("Glass")));
+        UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Owner);
+        Mesh->SetStaticMesh(TwoSlots);
+        Owner->AddInstanceComponent(Mesh);
+        Mesh->RegisterComponent();
+        return Mesh;
+    }
+
     UStaticMeshComponent* AddCube(AActor* Owner, UMaterialInterface* Material)
     {
         UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Owner);
@@ -76,7 +91,9 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     Sensor->RegisterComponent();
 
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSwitched"));
-    UMaterial* SeeThrough = MakeSwitchedMaterial(TEXT("RsBranchTestSeeThrough"), BLEND_Translucent);
+    // A see-through material with no switch, as the scene tool leaves one (it refuses see-through materials).
+    UMaterial* SeeThrough = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestSeeThrough"), RF_Transient);
+    SeeThrough->BlendMode = BLEND_Translucent;
     float Column = -1.0f;
     if (!TestTrue(TEXT("precondition: the test material carries the column parameter"),
             Switched->GetScalarParameterValue(FHashedMaterialParameterInfo(RS::Thermal::Branch::ColumnParameterName()),
@@ -91,7 +108,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     AActor* Glass = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* PlainMesh = AddCube(Plain, nullptr);       // the engine's own material: no switch
     UStaticMeshComponent* EditedMesh = AddCube(Edited, Switched);
-    UStaticMeshComponent* GlassMesh = AddCube(Glass, SeeThrough);   // switched, but see-through
+    UStaticMeshComponent* GlassMesh = AddTwoSlotMesh(Glass, Switched, SeeThrough);   // a car and its glass
     UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Text);   // not a mesh, its own text material
     Text->AddInstanceComponent(Label);
     Label->RegisterComponent();
@@ -101,6 +118,10 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     PlainMesh->SetCustomPrimitiveDataFloat(RowSlot, 7.0f);
 
     AddExpectedMessagePlain(TEXT("left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    AddExpectedMessagePlain(TEXT("1 see-through slot(s) are not drawn"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    AddExpectedMessagePlain(TEXT("[1] (/Engine/Transient.RsBranchTestSeeThrough)"), ELogVerbosity::Warning,
                             EAutomationExpectedMessageFlags::Contains, 1);
     Sensor->ResolveBranchRows(*Fx.World);
 
@@ -114,7 +135,8 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a mesh whose material has no switch is left out"), LeftOut(PlainMesh));
     TestTrue(TEXT("a component that is not a mesh, drawing a material with no switch, is left out"), LeftOut(Label));
     TestFalse(TEXT("a mesh whose material carries the switch is drawn"), LeftOut(EditedMesh));
-    TestFalse(TEXT("a see-through mesh whose material carries the switch is not left out"), LeftOut(GlassMesh));
+    TestFalse(TEXT("a mesh with an opaque switched slot and an unswitched see-through slot is not left out"),
+              LeftOut(GlassMesh));
     const TArray<float>& Data = PlainMesh->GetCustomPrimitiveData().Data;
     TestEqual(TEXT("a left-out mesh holds row 0"), Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f, 0.0f);
 

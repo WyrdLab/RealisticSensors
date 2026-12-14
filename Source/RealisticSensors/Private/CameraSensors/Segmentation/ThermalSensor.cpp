@@ -37,6 +37,7 @@
 #include "Materials/Material.h"                      // GetUsageByFlag — pure read, no auto-fixup
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MaterialCachedData.h"                      // ADR-0055: a slot that shifts its depth (IsDepthShifting)
+#include "MaterialShared.h"                          // branch mode: IsTranslucentBlendMode
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "HAL/IConsoleManager.h"
@@ -6222,6 +6223,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     int32 Components = 0, Numbered = 0, Rewritten = 0, Hidden = 0, Conflicts = 0, Full = 0;
     TArray<FString> UnswitchedNames;     // the first materials with no switch, by path
     TArray<FString> LeftOutNames;        // the first components left out, as actor.component
+    TArray<FString> SeeThroughNames;     // the first see-through slots, as actor.component[slot] (material path)
+    int32 SeeThroughSlots = 0;
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
@@ -6277,11 +6280,24 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         Prim->GetUsedMaterials(Mats);
                     }
                     bool bUnswitched = false;
-                    for (UMaterialInterface* SlotMat : Mats)
+                    for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
+                        UMaterialInterface* const SlotMat = Mats[SlotIndex];
+                        // A see-through slot (its own blend mode, or an instance's override) is never drawn by the
+                        // branch capture, which draws no translucency (CaptureBranchPass), switch or not. So that slot
+                        // is empty (what is behind it shows) and the rest of its mesh is drawn: it does not leave its
+                        // component out, and it is named in a Warning of its own below.
+                        if (SlotMat && IsTranslucentBlendMode(SlotMat->GetBlendMode()))
+                        {
+                            ++SeeThroughSlots;
+                            if (SeeThroughNames.Num() < 8)
+                            {
+                                SeeThroughNames.Add(FString::Printf(TEXT("%s.%s[%d] (%s)"), *GetNameSafe(Prim->GetOwner()),
+                                                                    *Prim->GetName(), SlotIndex, *SlotMat->GetPathName()));
+                            }
+                            continue;
+                        }
                         float Ignored = 0.0f;
-                        // A see-through slot is not left out: the branch capture draws no translucency (CaptureBranchPass),
-                        // so only that slot is missing and the rest of its mesh is drawn.
                         if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
                                                                           Ignored))
                         {
@@ -6356,6 +6372,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 for (int32 i = 0; i < NumMats; ++i)
                 {
                     UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
+                    if (IsTranslucentBlendMode(SlotMat->GetBlendMode())) { continue; }   // not drawn: no cell (above)
                     float ColumnValue = 0.0f;
                     SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
                     FThermalPooledSlot SlotPooled;
@@ -6434,6 +6451,20 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 TEXT("materials: %s"),
                 *GetName(), BranchLeftOut.Num(), *ColumnParameterName().ToString(),
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
+        }
+    }
+    if (SeeThroughSlots > 0)
+    {
+        const FString Key = FString::Printf(TEXT("seethrough:%d:%s"), SeeThroughSlots, *FString::Join(SeeThroughNames, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            // The DEBT of drawing glass solid is at CaptureBranchPass.
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: %d see-through slot(s) are not drawn: the branch capture draws no ")
+                TEXT("translucency, so each is empty (what is behind it shows) and the rest of its mesh is drawn. Material ")
+                TEXT("mode draws them solid with its pass material. First slots: %s"),
+                *GetName(), SeeThroughSlots, *FString::Join(SeeThroughNames, TEXT(", ")));
         }
     }
 #if WITH_EDITORONLY_DATA
