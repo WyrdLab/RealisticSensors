@@ -10,15 +10,24 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      Engine_BasicShapes_BasicShapeMaterial, so two materials of one name never share a copy), and points every slot of
      this map that used it at the copy. Each library that binds the original to a type gets the same binding for the
      copy, so material mode and this mode read the copy as the original's type; a library the tool cannot save (not
-     under /Game/) refuses that material instead. An instance of such a material is refused (not built yet);
+     under /Game/) refuses that material instead. A slot that draws an instance of such a material: each instance of
+     its chain that the project cannot edit is copied too (named the same way, its library bindings copied), the
+     copies chained onto the copy of the original, and the project's own instance nearest the original takes the top
+     copy as its parent (a slot that drew a copied instance points at its copy);
   3. EDITS each base material: adds a scalar parameter ThermalColumn, MF_ThermalSide, and MF_SensorSwitch between the
      material's own BaseColor, Metallic, Specular, Roughness and Emissive and its pins (an unconnected pin gets the
      engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0). A material
+     that uses material attributes from one Make Material Attributes node is edited the same way at that node's
+     inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). A material
      already edited is left as it is but for its column. Refused, with the reason: a material that is not a surface
-     material, that is not opaque or masked, that uses material attributes, or that has no editor graph;
-  4. sets each material's column from the libraries' material-to-type bindings, the way the sensor reads them (column
-     0 = no type, 1 + i = library type i; on an instance, as the instance's own parameter value). Libraries that give
-     one material different columns refuse it;
+     material, that is not opaque or masked, that uses material attributes from anything else, or that has no editor
+     graph;
+  4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
+     1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
+     value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
+     material binding (an instance bound by neither reads its parent's). Libraries that give one material different
+     columns refuse it; one instance in two slots of different columns keeps the first and is reported
+     (`slot_column_clashes`);
   5. sets the usage flags each edited material needs for the components that draw it;
   6. saves ONLY the packages it changed itself (an edited material, a copy, an instance whose column it set, an actor
      or map whose slots it pointed at a copy, a library it added a binding to), each backed up first when it exists
@@ -36,8 +45,9 @@ Config: `<out>/scene_config.json`:
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
-DEBT: materials that use material attributes, translucent materials, the landscape, instances of a material the
-project cannot edit, and packed level instances are refused or left out, not edited. The proper version edits each of them.
+DEBT: materials that use material attributes from anything but one Make Material Attributes node, translucent
+materials, the landscape, instances of a material the project cannot edit that the project cannot save either, and
+packed level instances are refused or left out, not edited. The proper version edits each of them.
 """
 
 import json
@@ -124,6 +134,19 @@ def usage_needed(comp):
     return None
 
 
+# The Make Material Attributes node's input for each of PINS, by the pin's MF_SensorSwitch name.
+MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Specular", "Roughness": "Roughness",
+             "Emissive": "EmissiveColor"}
+
+
+def attributes_node(mat):
+    """The Make Material Attributes node that feeds a material-attributes material's one pin, or None."""
+    if not mat.get_editor_property("use_material_attributes"):
+        return None
+    node = MEL.get_material_property_input_node(mat, MP.MP_MATERIAL_ATTRIBUTES)
+    return node if isinstance(node, unreal.MaterialExpressionMakeMaterialAttributes) else None
+
+
 def refusal(mat):
     """Why this base material cannot be edited, or None."""
     try:
@@ -131,8 +154,8 @@ def refusal(mat):
             return "not a surface material"
         if mat.get_editor_property("blend_mode") not in (unreal.BlendMode.BLEND_OPAQUE, unreal.BlendMode.BLEND_MASKED):
             return "not opaque or masked (translucent materials are a later stage)"
-        if mat.get_editor_property("use_material_attributes"):
-            return "uses material attributes (a later stage)"
+        if mat.get_editor_property("use_material_attributes") and attributes_node(mat) is None:
+            return "uses material attributes, not from one Make Material Attributes node (a later stage)"
     except Exception as e:  # noqa: BLE001
         return "unreadable: %r" % e
     if MEL.get_num_material_expressions(mat) is None:
@@ -163,8 +186,22 @@ def wire(src, dst, pin, out=""):
         raise RuntimeError("could not connect %s.%s -> %s.%s" % (src.get_name(), out, dst.get_name(), pin))
 
 
+def make_input(mat, make, pin):
+    """(source node, its output name) wired into the Make Material Attributes node's input pin, or (None, "")."""
+    names = [str(n) for n in MEL.get_material_expression_input_names(make)]
+    peers = list(MEL.get_inputs_for_material_expression(mat, make))
+    src = peers[names.index(pin)] if pin in names else None
+    if src is None:
+        return None, ""
+    got = MEL.get_input_node_output_name_for_material_expression(make, src)
+    if isinstance(got, tuple):   # (found, output name), or the name alone, by how the binding returns an out-param
+        got = got[1] if got[0] else ""
+    return src, (got or "")
+
+
 def edit(mat, column):
     """Put the switch and the thermal side into one base material. Returns the nodes added."""
+    make = attributes_node(mat)
     x0 = -1600
     col = expr(mat, unreal.MaterialExpressionScalarParameter, x0, -1200, "the material's thermal column")
     col.set_editor_property("parameter_name", COLUMN_PARAM)
@@ -179,9 +216,12 @@ def edit(mat, column):
     wire(side, sw, "SensorEmissive", "Emissive")
     added = 3
     for k, (prop, name, default) in enumerate(PINS):
-        src = MEL.get_material_property_input_node(mat, prop)
+        if make is not None:
+            src, out = make_input(mat, make, MAKE_PINS[name])
+        else:
+            src = MEL.get_material_property_input_node(mat, prop)
+            out = (MEL.get_material_property_input_node_output_name(mat, prop) or "") if src is not None else ""
         if src is not None:
-            out = MEL.get_material_property_input_node_output_name(mat, prop) or ""
             wire(src, sw, "Own" + name, out)
         else:
             y = -1000 + 100 * k
@@ -193,7 +233,9 @@ def edit(mat, column):
                 c.set_editor_property("r", float(default))
             wire(c, sw, "Own" + name)
             added += 1
-        if not MEL.connect_material_property(sw, name, prop):
+        if make is not None:
+            wire(sw, make, MAKE_PINS[name], name)
+        elif not MEL.connect_material_property(sw, name, prop):
             raise RuntimeError("could not connect MF_SensorSwitch.%s to the material's pin" % name)
     return added
 
@@ -218,8 +260,11 @@ def check_edit(mat):
         if loose:
             raise RuntimeError("%s: %s inputs not wired: %s" % (path_of(mat), f.rsplit("/", 1)[1], loose))
     sw = calls[build_mod.P_SWITCH][0]
+    make = attributes_node(mat)
     for prop, name, _ in PINS:
-        if MEL.get_material_property_input_node(mat, prop) != sw:
+        fed = make_input(mat, make, MAKE_PINS[name])[0] if make is not None else \
+            MEL.get_material_property_input_node(mat, prop)
+        if fed != sw:
             raise RuntimeError("%s: pin %s is not fed by MF_SensorSwitch" % (path_of(mat), name))
 
 
@@ -240,6 +285,33 @@ def set_column(mat_or_inst, column):
     raise RuntimeError("%s has no %s parameter" % (path_of(mat_or_inst), COLUMN_PARAM))
 
 
+def slot_column_of(libs, comp, index):
+    """The column the libraries' mesh bindings give a component's slot, or None."""
+    mesh = None
+    for prop in ("static_mesh", "skeletal_mesh_asset", "skinned_asset"):
+        try:
+            mesh = comp.get_editor_property(prop)
+        except Exception:  # noqa: BLE001 - not this component's kind
+            continue
+        if mesh is not None:
+            break
+    if mesh is None:
+        return None
+    names = [str(n) for n in comp.get_material_slot_names()]
+    return libs.slot_column(path_of(mesh), names[index] if index < len(names) else "None", index)
+
+
+def instance_chain(slot, base):
+    """A slot's instances, from the slot up to the one whose parent is base."""
+    chain, inst = [], slot
+    while isinstance(inst, unreal.MaterialInstance):
+        chain.append(inst)
+        inst = inst.get_editor_property("parent")
+    if inst != base:
+        raise RuntimeError("%s does not reach %s" % (path_of(slot), path_of(base)))
+    return chain
+
+
 def binding_material_path(binding):
     """The material a library binding names, by path, whether or not it is loaded."""
     m = binding.get_editor_property("material")
@@ -257,12 +329,42 @@ class Libraries:
 
     def __init__(self, paths):
         self.libs = []   # (path, asset, [type names])
+        self.meshes = {}   # library path -> {mesh path: [(slot name or None, slot index, type name)]}, first entry
         for p in paths or []:
             lib = EAL.load_asset(p)
             if lib is None:
                 raise RuntimeError("could not load the library " + p)
             types = [str(t.get_editor_property("type_name")) for t in lib.get_editor_property("types")]
             self.libs.append((p, lib, types))
+            by_mesh = {}
+            for mb in lib.get_editor_property("mesh_bindings"):
+                m = mb.get_editor_property("mesh")
+                mp = path_of(m) if hasattr(m, "get_path_name") else (
+                    path_of(m.load_synchronous()) if hasattr(m, "load_synchronous") and m.load_synchronous() else None)
+                if mp is None or mp in by_mesh:   # only the first entry for a mesh is read, as the sensor does
+                    continue
+                slots = []
+                for sb in mb.get_editor_property("slots"):
+                    name = str(sb.get_editor_property("slot_name"))
+                    slots.append((None if name in ("", "None") else name.lower(), sb.get_editor_property("slot_index"),
+                                  str(sb.get_editor_property("type_name"))))
+                by_mesh[mp] = slots
+            self.meshes[p] = by_mesh
+
+    def slot_column(self, mesh_path, slot_name, slot_index):
+        """The column a mesh binding gives one slot (rung 2, before the material bindings: ADR-0022), or None when
+        no library's binding of this mesh covers the slot with a type it has. Raise when two libraries disagree."""
+        cols = set()
+        for p, _, types in self.libs:
+            for name, index, t in self.meshes[p].get(mesh_path, []):
+                covers = (name == str(slot_name).lower()) if name is not None else (index == slot_index)
+                if covers:
+                    if t in types:
+                        cols.add(1 + types.index(t))
+                    break   # the first binding that covers the slot decides
+        if len(cols) > 1:
+            raise ValueError("the libraries' mesh bindings give it different columns %r" % sorted(cols))
+        return cols.pop() if cols else None
 
     def bound(self, mat_path):
         """[(library path, type name, column)] for each library that binds this material."""
@@ -371,13 +473,26 @@ def run_map(map_path, cfg, libs, report):
         except ValueError as e:
             entry.update(state="refused", why=str(e))
             continue
-        target_path, copy_types = base_path, []
+        target_path, copy_types, chains = base_path, [], []
         if not is_editable(base_path):
-            if any(not isinstance(s, unreal.Material) for _, _, _, s in uses):
-                entry.update(state="refused", why="an instance of a material the project cannot edit (not built yet)")
+            # A slot that draws an instance: its parent chain up to the original. The project's own instances in it
+            # (at the slot's end) keep their place; each instance the project cannot edit (an engine's or another
+            # plugin's) is copied too, the copies chained onto the copy of the original.
+            chains = [instance_chain(s, base) for _, _, _, s in uses if not isinstance(s, unreal.Material)]
+            bad = sorted({path_of(i) for c in chains for i in c if is_editable(path_of(i))
+                          and not isinstance(i, unreal.MaterialInstanceConstant)})
+            bad += sorted({path_of(i) for c in chains for k, i in enumerate(c)
+                           if not is_editable(path_of(i)) and any(is_editable(path_of(j)) for j in c[k + 1:])})
+            if bad:
+                entry.update(state="refused", why="an instance chain the tool cannot copy or save: %s" % bad)
                 continue
-            # The copy must keep the original's library type, in every library that binds it.
+            # The copy must keep the original's library type, in every library that binds it; so must each copied
+            # instance.
             copy_types = libs.bound(base_path)
+            for c in chains:
+                for i in c:
+                    if not is_editable(path_of(i)):
+                        copy_types += libs.bound(path_of(i))
             unsaved = [p for p, _, _ in copy_types if not is_editable(p)]
             if unsaved:
                 entry.update(state="refused", why="a library that binds it is not the project's own content, so the "
@@ -419,22 +534,68 @@ def run_map(map_path, cfg, libs, report):
         entry["samplers"] = st.get_editor_property("num_samplers")
         if target_changed:
             changed.append(target.get_package())
-        # The copy's library bindings: the original's type, in each library that binds the original.
-        for lib_path, type_name, _ in copy_types:
-            if libs.add_binding(lib_path, target, type_name):
-                entry.setdefault("bindings_added", []).append([lib_path, type_name])
-                changed.append(libs.asset(lib_path).get_package())
-        # Instances bound to a type of their own carry their column as an override.
-        for _, _, _, slot in uses:
+        # The copies of the instances the project cannot edit, chained onto the copy of the original; the project's
+        # own instance nearest to the original takes the top copy as its parent. new_slot: what a slot draws now.
+        copy_of = {base_path: target}
+        new_slot = {}
+        for (actor, comp, i, slot), chain in zip([u for u in uses if not isinstance(u[3], unreal.Material)], chains):
+            above = target
+            for inst in reversed(chain):   # from the original's child down to the slot
+                ip = path_of(inst)
+                if is_editable(ip):
+                    if inst.get_editor_property("parent") != above:
+                        MEL.set_material_instance_parent(inst, above)
+                        MEL.update_material_instance(inst)
+                        changed.append(inst.get_package())
+                        entry.setdefault("reparented", []).append(ip)
+                    above = inst
+                    continue
+                if ip not in copy_of:
+                    cp = cfg["copy_folder"] + "/" + copy_name(ip)
+                    if not EAL.does_asset_exist(cp):
+                        if EAL.duplicate_asset(ip, cp) is None:
+                            raise RuntimeError("could not copy %s to %s" % (ip, cp))
+                        entry.setdefault("copied_instances", []).append(cp)
+                    c = EAL.load_asset(cp)
+                    if c.get_editor_property("parent") != above:
+                        MEL.set_material_instance_parent(c, above)
+                        MEL.update_material_instance(c)
+                        changed.append(c.get_package())
+                    copy_of[ip] = c
+                above = copy_of[ip]
+            new_slot[(actor, comp, i)] = above
+        for (actor, comp, i, slot) in uses:
+            if isinstance(slot, unreal.Material):
+                new_slot[(actor, comp, i)] = target
+        # The copies' library bindings: the original's type, in each library that binds the original.
+        for orig_path, cpy in copy_of.items():
+            for lib_path, type_name, _ in libs.bound(orig_path):
+                if libs.add_binding(lib_path, cpy, type_name):
+                    entry.setdefault("bindings_added", []).append([lib_path, path_of(cpy), type_name])
+                    changed.append(libs.asset(lib_path).get_package())
+        # Instances bound to a type of their own carry their column as an override: by the mesh binding that covers
+        # their slot, else by a material binding of the instance. One instance in two slots of different columns
+        # cannot carry both: the first is kept, and the clash reported.
+        own_of = {}
+        for (actor, comp, i, _slot) in uses:
+            slot = new_slot.get((actor, comp, i), _slot)
             sp = path_of(slot)
-            if not isinstance(slot, unreal.MaterialInstanceConstant):
-                continue
             try:
-                own = libs.column(sp)
+                own = slot_column_of(libs, comp, i)
+                if own is None and isinstance(slot, unreal.MaterialInstanceConstant) and libs.bound(sp):
+                    own = libs.column(sp)
+                if own is None:
+                    continue   # no binding of its own: it reads its parent's column
             except ValueError as e:
                 entry.setdefault("instances_refused", []).append([sp, str(e)])
                 continue
-            if own == 0:
+            if sp in own_of and own_of[sp] != own:
+                entry.setdefault("slot_column_clashes", []).append([sp, own_of[sp], own])
+                continue
+            own_of[sp] = own
+            if not isinstance(slot, unreal.MaterialInstanceConstant):
+                if own != column:
+                    entry.setdefault("slot_column_clashes", []).append([sp, column, own])
                 continue
             if not is_editable(sp):
                 entry.setdefault("instances_refused", []).append([sp, "not the project's own content"])
@@ -442,14 +603,16 @@ def run_map(map_path, cfg, libs, report):
             entry.setdefault("instance_columns", {})[sp] = own
             if set_column(slot, own):
                 changed.append(slot.get_package())
-        # Point this map's slots at the copy.
+        # Point this map's slots at the copies: a slot that drew the original or an instance the project cannot edit.
         if target_path != base_path:
-            for actor, comp, i, _ in uses:
+            for actor, comp, i, slot in uses:
+                if new_slot[(actor, comp, i)] == slot:
+                    continue   # a project instance, now over the copy
                 actor.modify()
                 comp.modify()
-                comp.set_material(i, target)
+                comp.set_material(i, new_slot[(actor, comp, i)])
                 changed.append(actor.get_package())
-            entry["repointed_slots"] = entry.get("repointed_slots", 0) + len(uses)
+                entry["repointed_slots"] = entry.get("repointed_slots", 0) + 1
     if not cfg.get("dry_run"):
         backup_and_save(cfg["backup_dir"], changed, report)
     # What the map still draws without a switch, after the edits.
