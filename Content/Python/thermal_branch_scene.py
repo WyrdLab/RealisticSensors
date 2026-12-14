@@ -6,24 +6,33 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   1. walks every mesh component of every actor (the landscape left out: it draws its own thermal material) and
      collects each slot's material and the base material under it;
   2. COPIES a base material that the project cannot edit (an engine or another plugin's material: its path is not
-     under /Game/) into `copy_folder`, and points every slot of this map that used it at the copy. An instance of
-     such a material is refused (not built yet);
+     under /Game/) into `copy_folder`, named from its full path (/Engine/BasicShapes/BasicShapeMaterial ->
+     Engine_BasicShapes_BasicShapeMaterial, so two materials of one name never share a copy), and points every slot of
+     this map that used it at the copy. Each library that binds the original to a type gets the same binding for the
+     copy, so material mode and this mode read the copy as the original's type; a library the tool cannot save (not
+     under /Game/) refuses that material instead. An instance of such a material is refused (not built yet);
   3. EDITS each base material: adds a scalar parameter ThermalColumn, MF_ThermalSide, and MF_SensorSwitch between the
      material's own BaseColor, Metallic, Specular, Roughness and Emissive and its pins (an unconnected pin gets the
      engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0). A material
      already edited is left as it is but for its column. Refused, with the reason: a material that is not a surface
      material, that is not opaque or masked, that uses material attributes, or that has no editor graph;
-  4. sets each material's column from the library's material-to-type bindings, the way the sensor reads them (column
-     0 = no type, 1 + i = library type i; on an instance, as the instance's own parameter value);
+  4. sets each material's column from the libraries' material-to-type bindings, the way the sensor reads them (column
+     0 = no type, 1 + i = library type i; on an instance, as the instance's own parameter value). Libraries that give
+     one material different columns refuse it;
   5. sets the usage flags each edited material needs for the components that draw it;
-  6. backs up every file it is about to save (`backup_dir`, the project-relative path kept), then saves;
-  7. reports: edited / refused and why / unedited, per material, into `<out>/scene_result.json`.
+  6. saves ONLY the packages it changed itself (an edited material, a copy, an instance whose column it set, an actor
+     or map whose slots it pointed at a copy, a library it added a binding to), each backed up first when it exists
+     on disk (`backup_dir`, the project-relative path kept). It never saves a package outside /Game/ (the plugin's own
+     functions included): a change that would need one refuses the material;
+  7. reports, into `<out>/scene_result.json`: edited / refused and why, per material; the files backed up, saved and
+     new; and, per map, the materials it still draws that carry no switch (`unswitched`).
 
 The thermal side's assets are made by thermal_branch_build.py; with "build": true the tool runs it first.
 
 Config: `<out>/scene_config.json`:
     {"maps": ["/Game/Stages/S00_Static/S00_Static", ...], "copy_folder": "/Game/Stages/Materials/SensorSwitch",
-     "library": "/Game/.../DA_Library" or null, "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
+     "libraries": ["/Game/.../DA_Library", ...] (the thermal libraries the project's sensors use; may be empty),
+     "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
@@ -71,6 +80,23 @@ def path_of(obj):
 
 def is_editable(path):
     return path.startswith("/Game/")
+
+
+def copy_name(base_path):
+    """The copy's asset name: the original's full path, so two materials of one name in different folders never share
+    a copy (/Engine/BasicShapes/BasicShapeMaterial -> Engine_BasicShapes_BasicShapeMaterial)."""
+    return base_path.strip("/").replace("/", "_")
+
+
+def has_switch(mat):
+    """Whether a slot's material carries the switch (its base material has the column parameter the sensor reads)."""
+    base = mat.get_base_material() if mat is not None else None
+    if base is None:
+        return False
+    try:
+        return COLUMN_PARAM in [str(n) for n in MEL.get_scalar_parameter_names(base)]
+    except Exception:  # noqa: BLE001 - an older API: fall back on the tool's own mark
+        return is_edited(base)
 
 
 def mesh_components(world):
@@ -198,32 +224,81 @@ def check_edit(mat):
 
 
 def set_column(mat_or_inst, column):
+    """Set the column; True when the value changed."""
     if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
+        if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, COLUMN_PARAM) == float(column):
+            return False
         MEL.set_material_instance_scalar_parameter_value(mat_or_inst, COLUMN_PARAM, float(column))
-        return
+        return True
     for e in MEL.get_material_expressions(mat_or_inst):
         if isinstance(e, unreal.MaterialExpressionScalarParameter) and \
                 str(e.get_editor_property("parameter_name")) == COLUMN_PARAM:
             if e.get_editor_property("default_value") != float(column):
                 e.set_editor_property("default_value", float(column))
-            return
+                return True
+            return False
     raise RuntimeError("%s has no %s parameter" % (path_of(mat_or_inst), COLUMN_PARAM))
 
 
-def library_columns(library_path):
-    """material path -> column, from the library's bindings (the sensor's reverse map, ThermalBranchTable.h)."""
-    if not library_path:
-        return {}
-    lib = EAL.load_asset(library_path)
-    types = [str(t.get_editor_property("type_name")) for t in lib.get_editor_property("types")]
-    out = {}
-    for b in lib.get_editor_property("material_bindings"):
-        t = str(b.get_editor_property("type_name"))
-        m = b.get_editor_property("material")
-        m = m.load_synchronous() if hasattr(m, "load_synchronous") else m
-        if m is not None and t in types:
-            out[path_of(m)] = 1 + types.index(t)
-    return out
+def binding_material_path(binding):
+    """The material a library binding names, by path, whether or not it is loaded."""
+    m = binding.get_editor_property("material")
+    if hasattr(m, "get_path_name"):
+        return path_of(m)
+    if hasattr(m, "load_synchronous"):
+        m = m.load_synchronous()
+        return path_of(m) if m is not None else None
+    return None
+
+
+class Libraries:
+    """The thermal libraries the project's sensors use: material path -> column per library (1 + the type's index,
+    as the sensor reads it), and the bindings to add for a copy."""
+
+    def __init__(self, paths):
+        self.libs = []   # (path, asset, [type names])
+        for p in paths or []:
+            lib = EAL.load_asset(p)
+            if lib is None:
+                raise RuntimeError("could not load the library " + p)
+            types = [str(t.get_editor_property("type_name")) for t in lib.get_editor_property("types")]
+            self.libs.append((p, lib, types))
+
+    def bound(self, mat_path):
+        """[(library path, type name, column)] for each library that binds this material."""
+        out = []
+        for p, lib, types in self.libs:
+            for b in lib.get_editor_property("material_bindings"):
+                t = str(b.get_editor_property("type_name"))
+                if t in types and binding_material_path(b) == mat_path:
+                    out.append((p, t, 1 + types.index(t)))   # the later binding wins, as in BuildReverseMap
+        last = {}
+        for p, t, c in out:
+            last[p] = (p, t, c)
+        return list(last.values())
+
+    def column(self, mat_path):
+        """The material's column, or raise when two libraries disagree."""
+        cols = sorted({c for _, _, c in self.bound(mat_path)})
+        if len(cols) > 1:
+            raise ValueError("the libraries give it different columns %r" % cols)
+        return cols[0] if cols else 0
+
+    def add_binding(self, lib_path, mat, type_name):
+        """Bind mat to type_name in the library at lib_path, unless it is already bound. True when it was added."""
+        lib = next(l for p, l, _ in self.libs if p == lib_path)
+        bindings = list(lib.get_editor_property("material_bindings"))
+        if any(binding_material_path(b) == path_of(mat) for b in bindings):
+            return False
+        b = unreal.MaterialBinding()
+        b.set_editor_property("material", mat)
+        b.set_editor_property("type_name", type_name)
+        bindings.append(b)
+        lib.set_editor_property("material_bindings", bindings)
+        return True
+
+    def asset(self, lib_path):
+        return next(l for p, l, _ in self.libs if p == lib_path)
 
 
 def disk_file(package_name):
@@ -239,11 +314,15 @@ def disk_file(package_name):
     return None
 
 
-def backup_and_save(backup_dir, report):
-    dirty = [p.get_name() for p in unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages()]
-    dirty += [p.get_name() for p in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()]
+def backup_and_save(backup_dir, packages, report):
+    """Back up, then save, exactly the packages the tool changed (each a unreal.Package under /Game/)."""
     project = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
-    for name in dirty:
+    by_name = {}
+    for p in packages:
+        by_name[p.get_name()] = p
+    for name in sorted(by_name):
+        if not name.startswith("/Game/"):
+            raise RuntimeError("refusing to save %s: the tool saves the project's own content only" % name)
         f = disk_file(name)
         if f is None:
             report["new_files"].append(name)
@@ -252,18 +331,21 @@ def backup_and_save(backup_dir, report):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(f, dst)
         report["backed_up"].append(os.path.relpath(f, project).replace("\\", "/"))
-    ok = unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
-    report["saved"] = bool(ok)
-    report["saved_packages"] = dirty
+    if by_name:
+        ok = unreal.EditorLoadingAndSavingUtils.save_packages([by_name[n] for n in sorted(by_name)], False)
+        report["saved"] = bool(ok) and report.get("saved", True)
+        if not ok:
+            raise RuntimeError("saving failed: %s" % sorted(by_name))
+    report["saved_packages"] += sorted(by_name)
 
 
-def run_map(map_path, cfg, columns, report):
+def run_map(map_path, cfg, libs, report):
     les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not les.load_level(map_path):
         raise RuntimeError("could not load " + map_path)
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     mats = report["materials"]
-    copies = {}    # engine base material path -> its copy
+    changed = []   # the packages this map's edits changed: the only ones saved
     users = {}     # base material path -> [(actor, comp, slot, slot material)]
     for actor, comp in mesh_components(world):
         for i in range(comp.get_num_materials()):
@@ -284,37 +366,50 @@ def run_map(map_path, cfg, columns, report):
         if why:
             entry.update(state="refused", why=why)
             continue
-        target_path = base_path
+        try:
+            column = libs.column(base_path)
+        except ValueError as e:
+            entry.update(state="refused", why=str(e))
+            continue
+        target_path, copy_types = base_path, []
         if not is_editable(base_path):
             if any(not isinstance(s, unreal.Material) for _, _, _, s in uses):
-                entry.update(state="refused", why="an instance of a material the project cannot edit (a later stage)")
+                entry.update(state="refused", why="an instance of a material the project cannot edit (not built yet)")
                 continue
-            target_path = cfg["copy_folder"] + "/" + base_path.rsplit("/", 1)[1]
+            # The copy must keep the original's library type, in every library that binds it.
+            copy_types = libs.bound(base_path)
+            unsaved = [p for p, _, _ in copy_types if not is_editable(p)]
+            if unsaved:
+                entry.update(state="refused", why="a library that binds it is not the project's own content, so the "
+                                                  "copy's binding cannot be saved: %s" % unsaved)
+                continue
+            target_path = cfg["copy_folder"] + "/" + copy_name(base_path)
             if not EAL.does_asset_exist(target_path):
                 if cfg.get("dry_run"):
-                    entry.update(state="would copy", copy=target_path)
+                    entry.update(state="would copy", copy=target_path, column=column)
                     continue
                 if EAL.duplicate_asset(base_path, target_path) is None:
                     entry.update(state="refused", why="could not copy to " + target_path)
                     continue
-            copies[base_path] = target_path
+                entry["copied"] = True
             entry["copy"] = target_path
         target = EAL.load_asset(target_path)
-        column = columns.get(target_path, columns.get(base_path, 0))
         if cfg.get("dry_run"):
             entry.update(state="would edit", column=column)
             continue
         if is_edited(target):
-            set_column(target, column)
+            target_changed = set_column(target, column)
             entry.update(column=column)
             entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
         else:
             entry.update(state="edited", column=column, nodes_added=edit(target, column))
+            target_changed = True
         check_edit(target)
         for flag in sorted({usage_needed(c) for _, c, _, _ in uses} - {None}):
             if not target.get_editor_property(flag):
                 target.set_editor_property(flag, True)
                 entry.setdefault("usage_set", []).append(flag)
+                target_changed = True
         errs = [str(e) for e in (MEL.recompile_material(target) or [])]
         entry["compile_errors"] = errs
         if errs:
@@ -322,35 +417,66 @@ def run_map(map_path, cfg, columns, report):
         st = MEL.get_statistics(target)
         entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
         entry["samplers"] = st.get_editor_property("num_samplers")
+        if target_changed:
+            changed.append(target.get_package())
+        # The copy's library bindings: the original's type, in each library that binds the original.
+        for lib_path, type_name, _ in copy_types:
+            if libs.add_binding(lib_path, target, type_name):
+                entry.setdefault("bindings_added", []).append([lib_path, type_name])
+                changed.append(libs.asset(lib_path).get_package())
         # Instances bound to a type of their own carry their column as an override.
         for _, _, _, slot in uses:
             sp = path_of(slot)
-            if isinstance(slot, unreal.MaterialInstanceConstant) and sp in columns:
-                set_column(slot, columns[sp])
+            if not isinstance(slot, unreal.MaterialInstanceConstant):
+                continue
+            try:
+                own = libs.column(sp)
+            except ValueError as e:
+                entry.setdefault("instances_refused", []).append([sp, str(e)])
+                continue
+            if own == 0:
+                continue
+            if not is_editable(sp):
+                entry.setdefault("instances_refused", []).append([sp, "not the project's own content"])
+                continue
+            entry.setdefault("instance_columns", {})[sp] = own
+            if set_column(slot, own):
+                changed.append(slot.get_package())
         # Point this map's slots at the copy.
-        if base_path in copies:
-            copy = EAL.load_asset(copies[base_path])
+        if target_path != base_path:
             for actor, comp, i, _ in uses:
                 actor.modify()
                 comp.modify()
-                comp.set_material(i, copy)
+                comp.set_material(i, target)
+                changed.append(actor.get_package())
             entry["repointed_slots"] = entry.get("repointed_slots", 0) + len(uses)
     if not cfg.get("dry_run"):
-        backup_and_save(cfg["backup_dir"], report)
+        backup_and_save(cfg["backup_dir"], changed, report)
+    # What the map still draws without a switch, after the edits.
+    unswitched = set()
+    for _, comp in mesh_components(world):
+        for i in range(comp.get_num_materials()):
+            slot = comp.get_material(i)
+            if slot is not None and not has_switch(slot):
+                unswitched.add(path_of(slot))
+    report["unswitched"][map_path] = sorted(unswitched)
 
 
 def run(cfg):
-    report = {"maps": cfg["maps"], "materials": {}, "components": {}, "backed_up": [], "new_files": []}
+    report = {"maps": cfg["maps"], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
+              "saved_packages": [], "unswitched": {}}
     if cfg.get("build"):
         report["build"] = build_mod.build()
-    columns = library_columns(cfg.get("library"))
-    report["library_columns"] = columns
+    libs = Libraries(cfg.get("libraries"))
+    report["libraries"] = [p for p, _, _ in libs.libs]
     for m in cfg["maps"]:
-        run_map(m, cfg, columns, report)
+        run_map(m, cfg, libs, report)
     report["summary"] = {s: sorted(p for p, e in report["materials"].items() if e.get("state") == s)
                          for s in sorted({e.get("state") for e in report["materials"].values()})}
     for p, e in sorted(report["materials"].items()):
         log("%-60s %s%s" % (p, e.get("state"), (" (%s)" % e["why"]) if "why" in e else ""))
+    for m, us in sorted(report["unswitched"].items()):
+        log("%s draws %d material(s) with no switch%s" % (m, len(us), (": " + ", ".join(us)) if us else ""))
     return report
 
 
