@@ -15,6 +15,7 @@
 #include "Thermal/ThermalBranchTable.h"     // branch mode's table
 #include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit
 #include "Interfaces/Interface_PostProcessVolume.h"   // branch mode: the view's user flags from the volumes
+#include "Kismet/KismetRenderingLibrary.h"             // branch mode: a refused sensor's background picture
 #include "Core/RsNameRegistry.h"
 #include "Core/SensorExportUtils.h"
 #include "Core/SensorMetadata.h"
@@ -310,6 +311,11 @@ void UThermalSensor::InitializeSensor()
         }
     }   // <- the one cold start happens here, against the final membership
 
+    if (Config.SourceMode == EThermalSourceMode::Branch)
+    {
+        ClaimBranchTables();   // the first branch-mode sensor holds the tables; a second one is refused here, logged
+    }
+
 #if WITH_EDITOR
     // Material mode: the pass material is on no mesh until the first capture's swap, so the early ask (the base's, in
     // Super::InitializeSensor) never reaches it. Ask for its map now, in the background, no wait: with the wait off
@@ -427,16 +433,11 @@ void UThermalSensor::TeardownSensor()
     StencilTable.Reset();
     CapturedStencilTable.Reset();
     ForgetMaterialClasses(nullptr);
-    // Branch mode: the rows and lines are this sensor's own; the next sensor that draws through the tables resolves its
-    // own, and a component still carrying one of these rows goes back to row 0 at that resolve (FIndexBuilder::KeepRow).
-    BranchIndex = RS::Thermal::Branch::FIndexBuilder();
-    BranchLineMIDs.Reset();
-    BranchLineKeys.Reset();
-    BranchLineOf.Reset();
-    BranchFreeLines.Reset();
-    BranchPendingIndexTexels.Reset();
-    bBranchRowsDirty = true;
-    bBranchWriteWholeValues = true;
+    // Branch mode: the tables are free for another sensor, and the rows and lines were this sensor's own: the next
+    // sensor that draws through the tables resolves its own, and a component still carrying one of these rows goes
+    // back to row 0 at that resolve (FIndexBuilder::KeepRow).
+    ReleaseBranchTables();
+    ResetBranchRows();
 
     Super::TeardownSensor();
 
@@ -5951,6 +5952,10 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
 
 namespace
 {
+    /** The one sensor whose rows and values the tables hold: the tables are two assets of the plugin, so one pair serves
+     *  every world of the process. Set by ClaimBranchTables, cleared by ReleaseBranchTables. */
+    TWeakObjectPtr<UThermalSensor> GBranchTableOwner;
+
     const TCHAR* const BranchIndexPath  = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchIndex.RT_ThermalBranchIndex");
     const TCHAR* const BranchValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
 
@@ -5980,6 +5985,71 @@ namespace
         }
         return Flags;
     }
+}
+
+void UThermalSensor::ResetBranchRows()
+{
+    BranchIndex = RS::Thermal::Branch::FIndexBuilder();
+    BranchLineMIDs.Reset();
+    BranchLineKeys.Reset();
+    BranchLineOf.Reset();
+    BranchFreeLines.Reset();
+    BranchPendingIndexTexels.Reset();
+    bBranchRowsDirty = true;
+    bBranchWriteWholeValues = true;
+}
+
+bool UThermalSensor::ClaimBranchTables()
+{
+    UThermalSensor* const Owner = GBranchTableOwner.Get();
+    if (Owner == this) { return true; }
+    const UWorld* const OwnerWorld = Owner ? Owner->GetWorld() : nullptr;
+    if (IsValid(Owner) && Owner->Config.SourceMode == EThermalSourceMode::Branch && OwnerWorld
+        && !OwnerWorld->bIsTearingDown)
+    {
+        // DEBT: the tables belong to the process, so one sensor at a time draws through them. The proper version keeps
+        // them per world (a world subsystem holds the tables, and one resolve serves every branch-mode sensor of it,
+        // each sensor's own values in its own lines).
+        if (!BranchReported.Contains(TEXT("refused")))
+        {
+            BranchReported.Add(TEXT("refused"));
+            UE_LOG(LogRealisticSensors, Error,
+                TEXT("ThermalSensor[branch] %s: refused: '%s' already draws through branch mode's tables, and one ")
+                TEXT("sensor at a time can. This sensor writes background-only pictures while that one is attached."),
+                *GetName(), *GetPathNameSafe(Owner));
+        }
+        return false;
+    }
+    GBranchTableOwner = this;
+    ResetBranchRows();   // the tables hold another sensor's rows, or none: resolve, and write them whole
+    if (BranchReported.Remove(TEXT("refused")) > 0)
+    {
+        UE_LOG(LogRealisticSensors, Log,
+            TEXT("ThermalSensor[branch] %s: the sensor that held branch mode's tables has gone; this one draws through ")
+            TEXT("them from this capture on."), *GetName());
+    }
+    return true;
+}
+
+void UThermalSensor::ReleaseBranchTables()
+{
+    if (GBranchTableOwner.Get() == this)
+    {
+        GBranchTableOwner.Reset();
+    }
+}
+
+void UThermalSensor::CaptureBranchBackground(const FSensorTimingInfo& TimingInfo)
+{
+    // A picture of background only: every pixel 0, which decodes as background (no surface), never another sensor's
+    // rows. The id picture the same way, so the frame exports whole.
+    UKismetRenderingLibrary::ClearRenderTarget2D(this, ThermalDataRT, FLinearColor::Transparent);
+    if (ThermalIdRT && ThermalIdAsyncReadback && WantsMaterialIdPass())
+    {
+        UKismetRenderingLibrary::ClearRenderTarget2D(this, ThermalIdRT, FLinearColor::Transparent);
+        EnqueueSlotReadback(*ThermalIdAsyncReadback, ThermalIdRT, TimingInfo);
+    }
+    EnqueueSlotReadback(*ThermalDataAsyncReadback, ThermalDataRT, TimingInfo);
 }
 
 bool UThermalSensor::LoadBranchTables()
@@ -6350,6 +6420,11 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     if (!ThermalDataRT || !ThermalDataAsyncReadback) { return; }
     UWorld* World = GetWorld();
     if (!World || !LoadBranchTables()) { return; }
+    if (!ClaimBranchTables())
+    {
+        CaptureBranchBackground(TimingInfo);
+        return;
+    }
     TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_CaptureBranchPass);
 
     // The value sets: material mode's own pushes into its pass instances, unchanged.

@@ -2178,6 +2178,23 @@ private:
      *  @param World  The sensor's world. */
     void ResolveBranchRows(UWorld& World);
 
+    /** Take the tables for this sensor: one sensor at a time draws through them (they are plugin assets, one pair for
+     *  the process). Free, or held by a sensor that has gone: taken, and this sensor's rows are resolved afresh. Held by
+     *  another live branch-mode sensor: refused, with one Error the first time.
+     *  @return True when this sensor holds the tables. */
+    bool ClaimBranchTables();
+
+    /** Give the tables up, when this sensor holds them (its teardown). */
+    void ReleaseBranchTables();
+
+    /** Forget this sensor's rows and lines: the next capture resolves them afresh and writes the tables whole. */
+    void ResetBranchRows();
+
+    /** A refused sensor's capture: its pictures cleared to 0 (background) and read back, so its frames export whole
+     *  and show nothing of another sensor's rows.
+     *  @param TimingInfo  This capture's timing; its frame names the readbacks. */
+    void CaptureBranchBackground(const FSensorTimingInfo& TimingInfo);
+
     /** Load and check the two table assets (size, format). Logs one Error and returns false when either is wrong:
      *  the capture then draws nothing rather than read a table it cannot write.
      *  @return True when both tables are usable. */
