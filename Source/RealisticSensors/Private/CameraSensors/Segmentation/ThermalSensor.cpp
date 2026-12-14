@@ -14,6 +14,7 @@
 #include "Thermal/ThermalRenderSet.h"  // the per-capture render-set accumulator
 #include "Thermal/ThermalBranchTable.h"     // branch mode's table
 #include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit
+#include "Thermal/ThermalBranchPins.h"     // branch mode: a switched pin that still compiles its constant
 #include "Interfaces/Interface_PostProcessVolume.h"   // branch mode: the view's user flags from the volumes
 #include "Kismet/KismetRenderingLibrary.h"             // branch mode: a refused sensor's background picture
 #include "Core/RsNameRegistry.h"
@@ -6222,6 +6223,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     TArray<FString> UnswitchedNames;     // the first materials with no switch, by path
     TArray<FString> LeftOutNames;        // the first components left out, as actor.component
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
+#if WITH_EDITORONLY_DATA
+    TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
+#endif
     auto LeaveOut = [this, &LeftOutNames, RowSlot, &Rewritten](UPrimitiveComponent* Prim)
     {
         BranchLeftOut.Add(Prim);
@@ -6285,12 +6289,31 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                             if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
                             continue;
                         }
+                        const UMaterial* const BaseMat = SlotMat->GetMaterial();
+#if WITH_EDITORONLY_DATA
+                        // A material that carries the switch but whose switched pins still compile their old constants
+                        // draws a wrong number (Thermal/ThermalBranchPins.h): left out as an unswitched one is. Read
+                        // once per material and resolve, from its editor-only data.
+                        if (BaseMat)
+                        {
+                            const TArray<EMaterialProperty>* Stuck = ConstantPins.Find(BaseMat);
+                            if (!Stuck) { Stuck = &ConstantPins.Add(BaseMat, SwitchedPinsDrawingTheirConstant(*BaseMat)); }
+                            if (Stuck->Num() > 0)
+                            {
+                                bUnswitched = true;
+                                continue;
+                            }
+                        }
+#else
+                        // NOTE: a cooked build carries no editor-only data, so this walk cannot see a switched pin that
+                        // still compiles its constant (it draws 0.018 grey, read as a wrong number). The scene tool's
+                        // check (check_edit in Content/Python/thermal_branch_scene.py) is the gate for that.
+#endif
                         // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage
                         // flag the slot's own material lacks is drawn with the engine's DEFAULT material. A pure read of
                         // the flag (GetUsageByFlag), never CheckMaterialUsage, which edits it in an editor. An editor may
                         // set the flag at the draw, but a left-out component is never drawn: the scene tool sets it.
                         EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
-                        const UMaterial* const BaseMat = SlotMat->GetMaterial();
                         if (Mesh && BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
                         {
                             bUnswitched = true;
@@ -6405,7 +6428,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Warning,
                 TEXT("ThermalSensor[branch] %s: %d component(s) left out of the thermal picture: a material they draw has ")
-                TEXT("no thermal switch (no '%s' parameter), or a usage flag it lacks would draw them with ")
+                TEXT("no thermal switch (no '%s' parameter) or a switched pin that compiles its constant, or a usage flag it lacks would draw them with ")
                 TEXT("the engine's default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
                 TEXT("scene tool (Content/Python/thermal_branch_scene.py) on them. First components: %s. First ")
                 TEXT("materials: %s"),
@@ -6413,6 +6436,24 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
         }
     }
+#if WITH_EDITORONLY_DATA
+    for (const TPair<const UMaterial*, TArray<EMaterialProperty>>& Pair : ConstantPins)
+    {
+        if (Pair.Value.Num() == 0) { continue; }
+        TArray<FString> PinNames;
+        for (const EMaterialProperty Pin : Pair.Value) { PinNames.Add(PinName(Pin)); }
+        const FString Joined = FString::Join(PinNames, TEXT(", "));
+        if (!BranchReported.Contains(TEXT("constpins:") + Pair.Key->GetPathName() + Joined))
+        {
+            BranchReported.Add(TEXT("constpins:") + Pair.Key->GetPathName() + Joined);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: '%s' feeds %s from its thermal switch, but those pins keep their \"use ")
+                TEXT("constant\" flag, so they compile their old constants and the thermal view would draw a wrong number. ")
+                TEXT("Its components are left out. Run the scene tool (Content/Python/thermal_branch_scene.py) again: it ")
+                TEXT("clears the flag."), *GetName(), *Pair.Key->GetPathName(), *Joined);
+        }
+    }
+#endif
     if (Conflicts > 0)
     {
         // DEBT: a per-slot override (ADR-0022 rungs 1 and 2) between two slots whose materials name the same

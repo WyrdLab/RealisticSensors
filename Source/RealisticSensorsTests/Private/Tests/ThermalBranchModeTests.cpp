@@ -6,6 +6,10 @@
 //     slots are missing; not covered here, a capture needs a GPU): a surface without the switch would draw its own
 //     look, which decodes as a plausible temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
 //     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
+//   .LeavesOutConstantPins — a material that carries the switch but whose switched pin still compiles its constant
+//     (the "use constant" flag beside a wire, Thermal/ThermalBranchPins.h) is left out and named once, and is drawn
+//     after ClearConstantOnSwitchedPins; that call clears the flag on wired switched pins only. Editor builds (the flag
+//     is editor-only data).
 //   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
 //     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
 //
@@ -18,11 +22,13 @@
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Thermal/ThermalBranchTable.h"
 #include "Thermal/ThermalBranchSettings.h"
+#include "Thermal/ThermalBranchPins.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/StaticMesh.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "UObject/Package.h"
 
@@ -115,6 +121,59 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     // The tables gone: rows reset, the list with them.
     Sensor->ResetBranchRows();
     TestEqual(TEXT("ResetBranchRows empties the list"), Sensor->BranchLeftOut.Num(), 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLeavesOutConstantPinsTest,
+    "RealisticSensors.Thermal.BranchMode.LeavesOutConstantPins",
+    TestFlags)
+bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    // A switched material whose Emissive is wired (here to a constant node, standing in for the switch) and keeps the
+    // flag, as a material saved in the material editor before the tool wired it does; its Specular is unwired and
+    // keeps the flag too, which is harmless (the pin is a constant either way) and must be left alone.
+    UMaterial* Stuck = MakeSwitchedMaterial(TEXT("RsBranchTestStuckPins"));
+    UMaterialExpressionConstant* Wire = NewObject<UMaterialExpressionConstant>(Stuck);
+    Stuck->GetExpressionCollection().AddExpression(Wire);
+    UMaterialEditorOnlyData* Data = Stuck->GetEditorOnlyData();
+    if (!TestNotNull(TEXT("precondition: the material has editor-only data"), Data)) { return false; }
+    Data->EmissiveColor.Connect(0, Wire);
+    Data->EmissiveColor.UseConstant = 1;
+    Data->Specular.UseConstant = 1;
+    TArray<EMaterialProperty> Found = RS::Thermal::Branch::SwitchedPinsDrawingTheirConstant(*Stuck);
+    TestEqual(TEXT("the wired pin with the flag is found, the unwired one is not"), Found.Num(), 1);
+    TestTrue(TEXT("it is Emissive"), Found.Num() == 1 && Found[0] == MP_EmissiveColor);
+
+    AActor* Owner = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* Mesh = AddCube(Owner, Stuck);
+    if (!TestNotNull(TEXT("precondition: the cube mesh loaded"), Mesh->GetStaticMesh().Get())) { return false; }
+    auto LeftOut = [Sensor, Mesh]()
+    {
+        return Sensor->BranchLeftOut.ContainsByPredicate([Mesh](const TWeakObjectPtr<UPrimitiveComponent>& W)
+        {
+            return W.Get() == Mesh;
+        });
+    };
+    AddExpectedMessagePlain(TEXT("but those pins keep their \"use constant\" flag"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    AddExpectedMessagePlain(TEXT("left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("a switched material whose wired pin compiles its constant is left out"), LeftOut());
+
+    const TArray<EMaterialProperty> Cleared = RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Stuck);
+    TestTrue(TEXT("the clear reaches the wired pin only"), Cleared.Num() == 1 && Cleared[0] == MP_EmissiveColor);
+    TestFalse(TEXT("the wired pin compiles its wire now"), Data->EmissiveColor.UseConstant != 0);
+    TestTrue(TEXT("the unwired pin keeps its flag"), Data->Specular.UseConstant != 0);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("after the clear it is drawn"), LeftOut());
     return true;
 }
 

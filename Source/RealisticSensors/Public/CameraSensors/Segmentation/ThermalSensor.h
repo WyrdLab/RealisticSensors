@@ -1887,6 +1887,7 @@ private:
      *  and the launch switch (RealisticSensors.Thermal.BranchMode.LaunchSwitch). */
     friend class FRSThermalBranchLeavesOutUnswitchedTest;
     friend class FRSThermalBranchLaunchSwitchTest;
+    friend class FRSThermalBranchLeavesOutConstantPinsTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
