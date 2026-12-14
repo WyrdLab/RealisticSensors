@@ -59,7 +59,7 @@ VALUES_SIZE = (8, 4096)
 INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
-             "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, N, WorldPos,\n"
+             "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
              "                         ShadowPos, ShadowNormal);\n"
              "}\n"
              "return float3(0.0, 0.0, 0.0);")
@@ -239,7 +239,6 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     row.set_editor_property("primitive_data_index", row_slot)
     flag = fn_expr(fn, unreal.MaterialExpressionPostVolumeUserFlagTest, -1200, 300)
     flag.set_editor_property("const_bit_index", bit)
-    n = fn_expr(fn, unreal.MaterialExpressionPixelNormalWS, -1200, 400)
     wp = fn_expr(fn, unreal.MaterialExpressionWorldPosition, -1200, 500)
     wp_rgb = fn_expr(fn, unreal.MaterialExpressionComponentMask, -1000, 500)   # as M_ThermalPass hands it on
     for ch in ("r", "g", "b"):
@@ -250,12 +249,13 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     t_index = texture_object(fn, index_rt, -1200, 700)
     t_values = texture_object(fn, values_rt, -1200, 800)
     t_shadow = texture_object(fn, shadow, -1200, 900)
-    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "N", "WorldPos", "ShadowPos",
-            "ShadowNormal")
+    # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
+    # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
+    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
-                     (column, "Column"), (row, "Row"), (n, "N"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
+                     (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
                      (vn, "ShadowNormal")):
         wire(src, side, pin)
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
@@ -265,8 +265,8 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 13:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 13" % nodes)
+    if nodes != 12:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 12" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 
