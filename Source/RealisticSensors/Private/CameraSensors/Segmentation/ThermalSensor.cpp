@@ -6050,12 +6050,19 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 
     // Lines: one per pass instance an object or a default reads. A pass instance keeps its line across resolves, and a
     // line is freed only when no row reads it any more (the end of this function), so a row a hidden component keeps
-    // still reads its own value set. A new instance takes the lowest free line, else the next one.
-    auto LineFor = [this](UMaterialInstanceDynamic* MID) -> int32
+    // still reads its own value set. A new instance takes the lowest free line, else the next one; with none left it
+    // gets INDEX_NONE (counted in LinesLost): its surfaces then draw their kind's values.
+    int32 LinesLost = 0;
+    auto LineFor = [this, &LinesLost](UMaterialInstanceDynamic* MID) -> int32
     {
         if (!MID) { return 0; }
         const TObjectKey<UMaterialInstanceDynamic> Key(MID);
         if (const int32* Found = BranchLineOf.Find(Key)) { return *Found; }
+        if (BranchFreeLines.Num() == 0 && 1 + BranchLineMIDs.Num() >= TableRows)
+        {
+            ++LinesLost;
+            return INDEX_NONE;
+        }
         int32 Line;
         if (BranchFreeLines.Num() > 0)
         {
@@ -6088,6 +6095,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             TEXT("ThermalSensor[branch] %s: UntaggedFallback=Hide draws an untagged surface as background, but it is still ")
             TEXT("drawn: it hides what is behind it (material mode leaves it out). Not built in branch mode yet."), *GetName());
     }
+    // A default with no line left draws background (SetDefault keeps 0 for INDEX_NONE): there is no kind to fall to.
     Index.SetDefault(0, bHide ? 0 : LineFor(AmbientFallbackMID));
     TArray<FName> ColumnTypes;
     ColumnTypes.Add(NAME_None);
@@ -6176,7 +6184,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                             MemberKeysThisMesh.Add(SlotMemberKey);
                         }
                     }
-                    Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), LineFor(SlotMID) });
+                    const int32 Line = LineFor(SlotMID);
+                    if (Line == INDEX_NONE) { continue; }   // no line left: the column's default, the kind's values
+                    Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), Line });
                 }
                 for (const FThermalLevelKey& K : MemberKeysThisMesh) { ++MemberComponentsThisWalk.FindOrAdd(K); }
 
@@ -6241,6 +6251,13 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         UE_LOG(LogRealisticSensors, Warning,
             TEXT("ThermalSensor[branch] %s: %d component(s) give two slots of one column different value sets; the ")
             TEXT("first slot's is drawn on both."), *GetName(), Conflicts);
+    }
+    if (LinesLost > 0)
+    {
+        UE_LOG(LogRealisticSensors, Error,
+            TEXT("ThermalSensor[branch] %s: the table has %d value lines and %d value set(s) found none left; the ")
+            TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), TableRows - 1,
+            LinesLost);
     }
     if (Full > 0)
     {
