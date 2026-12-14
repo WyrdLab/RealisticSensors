@@ -12,6 +12,9 @@
 #include "Thermal/ThermalLevelKeys.h"   // the level-key vocabulary (MakeClassKey … MakeLandscapeKey)
 #include "Thermal/ThermalPixelDecode.h" // the one material-pass decode rule (contract section 3)
 #include "Thermal/ThermalRenderSet.h"  // the per-capture render-set accumulator
+#include "Thermal/ThermalBranchTable.h"     // branch mode's table
+#include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit
+#include "Interfaces/Interface_PostProcessVolume.h"   // branch mode: the view's user flags from the volumes
 #include "Core/RsNameRegistry.h"
 #include "Core/SensorExportUtils.h"
 #include "Core/SensorMetadata.h"
@@ -81,6 +84,13 @@ namespace
         TEXT("Material-mode thermal: 1 = before the material swap each thermal sensor renders a distance picture with ")
         TEXT("the scene's own materials, and the pass drops a pixel whose distance does not match it (leaf cards keep ")
         TEXT("their holes, see-through slots exempt); 0 = no distance picture and no check (the pass stays two-sided)."),
+        ECVF_Default);
+    TAutoConsoleVariable<int32> CVarThermalBranchSwitch(
+        TEXT("rs.Thermal.Branch.Switch"),
+        1,
+        TEXT("Branch mode: 1 = the thermal capture adds its bit to its view's user flags, which turns the scene ")
+        TEXT("materials' thermal side on (the default); 0 = it does not, so the picture is the materials' own unlit look. ")
+        TEXT("0 is a negative control for tests: such a picture holds no thermal value."),
         ECVF_Default);
     TAutoConsoleVariable<float> CVarThermalTrueDepthAbsTolCm(
         TEXT("rs.Thermal.TrueDepth.AbsTolCm"),
@@ -289,7 +299,7 @@ void UThermalSensor::InitializeSensor()
         // once per key, so nothing downstream could correct it.
         FLevelColdStartDeferral ColdStartDeferral(this);
 
-        if (Config.SourceMode == EThermalSourceMode::Material)
+        if (RS::Thermal::UsesPassInstances(Config.SourceMode))
         {
             InitializeMaterialMode();
         }
@@ -4301,8 +4311,9 @@ void UThermalSensor::Rescan()
     UWorld* World = GetWorld();
     if (!World) { return; }
 
-    const bool bMaterial = (Config.SourceMode == EThermalSourceMode::Material);
+    const bool bMaterial = RS::Thermal::UsesPassInstances(Config.SourceMode);
     ForgetMaterialClasses(nullptr);   // a rescan reads every class again
+    bBranchRowsDirty = true;          // branch mode: the rows are resolved again at the next capture
 
     // H9b — the bindings the per-actor loop below can never reach. A binding is released
     // by RescanActor (a retag) or by OnActorRemoved (an explicit Destroy, dispatched off
@@ -4397,8 +4408,9 @@ void UThermalSensor::RescanActor(AActor* Actor)
 {
     if (!Actor) { return; }
 
-    if (Config.SourceMode == EThermalSourceMode::Material)
+    if (RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
+        bBranchRowsDirty = true;   // branch mode: the rows are resolved again at the next capture
         // A tag edit reaches the kept classes here (and through the world's generation for a sensor not told).
         RefreshMaterialClasses();
         ForgetMaterialClasses(Actor);
@@ -4423,6 +4435,7 @@ void UThermalSensor::OnActorRemoved(AActor* Actor)
     // the other two are ApplyMaterialModeBindingToActor's !bOwnsLevel branch (the
     // ownership FLIP) and ReconcileActorMIDBinding's released-and-not-replaced pair (H8e). A rescan's
     // release on its own does NOT come here; see ReleaseActorMIDBinding.
+    bBranchRowsDirty = true;   // branch mode: the rows are resolved again at the next capture
     if (Actor)
     {
         ForgetMaterialClasses(Actor);   // its meshes' kept classes go with it
@@ -4550,7 +4563,8 @@ bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
             TEXT("ThermalStageTiming: sensor=%s frame=%lld mode=%s total=%.3f other=%.3f exported=%d walked=%d ")
             TEXT("swapped=%d setmat=%d members=%d member_actors=%d pm_ms=%.3f pm_calls=%d pm_rebuilds=%d%s"),
             *GetSensorName(), TimingInfo.FrameNumber,
-            Config.SourceMode == EThermalSourceMode::Material ? TEXT("material") : TEXT("stencil"),
+            Config.SourceMode == EThermalSourceMode::Material ? TEXT("material")
+                : Config.SourceMode == EThermalSourceMode::Branch ? TEXT("branch") : TEXT("stencil"),
             TotalMs, TotalMs - Claimed, StageClock.ExportedFrames, StageClock.WalkedMeshes,
             StageClock.SwappedMeshes, StageClock.SetMaterials, MemberMIDs.Num(), MemberActors.Num(),
             StageClock.PatternMeanMs, StageClock.PatternMeanCalls, StageClock.PatternMeanRebuilds, *Stages);
@@ -4918,7 +4932,7 @@ void UThermalSensor::PrepareCapture(const FSensorTimingInfo& TimingInfo)
     // Stencil mode: the table this capture's pixels are resolved by at its export (RS ADR-0051): a pointer to the block
     // in force, built again only when a label or an override changed.
     View.StencilTable.Reset();
-    if (Config.SourceMode != EThermalSourceMode::Material)
+    if (!RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
         View.StencilTable = RefreshStencilTable();
     }
@@ -4977,7 +4991,7 @@ void UThermalSensor::AdoptCaptureViewForFrame(int64 FrameNumber)
 FSensorWarmup UThermalSensor::ComputeWarmup() const
 {
     FSensorWarmup Warmup;
-    if (Config.SourceMode != EThermalSourceMode::Material)
+    if (!RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
         // NOTE: no warm-up in stencil mode. Measured on M1 (2026-09-26,
         // runs m1c/m1d): with the stencil material's shaders completed at init
@@ -5014,7 +5028,7 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
 {
     // Material mode decodes only its own passes: the base stencil image is neither read back
     // (EnqueuesBaseReadback) nor rendered.
-    if (Config.SourceMode != EThermalSourceMode::Material)
+    if (!RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
         {
             RS_THERMAL_STAGE_SCOPE(StageClock, CaptureThermal);
@@ -5029,6 +5043,10 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
     if (Config.SourceMode == EThermalSourceMode::Material)
     {
         CaptureThermalPass(CaptureTimingInfo);
+    }
+    else if (Config.SourceMode == EThermalSourceMode::Branch)
+    {
+        CaptureBranchPass(CaptureTimingInfo);
     }
 
     // Stamp the RENDER SET the swap walk just produced into this frame's view snapshot, so
@@ -5918,12 +5936,460 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
 }
 
 // ============================================================================
+// Branch mode (EThermalSourceMode::Branch)
+// ============================================================================
+
+namespace
+{
+    const TCHAR* const BranchIndexPath  = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchIndex.RT_ThermalBranchIndex");
+    const TCHAR* const BranchValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
+
+    /** The user flags a view at At takes from the world's post-process volumes, before a capture's own settings:
+     *  the engine's blend sets the field from each enabled volume that overrides it, in ascending priority order (the
+     *  order the world keeps them in), so the last one that covers the point wins (FSceneView::
+     *  OverridePostProcessSettings, SET_PP).
+     *  NOTE: read in the engine, not run against a real volume (the stage scenes have none).
+     *  @param World  The capture's world.
+     *  @param At     The capture's location.
+     *  @return The user flags the volumes give a view there (0 with none). */
+    int32 VolumeUserFlagsAt(const UWorld& World, const FVector& At)
+    {
+        int32 Flags = 0;
+        for (IInterface_PostProcessVolume& Volume : World.GetPostProcessVolumeIterator())
+        {
+            const FPostProcessVolumeProperties P = Volume.GetProperties();
+            if (!P.bIsEnabled || !P.Settings || !P.Settings->bOverride_UserFlags || P.BlendWeight <= 0.0f) { continue; }
+            if (!P.bIsUnbound && !Volume.EncompassesPoint(At, 0.0f, nullptr)) { continue; }
+            Flags = P.Settings->UserFlags;
+        }
+        return Flags;
+    }
+}
+
+bool UThermalSensor::LoadBranchTables()
+{
+    if (BranchTablesState != 0) { return BranchTablesState > 0; }
+    using namespace RS::Thermal::Branch;
+    BranchIndexRT  = LoadObject<UTextureRenderTarget2D>(nullptr, BranchIndexPath);
+    BranchValuesRT = LoadObject<UTextureRenderTarget2D>(nullptr, BranchValuesPath);
+    // NOTE: the size is read back, never assumed: an unattended editor clamped a render target above 2048 silently when
+    // it was made, and a table resized at runtime read zero everywhere (the material keeps the old
+    // size), so a wrong one is refused here and the tables are never resized.
+    FString Why;
+    if (!BranchIndexRT || !BranchValuesRT)
+    {
+        Why = TEXT("a table asset is missing (run Content/Python/thermal_branch_build.py)");
+    }
+    else if (BranchIndexRT->SizeX != IndexColumns || BranchIndexRT->SizeY != TableRows
+             || BranchIndexRT->GetFormat() != PF_R32_FLOAT)
+    {
+        Why = FString::Printf(TEXT("the index is %dx%d %s, not %dx%d R32F"), BranchIndexRT->SizeX, BranchIndexRT->SizeY,
+                              GetPixelFormatString(BranchIndexRT->GetFormat()), IndexColumns, TableRows);
+    }
+    else if (BranchValuesRT->SizeX != LineTexels || BranchValuesRT->SizeY != TableRows
+             || BranchValuesRT->GetFormat() != PF_A32B32G32R32F)
+    {
+        Why = FString::Printf(TEXT("the values are %dx%d %s, not %dx%d RGBA32F"), BranchValuesRT->SizeX,
+                              BranchValuesRT->SizeY, GetPixelFormatString(BranchValuesRT->GetFormat()), LineTexels,
+                              TableRows);
+    }
+    else if (!BranchIndexRT->GameThread_GetRenderTargetResource() || !BranchValuesRT->GameThread_GetRenderTargetResource())
+    {
+        Why = TEXT("a table has no render resource");
+    }
+    if (!Why.IsEmpty())
+    {
+        UE_LOG(LogRealisticSensors, Error,
+            TEXT("ThermalSensor[branch] %s: %s. This sensor draws NO thermal picture until it is fixed: a table it cannot ")
+            TEXT("write reads 0 everywhere, which decodes as 0 C and emissivity 0."), *GetName(), *Why);
+        BranchTablesState = -1;
+        return false;
+    }
+    BranchTablesState = 1;
+    return true;
+}
+
+void UThermalSensor::ResolveBranchRows(UWorld& World)
+{
+    using namespace RS::Thermal::Branch;
+    const URsThermalBranchSettings* Settings = GetDefault<URsThermalBranchSettings>();
+    const int32 RowSlot = Settings->RowSlot;
+
+    RefreshMaterialTypeReverseMap();
+    TMap<FString, UMaterialInstanceDynamic*> ActorNameToMID;
+    ActorNameToMID.Reserve(ActorMIDBindings.Num());
+    for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
+    {
+        if (Binding.MID && Binding.Actor.IsValid()) { ActorNameToMID.Add(Binding.ActorName, Binding.MID); }
+    }
+    FVector SunDirToward = FVector::ZeroVector;
+    const UThermalWorldSubsystem* Subsys = World.GetSubsystem<UThermalWorldSubsystem>();
+    if (Subsys)
+    {
+        if (const UThermalObjectComponent* Sun = Subsys->FindDirectionalSource())
+        {
+            SunDirToward = Sun->GetEffectiveDirectionOrPosition().GetSafeNormal();
+        }
+    }
+
+    // Lines: one per pass instance an object or a default reads, numbered in the order they are met.
+    TMap<const UMaterialInstanceDynamic*, int32> LineOf;
+    TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Lines;
+    auto LineFor = [&LineOf, &Lines](UMaterialInstanceDynamic* MID) -> int32
+    {
+        if (!MID) { return 0; }
+        if (const int32* Found = LineOf.Find(MID)) { return *Found; }
+        Lines.Add(MID);
+        LineOf.Add(MID, Lines.Num());   // line 0 is the scene line
+        return Lines.Num();
+    };
+
+    // Row 0, per column: what a slot resolves to with no actor-level value set: the library type's instance (rung 3),
+    // else the ambient one (Ambient, and StencilClass with no class). Hide draws an untagged surface as background.
+    // Column 1 + i is library type i (the scene tool writes it the same way).
+    FIndexBuilder Index;
+    const bool bHide = Config.UntaggedFallback == EUntaggedFallback::Hide;
+    if (bHide && !BranchReported.Contains(TEXT("hide")))
+    {
+        BranchReported.Add(TEXT("hide"));
+        // DEBT: hide mode is not built here. The proper version keeps such a surface out of the render.
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[branch] %s: UntaggedFallback=Hide draws an untagged surface as background, but it is still ")
+            TEXT("drawn: it hides what is behind it (material mode leaves it out). Not built in branch mode yet."), *GetName());
+    }
+    Index.SetDefault(0, bHide ? 0 : LineFor(AmbientFallbackMID));
+    TArray<FName> ColumnTypes;
+    ColumnTypes.Add(NAME_None);
+    if (Config.MaterialLibrary)
+    {
+        for (const FMaterialTypeEntry& E : Config.MaterialLibrary->Types)
+        {
+            const int32 Column = ColumnTypes.Num();
+            ColumnTypes.Add(E.TypeName);
+            if (Column >= IndexColumns) { continue; }
+            const TObjectPtr<UMaterialInstanceDynamic>* M = MaterialTypeMIDs.Find(E.TypeName);
+            Index.SetDefault(Column, (M && *M) ? LineFor(*M) : (bHide ? 0 : LineFor(AmbientFallbackMID)));
+        }
+        if (ColumnTypes.Num() > IndexColumns && !BranchReported.Contains(TEXT("columns")))
+        {
+            BranchReported.Add(TEXT("columns"));
+            UE_LOG(LogRealisticSensors, Error,
+                TEXT("ThermalSensor[branch] %s: the library has %d types, the table %d columns: a material of type %d or ")
+                TEXT("later draws as background."), *GetName(), ColumnTypes.Num() - 1, IndexColumns, IndexColumns - 1);
+        }
+    }
+
+    // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
+    // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
+    MemberComponentsThisWalk.Reset();
+    int32 Components = 0, Numbered = 0, Rewritten = 0, Unswitched = 0, Conflicts = 0, Full = 0;
+    TArray<FString> UnswitchedNames;
+    {
+        FLevelColdStartDeferral ColdStartDeferral(this);
+        for (TActorIterator<AActor> It(&World); It; ++It)
+        {
+            TArray<UMeshComponent*> Meshes;
+            (*It)->GetComponents<UMeshComponent>(Meshes);
+            const bool bActorBound = ActorNameToMID.Contains(It->GetName());
+            for (UMeshComponent* Mesh : Meshes)
+            {
+                // The swap walk's own skip: a hidden mesh mints no member level, as in material mode.
+                // DEBT: a mesh shown later keeps the row it had (0 = its kind's values) until the next resolve;
+                // the proper version resolves on a visibility change, which RS is not told of today.
+                if (!Mesh || !Mesh->IsVisible()) { continue; }
+                // The landscape draws its own permanent thermal material (#96, CaptureThermalPass); not drawn through the switch yet.
+                if (Mesh->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
+                ++Components;
+                FThermalPooledSlot ActorPooled;
+                UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, ActorNameToMID, &ActorPooled);
+                TSet<FThermalLevelKey> MemberKeysThisMesh;
+                TArray<FCell> Cells;
+                const int32 NumMats = Mesh->GetNumMaterials();
+                for (int32 i = 0; i < NumMats; ++i)
+                {
+                    const UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
+                    float ColumnValue = 0.0f;
+                    if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
+                                                                      ColumnValue))
+                    {
+                        // No switch in this material: it draws its own look into the thermal picture.
+                        ++Unswitched;
+                        if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
+                        continue;
+                    }
+                    FThermalPooledSlot SlotPooled;
+                    UMaterialInstanceDynamic* SlotMID = (ActorMID || Config.MaterialLibrary)
+                        ? ResolvePerSlotMID(Mesh, i, ActorMID, ActorPooled, &SlotPooled) : nullptr;
+                    if (SlotMID)
+                    {
+                        FThermalLevelKey SlotMemberKey;
+                        if (UMaterialInstanceDynamic* MemberMID =
+                                EnsureMemberMID(SlotPooled, *It, SlotMID, SunDirToward, bActorBound, &SlotMemberKey))
+                        {
+                            SlotMID = MemberMID;
+                            MemberKeysThisMesh.Add(SlotMemberKey);
+                        }
+                    }
+                    Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), LineFor(SlotMID) });
+                }
+                for (const FThermalLevelKey& K : MemberKeysThisMesh) { ++MemberComponentsThisWalk.FindOrAdd(K); }
+
+                bool bConflict = false;
+                int32 Row = Index.RowFor(Cells, bConflict);
+                Conflicts += bConflict ? 1 : 0;
+                if (Row == INDEX_NONE) { ++Full; Row = 0; }
+                Numbered += Row > 0 ? 1 : 0;
+                // Written only when it changes: SetCustomPrimitiveDataFloat updates the primitive's data on the render
+                // thread (no render state is made again), and an unchanged row is not touched at all.
+                const TArray<float>& Data = Mesh->GetCustomPrimitiveData().Data;
+                const float Current = Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f;
+                if (Current != static_cast<float>(Row))
+                {
+                    Mesh->SetCustomPrimitiveDataFloat(RowSlot, static_cast<float>(Row));
+                    ++Rewritten;
+                }
+            }
+        }
+        SweepMemberMIDs(/*bAfterFullWalk=*/true);
+        FoldRenderSetAfterWalk();
+    }   // the deferral releases here: a member minted above seeds, then gets its values
+
+    BranchLineMIDs = MoveTemp(Lines);
+    BranchPendingIndexTexels = Index.BuildTexels();
+    bBranchWriteWholeValues = true;
+    bBranchRowsDirty = false;
+
+    UE_LOG(LogRealisticSensors, Log,
+        TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d rows), %d rewritten, %d lines; ")
+        TEXT("row slot %d."), *GetName(), Components, Numbered, Index.NumRows() - 1, Rewritten, BranchLineMIDs.Num(),
+        RowSlot);
+    if (Unswitched > 0)
+    {
+        const FString Key = FString::Printf(TEXT("unswitched:%s"), *FString::Join(UnswitchedNames, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: %d material slot(s) have no thermal switch (no '%s' parameter) and draw ")
+                TEXT("their own look into the thermal picture, which then decodes as meaningless numbers. Run the scene ")
+                TEXT("tool (Content/Python/thermal_branch_scene.py) on them. First ones: %s"),
+                *GetName(), Unswitched, *ColumnParameterName().ToString(), *FString::Join(UnswitchedNames, TEXT(", ")));
+        }
+    }
+    if (Conflicts > 0)
+    {
+        // DEBT: a per-slot override (ADR-0022 rungs 1 and 2) between two slots whose materials name the same
+        // column cannot be told apart by one row: the first slot's value set is drawn on both.
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[branch] %s: %d component(s) give two slots of one column different value sets; the ")
+            TEXT("first slot's is drawn on both."), *GetName(), Conflicts);
+    }
+    if (Full > 0)
+    {
+        UE_LOG(LogRealisticSensors, Error,
+            TEXT("ThermalSensor[branch] %s: the table has no row left (%d rows) for %d component(s); they draw their ")
+            TEXT("kind's values."), *GetName(), TableRows, Full);
+    }
+}
+
+void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
+{
+    using namespace RS::Thermal::Branch;
+    UWorld* World = GetWorld();
+
+    // The scene line: what M_ThermalPass reads from MPC_ThermalScene, read back from the same collection now.
+    FSceneValues Scene;
+    Scene.EmitMaterialId = EmitMaterialId;
+    if (UMaterialParameterCollectionInstance* MPCI =
+            (World && Config.ThermalSceneMPC) ? World->GetParameterCollectionInstance(Config.ThermalSceneMPC) : nullptr)
+    {
+        MPCI->GetVectorParameterValue(TEXT("Sun_Direction_Toward"), Scene.SunDirectionToward);
+        MPCI->GetScalarParameterValue(TEXT("Sun_Visibility"), Scene.SunVisibility);
+        MPCI->GetScalarParameterValue(TEXT("SunShadow_Enabled"), Scene.SunShadowEnabled);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Center"), Scene.SunShadowCenter);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Right"), Scene.SunShadowRight);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Up"), Scene.SunShadowUp);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Forward"), Scene.SunShadowForward);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Params"), Scene.SunShadowParams);
+        MPCI->GetVectorParameterValue(TEXT("SunShadow_Bias"), Scene.SunShadowBias);
+    }
+
+    const int32 NumLines = FMath::Min(1 + BranchLineMIDs.Num(), TableRows);
+    const int32 WrittenLines = bBranchWriteWholeValues ? TableRows : NumLines;
+    TArray<float> Values;
+    Values.SetNumZeroed(WrittenLines * LineFloats);
+    FMemory::Memcpy(Values.GetData(), PackSceneLine(Scene).V, sizeof(float) * LineFloats);
+    bool bTexture = false, bHeat = false;
+    for (int32 k = 1; k < NumLines; ++k)
+    {
+        UMaterialInstanceDynamic* MID = BranchLineMIDs[k - 1].Get();
+        if (!MID) { continue; }   // gone since the resolve: its line reads as never written (background)
+        const FLine Line = PackSurfaceLine([MID](FName Name)
+        {
+            float Value = 0.0f;
+            MID->GetScalarParameterValue(FHashedMaterialParameterInfo(Name), Value);
+            return Value;
+        });
+        bTexture |= Line.V[12] > 0.5f;   // bUseThermalTexture
+        bHeat    |= Line.V[16] > 0.5f;   // NumHeatSources
+        FMemory::Memcpy(Values.GetData() + k * LineFloats, Line.V, sizeof(float) * LineFloats);
+    }
+    if ((bTexture && !BranchReported.Contains(TEXT("texture"))) || (bHeat && !BranchReported.Contains(TEXT("heat"))))
+    {
+        if (bTexture) { BranchReported.Add(TEXT("texture")); }
+        if (bHeat) { BranchReported.Add(TEXT("heat")); }
+        // DEBT: heat-pattern textures and heat sources are per object textures; the table holds scalars. The proper
+        // version draws them from a per-object texture array or a private material copy, made once.
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[branch] %s: a value set uses %s%s%s, which branch mode does not draw yet: those ")
+            TEXT("surfaces show their scalar values only."), *GetName(), bTexture ? TEXT("a heat-pattern texture") : TEXT(""),
+            (bTexture && bHeat) ? TEXT(" and ") : TEXT(""), bHeat ? TEXT("heat sources") : TEXT(""));
+    }
+
+    TArray<float> IndexTexels = MoveTemp(BranchPendingIndexTexels);
+    BranchPendingIndexTexels.Reset();
+    bBranchWriteWholeValues = false;
+    FTextureRenderTargetResource* ValuesRes = BranchValuesRT->GameThread_GetRenderTargetResource();
+    FTextureRenderTargetResource* IndexRes = BranchIndexRT->GameThread_GetRenderTargetResource();
+    // Queued BEFORE this capture's render (RenderCapturePass queues it later, on the same queue), so the capture reads
+    // exactly this table.
+    ENQUEUE_RENDER_COMMAND(RsThermalBranchTable)(
+        [ValuesRes, IndexRes, WrittenLines, Values = MoveTemp(Values), IndexTexels = MoveTemp(IndexTexels)]
+        (FRHICommandListImmediate& RHICmdList)
+        {
+            if (FRHITexture* Tex = ValuesRes ? ValuesRes->GetTextureRHI() : nullptr)
+            {
+                RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, 0, 0, 0, LineTexels, WrittenLines),
+                    LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Values.GetData()));
+            }
+            if (FRHITexture* Tex = (IndexRes && IndexTexels.Num() > 0) ? IndexRes->GetTextureRHI() : nullptr)
+            {
+                RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, 0, 0, 0, IndexColumns, TableRows),
+                    IndexColumns * sizeof(float), reinterpret_cast<const uint8*>(IndexTexels.GetData()));
+            }
+        });
+}
+
+void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
+{
+    if (!ThermalDataRT || !ThermalDataAsyncReadback) { return; }
+    UWorld* World = GetWorld();
+    if (!World || !LoadBranchTables()) { return; }
+    TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_CaptureBranchPass);
+
+    // The value sets: material mode's own pushes into its pass instances, unchanged.
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, PushScalars);
+        PushSceneScalarsToMPC();
+    }
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, PushEnv);
+        PushPerActorEnvironmentToMIDs();
+    }
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, PushHeat);
+        PushPerActorHeatSourcesToMIDs();
+    }
+
+    // The rows: once, and again only when something told RS of a change.
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, BranchRows);
+        RefreshMaterialClasses();
+        const USensorWorldSubsystem* Labels = World->GetSubsystem<USensorWorldSubsystem>();
+        const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
+        if (Generation != BranchRowsLabelGeneration)
+        {
+            BranchRowsLabelGeneration = Generation;
+            bBranchRowsDirty = true;
+        }
+        if (bBranchRowsDirty)
+        {
+            ResolveBranchRows(*World);
+        }
+    }
+
+    const FEngineShowFlags SavedShowFlags = ShowFlags;
+    const ESceneCapturePrimitiveRenderMode SavedPRM = PrimitiveRenderMode;
+    UTextureRenderTarget2D* const SavedTarget = TextureTarget;
+    TArray<FWeightedBlendable> SavedBlendables = PostProcessSettings.WeightedBlendables.Array;
+    const uint32 SavedOverrideUserFlags = PostProcessSettings.bOverride_UserFlags;
+    const int32 SavedUserFlags = PostProcessSettings.UserFlags;
+
+    SetThermalPassShowFlags(ShowFlags);
+    PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
+    TextureTarget = ThermalDataRT;
+    PostProcessSettings.WeightedBlendables.Array.Empty();
+    // The switch: this view's own user flags with the thermal bit ADDED, never replaced, so a level's own bits stay as
+    // they are. The capture's own setting wins over the volumes' when it has one, as in
+    // the engine's blend.
+    const int32 Bit = GetDefault<URsThermalBranchSettings>()->ViewUserFlagBit;
+    const int32 BaseFlags = SavedOverrideUserFlags ? SavedUserFlags : VolumeUserFlagsAt(*World, GetComponentLocation());
+    PostProcessSettings.bOverride_UserFlags = true;
+    PostProcessSettings.UserFlags = CVarThermalBranchSwitch.GetValueOnGameThread() != 0 ? (BaseFlags | (1 << Bit))
+                                                                                        : (BaseFlags & ~(1 << Bit));
+
+    PushLandscapePassScalarsToMPC(/*bActive=*/true);   // the landscape's own permanent material, as in material mode
+    DrainGpuIntoStage(RS::Thermal::EStage::GpuPre);
+    if (bThermalUsesSunShadowDepthMap && Config.ThermalSceneMPC)
+    {
+        if (UThermalWorldSubsystem* ThermalSubsys = World->GetSubsystem<UThermalWorldSubsystem>())
+        {
+            {
+                RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
+                RenderSunShadowDepthMap(*ThermalSubsys);   // the scene's own materials cast the shadows here
+            }
+            DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
+        }
+    }
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, BranchTable);
+        EnqueueBranchTableWrite(0.0f);   // after the shadow map: it sets the SunShadow_* values the scene line reads
+    }
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, CaptureThermal);
+        RenderCapturePass();
+    }
+    DrainGpuIntoStage(RS::Thermal::EStage::GpuThermal);
+
+    // ADR-0023's material-type picture: the same render with the scene line's switch on, so each pixel carries its
+    // line's MaterialTypeId, then the switch off again for the next capture.
+    if (ThermalIdRT && ThermalIdAsyncReadback && WantsMaterialIdPass())
+    {
+        {
+            RS_THERMAL_STAGE_SCOPE(StageClock, IdPass);
+            EnqueueBranchTableWrite(1.0f);
+            TextureTarget = ThermalIdRT;
+            RenderCapturePass();
+        }
+        DrainGpuIntoStage(RS::Thermal::EStage::GpuId);
+        {
+            RS_THERMAL_STAGE_SCOPE(StageClock, IdPass);
+            EnqueueSlotReadback(*ThermalIdAsyncReadback, ThermalIdRT, TimingInfo);
+            TextureTarget = ThermalDataRT;
+        }
+    }
+    PushLandscapePassScalarsToMPC(/*bActive=*/false);
+
+    {
+        RS_THERMAL_STAGE_SCOPE(StageClock, Enqueue);
+        EnqueueSlotReadback(*ThermalDataAsyncReadback, ThermalDataRT, TimingInfo);
+    }
+
+    ShowFlags = SavedShowFlags;
+    PrimitiveRenderMode = SavedPRM;
+    TextureTarget = SavedTarget;
+    PostProcessSettings.WeightedBlendables.Array = MoveTemp(SavedBlendables);
+    PostProcessSettings.bOverride_UserFlags = SavedOverrideUserFlags;
+    PostProcessSettings.UserFlags = SavedUserFlags;
+}
+
+// ============================================================================
 // Capture Processing
 // ============================================================================
 
 void UThermalSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
 {
-    if (Config.SourceMode != EThermalSourceMode::Material)
+    if (!RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
         Super::GatherReadbackSlots(Out);   // stencil: the base image is the frame
         return;
@@ -5944,7 +6410,7 @@ bool UThermalSensor::DrawsPostProcessMaterialData() const
     // Material mode keeps the stencil blendable on the component but strips it for its own passes
     // (CaptureThermalPass) and never reads the base image, so it must not change that sensor's view
     // state: its render path is unchanged by the post-process view-state rule.
-    return Config.SourceMode != EThermalSourceMode::Material && Super::DrawsPostProcessMaterialData();
+    return !RS::Thermal::UsesPassInstances(Config.SourceMode) && Super::DrawsPostProcessMaterialData();
 }
 
 bool UThermalSensor::CutsCameraOnEveryRender() const
@@ -5975,14 +6441,14 @@ bool UThermalSensor::EnqueuesBaseReadback() const
 {
     // Material mode decodes its own (eps, T) pass; the base stencil image was read back and
     // thrown away every frame. Not reading it back keeps an unread queue from filling.
-    return Config.SourceMode != EThermalSourceMode::Material;
+    return !RS::Thermal::UsesPassInstances(Config.SourceMode);
 }
 
 bool UThermalSensor::ExportReadbackFrame(const FReadbackFrame& Frame)
 {
     bool bHaveData = false;
     FSensorTimingInfo EffectiveTimingInfo = Frame.TimingInfo;
-    const bool bMaterial = (Config.SourceMode == EThermalSourceMode::Material);
+    const bool bMaterial = RS::Thermal::UsesPassInstances(Config.SourceMode);
     // A readback poll (the copy-out of a landed pass) booked to the `poll` stage.
     auto TimedPoll = [this](TFunctionRef<FSensorAsyncReadback::EFramePollVerdict()> Poll)
     {

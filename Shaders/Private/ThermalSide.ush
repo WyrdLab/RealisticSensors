@@ -1,0 +1,94 @@
+// ThermalSide.ush — the thermal side of a scene material in branch mode (EThermalSourceMode::Branch).
+//
+// M_ThermalPass's thermal pixel, with every per-surface value read from the plugin's table instead of a material
+// instance, and every scene-wide value from the table's scene line instead of MPC_ThermalScene (a material may hold
+// at most two parameter collections, and the scene's own materials may use both). The table's layout is stated in
+// Public/Thermal/ThermalBranchTable.h; the positions below are its positions.
+//
+// Called from MF_ThermalSide's one Custom node, inside a [branch] on the view's user flag, so a view without the flag
+// runs none of this. The pixel it returns is M_ThermalPass's, node for node:
+//   T = lerp(SunPattern + BaseT_C, FixedTemperature_C, IsFixed)          (T_surface_from_scalars)
+//       + (heat sources - HeatSrcRefContribution_C) + MicroVariation
+//   F_sky = min(SkyOpenness, ConeAO * saturate((1 + N.z) * 0.5))          (ConeAO's node returns 1: BYPASS)
+//   pixel = lerp(RsThermalEncodePixel(saturate(eps), T, saturate(F_sky)), MaterialTypeId, emit)
+// DEBT: the heat-pattern texture (bUseThermalTexture) and heat sources (NumHeatSources) are not drawn: their
+// textures are per object and the table holds scalars. The sensor logs once when a line asks for either; the
+// line's scalar values are drawn (the texture's lerp at 0, heat sources' sum at 0), as M_ThermalPass draws a line
+// with both off. The true-depth check of material mode does not exist here: no swap, nothing to check.
+
+#ifndef RS_THERMAL_SIDE_USH
+#define RS_THERMAL_SIDE_USH
+
+#include "/RealisticSensors/Private/ThermalSurfacePattern.ush"
+#include "/RealisticSensors/Private/ThermalPixelEncode.ush"
+
+// MF_SunShadowVis's Custom node, verbatim but for its inputs, which come from the scene line.
+float RsThermalSideShadowVis(float3 WorldPos, float3 WorldNormal, Texture2D ShadowTex, SamplerState ShadowTexSampler,
+                             float Enabled, float4 Center, float4 Right, float4 Up, float4 Forward, float4 Params,
+                             float4 Bias)
+{
+    if (!(Enabled >= 0.5) || !(Params.x > 0.0)) { return 1.0; }
+    float orthoW = Params.x;
+    float3 rel = (WorldPos - Center.xyz) + WorldNormal * Bias.y;
+    float u = dot(rel, Right.xyz) / orthoW + 0.5;
+    float v = dot(rel, Up.xyz)    / orthoW + 0.5;
+    float2 uv = float2(u, 1.0 - v);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
+    float myDist = dot(rel, Forward.xyz) + Params.z;
+    float depthBias = Bias.x;
+    float uvTexel = Params.w / orthoW;
+    float lit = 0.0;
+    [unroll] for (int i = -1; i <= 1; ++i)
+    [unroll] for (int j = -1; j <= 1; ++j)
+    {
+        float2 o = float2(i, j) * uvTexel;
+        float stored = ShadowTex.SampleLevel(ShadowTexSampler, uv + o, 0).r;
+        lit += (myDist <= stored + depthBias) ? 1.0 : 0.0;
+    }
+    return lit / 9.0;
+}
+
+//   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
+//   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
+//   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none)
+//   N             pixel world normal (M_ThermalPass's PixelNormalWS)
+//   WorldPos      world position, as M_ThermalPass hands it to MF_ThermalCore (masked to xyz)
+//   ShadowPos     world position, as MF_SunShadowVis reads it
+//   ShadowNormal  vertex world normal, as MF_SunShadowVis reads it
+// Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
+float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
+                     float Column, float Row, float3 N, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal)
+{
+    int2 Cell = int2(floor(Column + 0.5), floor(Row + 0.5));
+    int Line = (int)floor(IndexTex.Load(int3(Cell, 0)).r + 0.5);
+    if (Cell.x < 0 || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
+
+    float4 S0 = ValuesTex.Load(int3(0, 0, 0));   // Sun_Direction_Toward.xyz, Sun_Visibility
+    float4 S1 = ValuesTex.Load(int3(1, 0, 0));   // SunShadow_Enabled, EmitMaterialId, 0, written
+    float4 V0 = ValuesTex.Load(int3(0, Line, 0));   // Emissivity, SolarAbsorptivity, FixedTemperature_C, IsFixed
+    float4 V1 = ValuesTex.Load(int3(1, Line, 0));   // BaseT_C, SolarGain_C, SkyOpenness, PatternMean
+    float4 V2 = ValuesTex.Load(int3(2, Line, 0));   // CurvatureGain, NoiseScale, NoiseAmplitude_C, SurfaceVariationStrength
+    float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
+    float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId, bTrueDepthCheck, bTrueDepthShift
+    float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
+    if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
+
+    float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal, ShadowTex, ShadowTexSampler, S1.x,
+        ValuesTex.Load(int3(2, 0, 0)), ValuesTex.Load(int3(3, 0, 0)), ValuesTex.Load(int3(4, 0, 0)),
+        ValuesTex.Load(int3(5, 0, 0)), ValuesTex.Load(int3(6, 0, 0)), ValuesTex.Load(int3(7, 0, 0)));
+
+    float GainC = V0.y * V1.y;                                            // alpha x SolarGain_C
+    float SunPatternC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, GainC, V1.w);
+    float MicroVarC = RsThermalMicroVariation(N, WorldPos, V2.x, V2.y, V2.z);
+    float TScalars = lerp(SunPatternC + V1.x, V0.z, V0.w);               // T_surface_from_scalars
+    float HeatC = 0.0 - V4.w;                                             // heat sources (not drawn) - reference
+    float T_C = (HeatC + TScalars) + MicroVarC;
+
+    float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);
+    float FSky = min(V1.z, 1.0 * FSkyPixel);
+
+    float3 Encoded = RsThermalEncodePixel(saturate(V0.x), T_C, saturate(FSky));
+    return lerp(Encoded, V5.x, S1.y);
+}
+
+#endif // RS_THERMAL_SIDE_USH

@@ -1,0 +1,344 @@
+r"""thermal_branch_build.py — builds branch mode's plugin assets (EThermalSourceMode::Branch).
+
+Branch mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
+switch on for its own view with one bit of the view's post-process user flags. This script makes the four plugin assets
+that needs (the scene tool, thermal_branch_scene.py, puts them into a project's materials):
+
+  /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
+  /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 8 x 4096: line 0 = the scene line, then value sets
+      Layout: Source/RealisticSensors/Public/Thermal/ThermalBranchTable.h. The sensor writes both whole before its
+      captures; the size here must be that header's (the sensor refuses any other, and logs why).
+  /RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide
+      in:  Column (scalar; the material's ThermalColumn parameter)
+      out: Flag (1 in a view whose user flags carry the bit, else 0), Emissive (the thermal pixel where Flag is 1,
+           else 0)
+      One Custom node, so the branch is a real one: the legacy material translator turns an If node into a lerp, and
+      both sides would then run in every view. The pixel is M_ThermalPass's, node for node, from
+      Shaders/Private/ThermalSide.ush. The object's row is custom primitive data slot RowSlot (a ScalarParameter
+      'ThermalRow' with custom primitive data on), the view bit ViewUserFlagBit: both read from the project's
+      URsThermalBranchSettings when this script runs, so a change of either needs a rerun.
+  /RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch
+      in:  Flag, and the material's own BaseColor, Metallic, Specular, Roughness, Emissive, plus SensorEmissive
+      out: BaseColor, Metallic, Specular, Roughness, Emissive: the own value where Flag is 0 (passed through, untouched),
+           the sensor's look where it is 1 (BaseColor 0, Metallic 0, Specular 0, Roughness 1, Emissive = SensorEmissive:
+           with lighting off the engine draws BaseColor plus Emissive, so the pixel is the emissive alone).
+      It names no sensor: any sensor that draws through emissive can sit behind it.
+
+IDEMPOTENCE: each asset is made when missing and rebuilt in place when present (its nodes cleared and made again), so
+the materials that call the functions keep their references. Proof: run twice and compare `<out>/*.nodes.txt`.
+
+Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. Read `<out>/build_result.json`: the editor
+exits 0 whatever happens. Run headless (one UE at a time):
+
+    UnrealEditor.exe <uproject> -stdout -unattended -nosplash -RenderOffscreen -NoLiveCoding -log=Branch.log \
+        '-ExecCmds=py D:\...\Content\Python\thermal_branch_build.py'
+
+or import it and call build() from another editor script (thermal_branch_scene.py does, with "build": true).
+"""
+
+import json
+import os
+import traceback
+
+import unreal
+
+OUT_DIR = os.environ.get("RS_BRANCH_OUT") or os.path.join(unreal.Paths.project_saved_dir(), "thermal_branch")
+
+P_RENDER = "/RealisticSensors/Rendering"
+P_FUNCS = "/RealisticSensors/Materials/MaterialFunctions"
+P_INDEX = P_RENDER + "/RT_ThermalBranchIndex"
+P_VALUES = P_RENDER + "/RT_ThermalBranchValues"
+P_SHADOW = P_RENDER + "/RT_SunShadowDepth"
+P_SIDE = P_FUNCS + "/MF_ThermalSide"
+P_SWITCH = P_FUNCS + "/MF_SensorSwitch"
+
+# NOTE: Thermal/ThermalBranchTable.h's IndexColumns, LineTexels and TableRows. The sensor checks the sizes it loads.
+INDEX_SIZE = (64, 4096)
+VALUES_SIZE = (8, 4096)
+
+INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
+SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
+             "{\n"
+             "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, N, WorldPos,\n"
+             "                         ShadowPos, ShadowNormal);\n"
+             "}\n"
+             "return float3(0.0, 0.0, 0.0);")
+
+MEL = unreal.MaterialEditingLibrary
+EAL = unreal.EditorAssetLibrary
+LOG = []
+
+
+def log(msg):
+    LOG.append(str(msg))
+    unreal.log("[BRANCH] " + str(msg))
+
+
+def settings():
+    """The project's branch settings (URsThermalBranchSettings), read from its config."""
+    cdo = unreal.get_default_object(unreal.RsThermalBranchSettings)
+    return int(cdo.get_editor_property("row_slot")), int(cdo.get_editor_property("view_user_flag_bit"))
+
+
+def make_or_load(path, cls, factory):
+    if EAL.does_asset_exist(path):
+        return EAL.load_asset(path), False
+    folder, name = path.rsplit("/", 1)
+    asset = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, folder, cls, factory)
+    if asset is None:
+        raise RuntimeError("could not create %s" % path)
+    return asset, True
+
+
+def make_table(path, fmt, size):
+    rt, made = make_or_load(path, unreal.TextureRenderTarget2D, unreal.TextureRenderTargetFactoryNew())
+    rt.set_editor_property("render_target_format", fmt)
+    rt.set_editor_property("filter", unreal.TextureFilter.TF_NEAREST)
+    rt.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
+    rt.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
+    rt.set_editor_property("auto_generate_mips", False)
+    rt.set_editor_property("clear_color", unreal.LinearColor(0.0, 0.0, 0.0, 0.0))
+    # NOTE: set_editor_property on the size runs PostEditChangeProperty, whose "larger than 2048?" question an
+    # unattended editor answers No: the size is clamped to 2048. The resize sets it directly.
+    unreal.RenderingLibrary.resize_render_target2d(rt, size[0], size[1])
+    if not EAL.save_asset(path, only_if_is_dirty=False):
+        raise RuntimeError("could not save %s" % path)
+    got = (int(rt.get_editor_property("size_x")), int(rt.get_editor_property("size_y")))
+    if got != tuple(size):
+        raise RuntimeError("%s is %r, want %r" % (path, got, size))
+    log("%s %s: %r %s" % ("made" if made else "rebuilt", path, got, fmt))
+    return rt
+
+
+def fn_expr(fn, cls, x, y):
+    e = MEL.create_material_expression_in_function(fn, cls, x, y)
+    if e is None:
+        raise RuntimeError("could not create %s" % cls)
+    return e
+
+
+def wire(src, dst, pin, out=""):
+    if not MEL.connect_material_expressions(src, out, dst, pin):
+        raise RuntimeError("could not connect %s.%s -> %s.%s" % (src.get_name(), out, dst.get_name(), pin))
+
+
+KEPT = {}   # function path -> {("in"|"out", name): the kept FunctionInput / FunctionOutput node}
+
+
+def fn_input(fn, name, kind, order, y):
+    e = KEPT.get(fn.get_path_name(), {}).pop(("in", name), None) or \
+        fn_expr(fn, unreal.MaterialExpressionFunctionInput, -1200, y)
+    e.set_editor_property("input_name", name)
+    e.set_editor_property("input_type", kind)
+    e.set_editor_property("sort_priority", order)
+    return e
+
+
+def fn_output(fn, name, order, y):
+    e = KEPT.get(fn.get_path_name(), {}).pop(("out", name), None) or \
+        fn_expr(fn, unreal.MaterialExpressionFunctionOutput, 600, y)
+    e.set_editor_property("output_name", name)
+    e.set_editor_property("sort_priority", order)
+    return e
+
+
+def custom(fn, x, y, desc, code, out_type, pins, includes=()):
+    c = fn_expr(fn, unreal.MaterialExpressionCustom, x, y)
+    c.set_editor_property("description", desc)
+    c.set_editor_property("code", code)
+    c.set_editor_property("output_type", out_type)
+    c.set_editor_property("include_file_paths", list(includes))
+    ins = []
+    for name in pins:
+        p = unreal.CustomInput()
+        p.set_editor_property("input_name", name)
+        ins.append(p)
+    c.set_editor_property("inputs", ins)
+    return c
+
+
+def texture_object(fn, tex, x, y):
+    t = fn_expr(fn, unreal.MaterialExpressionTextureObject, x, y)
+    t.set_editor_property("texture", tex)
+    return t
+
+
+def is_pin_node(e):
+    return isinstance(e, (unreal.MaterialExpressionFunctionInput, unreal.MaterialExpressionFunctionOutput))
+
+
+def fresh_function(path, desc):
+    """The function, made or emptied. A rebuild KEEPS its input and output nodes (fn_input / fn_output take them back by
+    name): a material's call node is wired to them by their ids, and new ones drop every wire of every caller (seen
+    2026-12-14: a rebuilt MF_ThermalSide left the edited material's switch input unconnected, the switch never on)."""
+    fn, made = make_or_load(path, unreal.MaterialFunction, unreal.MaterialFunctionFactoryNew())
+    kept = KEPT.setdefault(fn.get_path_name(), {})
+    kept.clear()
+    if not made:
+        # NOTE: delete_all_material_expressions_in_function left about half the nodes in place (2026-12-14, a rerun of
+        # this script: 24 nodes where 13 were built), so the nodes go one by one, until none is left.
+        for _ in range(8):
+            left = [e for e in MEL.get_material_function_expressions(fn) if not is_pin_node(e)]
+            if not left:
+                break
+            for e in left:
+                MEL.delete_material_expression_in_function(fn, e)
+        for e in MEL.get_material_function_expressions(fn):
+            if not is_pin_node(e):
+                raise RuntimeError("could not clear %s" % path)
+            key = ("in", str(e.get_editor_property("input_name"))) if isinstance(
+                e, unreal.MaterialExpressionFunctionInput) else ("out", str(e.get_editor_property("output_name")))
+            if key in kept:   # a duplicate (an earlier broken build): goes
+                MEL.delete_material_expression_in_function(fn, e)
+            else:
+                kept[key] = e
+    fn.set_editor_property("description", desc)
+    fn.set_editor_property("expose_to_library", False)
+    return fn
+
+
+def drop_unused_pins(fn):
+    """Delete the kept input and output nodes the build did not take back."""
+    for e in KEPT.pop(fn.get_path_name(), {}).values():
+        MEL.delete_material_expression_in_function(fn, e)
+
+
+def dump_nodes(fn, label):
+    """One line a node, sorted, without object names: two dumps are equal iff the graphs mean the same."""
+    lines = []
+    for e in MEL.get_material_function_expressions(fn):
+        bits = [e.get_class().get_name()]
+        for p in ("input_name", "output_name", "description", "code", "parameter_name", "primitive_data_index",
+                  "const_bit_index", "texture"):
+            try:
+                v = e.get_editor_property(p)
+            except Exception:  # noqa: BLE001 - the class has no such property
+                continue
+            bits.append("%s=%s" % (p, v.get_path_name() if hasattr(v, "get_path_name") else v))
+        names = [str(n) for n in MEL.get_material_expression_input_names(e)]
+        peers = list(MEL.get_inputs_for_material_function_expression(fn, e))
+        bits += ["%s<-%s" % (names[i], p.get_class().get_name()) for i, p in enumerate(peers) if p is not None]
+        lines.append(" | ".join(bits))
+    path = os.path.join(OUT_DIR, "%s.nodes.txt" % label)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(sorted(lines)) + "\n")
+    return len(lines)
+
+
+def build_thermal_side(index_rt, values_rt, row_slot, bit):
+    fn = fresh_function(P_SIDE, "Branch mode: the thermal side of a scene material. Built by "
+                                "Content/Python/thermal_branch_build.py; do not edit by hand.")
+    shadow = EAL.load_asset(P_SHADOW)
+    if shadow is None:
+        raise RuntimeError("missing " + P_SHADOW)
+    column = fn_input(fn, "Column", unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, 0, 0)
+    row = fn_expr(fn, unreal.MaterialExpressionScalarParameter, -1200, 150)
+    row.set_editor_property("parameter_name", "ThermalRow")
+    row.set_editor_property("default_value", 0.0)
+    row.set_editor_property("use_custom_primitive_data", True)
+    row.set_editor_property("primitive_data_index", row_slot)
+    flag = fn_expr(fn, unreal.MaterialExpressionPostVolumeUserFlagTest, -1200, 300)
+    flag.set_editor_property("const_bit_index", bit)
+    n = fn_expr(fn, unreal.MaterialExpressionPixelNormalWS, -1200, 400)
+    wp = fn_expr(fn, unreal.MaterialExpressionWorldPosition, -1200, 500)
+    wp_rgb = fn_expr(fn, unreal.MaterialExpressionComponentMask, -1000, 500)   # as M_ThermalPass hands it on
+    for ch in ("r", "g", "b"):
+        wp_rgb.set_editor_property(ch, True)
+    wp_rgb.set_editor_property("a", False)
+    wire(wp, wp_rgb, "")
+    vn = fn_expr(fn, unreal.MaterialExpressionVertexNormalWS, -1200, 600)
+    t_index = texture_object(fn, index_rt, -1200, 700)
+    t_values = texture_object(fn, values_rt, -1200, 800)
+    t_shadow = texture_object(fn, shadow, -1200, 900)
+    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "N", "WorldPos", "ShadowPos",
+            "ShadowNormal")
+    side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
+                  unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
+    for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
+                     (column, "Column"), (row, "Row"), (n, "N"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
+                     (vn, "ShadowNormal")):
+        wire(src, side, pin)
+    wire(flag, fn_output(fn, "Flag", 0, 0), "")
+    wire(side, fn_output(fn, "Emissive", 1, 300), "")
+    drop_unused_pins(fn)
+    MEL.update_material_function(fn)
+    if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
+        raise RuntimeError("could not save " + P_SIDE)
+    nodes = dump_nodes(fn, "MF_ThermalSide")
+    if nodes != 13:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 13" % nodes)
+    log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
+
+
+# (output, own input, its type, the sensor's look as HLSL)
+SWITCHED = (
+    ("BaseColor", "OwnBaseColor", "v3", "float3(0.0, 0.0, 0.0)"),
+    ("Metallic", "OwnMetallic", "s", "0.0"),
+    ("Specular", "OwnSpecular", "s", "0.0"),
+    ("Roughness", "OwnRoughness", "s", "1.0"),
+    ("Emissive", "OwnEmissive", "v3", "SensorEmissive"),
+)
+
+
+def build_sensor_switch():
+    fn = fresh_function(P_SWITCH, "A material's own surface where Flag is 0, untouched; a sensor's emissive-only "
+                                  "look where it is 1. Built by Content/Python/thermal_branch_build.py.")
+    scalar = unreal.FunctionInputType.FUNCTION_INPUT_SCALAR
+    vec3 = unreal.FunctionInputType.FUNCTION_INPUT_VECTOR3
+    flag = fn_input(fn, "Flag", scalar, 0, 0)
+    sensor = fn_input(fn, "SensorEmissive", vec3, 99, 1200)
+    for k, (out, own, kind, look) in enumerate(SWITCHED):
+        y = 200 * (k + 1)
+        own_in = fn_input(fn, own, vec3 if kind == "v3" else scalar, k + 1, y)
+        out_type = (unreal.CustomMaterialOutputType.CMOT_FLOAT3 if kind == "v3"
+                    else unreal.CustomMaterialOutputType.CMOT_FLOAT1)
+        pins = ("Flag", "Own", "SensorEmissive") if look == "SensorEmissive" else ("Flag", "Own")
+        # NOTE: a branch, not a lerp: where Flag is 0 the own value is returned as it came, so a view without the bit
+        # draws exactly what the material drew before it was edited.
+        node = custom(fn, -300, y, "SensorSwitch " + out,
+                      "[branch] if (Flag > 0.5) { return %s; }\nreturn Own;" % look, out_type, pins)
+        wire(flag, node, "Flag")
+        wire(own_in, node, "Own")
+        if look == "SensorEmissive":
+            wire(sensor, node, "SensorEmissive")
+        wire(node, fn_output(fn, out, k, y), "")
+    drop_unused_pins(fn)
+    MEL.update_material_function(fn)
+    if not EAL.save_asset(P_SWITCH, only_if_is_dirty=False):
+        raise RuntimeError("could not save " + P_SWITCH)
+    nodes = dump_nodes(fn, "MF_SensorSwitch")
+    if nodes != 2 + 3 * len(SWITCHED):
+        raise RuntimeError("MF_SensorSwitch has %d nodes, built %d" % (nodes, 2 + 3 * len(SWITCHED)))
+    log("MF_SensorSwitch: %d nodes" % nodes)
+
+
+def build():
+    """Make or rebuild the four assets. Returns a dict for the result file; raises on any failure."""
+    os.makedirs(OUT_DIR, exist_ok=True)
+    row_slot, bit = settings()
+    index_rt = make_table(P_INDEX, unreal.TextureRenderTargetFormat.RTF_R32F, INDEX_SIZE)
+    values_rt = make_table(P_VALUES, unreal.TextureRenderTargetFormat.RTF_RGBA32F, VALUES_SIZE)
+    build_thermal_side(index_rt, values_rt, row_slot, bit)
+    build_sensor_switch()
+    return {"row_slot": row_slot, "view_user_flag_bit": bit, "index": P_INDEX, "values": P_VALUES,
+            "functions": [P_SIDE, P_SWITCH]}
+
+
+def main():
+    result = {}
+    try:
+        result.update(build())
+        result["status"] = "ok"
+    except Exception:  # noqa: BLE001 - reported in the result file
+        result.update(status="error", traceback=traceback.format_exc())
+        unreal.log_error("[BRANCH] FAILED:\n" + result["traceback"])
+    result["log"] = LOG
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(os.path.join(OUT_DIR, "build_result.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2, default=str)
+    unreal.log("[BRANCH] DONE status=%s" % result["status"])
+    unreal.SystemLibrary.quit_editor()
+
+
+if __name__ == "__main__":
+    main()

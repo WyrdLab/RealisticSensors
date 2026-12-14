@@ -19,6 +19,7 @@ public class RealisticSensors : ModuleRules
                 "Engine",
                 "RenderCore",
                 "RHI",
+                "DeveloperSettings", // URsThermalBranchSettings (Public/Thermal/ThermalBranchSettings.h)
                 "MovieScene",       // RSWiredSpawnableBinding: custom spawnable bindings
                 "MovieSceneTracks", // UMovieSceneSpawnableActorBinding base class
                 // PUBLIC, deliberately: USensorApiSubsystem's public API (Public/Api/SensorApiSubsystem.h)

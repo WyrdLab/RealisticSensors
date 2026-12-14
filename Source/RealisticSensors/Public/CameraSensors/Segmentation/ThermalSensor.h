@@ -49,7 +49,27 @@ enum class EThermalSourceMode : uint8
 
     /** Material-driven dual-pass with per-actor MIDs (M3.10). */
     Material   UMETA(DisplayName = "Material (per-actor MIDs, M3.10)"),
+
+    /** No swap: the scene's own materials carry a switch and a thermal side (the scene tool,
+     *  Content/Python/thermal_branch_scene.py, adds them), which this sensor's own view turns on with a post-process
+     *  user flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h). The per-actor and pooled
+     *  value sets are material mode's, unchanged; only the way they reach the pixel differs. A surface whose material
+     *  has no switch draws its own look into the thermal picture (reported once).
+     *  TODO(thermal-branch): a working name; the final name is chosen before this mode replaces Material. */
+    Branch     UMETA(DisplayName = "Branch (scene materials switch on the thermal view; no swap)"),
 };
+
+namespace RS::Thermal
+{
+    /** Whether a source mode keeps material mode's pass instances (MIDs, bindings, member levels): Material draws
+     *  through them, Branch reads their values into its table.
+     *  @param Mode  The sensor's source mode.
+     *  @return True for Material and Branch, false for Stencil. */
+    inline bool UsesPassInstances(EThermalSourceMode Mode)
+    {
+        return Mode == EThermalSourceMode::Material || Mode == EThermalSourceMode::Branch;
+    }
+}
 
 /**
  * EUntaggedFallback
@@ -2141,6 +2161,52 @@ private:
 
     // Material-mode capture pass (M3.10): swap materials, CaptureScene, readback
     void CaptureThermalPass(const FSensorTimingInfo& TimingInfo);
+
+    // ---- Branch mode (EThermalSourceMode::Branch) -----------------------------------------------------------
+
+    /** Branch mode's capture: no walk, no SetMaterial, no distance picture, no restore. Pushes the per-capture values
+     *  into the pass instances as material mode does, resolves the object rows when they are stale
+     *  (ResolveBranchRows), writes the table, and renders with the view's user flag bit added.
+     *  @param TimingInfo  This capture's timing; its frame names the readbacks. */
+    void CaptureBranchPass(const FSensorTimingInfo& TimingInfo);
+
+    /** The resolve walk: what material mode's swap walk decides per slot (the same ResolvePerSlotMID and
+     *  EnsureMemberMID), written ONCE as each object's row (custom primitive data) and as the index picture,
+     *  instead of as materials. Runs when bBranchRowsDirty (a rescan, an actor told of a change or removed, a new
+     *  label generation, the first capture), never per capture.
+     *  @param World  The sensor's world. */
+    void ResolveBranchRows(UWorld& World);
+
+    /** Load and check the two table assets (size, format). Logs one Error and returns false when either is wrong:
+     *  the capture then draws nothing rather than read a table it cannot write.
+     *  @return True when both tables are usable. */
+    bool LoadBranchTables();
+
+    /** Queue the table write before this capture's render: the scene line and every value line, read from the pass
+     *  instances now; the index picture too when a resolve made a new one.
+     *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass. */
+    void EnqueueBranchTableWrite(float EmitMaterialId);
+
+    /** True until the next resolve walk: set by a rescan, a told change, a removal, a new label generation. */
+    bool bBranchRowsDirty = true;
+    /** The label generation the rows were resolved under. */
+    uint32 BranchRowsLabelGeneration = 0;
+    /** Value line k + 1 reads this pass instance (line 0 is the scene line). Rebuilt by each resolve. */
+    TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> BranchLineMIDs;
+    /** The index picture the last resolve made, waiting for the next table write (empty once written). */
+    TArray<float> BranchPendingIndexTexels;
+    /** Whether the values picture still has to be written whole (after a resolve: stale lines go). */
+    bool bBranchWriteWholeValues = true;
+    /** The index table asset (/RealisticSensors/Rendering/RT_ThermalBranchIndex), loaded by LoadBranchTables. */
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> BranchIndexRT;
+    /** The values table asset (/RealisticSensors/Rendering/RT_ThermalBranchValues), loaded by LoadBranchTables. */
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> BranchValuesRT;
+    /** 1 = usable, 0 = not loaded yet, -1 = refused (logged once). */
+    int32 BranchTablesState = 0;
+    /** One-line reports already given (unswitched materials, textures, heat sources, Hide, a full table). */
+    TSet<FString> BranchReported;
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the
      *  FMaterialThermal that key was registered with (ADR-0027 2b). No-ops on a null out-param,
