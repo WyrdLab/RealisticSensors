@@ -18,8 +18,10 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      material's own BaseColor, Metallic, Specular, Roughness and Emissive and its pins (an unconnected pin gets the
      engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0). A material
      that uses material attributes from one Make Material Attributes node is edited the same way at that node's
-     inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). A material
-     already edited is left as it is but for its column. Refused, with the reason: a material that is not a surface
+     inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). Every pin it
+     wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
+     the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
+     but for its column. Refused, with the reason: a material that is not a surface
      material, that is not opaque or masked, that uses material attributes from anything else, or that has no editor
      graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
@@ -240,10 +242,19 @@ def edit(mat, column):
     return added
 
 
+def clear_constant_pins(mat):
+    """Clear the "use constant" flag on every switched pin that is wired and has it; the names of the pins cleared.
+    NOTE: the material editor sets the flag on every unconnected pin when a material is saved there, and connecting a
+    pin from Python leaves it set, so a wired pin can still compile its old constant: the thermal view then draws
+    Specular 0.5 and Emissive 0, which decodes as a wrong number. The flag is out of Python's reach; the plugin's
+    editor-only library clears it (Thermal/ThermalBranchPins.h)."""
+    return [str(p) for p in unreal.RsThermalBranchPinLibrary.clear_constant_on_switched_pins(mat)]
+
+
 def check_edit(mat):
-    """Raise unless the edit is whole: every input of both calls wired, every switched pin fed by the switch. A call
-    whose function was rebuilt with new input or output nodes loses its wires silently, and the material still
-    compiles (seen 2026-12-14)."""
+    """Raise unless the edit is whole: every input of both calls wired, every switched pin fed by the switch and
+    compiling it, not its constant. A call whose function was rebuilt with new input or output nodes loses its wires
+    silently, and the material still compiles (seen 2026-12-14); so does a pin that keeps its "use constant" flag."""
     calls = {}
     for e in MEL.get_material_expressions(mat):
         if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
@@ -266,6 +277,10 @@ def check_edit(mat):
             MEL.get_material_property_input_node(mat, prop)
         if fed != sw:
             raise RuntimeError("%s: pin %s is not fed by MF_SensorSwitch" % (path_of(mat), name))
+    stuck = [str(p) for p in unreal.RsThermalBranchPinLibrary.switched_pins_drawing_their_constant(mat)]
+    if stuck:
+        raise RuntimeError("%s: pins %s are fed by MF_SensorSwitch but compile their constant (the 'use constant' "
+                           "flag is set): the thermal view would draw a wrong number" % (path_of(mat), stuck))
 
 
 def set_column(mat_or_inst, column):
@@ -518,6 +533,10 @@ def run_map(map_path, cfg, libs, report):
             entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
         else:
             entry.update(state="edited", column=column, nodes_added=edit(target, column))
+            target_changed = True
+        cleared = clear_constant_pins(target)
+        if cleared:
+            entry["constant_pins_cleared"] = cleared
             target_changed = True
         check_edit(target)
         for flag in sorted({usage_needed(c) for _, c, _, _ in uses} - {None}):

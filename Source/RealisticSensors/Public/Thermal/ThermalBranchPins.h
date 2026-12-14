@@ -1,0 +1,77 @@
+// ThermalBranchPins.h — the root pins a switched material feeds from MF_SensorSwitch, and the flag that makes such a
+// pin draw a constant instead of the switch (editor builds only: the flag lives in a material's editor-only data).
+//
+// Each root pin of a material (FColorMaterialInput, FScalarMaterialInput) carries a "use constant" flag beside its
+// wire. With the flag set the engine compiles the pin's constant and IGNORES the wire (MaterialShared.cpp,
+// FColorMaterialInput::CompileWithDefault and FScalarMaterialInput::CompileWithDefault). The material editor sets the
+// flag on every unconnected pin when a material is applied or saved there (MaterialGraph.cpp,
+// UMaterialGraph::LinkMaterialExpressionsFromGraph, through UMaterialGraphNode_Root::UpdateInputUseConstant), and
+// connecting a pin from editor Python (UMaterialEditingLibrary::ConnectMaterialProperty) leaves it as it was. So a pin
+// the scene tool wires to the switch can still compile the constant it had while unconnected: Specular 0.5 and
+// Emissive 0 then draw, in the thermal view, 0.018 on every channel, which decodes as a plausible wrong number. The
+// flag is a plain bit-field, out of reach of editor Python, so the scene tool clears and checks it through the
+// library below.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "SceneTypes.h"   // EMaterialProperty
+#include "ThermalBranchPins.generated.h"
+
+class UMaterial;
+
+namespace RS::Thermal::Branch
+{
+#if WITH_EDITORONLY_DATA
+    /** The root pins the scene tool feeds from MF_SensorSwitch.
+     *  @return BaseColor, Metallic, Specular, Roughness and EmissiveColor. */
+    REALISTICSENSORS_API TConstArrayView<EMaterialProperty> SwitchedPins();
+
+    /**
+     * The switched pins of a material that are wired and still compile their constant (the flag set). A material
+     * that uses material attributes writes through its one attributes pin and leaves these pins unused: none.
+     * @param Material  The base material.
+     * @return Those pins, in SwitchedPins order; empty when every wired switched pin compiles its wire.
+     */
+    REALISTICSENSORS_API TArray<EMaterialProperty> SwitchedPinsDrawingTheirConstant(const UMaterial& Material);
+
+    /**
+     * Clear the flag on every wired switched pin that has it, so the pin compiles its wire. The material is not
+     * recompiled or saved here: the caller does both.
+     * @param Material  The base material.
+     * @return The pins cleared, in SwitchedPins order.
+     */
+    REALISTICSENSORS_API TArray<EMaterialProperty> ClearConstantOnSwitchedPins(UMaterial& Material);
+
+    /** A pin's name as the material editor shows it ("BaseColor", "EmissiveColor").
+     *  @param Pin  The pin.
+     *  @return Its name. */
+    REALISTICSENSORS_API FString PinName(EMaterialProperty Pin);
+#endif
+}
+
+/** The scene tool's door to the switched pins' "use constant" flag (Content/Python/thermal_branch_scene.py). */
+UCLASS()
+class REALISTICSENSORS_API URsThermalBranchPinLibrary : public UBlueprintFunctionLibrary
+{
+    GENERATED_BODY()
+
+public:
+#if WITH_EDITOR
+    /**
+     * The switched pins of Material that are wired and still compile their constant (see the file comment).
+     * @param Material  The base material; none gives none.
+     * @return Their names ("Specular", "EmissiveColor"); empty when the switch reaches every pin.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static TArray<FString> SwitchedPinsDrawingTheirConstant(UMaterial* Material);
+
+    /**
+     * Clear the flag on every wired switched pin of Material that has it. Recompile and save the material after.
+     * @param Material  The base material; none clears nothing.
+     * @return The names of the pins cleared.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static TArray<FString> ClearConstantOnSwitchedPins(UMaterial* Material);
+#endif
+};
