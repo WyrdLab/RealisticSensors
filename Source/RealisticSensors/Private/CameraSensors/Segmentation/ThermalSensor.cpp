@@ -6,6 +6,8 @@
 #include "Control/LandscapeGrassControl.h"  // ADR-0036: the frame's landscape-grass record
 #include "Control/VertexMotionHoldSubsystem.h"  // ADR-0055: Config.bDisableWorldPositionOffset, the world's hold
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
+#include "LandscapeComponent.h"              // branch mode: a landscape component's materials, its Nanite switch
+#include "Materials/MaterialInstanceConstant.h"
 #include "Thermal/SlotKeyResolve.h"     // ResolveOverrideSlotIndices — per-slot override keying (ADR-0022)
 #include "Thermal/MaterialTypeId.h"     // debug_material_type A-channel codec (ADR-0023)
 #include "Thermal/ThermalEquilibrium.h" // RS::Thermal::IsotropicPatternMean
@@ -180,23 +182,23 @@ namespace
             [&Prim](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == &Prim; });
     }
 
-    /** Whether every material reads a parameter collection (its base material's cached expression data lists it).
-     *  @param Mats        The materials; a null one does not.
-     *  @param Collection  The collection; null: none does.
-     *  @return true when there is at least one material and each reads Collection. */
-    bool AllReadCollection(const TArray<UMaterialInterface*>& Mats, const UMaterialParameterCollection* Collection)
+    /** The first material that does not read a parameter collection (its base material's cached expression data
+     *  does not list it).
+     *  @param Mats        The materials (none null).
+     *  @param Collection  The collection; null: no material reads it.
+     *  @return that material, or null when every one reads Collection. */
+    UMaterialInterface* FirstNotReading(const TArray<UMaterialInterface*>& Mats, const UMaterialParameterCollection* Collection)
     {
-        if (!Collection || Mats.Num() == 0) { return false; }
-        for (const UMaterialInterface* M : Mats)
+        for (UMaterialInterface* M : Mats)
         {
-            const UMaterial* const Base = M ? M->GetMaterial() : nullptr;
-            if (!Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate(
+            const UMaterial* const Base = M->GetMaterial();
+            if (!Collection || !Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate(
                     [Collection](const FMaterialParameterCollectionInfo& I) { return I.ParameterCollection == Collection; }))
             {
-                return false;
+                return M;
             }
         }
-        return true;
+        return nullptr;
     }
 
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
@@ -6315,17 +6317,33 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // TODO(thermal-branch): the landscape drawn through the switch, as every other surface is.
                 if (Prim->GetClass()->GetName().Contains(TEXT("Landscape")))
                 {
+                    // The materials it draws with: a landscape component's are its material instances (the engine's
+                    // GetUsedMaterials adds its mobile ones, never drawn here); any other's, all it uses. A landscape
+                    // component whose Nanite mesh is active is not drawn at all (the Nanite component is; the engine
+                    // takes it out of the main pass, FLandscapeComponentSceneProxy::GetViewRelevance), so it is
+                    // neither counted nor named.
                     TArray<UMaterialInterface*> LandMats;
-                    Prim->GetUsedMaterials(LandMats);
-                    if (LandMats.Num() == 0) { continue; }
-                    if (AllReadCollection(LandMats, Config.ThermalSceneMPC))
+                    bool bLandDrawable = bDrawable;
+                    if (const ULandscapeComponent* Land = Cast<ULandscapeComponent>(Prim))
                     {
-                        LandscapeThermal += bDrawable ? 1 : 0;
+                        for (UMaterialInstanceConstant* MI : Land->MaterialInstances) { if (MI) { LandMats.Add(MI); } }
+                        bLandDrawable = bDrawable && !Land->IsNaniteActive();
+                    }
+                    else
+                    {
+                        Prim->GetUsedMaterials(LandMats);
+                        LandMats.Remove(nullptr);
+                    }
+                    if (LandMats.Num() == 0) { continue; }
+                    UMaterialInterface* const NotThermal = FirstNotReading(LandMats, Config.ThermalSceneMPC);
+                    if (!NotThermal)
+                    {
+                        LandscapeThermal += bLandDrawable ? 1 : 0;
                         LandscapeMaterials.AddUnique(GetPathNameSafe(LandMats[0]->GetMaterial()));
                         continue;
                     }
-                    if (bDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(LandMats[0])); }
-                    LeaveOut(Prim, bDrawable);
+                    if (bLandDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(NotThermal)); }
+                    LeaveOut(Prim, bLandDrawable);
                     continue;
                 }
 
