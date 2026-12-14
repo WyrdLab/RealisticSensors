@@ -1,0 +1,133 @@
+// ThermalBranchTable.cpp — see Thermal/ThermalBranchTable.h.
+#include "Thermal/ThermalBranchTable.h"
+
+namespace RS::Thermal::Branch
+{
+    FName ColumnParameterName()
+    {
+        static const FName Name(TEXT("ThermalColumn"));
+        return Name;
+    }
+
+    const TArray<FName>& SurfaceScalarNames()
+    {
+        // NOTE: ThermalSide.ush reads these by position (texel k / 4, channel k % 4). Change both together.
+        static const TArray<FName> Names = {
+            // texel 0
+            TEXT("Emissivity"), TEXT("SolarAbsorptivity"), TEXT("FixedTemperature_C"), TEXT("IsFixed"),
+            // texel 1
+            TEXT("BaseT_C"), TEXT("SolarGain_C"), TEXT("SkyOpenness"), TEXT("PatternMean"),
+            // texel 2
+            TEXT("CurvatureGain"), TEXT("NoiseScale"), TEXT("NoiseAmplitude_C"), TEXT("SurfaceVariationStrength"),
+            // texel 3
+            TEXT("bUseThermalTexture"), TEXT("ThermalTexMin_C"), TEXT("ThermalTexMax_C"), TEXT("ThermalTexOffset_C"),
+            // texel 4
+            TEXT("NumHeatSources"), TEXT("KGain"), TEXT("DMin"), TEXT("HeatSrcRefContribution_C"),
+            // texel 5
+            TEXT("MaterialTypeId"), TEXT("bEmitMaterialId"), TEXT("bTrueDepthCheck"), TEXT("bTrueDepthShift"),
+        };
+        return Names;
+    }
+
+    FLine PackSurfaceLine(TFunctionRef<float(FName)> ReadScalar)
+    {
+        static_assert(LineWrittenFloat < LineFloats, "the written mark is inside the line");
+        FLine Line;
+        const TArray<FName>& Names = SurfaceScalarNames();
+        check(Names.Num() <= LineWrittenFloat);
+        for (int32 k = 0; k < Names.Num(); ++k)
+        {
+            Line.V[k] = ReadScalar(Names[k]);
+        }
+        Line.V[LineWrittenFloat] = 1.0f;
+        return Line;
+    }
+
+    FLine PackSceneLine(const FSceneValues& Scene)
+    {
+        FLine Line;
+        auto Put = [&Line](int32 Texel, const FLinearColor& C)
+        {
+            Line.V[Texel * 4 + 0] = C.R;
+            Line.V[Texel * 4 + 1] = C.G;
+            Line.V[Texel * 4 + 2] = C.B;
+            Line.V[Texel * 4 + 3] = C.A;
+        };
+        Put(0, FLinearColor(Scene.SunDirectionToward.R, Scene.SunDirectionToward.G, Scene.SunDirectionToward.B,
+                            Scene.SunVisibility));
+        Put(1, FLinearColor(Scene.SunShadowEnabled, Scene.EmitMaterialId, 0.0f, 1.0f));
+        Put(2, Scene.SunShadowCenter);
+        Put(3, Scene.SunShadowRight);
+        Put(4, Scene.SunShadowUp);
+        Put(5, Scene.SunShadowForward);
+        Put(6, Scene.SunShadowParams);
+        Put(7, Scene.SunShadowBias);
+        return Line;
+    }
+
+    void FIndexBuilder::SetDefault(int32 Column, int32 Line)
+    {
+        if (Column >= 0 && Column < IndexColumns)
+        {
+            Defaults[Column] = FMath::Max(0, Line);
+        }
+    }
+
+    int32 FIndexBuilder::RowFor(TConstArrayView<FCell> Cells, bool& bOutConflict)
+    {
+        bOutConflict = false;
+        TArray<int32> ByColumn;
+        ByColumn.Init(0, IndexColumns);
+        TArray<bool> Named;
+        Named.Init(false, IndexColumns);
+        bool bAllDefault = true;
+        for (const FCell& Cell : Cells)
+        {
+            if (Cell.Column < 0 || Cell.Column >= IndexColumns) { continue; }
+            if (Named[Cell.Column])
+            {
+                bOutConflict |= ByColumn[Cell.Column] != Cell.Line;
+                continue;   // the first slot of a column is kept
+            }
+            Named[Cell.Column] = true;
+            ByColumn[Cell.Column] = Cell.Line;
+            bAllDefault &= Cell.Line == Defaults[Cell.Column];
+        }
+        if (bAllDefault) { return 0; }
+
+        // The key names only the columns the object named: two objects that agree there share a row, and a column
+        // neither named reads the default in both.
+        FString Key;
+        for (int32 c = 0; c < IndexColumns; ++c)
+        {
+            if (Named[c]) { Key += FString::Printf(TEXT("%d:%d;"), c, ByColumn[c]); }
+        }
+        if (const int32* Found = RowOfKey.Find(Key)) { return *Found; }
+        if (1 + Rows.Num() >= TableRows) { return INDEX_NONE; }
+        for (int32 c = 0; c < IndexColumns; ++c)
+        {
+            if (!Named[c]) { ByColumn[c] = INDEX_NONE; }   // not named: the column's default
+        }
+        Rows.Add(MoveTemp(ByColumn));
+        const int32 Row = Rows.Num();   // row 0 is the defaults' own
+        RowOfKey.Add(MoveTemp(Key), Row);
+        return Row;
+    }
+
+    TArray<float> FIndexBuilder::BuildTexels() const
+    {
+        TArray<float> Texels;
+        Texels.SetNumZeroed(IndexColumns * TableRows);
+        // Every row, the unused ones too: they read the defaults, so an object still carrying a row number from an
+        // earlier resolve (one with more rows) draws its kind's values, never background.
+        for (int32 Row = 0; Row < TableRows; ++Row)
+        {
+            for (int32 c = 0; c < IndexColumns; ++c)
+            {
+                const int32 Own = (Row == 0 || Row > Rows.Num()) ? INDEX_NONE : Rows[Row - 1][c];
+                Texels[Row * IndexColumns + c] = static_cast<float>(Own != INDEX_NONE ? Own : Defaults[c]);
+            }
+        }
+        return Texels;
+    }
+}

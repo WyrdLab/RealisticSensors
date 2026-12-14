@@ -1,0 +1,183 @@
+// ThermalBranchTableTests.cpp — branch mode's table packing (RS::Thermal::Branch, Thermal/ThermalBranchTable.h).
+//
+// The sensor packs the table with these functions and ThermalSide.ush reads it at fixed positions, so the positions
+// are what these tests pin: a scalar moved in the C++ without the shader (or the reverse) draws a wrong value with no
+// error anywhere. The index tests pin the row rules: row 0 is "no number", equal objects share a row, a column an
+// object never named reads its kind's line.
+//
+// HOW TO RUN
+//   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
+//     -ExecCmds="Automation RunTests RealisticSensors.Thermal.BranchTable; Quit"
+
+#include "Misc/AutomationTest.h"
+#include "Thermal/ThermalBranchTable.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+namespace
+{
+    constexpr EAutomationTestFlags TestFlags =
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
+
+    using namespace RS::Thermal::Branch;
+
+    /** The float position of a named scalar in a line, or INDEX_NONE. */
+    int32 PositionOf(const TCHAR* Name)
+    {
+        return SurfaceScalarNames().IndexOfByKey(FName(Name));
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableSurfaceLineTest,
+    "RealisticSensors.Thermal.BranchTable.SurfaceLine",
+    TestFlags)
+bool FRSThermalBranchTableSurfaceLineTest::RunTest(const FString& Parameters)
+{
+    // The positions ThermalSide.ush reads (texel k / 4, channel k % 4). Spot-checked one per texel and every one the
+    // shader reads a second time by hand.
+    TestEqual(TEXT("24 scalars"), SurfaceScalarNames().Num(), 24);
+    TestEqual(TEXT("Emissivity t0.x"), PositionOf(TEXT("Emissivity")), 0);
+    TestEqual(TEXT("SolarAbsorptivity t0.y"), PositionOf(TEXT("SolarAbsorptivity")), 1);
+    TestEqual(TEXT("FixedTemperature_C t0.z"), PositionOf(TEXT("FixedTemperature_C")), 2);
+    TestEqual(TEXT("IsFixed t0.w"), PositionOf(TEXT("IsFixed")), 3);
+    TestEqual(TEXT("BaseT_C t1.x"), PositionOf(TEXT("BaseT_C")), 4);
+    TestEqual(TEXT("SolarGain_C t1.y"), PositionOf(TEXT("SolarGain_C")), 5);
+    TestEqual(TEXT("SkyOpenness t1.z"), PositionOf(TEXT("SkyOpenness")), 6);
+    TestEqual(TEXT("PatternMean t1.w"), PositionOf(TEXT("PatternMean")), 7);
+    TestEqual(TEXT("CurvatureGain t2.x"), PositionOf(TEXT("CurvatureGain")), 8);
+    TestEqual(TEXT("NoiseScale t2.y"), PositionOf(TEXT("NoiseScale")), 9);
+    TestEqual(TEXT("NoiseAmplitude_C t2.z"), PositionOf(TEXT("NoiseAmplitude_C")), 10);
+    TestEqual(TEXT("bUseThermalTexture t3.x"), PositionOf(TEXT("bUseThermalTexture")), 12);
+    TestEqual(TEXT("NumHeatSources t4.x"), PositionOf(TEXT("NumHeatSources")), 16);
+    TestEqual(TEXT("HeatSrcRefContribution_C t4.w"), PositionOf(TEXT("HeatSrcRefContribution_C")), 19);
+    TestEqual(TEXT("MaterialTypeId t5.x"), PositionOf(TEXT("MaterialTypeId")), 20);
+    TestTrue(TEXT("the written mark is t6.x"), LineWrittenFloat == 24);
+
+    // Each scalar lands at its position: read k + 1 for the k-th name.
+    const FLine Line = PackSurfaceLine([](FName Name) { return 1.0f + PositionOf(*Name.ToString()); });
+    for (int32 k = 0; k < SurfaceScalarNames().Num(); ++k)
+    {
+        TestEqual(*FString::Printf(TEXT("scalar %d"), k), Line.V[k], 1.0f + k);
+    }
+    TestEqual(TEXT("written mark"), Line.V[LineWrittenFloat], 1.0f);
+    for (int32 k = LineWrittenFloat + 1; k < LineFloats; ++k)
+    {
+        TestEqual(*FString::Printf(TEXT("float %d is 0"), k), Line.V[k], 0.0f);
+    }
+    // A negative temperature passes through unchanged (the encode takes the sign, not the packing).
+    const FLine Cold = PackSurfaceLine([](FName Name) { return Name == FName(TEXT("BaseT_C")) ? -12.5f : 0.0f; });
+    TestEqual(TEXT("negative BaseT_C kept"), Cold.V[4], -12.5f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableSceneLineTest,
+    "RealisticSensors.Thermal.BranchTable.SceneLine",
+    TestFlags)
+bool FRSThermalBranchTableSceneLineTest::RunTest(const FString& Parameters)
+{
+    FSceneValues S;
+    S.SunDirectionToward = FLinearColor(0.1f, 0.2f, 0.3f, 9.0f);   // w is not used: SunVisibility takes it
+    S.SunVisibility = 0.75f;
+    S.SunShadowEnabled = 1.0f;
+    S.EmitMaterialId = 1.0f;
+    S.SunShadowCenter  = FLinearColor(1, 2, 3, 4);
+    S.SunShadowRight   = FLinearColor(5, 6, 7, 8);
+    S.SunShadowUp      = FLinearColor(9, 10, 11, 12);
+    S.SunShadowForward = FLinearColor(13, 14, 15, 16);
+    S.SunShadowParams  = FLinearColor(17, 18, 19, 20);
+    S.SunShadowBias    = FLinearColor(21, 22, 23, 24);
+    const FLine L = PackSceneLine(S);
+    TestEqual(TEXT("sun x"), L.V[0], 0.1f);
+    TestEqual(TEXT("sun z"), L.V[2], 0.3f);
+    TestEqual(TEXT("sun visibility in t0.w"), L.V[3], 0.75f);
+    TestEqual(TEXT("shadow enabled t1.x"), L.V[4], 1.0f);
+    TestEqual(TEXT("emit t1.y"), L.V[5], 1.0f);
+    TestEqual(TEXT("t1.z"), L.V[6], 0.0f);
+    TestEqual(TEXT("written t1.w"), L.V[7], 1.0f);
+    for (int32 k = 0; k < 24; ++k)
+    {
+        TestEqual(*FString::Printf(TEXT("shadow float %d"), k), L.V[8 + k], 1.0f + k);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableIndexRowsTest,
+    "RealisticSensors.Thermal.BranchTable.IndexRows",
+    TestFlags)
+bool FRSThermalBranchTableIndexRowsTest::RunTest(const FString& Parameters)
+{
+    FIndexBuilder B;
+    B.SetDefault(0, 1);   // untyped materials: the ambient line
+    B.SetDefault(2, 2);   // type 1: its type line
+    bool bConflict = false;
+
+    // An object whose every slot reads its kind's line needs no number.
+    const FCell Kind[] = { {0, 1}, {2, 2} };
+    TestEqual(TEXT("all defaults -> row 0"), B.RowFor(Kind, bConflict), 0);
+    TestFalse(TEXT("no conflict"), bConflict);
+    TestEqual(TEXT("no cells -> row 0"), B.RowFor({}, bConflict), 0);
+
+    // Its own value set (a bound actor, a member level) takes a row; an equal object shares it.
+    const FCell Own[] = { {0, 5} };
+    const int32 R1 = B.RowFor(Own, bConflict);
+    TestEqual(TEXT("first own row is 1"), R1, 1);
+    TestEqual(TEXT("an equal object shares it"), B.RowFor(Own, bConflict), R1);
+    const FCell Other[] = { {0, 6}, {2, 2} };
+    TestEqual(TEXT("a different object takes row 2"), B.RowFor(Other, bConflict), 2);
+    TestEqual(TEXT("rows in use"), B.NumRows(), 3);
+
+    // Two slots of one column with different lines: the first is kept, the conflict is reported.
+    const FCell Clash[] = { {0, 7}, {0, 8} };
+    const int32 R3 = B.RowFor(Clash, bConflict);
+    TestTrue(TEXT("conflict reported"), bConflict);
+    // Columns out of range are skipped.
+    const FCell Out[] = { {-1, 9}, {IndexColumns, 9} };
+    TestEqual(TEXT("out-of-range columns -> row 0"), B.RowFor(Out, bConflict), 0);
+
+    const TArray<float> T = B.BuildTexels();
+    TestEqual(TEXT("texel count"), T.Num(), IndexColumns * TableRows);
+    auto At = [&T](int32 Row, int32 Column) { return T[Row * IndexColumns + Column]; };
+    TestEqual(TEXT("row 0 col 0 = default"), At(0, 0), 1.0f);
+    TestEqual(TEXT("row 0 col 2 = default"), At(0, 2), 2.0f);
+    TestEqual(TEXT("row 0 col 1 = none"), At(0, 1), 0.0f);
+    TestEqual(TEXT("row 1 col 0 = own"), At(R1, 0), 5.0f);
+    // A column the object never named reads its kind's line (another material of the object's).
+    TestEqual(TEXT("row 1 col 2 = default"), At(R1, 2), 2.0f);
+    TestEqual(TEXT("row 2 col 2 named = its line"), At(2, 2), 2.0f);
+    TestEqual(TEXT("row 3 col 0 = the first slot's"), At(R3, 0), 7.0f);
+    TestEqual(TEXT("an unused row reads the defaults"), At(TableRows - 1, 0), 1.0f);
+
+    // A row that names a column with line 0 (Hide: nothing to draw) keeps the 0, not the default.
+    const FCell Hidden[] = { {0, 0} };
+    const int32 RH = B.RowFor(Hidden, bConflict);
+    TestTrue(TEXT("a line-0 cell differs from a default"), RH > 0);
+    TestEqual(TEXT("its cell reads 0"), B.BuildTexels()[RH * IndexColumns + 0], 0.0f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableIndexFullTest,
+    "RealisticSensors.Thermal.BranchTable.IndexFull",
+    TestFlags)
+bool FRSThermalBranchTableIndexFullTest::RunTest(const FString& Parameters)
+{
+    FIndexBuilder B;
+    bool bConflict = false;
+    int32 Last = 0;
+    for (int32 i = 1; i < TableRows; ++i)
+    {
+        const FCell C[] = { {0, i} };
+        Last = B.RowFor(C, bConflict);
+    }
+    TestEqual(TEXT("the last row is TableRows - 1"), Last, TableRows - 1);
+    const FCell Extra[] = { {0, TableRows + 7} };
+    TestEqual(TEXT("a full table refuses"), B.RowFor(Extra, bConflict), static_cast<int32>(INDEX_NONE));
+    const FCell Again[] = { {0, 3} };
+    TestEqual(TEXT("a known row is still found"), B.RowFor(Again, bConflict), 3);
+    return true;
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS
