@@ -1,9 +1,10 @@
 // ThermalBranchModeTests.cpp — branch mode's walk and its test switch (UThermalSensor, EThermalSourceMode::Branch).
 //
 //   .LeavesOutUnswitched — the resolve walk (ResolveBranchRows) leaves out of the thermal picture every component
-//     that draws a material with no switch, a mesh and a component of another kind alike, and a see-through one, and
-//     keeps a component whose opaque material carries it: a surface without the switch would draw its own look, which decodes as a plausible
-//     temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
+//     that draws a material with no switch, a mesh and a component of another kind alike, and keeps a component whose
+//     material carries it, a see-through one included (the branch capture draws no translucency, so only its see-through
+//     slots are missing; not covered here, a capture needs a GPU): a surface without the switch would draw its own
+//     look, which decodes as a plausible temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
 //     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
 //   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
 //     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
@@ -107,7 +108,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a mesh whose material has no switch is left out"), LeftOut(PlainMesh));
     TestTrue(TEXT("a component that is not a mesh, drawing a material with no switch, is left out"), LeftOut(Label));
     TestFalse(TEXT("a mesh whose material carries the switch is drawn"), LeftOut(EditedMesh));
-    TestTrue(TEXT("a see-through mesh is left out, switch or not"), LeftOut(GlassMesh));
+    TestFalse(TEXT("a see-through mesh whose material carries the switch is not left out"), LeftOut(GlassMesh));
     const TArray<float>& Data = PlainMesh->GetCustomPrimitiveData().Data;
     TestEqual(TEXT("a left-out mesh holds row 0"), Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f, 0.0f);
 
