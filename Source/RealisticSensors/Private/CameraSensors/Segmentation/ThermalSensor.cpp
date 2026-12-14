@@ -180,6 +180,25 @@ namespace
             [&Prim](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == &Prim; });
     }
 
+    /** Whether every material reads a parameter collection (its base material's cached expression data lists it).
+     *  @param Mats        The materials; a null one does not.
+     *  @param Collection  The collection; null: none does.
+     *  @return true when there is at least one material and each reads Collection. */
+    bool AllReadCollection(const TArray<UMaterialInterface*>& Mats, const UMaterialParameterCollection* Collection)
+    {
+        if (!Collection || Mats.Num() == 0) { return false; }
+        for (const UMaterialInterface* M : Mats)
+        {
+            const UMaterial* const Base = M ? M->GetMaterial() : nullptr;
+            if (!Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate(
+                    [Collection](const FMaterialParameterCollectionInfo& I) { return I.ParameterCollection == Collection; }))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
      *  thermal side), so lighting, shadows, anti-aliasing, post-processing and every lighting feature are off. One
      *  list for material mode and branch mode.
@@ -6247,6 +6266,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     TArray<FString> LeftOutNames;        // the first components left out, as actor.component
     TArray<FString> SeeThroughNames;     // the first see-through slots, as actor.component[slot] (material path)
     int32 SeeThroughSlots = 0;
+    TArray<FString> LandscapeMaterials;  // the landscape's own thermal materials, by path
+    int32 LandscapeThermal = 0;          // landscape components drawn with them
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
@@ -6285,9 +6306,28 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             for (UPrimitiveComponent* Prim : Prims)
             {
                 if (!Prim) { continue; }
-                // The landscape draws its own permanent thermal material (#96, CaptureThermalPass), as in material
-                // mode; not drawn through the switch yet. (A landscape's Nanite component is a mesh component.)
-                if (Prim->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
+                const bool bDrawable = CouldBeDrawnBy(*Prim, *this);
+                // The landscape draws with its own permanent thermal material (#96: M_ThermalLandscape, which turns
+                // thermal on the scene collection's ThermalPassActive, PushLandscapePassScalarsToMPC), in branch mode as
+                // in material mode: not through the switch. A landscape whose material does not read that collection
+                // would draw its own look, decoded as numbers: it is left out and counted with the other left-out
+                // surfaces. (A landscape's Nanite component is a mesh component; its collision draws nothing.)
+                // TODO(thermal-branch): the landscape drawn through the switch, as every other surface is.
+                if (Prim->GetClass()->GetName().Contains(TEXT("Landscape")))
+                {
+                    TArray<UMaterialInterface*> LandMats;
+                    Prim->GetUsedMaterials(LandMats);
+                    if (LandMats.Num() == 0) { continue; }
+                    if (AllReadCollection(LandMats, Config.ThermalSceneMPC))
+                    {
+                        LandscapeThermal += bDrawable ? 1 : 0;
+                        LandscapeMaterials.AddUnique(GetPathNameSafe(LandMats[0]->GetMaterial()));
+                        continue;
+                    }
+                    if (bDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(LandMats[0])); }
+                    LeaveOut(Prim, bDrawable);
+                    continue;
+                }
 
                 // An unswitched surface is left out of the thermal picture, never drawn as numbers: a material with no
                 // switch draws its own look there, which decodes as a plausible temperature. So is a component drawn
@@ -6300,7 +6340,6 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // component the world registers. And a left-out surface shows what is behind it, not background; the
                 // proper version draws it as one look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
-                const bool bDrawable = CouldBeDrawnBy(*Prim, *this);
                 {
                     TArray<UMaterialInterface*> Mats;
                     if (Mesh)
@@ -6486,6 +6525,19 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 TEXT("materials: %s"),
                 *GetName(), LeftOutCounted, *ColumnParameterName().ToString(),
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
+        }
+    }
+    if (LandscapeThermal > 0)
+    {
+        const FString Key = FString::Printf(TEXT("landscape:%d:%s"), LandscapeThermal,
+                                            *FString::Join(LandscapeMaterials, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: the landscape (%d component(s)) draws with its own thermal material (%s), ")
+                TEXT("as in material mode, not through the switch."), *GetName(), LandscapeThermal,
+                *FString::Join(LandscapeMaterials, TEXT(", ")));
         }
     }
     if (SeeThroughSlots > 0)
