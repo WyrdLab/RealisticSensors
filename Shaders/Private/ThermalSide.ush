@@ -8,13 +8,15 @@
 // Called from MF_ThermalSide's one Custom node, inside a [branch] on the view's user flag, so a view without the flag
 // runs none of this. The pixel it returns is M_ThermalPass's, node for node:
 //   T = lerp(SunPattern + BaseT_C, FixedTemperature_C, IsFixed)          (T_surface_from_scalars)
-//       + (heat sources - HeatSrcRefContribution_C) + MicroVariation
+//       + (heat sources - HeatSrcRefContribution_C) + MicroVariation          (heat term: 0 here, below)
 //   F_sky = min(SkyOpenness, ConeAO * saturate((1 + N.z) * 0.5))          (ConeAO's node returns 1: BYPASS)
 //   pixel = lerp(RsThermalEncodePixel(saturate(eps), T, saturate(F_sky)), MaterialTypeId, emit)
 // DEBT: the heat-pattern texture (bUseThermalTexture) and heat sources (NumHeatSources) are not drawn: their
-// textures are per object and the table holds scalars. The sensor logs once when a line asks for either; the
-// line's scalar values are drawn (the texture's lerp at 0, heat sources' sum at 0), as M_ThermalPass draws a line
-// with both off. The true-depth check of material mode does not exist here: no swap, nothing to check.
+// textures are per object and the table holds scalars. The sensor logs once per object that asks for either; the
+// line's scalar values are drawn (the texture's lerp at 0), and the heat term is 0 as a whole: the sources' sum is not
+// drawn, so their reference contribution is not subtracted either (HeatSrcRefContribution_C is the sources' mean
+// about BaseT_C; subtracting it alone would put a heated surface below its level). The true-depth check of material
+// mode does not exist here: no swap, nothing to check.
 
 #ifndef RS_THERMAL_SIDE_USH
 #define RS_THERMAL_SIDE_USH
@@ -68,7 +70,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float4 V0 = ValuesTex.Load(int3(0, Line, 0));   // Emissivity, SolarAbsorptivity, FixedTemperature_C, IsFixed
     float4 V1 = ValuesTex.Load(int3(1, Line, 0));   // BaseT_C, SolarGain_C, SkyOpenness, PatternMean
     float4 V2 = ValuesTex.Load(int3(2, Line, 0));   // CurvatureGain, NoiseScale, NoiseAmplitude_C, SurfaceVariationStrength
-    float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
+    // Texel 4 (NumHeatSources, KGain, DMin, HeatSrcRefContribution_C) is not read: heat sources are not drawn.
     float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId, bTrueDepthCheck, bTrueDepthShift
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
@@ -81,7 +83,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float SunPatternC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, GainC, V1.w);
     float MicroVarC = RsThermalMicroVariation(N, WorldPos, V2.x, V2.y, V2.z);
     float TScalars = lerp(SunPatternC + V1.x, V0.z, V0.w);               // T_surface_from_scalars
-    float HeatC = 0.0 - V4.w;                                             // heat sources (not drawn) - reference
+    float HeatC = 0.0;                         // heat sources not drawn, so no reference subtracted (DEBT above)
     float T_C = (HeatC + TScalars) + MicroVarC;
 
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);

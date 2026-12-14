@@ -6364,7 +6364,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     TArray<float> Values;
     Values.SetNumZeroed(WrittenLines * LineFloats);
     FMemory::Memcpy(Values.GetData(), PackSceneLine(Scene).V, sizeof(float) * LineFloats);
-    bool bTexture = false, bHeat = false;
+    TArray<int32> TextureLines, HeatLines;   // lines that ask for what branch mode does not draw yet
     for (int32 k = 1; k < NumLines; ++k)
     {
         UMaterialInstanceDynamic* MID = BranchLineMIDs[k - 1].Get();
@@ -6375,20 +6375,43 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
             MID->GetScalarParameterValue(FHashedMaterialParameterInfo(Name), Value);
             return Value;
         });
-        bTexture |= Line.V[12] > 0.5f;   // bUseThermalTexture
-        bHeat    |= Line.V[16] > 0.5f;   // NumHeatSources
+        if (Line.V[12] > 0.5f) { TextureLines.Add(k); }   // bUseThermalTexture
+        if (Line.V[16] > 0.5f) { HeatLines.Add(k); }      // NumHeatSources
         FMemory::Memcpy(Values.GetData() + k * LineFloats, Line.V, sizeof(float) * LineFloats);
     }
-    if ((bTexture && !BranchReported.Contains(TEXT("texture"))) || (bHeat && !BranchReported.Contains(TEXT("heat"))))
+    if (TextureLines.Num() > 0 || HeatLines.Num() > 0)
     {
-        if (bTexture) { BranchReported.Add(TEXT("texture")); }
-        if (bHeat) { BranchReported.Add(TEXT("heat")); }
         // DEBT: heat-pattern textures and heat sources are per object textures; the table holds scalars. The proper
-        // version draws them from a per-object texture array or a private material copy, made once.
-        UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[branch] %s: a value set uses %s%s%s, which branch mode does not draw yet: those ")
-            TEXT("surfaces show their scalar values only."), *GetName(), bTexture ? TEXT("a heat-pattern texture") : TEXT(""),
-            (bTexture && bHeat) ? TEXT(" and ") : TEXT(""), bHeat ? TEXT("heat sources") : TEXT(""));
+        // version draws them from a per-object texture array or a private material copy, made once. Until then the
+        // thermal side subtracts nothing for the sources (ThermalSide.ush): the surface shows its level.
+        // One Warning per object (the actor whose value set it is), the first capture it is met.
+        auto OwnerOf = [this](const UMaterialInstanceDynamic* MID) -> FString
+        {
+            for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
+            {
+                if (Binding.MID == MID) { return Binding.ActorName; }
+            }
+            return GetNameSafe(MID);
+        };
+        for (const int32 k : TextureLines)
+        {
+            const FString Owner = OwnerOf(BranchLineMIDs[k - 1].Get());
+            if (BranchReported.Contains(TEXT("texture:") + Owner)) { continue; }
+            BranchReported.Add(TEXT("texture:") + Owner);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: '%s' uses a heat-pattern texture, which branch mode does not draw yet: ")
+                TEXT("its surfaces show their scalar values only."), *GetName(), *Owner);
+        }
+        for (const int32 k : HeatLines)
+        {
+            const FString Owner = OwnerOf(BranchLineMIDs[k - 1].Get());
+            if (BranchReported.Contains(TEXT("heat:") + Owner)) { continue; }
+            BranchReported.Add(TEXT("heat:") + Owner);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: '%s' has %d heat source(s), which branch mode does not draw yet: its ")
+                TEXT("surfaces show their level, without the pattern the sources draw about it."), *GetName(), *Owner,
+                FMath::RoundToInt(Values[k * LineFloats + 16]));
+        }
     }
 
     TArray<float> IndexTexels = MoveTemp(BranchPendingIndexTexels);
