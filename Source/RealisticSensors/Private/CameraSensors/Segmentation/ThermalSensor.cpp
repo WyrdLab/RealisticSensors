@@ -158,6 +158,28 @@ namespace
         return Original && Original->GetCachedExpressionData().IsPropertyConnected(MP_PixelDepthOffset);
     }
 
+    /** Whether a scene capture could draw this component at all as things stand: registered, rendered in a game world
+     *  (visible, not hidden in game, its actor not hidden: USceneComponent::ShouldRender), not editor-only, not hidden
+     *  from scene captures, and not on the capture's own hidden lists. A sensor's proxy mesh, a volume's brush and an
+     *  editor-only component are not. Branch mode counts and names only these when it leaves surfaces out.
+     *  @param Prim     The component.
+     *  @param Capture  The capture that would draw it.
+     *  @return true when the capture could draw it. */
+    bool CouldBeDrawnBy(const UPrimitiveComponent& Prim, const USceneCaptureComponent& Capture)
+    {
+        if (!Prim.IsRegistered() || Prim.IsEditorOnly() || !Prim.ShouldRender() || Prim.bHiddenInSceneCapture)
+        {
+            return false;
+        }
+        const AActor* const Owner = Prim.GetOwner();
+        if (Owner && Capture.HiddenActors.ContainsByPredicate([Owner](const TObjectPtr<AActor>& A) { return A == Owner; }))
+        {
+            return false;
+        }
+        return !Capture.HiddenComponents.ContainsByPredicate(
+            [&Prim](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == &Prim; });
+    }
+
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
      *  thermal side), so lighting, shadows, anti-aliasing, post-processing and every lighting feature are off. One
      *  list for material mode and branch mode.
@@ -6229,10 +6251,19 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
 #endif
-    auto LeaveOut = [this, &LeftOutNames, RowSlot, &Rewritten](UPrimitiveComponent* Prim)
+    // A left-out component the capture would not draw anyway (CouldBeDrawnBy) is kept out of the branch capture all
+    // the same, in case it is shown before the next resolve, but it is neither counted nor named: the Warning names
+    // real surfaces only.
+    int32 LeftOutCounted = 0, LeftOutNotDrawn = 0;
+    auto LeaveOut = [this, &LeftOutNames, &LeftOutCounted, &LeftOutNotDrawn, RowSlot, &Rewritten](UPrimitiveComponent* Prim,
+                                                                                                    const bool bDrawable)
     {
         BranchLeftOut.Add(Prim);
-        if (LeftOutNames.Num() < 8)
+        if (!bDrawable)
+        {
+            ++LeftOutNotDrawn;
+        }
+        else if (++LeftOutCounted <= 8)
         {
             LeftOutNames.Add(FString::Printf(TEXT("%s.%s"), *GetNameSafe(Prim->GetOwner()), *Prim->GetName()));
         }
@@ -6269,6 +6300,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // component the world registers. And a left-out surface shows what is behind it, not background; the
                 // proper version draws it as one look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
+                const bool bDrawable = CouldBeDrawnBy(*Prim, *this);
                 {
                     TArray<UMaterialInterface*> Mats;
                     if (Mesh)
@@ -6289,8 +6321,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         // component out, and it is named in a Warning of its own below.
                         if (SlotMat && IsTranslucentBlendMode(SlotMat->GetBlendMode()))
                         {
-                            ++SeeThroughSlots;
-                            if (SeeThroughNames.Num() < 8)
+                            SeeThroughSlots += bDrawable ? 1 : 0;
+                            if (bDrawable && SeeThroughNames.Num() < 8)
                             {
                                 SeeThroughNames.Add(FString::Printf(TEXT("%s.%s[%d] (%s)"), *GetNameSafe(Prim->GetOwner()),
                                                                     *Prim->GetName(), SlotIndex, *SlotMat->GetPathName()));
@@ -6302,7 +6334,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                                                                           Ignored))
                         {
                             bUnswitched = true;
-                            if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
+                            if (bDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
                             continue;
                         }
                         const UMaterial* const BaseMat = SlotMat->GetMaterial();
@@ -6333,13 +6365,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         if (Mesh && BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
                         {
                             bUnswitched = true;
-                            ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
-                                                                     *ThermalUsageName(NeededUsage)));
+                            if (bDrawable)
+                            {
+                                ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
+                                                                         *ThermalUsageName(NeededUsage)));
+                            }
                         }
                     }
                     if (bUnswitched)
                     {
-                        LeaveOut(Prim);
+                        LeaveOut(Prim, bDrawable);
                         continue;
                     }
                 }
@@ -6433,12 +6468,12 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 
     UE_LOG(LogRealisticSensors, Log,
         TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d rows), %d hidden (rows kept), ")
-        TEXT("%d left out, %d rewritten, %d lines; row slot %d."), *GetName(), Components, Numbered,
-        Index.NumRows() - 1, Hidden, BranchLeftOut.Num(), Rewritten, BranchLineMIDs.Num() - BranchFreeLines.Num(),
-        RowSlot);
-    if (BranchLeftOut.Num() > 0)
+        TEXT("%d left out (and %d more the capture would not draw anyway), %d rewritten, %d lines; row slot %d."),
+        *GetName(), Components, Numbered, Index.NumRows() - 1, Hidden, LeftOutCounted, LeftOutNotDrawn, Rewritten,
+        BranchLineMIDs.Num() - BranchFreeLines.Num(), RowSlot);
+    if (LeftOutCounted > 0)
     {
-        const FString Key = FString::Printf(TEXT("leftout:%d:%s:%s"), BranchLeftOut.Num(),
+        const FString Key = FString::Printf(TEXT("leftout:%d:%s:%s"), LeftOutCounted,
                                             *FString::Join(UnswitchedNames, TEXT(",")), *FString::Join(LeftOutNames, TEXT(",")));
         if (!BranchReported.Contains(Key))
         {
@@ -6449,7 +6484,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 TEXT("the engine's default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
                 TEXT("scene tool (Content/Python/thermal_branch_scene.py) on them. First components: %s. First ")
                 TEXT("materials: %s"),
-                *GetName(), BranchLeftOut.Num(), *ColumnParameterName().ToString(),
+                *GetName(), LeftOutCounted, *ColumnParameterName().ToString(),
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
         }
     }

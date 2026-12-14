@@ -2251,8 +2251,10 @@ private:
     /** One-line reports already given (unswitched materials, usage flags, textures and heat sources per object, Hide,
      *  library columns, a refusal). */
     TSet<FString> BranchReported;
-    /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, or
-     *  lacks a usage flag their type needs (ResolveBranchRows). Hidden from the branch capture only. */
+    /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, has a
+     *  switched pin that compiles its constant (editor builds), or lacks a usage flag their type needs
+     *  (ResolveBranchRows). Hidden from the branch capture only; one the capture would not draw anyway is listed too,
+     *  but not counted in the Warning. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchLeftOut;
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the

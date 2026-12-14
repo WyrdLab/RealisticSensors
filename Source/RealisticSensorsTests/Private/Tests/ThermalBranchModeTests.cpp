@@ -7,7 +7,8 @@
 //     and one slot on an unswitched see-through material (the case the scene tool leaves: it refuses see-through
 //     materials) is kept, its see-through slot named in a Warning. That the capture then draws the opaque slot and
 //     leaves the see-through one empty (it draws no translucency) is not covered here: a capture needs a GPU. Driven
-//     without a render target: the walk is called directly, as the capture calls it.
+//     without a render target: the walk is called directly, as the capture calls it. A component without the switch
+//     that the capture would not draw anyway (here one made invisible) is kept out too but neither counted nor named.
 //   .LeavesOutConstantPins — a material that carries the switch but whose switched pin still compiles its constant
 //     (the "use constant" flag beside a wire, Thermal/ThermalBranchPins.h) is left out and named once, and is drawn
 //     after ClearConstantOnSwitchedPins; that call clears the flag on wired switched pins only. Editor builds (the flag
@@ -106,6 +107,9 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     AActor* Edited = Fx.World->SpawnActor<AActor>();
     AActor* Text = Fx.World->SpawnActor<AActor>();
     AActor* Glass = Fx.World->SpawnActor<AActor>();
+    AActor* Unseen = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* UnseenMesh = AddCube(Unseen, nullptr);   // no switch, but never drawn: invisible
+    UnseenMesh->SetVisibility(false);
     UStaticMeshComponent* PlainMesh = AddCube(Plain, nullptr);       // the engine's own material: no switch
     UStaticMeshComponent* EditedMesh = AddCube(Edited, Switched);
     UStaticMeshComponent* GlassMesh = AddTwoSlotMesh(Glass, Switched, SeeThrough);   // a car and its glass
@@ -117,7 +121,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     const int32 RowSlot = GetDefault<URsThermalBranchSettings>()->RowSlot;
     PlainMesh->SetCustomPrimitiveDataFloat(RowSlot, 7.0f);
 
-    AddExpectedMessagePlain(TEXT("left out of the thermal picture"), ELogVerbosity::Warning,
+    AddExpectedMessagePlain(TEXT("2 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
                             EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessagePlain(TEXT("1 see-through slot(s) are not drawn"), ELogVerbosity::Warning,
                             EAutomationExpectedMessageFlags::Contains, 1);
@@ -135,6 +139,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a mesh whose material has no switch is left out"), LeftOut(PlainMesh));
     TestTrue(TEXT("a component that is not a mesh, drawing a material with no switch, is left out"), LeftOut(Label));
     TestFalse(TEXT("a mesh whose material carries the switch is drawn"), LeftOut(EditedMesh));
+    TestTrue(TEXT("an invisible mesh with no switch is kept out of the capture too"), LeftOut(UnseenMesh));
     TestFalse(TEXT("a mesh with an opaque switched slot and an unswitched see-through slot is not left out"),
               LeftOut(GlassMesh));
     const TArray<float>& Data = PlainMesh->GetCustomPrimitiveData().Data;
