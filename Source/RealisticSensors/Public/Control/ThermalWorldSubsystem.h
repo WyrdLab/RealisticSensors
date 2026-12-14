@@ -9,6 +9,8 @@
 #include "Control/ThermalTimeSource.h"   // IThermalTimeSource — an outside owner of the clock (ADR-0037)
 #include "ThermalWorldSubsystem.generated.h"
 
+struct FEngineShowFlags;
+
 class UThermalObjectComponent;
 class UActorComponent;
 class UMaterialInstanceDynamic;
@@ -1462,9 +1464,12 @@ public:
      *                    from the origin looking straight down.
      * @param MPC         The collection that receives the SunShadow_* params; null (or no world
      *                    or instance) does nothing, not even the disable.
+     * @param AdjustShowFlags  Null renders with the capture's own show flags. Otherwise it changes a copy of them for
+     *                    this one render (the capture's own are put back after it).
      */
     void RenderSunShadowDepthForView(const USceneCaptureComponent2D* SensorView,
-                                     UMaterialParameterCollection* MPC);
+                                     UMaterialParameterCollection* MPC,
+                                     const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags = nullptr);
 
     /** Plugin content path of the shared sun-shadow depth render-target asset.
      *  Created by `ue_build_material.py`; the capture writes it, the thermal

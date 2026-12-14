@@ -6221,7 +6221,8 @@ bool UThermalWorldSubsystem::EnsureSunShadowCapture()
 }
 
 void UThermalWorldSubsystem::RenderSunShadowDepthForView(const USceneCaptureComponent2D* SensorView,
-                                                         UMaterialParameterCollection* MPC)
+                                                         UMaterialParameterCollection* MPC,
+                                                         const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags)
 {
     if (!MPC) { return; }
     UWorld* World = GetWorld();
@@ -6287,7 +6288,17 @@ void UThermalWorldSubsystem::RenderSunShadowDepthForView(const USceneCaptureComp
     const FVector Fwd   = SunShadowCapture->GetForwardVector();
 
     // --- Render the depth RT (synchronous; ordered before the thermal capture) -
-    SunShadowCapture->CaptureScene();
+    if (AdjustShowFlags)
+    {
+        const FEngineShowFlags Own = SunShadowCapture->ShowFlags;
+        AdjustShowFlags(SunShadowCapture->ShowFlags);
+        SunShadowCapture->CaptureScene();
+        SunShadowCapture->ShowFlags = Own;
+    }
+    else
+    {
+        SunShadowCapture->CaptureScene();
+    }
 
     // --- Push world→shadow basis to the MPC (capture-relative for LWC) -------
     // Material recovers, per ground pixel:

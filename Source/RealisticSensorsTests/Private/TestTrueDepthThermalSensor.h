@@ -101,9 +101,9 @@ protected:
         Super::RenderCapturePass();
     }
 
-    virtual void RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys) override
+    virtual void RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys, const bool bDepthOnlyShowFlags) override
     {
         SunShadowSwitch.Add(ReadTrueDepthSwitch());
-        Super::RenderSunShadowDepthMap(ThermalSubsys);
+        Super::RenderSunShadowDepthMap(ThermalSubsys, bDepthOnlyShowFlags);
     }
 };

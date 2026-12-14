@@ -4662,9 +4662,18 @@ void UThermalSensor::DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndO
     StageClock.Add(Stage, (FPlatformTime::Seconds() - Start) * 1000.0);
 }
 
-void UThermalSensor::RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys)
+void UThermalSensor::RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys, const bool bDepthOnlyShowFlags)
 {
-    ThermalSubsys.RenderSunShadowDepthForView(this, Config.ThermalSceneMPC);
+    if (!bDepthOnlyShowFlags)
+    {
+        ThermalSubsys.RenderSunShadowDepthForView(this, Config.ThermalSceneMPC);
+        return;
+    }
+    ThermalSubsys.RenderSunShadowDepthForView(this, Config.ThermalSceneMPC, [](FEngineShowFlags& Flags)
+    {
+        SetThermalPassShowFlags(Flags);
+        Flags.SetTranslucency(false);
+    });
 }
 
 bool UThermalSensor::PushTrueDepthParams(bool bCheckOn) const
@@ -5915,7 +5924,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
                 // same screen position and push them away, so swapped meshes would cast no shadow.
                 // Test: RealisticSensors.Thermal.TrueDepth.OffForTheSunShadowMap.
                 if (bTrueDepthCheckOn) { PushTrueDepthParams(false); }
-                RenderSunShadowDepthMap(*ThermalSubsys);
+                RenderSunShadowDepthMap(*ThermalSubsys, /*bDepthOnlyShowFlags=*/false);
                 if (bTrueDepthCheckOn) { PushTrueDepthParams(true); }
             }
             DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
@@ -6828,7 +6837,9 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         {
             {
                 RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
-                RenderSunShadowDepthMap(*ThermalSubsys);   // the scene's own materials cast the shadows here
+                // The scene's own materials cast the shadows here, so the capture runs their full base pass: what its
+                // depth does not need (lighting, post-processing, see-through work) is switched off for it.
+                RenderSunShadowDepthMap(*ThermalSubsys, /*bDepthOnlyShowFlags=*/true);
             }
             DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
         }

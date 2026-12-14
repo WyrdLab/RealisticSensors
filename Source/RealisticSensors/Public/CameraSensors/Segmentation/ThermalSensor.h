@@ -1161,8 +1161,11 @@ protected:
 
     /** ADR-0014: render the sun-POV depth shadow map for this sensor's view (the world's thermal subsystem does it).
      *  Virtual so a test sensor can see the state that render is sent with (ADR-0055: the check is off for it).
-     *  @param ThermalSubsys  The world's thermal subsystem. */
-    virtual void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys);
+     *  @param ThermalSubsys        The world's thermal subsystem.
+     *  @param bDepthOnlyShowFlags  Render it with the thermal pass's show flags and no translucency (branch mode:
+     *                              its depth needs none of the lighting, post-processing or see-through work the
+     *                              scene's own materials would bring); false keeps the capture's own (material mode). */
+    virtual void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
 
     /** ADR-0055: the pass instance a see-through slot draws through: the unchecked twin of Checked
      *  (`bTrueDepthCheck` 0), made on first use as a copy of Checked's values and kept in UncheckedTwins, so a checked
