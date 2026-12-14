@@ -53,9 +53,12 @@ enum class EThermalSourceMode : uint8
 
     /** No swap: the scene's own materials carry a switch and a thermal side (the scene tool,
      *  Content/Python/thermal_branch_scene.py, adds them), which this sensor's own view turns on with a post-process
-     *  user flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h). The per-actor and pooled
-     *  value sets are material mode's, unchanged; only the way they reach the pixel differs. A component that draws a
-     *  material with no switch is left out of the thermal picture (counted and named once in the log).
+     *  user flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h), heat sources included,
+     *  except an object's heat-pattern texture, which a private copy of its material carries (made once, at the first
+     *  resolve that sees it). The per-actor and pooled value sets are material mode's, unchanged; only the way they
+     *  reach the pixel differs. Several sensors of a world share its rows. A see-through slot draws solid through its
+     *  switch. A component that draws a material with no switch is left out of the thermal picture (counted and named
+     *  once in the log).
      *  TODO(thermal-branch): a working name; the final name is chosen before this mode replaces Material. */
     Branch     UMETA(DisplayName = "Branch (scene materials switch on the thermal view; no swap)"),
 };
@@ -1891,6 +1894,12 @@ private:
     friend class FRSThermalBranchLeavesOutUnswitchedTest;
     friend class FRSThermalBranchLaunchSwitchTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
+    /** Branch mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
+     *  material carries the switch (.SeeThroughSolid), a heat-pattern texture's private copy is made once
+     *  (.PrivateCopyOnce). */
+    friend class FRSThermalBranchSeveralSensorsTest;
+    friend class FRSThermalBranchSeeThroughSolidTest;
+    friend class FRSThermalBranchPrivateCopyOnceTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2055,8 +2064,13 @@ private:
      *  `UThermalWorldSubsystem::CollectTopHeatSources` — the top-N positional
      *  sources visible from each actor. Applies to ALL bindings (any rendered
      *  actor can receive per-pixel source contributions). Called each capture
-     *  from CaptureThermalPass, right after PushPerActorEnvironmentToMIDs. */
-    void PushPerActorHeatSourcesToMIDs() const;
+     *  from CaptureThermalPass, right after PushPerActorEnvironmentToMIDs.
+     *  @param OutBranchTexels  Branch mode: each binding's sources are put here, by its pass instance (row 0 then row 1
+     *                          of the texture, MaxHeatSourceSlots texels each), for the instance's line of the table,
+     *                          and the binding's texture is not written (branch mode does not read it). Null: material
+     *                          mode, the texture is written. */
+    void PushPerActorHeatSourcesToMIDs(
+        TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>* OutBranchTexels = nullptr) const;
 
     /** Set a scalar parameter on one of this sensor's pass instances, and on its twins when it has them
      *  (UncheckedTwins, DepthShiftTwins, ADR-0055). Every write to a pass instance goes through this function or
@@ -2186,17 +2200,18 @@ private:
      *  @param World  The sensor's world. */
     void ResolveBranchRows(UWorld& World);
 
-    /** Take the tables for this sensor: one sensor at a time draws through them (they are plugin assets, one pair for
-     *  the process). Free, or held by a sensor that has gone: taken, and this sensor's rows are resolved afresh. Held by
-     *  another live branch-mode sensor: refused, with one Error the first time.
-     *  @return True when this sensor holds the tables. */
-    bool ClaimBranchTables();
-
-    /** Give the tables up, when this sensor holds them (its teardown). */
-    void ReleaseBranchTables();
+    /** Leave the world's shared rows (TWorldRows), at this sensor's teardown: the world's next branch-mode capture
+     *  hands the rows out again without this sensor's keys, and this sensor's own rows and lines are forgotten. */
+    void LeaveBranchWorld();
 
     /** Forget this sensor's rows and lines: the next capture resolves them afresh and writes the tables whole. */
     void ResetBranchRows();
+
+    /** The world's rows brought up to date before this sensor's capture: when a sensor's view changed, the rows are
+     *  handed out again and written on the objects whose number changed (custom primitive data, never per capture);
+     *  when the rows moved since this sensor's index picture was built, it is built again.
+     *  @param World  The sensor's world. */
+    void UpdateBranchWorldRows(UWorld& World);
 
     /** The test switch rs.Thermal.Branch.ReplacesMaterialMode: while it is 1, a sensor whose source mode is Material is
      *  set to Branch, with one Warning each time. Called at the start (before anything reads the mode) and at every
@@ -2205,18 +2220,24 @@ private:
      *  @return True when it changed the mode. */
     bool ApplyBranchLaunchSwitch();
 
-    /** A refused sensor's capture: its pictures cleared to 0 (background) and read back, so its frames export whole
-     *  and show nothing of another sensor's rows.
-     *  @param TimingInfo  This capture's timing; its frame names the readbacks. */
-    void CaptureBranchBackground(const FSensorTimingInfo& TimingInfo);
+    /** An object's private copy of a slot's material, for a heat-pattern texture the table cannot carry: made once, the
+     *  first time a resolve finds the slot reading a value set with a texture, and set on the slot; a later resolve finds
+     *  it there and only points it at the texture when that changed. The copy is an instance of the slot's own material,
+     *  so every other view draws it as before; only the thermal side reads the texture.
+     *  @param Mesh     The object's component.
+     *  @param Slot     The slot.
+     *  @param Texture  The value set's heat-pattern texture.
+     *  @return The copy on the slot, or null when the slot has no material. */
+    UMaterialInstanceDynamic* EnsureBranchPrivateCopy(class UMeshComponent& Mesh, int32 Slot, class UTexture& Texture);
 
     /** Load and check the two table assets (size, format). Logs one Error and returns false when either is wrong:
      *  the capture then draws nothing rather than read a table it cannot write.
      *  @return True when both tables are usable. */
     bool LoadBranchTables();
 
-    /** Queue the table write before this capture's render: the scene line and every value line, read from the pass
-     *  instances now; the index picture too when a resolve made a new one.
+    /** Queue the table write before this capture's render: the scene line and every value line of this sensor (heat
+     *  sources included), read from the pass instances now; this sensor's index picture too when it was built again or
+     *  another sensor wrote the tables since (the tables serve every sensor of the process, each before its capture).
      *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass. */
     void EnqueueBranchTableWrite(float EmitMaterialId);
 
@@ -2234,13 +2255,18 @@ private:
     TMap<TObjectKey<UMaterialInstanceDynamic>, int32> BranchLineOf;
     /** Free line numbers, ascending: a new instance takes the lowest. */
     TArray<int32> BranchFreeLines;
-    /** The index picture's rows, kept across resolves: a component's row stays its own while the component holds it
-     *  (RS::Thermal::Branch::FIndexBuilder). */
-    RS::Thermal::Branch::FIndexBuilder BranchIndex;
-    /** The index picture the last resolve made, waiting for the next table write (empty once written). */
-    TArray<float> BranchPendingIndexTexels;
-    /** Whether the values picture still has to be written whole (after a resolve: stale lines go). */
-    bool bBranchWriteWholeValues = true;
+    /** This sensor's cells of the index picture: the default line of each column and the cells of each key a resolve
+     *  gave an object (RS::Thermal::Branch::FSensorCells). The rows that carry the keys are the world's. */
+    RS::Thermal::Branch::FSensorCells BranchCells;
+    /** This sensor's index picture, built from the world's rows and BranchCells; rebuilt when either changed. */
+    TArray<float> BranchIndexTexels;
+    /** The world rows' generation BranchIndexTexels was built at (TWorldRows::GetGeneration); none before the first. */
+    TOptional<uint32> BranchIndexGeneration;
+    /** True while BranchIndexTexels has not been written to the index table since it was built. */
+    bool bBranchIndexUnwritten = true;
+    /** Each binding's heat sources of this capture, by its pass instance (PushPerActorHeatSourcesToMIDs): written into
+     *  the instance's line. */
+    TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>> BranchHeatTexels;
     /** The index table asset (/RealisticSensors/Rendering/RT_ThermalBranchIndex), loaded by LoadBranchTables. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> BranchIndexRT;

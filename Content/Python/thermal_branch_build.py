@@ -5,23 +5,29 @@ switch on for its own view with one bit of the view's post-process user flags. T
 that needs (the scene tool, thermal_branch_scene.py, puts them into a project's materials):
 
   /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
-  /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 8 x 4096: line 0 = the scene line, then value sets
+  /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 136 x 4096: line 0 = the scene line, then value sets
+      (8 texels of scalars, then 2 x 64 of heat sources)
       Layout: Source/RealisticSensors/Public/Thermal/ThermalBranchTable.h. The sensor writes both whole before its
       captures; the size here must be that header's (the sensor refuses any other, and logs why).
   /RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide
       in:  Column (scalar; the material's ThermalColumn parameter)
       out: Flag (1 in a view whose user flags carry the bit, else 0), Emissive (the thermal pixel where Flag is 1,
            else 0)
+      The object's heat-pattern texture is a texture parameter of the function, ThermalDataTex, read at the mesh's UV
+      0 by a sample node of its own, as M_ThermalPass reads it: the engine's default texture until an object's private
+      copy of its material sets its own (the sensor makes that copy once, for an object with such a texture).
       One Custom node, so the branch is a real one: the legacy material translator turns an If node into a lerp, and
       both sides would then run in every view. The pixel is M_ThermalPass's, node for node, from
       Shaders/Private/ThermalSide.ush. The object's row is custom primitive data slot RowSlot (a ScalarParameter
       'ThermalRow' with custom primitive data on), the view bit ViewUserFlagBit: both read from the project's
       URsThermalBranchSettings when this script runs, so a change of either needs a rerun.
   /RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch
-      in:  Flag, and the material's own BaseColor, Metallic, Specular, Roughness, Emissive, plus SensorEmissive
-      out: BaseColor, Metallic, Specular, Roughness, Emissive: the own value where Flag is 0 (passed through, untouched),
-           the sensor's look where it is 1 (BaseColor 0, Metallic 0, Specular 0, Roughness 1, Emissive = SensorEmissive:
-           with lighting off the engine draws BaseColor plus Emissive, so the pixel is the emissive alone).
+      in:  Flag, and the material's own BaseColor, Metallic, Specular, Roughness, Emissive, Opacity, plus SensorEmissive
+      out: BaseColor, Metallic, Specular, Roughness, Emissive, Opacity: the own value where Flag is 0 (passed through,
+           untouched), the sensor's look where it is 1 (BaseColor 0, Metallic 0, Specular 0, Roughness 1, Emissive =
+           SensorEmissive: with lighting off the engine draws BaseColor plus Emissive, so the pixel is the emissive
+           alone; Opacity 1: a see-through material draws solid, its pixel unmixed with what is behind it, as glass is
+           to a thermal camera).
       It names no sensor: any sensor that draws through emissive can sit behind it.
 
 IDEMPOTENCE: each asset is made when missing and rebuilt in place when present (its nodes cleared and made again), so
@@ -49,18 +55,29 @@ P_FUNCS = "/RealisticSensors/Materials/MaterialFunctions"
 P_INDEX = P_RENDER + "/RT_ThermalBranchIndex"
 P_VALUES = P_RENDER + "/RT_ThermalBranchValues"
 P_SHADOW = P_RENDER + "/RT_SunShadowDepth"
+DEFAULT_TEXTURE = "/Engine/EngineResources/DefaultTexture"   # M_ThermalPass's ThermalDataTex default
 P_SIDE = P_FUNCS + "/MF_ThermalSide"
 P_SWITCH = P_FUNCS + "/MF_SensorSwitch"
 
 # NOTE: Thermal/ThermalBranchTable.h's IndexColumns, LineTexels and TableRows. The sensor checks the sizes it loads.
 INDEX_SIZE = (64, 4096)
-VALUES_SIZE = (8, 4096)
+VALUES_SIZE = (136, 4096)
 
 INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
+# A see-through surface draws in the translucency pass, which keeps no depth between its surfaces: a two-sided sheet's
+# far side (a car's far window, seen through its near one) can then land on top of its near side. In the thermal view
+# a see-through surface draws its front faces only, the near side, as an opaque one would show it.
+# DEBT: two front faces of see-through surfaces over one pixel still land in draw order, not nearest first (seen on a
+# car from the side: a few percent of its pixels, at the windscreen and the rear window), and a camera that sees only a sheet's back faces
+# (one inside a car) does not see the sheet. The proper version keeps the nearest see-through surface per pixel (a depth
+# written for it in the thermal view).
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
+             "#if MATERIALBLENDING_TRANSLUCENT || MATERIALBLENDING_ALPHACOMPOSITE\n"
+             "    clip(Parameters.TwoSidedSign);\n"
+             "#endif\n"
              "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
-             "                         ShadowPos, ShadowNormal);\n"
+             "                         ShadowPos, ShadowNormal, TexR);\n"
              "}\n"
              "return float3(0.0, 0.0, 0.0);")
 
@@ -249,15 +266,29 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     t_index = texture_object(fn, index_rt, -1200, 700)
     t_values = texture_object(fn, values_rt, -1200, 800)
     t_shadow = texture_object(fn, shadow, -1200, 900)
+    # The heat-pattern texture, as M_ThermalPass samples it (ThermalDataTex at UV 0, colour sampler); its R is the
+    # texture's term. The sample sits outside the branch, so the engine takes its UV derivatives as for any sample.
+    t_heat = fn_expr(fn, unreal.MaterialExpressionTextureObjectParameter, -1600, 1000)
+    t_heat.set_editor_property("parameter_name", "ThermalDataTex")
+    t_heat.set_editor_property("texture", EAL.load_asset(DEFAULT_TEXTURE))
+    t_heat.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_COLOR)
+    uv0 = fn_expr(fn, unreal.MaterialExpressionTextureCoordinate, -1600, 1100)
+    uv0.set_editor_property("coordinate_index", 0)
+    t_sample = fn_expr(fn, unreal.MaterialExpressionTextureSample, -1200, 1000)
+    t_sample.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_COLOR)
+    wire(t_heat, t_sample, "Tex")
+    wire(uv0, t_sample, "UVs")
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
-    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal")
+    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
+            "TexR")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
                      (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
                      (vn, "ShadowNormal")):
         wire(src, side, pin)
+    wire(t_sample, side, "TexR", "R")
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
     wire(side, fn_output(fn, "Emissive", 1, 300), "")
     drop_unused_pins(fn)
@@ -265,8 +296,8 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 12:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 12" % nodes)
+    if nodes != 15:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 15" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 
@@ -277,6 +308,7 @@ SWITCHED = (
     ("Specular", "OwnSpecular", "s", "0.0"),
     ("Roughness", "OwnRoughness", "s", "1.0"),
     ("Emissive", "OwnEmissive", "v3", "SensorEmissive"),
+    ("Opacity", "OwnOpacity", "s", "1.0"),
 )
 
 

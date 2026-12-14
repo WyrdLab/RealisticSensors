@@ -43,6 +43,22 @@ namespace RS::Thermal::Branch
         return Line;
     }
 
+    void PackHeatSources(FLine& Line, TConstArrayView<FLinearColor> PosTempK, TConstArrayView<FLinearColor> Vis)
+    {
+        auto Put = [&Line](int32 Texel, const FLinearColor& C)
+        {
+            Line.V[Texel * 4 + 0] = C.R;
+            Line.V[Texel * 4 + 1] = C.G;
+            Line.V[Texel * 4 + 2] = C.B;
+            Line.V[Texel * 4 + 3] = C.A;
+        };
+        for (int32 i = 0; i < HeatSourceSlots; ++i)
+        {
+            Put(ScalarTexels + i, PosTempK.IsValidIndex(i) ? PosTempK[i] : FLinearColor::Transparent);
+            Put(ScalarTexels + HeatSourceSlots + i, Vis.IsValidIndex(i) ? Vis[i] : FLinearColor::Transparent);
+        }
+    }
+
     FLine PackSceneLine(const FSceneValues& Scene)
     {
         FLine Line;
@@ -86,13 +102,13 @@ namespace RS::Thermal::Branch
         return bOn ? (Base | Mask) : (Base & ~Mask);
     }
 
-    void FIndexBuilder::BeginResolve()
+    void FSensorCells::BeginResolve()
     {
         for (int32 c = 0; c < IndexColumns; ++c) { Defaults[c] = 0; }
-        for (bool& H : Held) { H = false; }
+        Held.Reset();
     }
 
-    void FIndexBuilder::SetDefault(int32 Column, int32 Line)
+    void FSensorCells::SetDefault(int32 Column, int32 Line)
     {
         if (Column >= 0 && Column < IndexColumns)
         {
@@ -100,113 +116,77 @@ namespace RS::Thermal::Branch
         }
     }
 
-    int32 FIndexBuilder::RowFor(TConstArrayView<FCell> Cells, bool& bOutConflict)
+    FString FSensorCells::KeyFor(TConstArrayView<FCell> Cells, bool& bOutConflict)
     {
         bOutConflict = false;
         TArray<int32> ByColumn;
-        ByColumn.Init(0, IndexColumns);
-        TArray<bool> Named;
-        Named.Init(false, IndexColumns);
+        ByColumn.Init(INDEX_NONE, IndexColumns);
         bool bAllDefault = true;
         for (const FCell& Cell : Cells)
         {
             if (Cell.Column < 0 || Cell.Column >= IndexColumns) { continue; }
-            if (Named[Cell.Column])
+            if (ByColumn[Cell.Column] != INDEX_NONE)
             {
                 bOutConflict |= ByColumn[Cell.Column] != Cell.Line;
                 continue;   // the first slot of a column is kept
             }
-            Named[Cell.Column] = true;
             ByColumn[Cell.Column] = Cell.Line;
             bAllDefault &= Cell.Line == Defaults[Cell.Column];
         }
-        if (bAllDefault) { return 0; }
+        if (bAllDefault) { return FString(); }
 
-        // The key names only the columns the object named: two objects that agree there share a row, and a column
-        // neither named reads the default in both.
+        // The key names only the columns the object named: two objects that agree there share it, and a column neither
+        // named reads the default in both.
         FString Key;
         for (int32 c = 0; c < IndexColumns; ++c)
         {
-            if (Named[c]) { Key += FString::Printf(TEXT("%d:%d;"), c, ByColumn[c]); }
+            if (ByColumn[c] != INDEX_NONE) { Key += FString::Printf(TEXT("%d:%d;"), c, ByColumn[c]); }
         }
-        if (const int32* Found = RowOfKey.Find(Key))
-        {
-            Held[*Found - 1] = true;
-            return *Found;
-        }
-        int32 Row = INDEX_NONE;
-        if (FreeRows.Num() > 0)
-        {
-            Row = FreeRows[0];
-            FreeRows.RemoveAt(0);
-        }
-        else if (1 + Rows.Num() < TableRows)
-        {
-            Rows.AddDefaulted();
-            RowKeys.AddDefaulted();
-            Held.Add(false);
-            Row = Rows.Num();   // row 0 is the defaults' own
-        }
-        if (Row == INDEX_NONE) { return INDEX_NONE; }
-        for (int32 c = 0; c < IndexColumns; ++c)
-        {
-            if (!Named[c]) { ByColumn[c] = INDEX_NONE; }   // not named: the column's default
-        }
-        Rows[Row - 1] = MoveTemp(ByColumn);
-        RowKeys[Row - 1] = Key;
-        Held[Row - 1] = true;
-        ++NumUsed;
-        RowOfKey.Add(MoveTemp(Key), Row);
-        return Row;
+        if (!CellsOfKey.Contains(Key)) { CellsOfKey.Add(Key, MoveTemp(ByColumn)); }
+        Held.Add(Key);
+        return Key;
     }
 
-    bool FIndexBuilder::KeepRow(int32 Row)
+    bool FSensorCells::KeepKey(const FString& Key)
     {
-        if (Row < 1 || Row > Rows.Num() || Rows[Row - 1].Num() == 0) { return false; }
-        Held[Row - 1] = true;
+        if (Key.IsEmpty() || !CellsOfKey.Contains(Key)) { return false; }
+        Held.Add(Key);
         return true;
     }
 
-    void FIndexBuilder::EndResolve()
+    void FSensorCells::EndResolve()
     {
-        for (int32 i = 0; i < Rows.Num(); ++i)
+        for (auto It = CellsOfKey.CreateIterator(); It; ++It)
         {
-            if (Held[i] || Rows[i].Num() == 0) { continue; }
-            RowOfKey.Remove(RowKeys[i]);
-            Rows[i].Reset();
-            RowKeys[i].Reset();
-            FreeRows.Add(i + 1);
-            --NumUsed;
+            if (!Held.Contains(It.Key())) { It.RemoveCurrent(); }
         }
-        FreeRows.Sort();
     }
 
-    TArray<bool> FIndexBuilder::LinesRead() const
+    TArray<bool> FSensorCells::LinesRead() const
     {
         TArray<bool> Read;
         Read.Init(false, TableRows);
         auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < TableRows) { Read[Line] = true; } };
         for (int32 c = 0; c < IndexColumns; ++c) { Mark(Defaults[c]); }
-        for (const TArray<int32>& Row : Rows)
+        for (const TPair<FString, TArray<int32>>& Pair : CellsOfKey)
         {
-            for (const int32 Line : Row) { Mark(Line); }   // a free row is empty; INDEX_NONE is not a line
+            for (const int32 Line : Pair.Value) { Mark(Line); }   // INDEX_NONE is not a line
         }
         return Read;
     }
 
-    TArray<float> FIndexBuilder::BuildTexels() const
+    TArray<float> FSensorCells::BuildTexels(TFunctionRef<const FString*(int32 Row)> RowKey) const
     {
         TArray<float> Texels;
         Texels.SetNumZeroed(IndexColumns * TableRows);
-        // Every row, the free ones too: they read the defaults, so an object still carrying a number no row holds any
-        // more draws its kind's values, never background and never another object's.
         for (int32 Row = 0; Row < TableRows; ++Row)
         {
-            const bool bOwn = Row > 0 && Row <= Rows.Num() && Rows[Row - 1].Num() > 0;
+            const FString* Key = Row > 0 ? RowKey(Row) : nullptr;
+            const TArray<int32>* Own = Key ? CellsOfKey.Find(*Key) : nullptr;
             for (int32 c = 0; c < IndexColumns; ++c)
             {
-                const int32 Own = bOwn ? Rows[Row - 1][c] : INDEX_NONE;
-                Texels[Row * IndexColumns + c] = static_cast<float>(Own != INDEX_NONE ? Own : Defaults[c]);
+                const int32 Line = Own ? (*Own)[c] : INDEX_NONE;
+                Texels[Row * IndexColumns + c] = static_cast<float>(Line != INDEX_NONE ? Line : Defaults[c]);
             }
         }
         return Texels;

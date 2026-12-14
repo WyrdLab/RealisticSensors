@@ -2,6 +2,9 @@
 #include "Thermal/ThermalBranchPins.h"
 
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionMakeMaterialAttributes.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialFunctionInterface.h"
 
 namespace RS::Thermal::Branch
 {
@@ -20,6 +23,7 @@ namespace RS::Thermal::Branch
             case MP_Specular:      Visit(Data.Specular);      return true;
             case MP_Roughness:     Visit(Data.Roughness);     return true;
             case MP_EmissiveColor: Visit(Data.EmissiveColor); return true;
+            case MP_Opacity:       Visit(Data.Opacity);       return true;
             default:               return false;
             }
         }
@@ -27,7 +31,8 @@ namespace RS::Thermal::Branch
 
     TConstArrayView<EMaterialProperty> SwitchedPins()
     {
-        static const EMaterialProperty Pins[] = { MP_BaseColor, MP_Metallic, MP_Specular, MP_Roughness, MP_EmissiveColor };
+        static const EMaterialProperty Pins[] = { MP_BaseColor, MP_Metallic, MP_Specular, MP_Roughness, MP_EmissiveColor,
+                                                  MP_Opacity };
         return MakeArrayView(Pins);
     }
 
@@ -65,6 +70,25 @@ namespace RS::Thermal::Branch
         return Out;
     }
 
+    bool OpacityBypassesSwitch(const UMaterial& Material)
+    {
+        const UMaterialEditorOnlyData* Data = Material.GetEditorOnlyData();
+        if (!Data) { return false; }
+        const FExpressionInput* Opacity = &Data->Opacity;
+        if (Material.bUseMaterialAttributes)
+        {
+            const UMaterialExpressionMakeMaterialAttributes* Make =
+                Cast<UMaterialExpressionMakeMaterialAttributes>(Data->MaterialAttributes.Expression);
+            if (!Make) { return false; }
+            Opacity = &Make->Opacity;
+        }
+        if (!Opacity->Expression) { return false; }
+        const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Opacity->Expression);
+        // The plugin's switch, named by its asset (Content/Python/thermal_branch_build.py, P_SWITCH).
+        static const FString SwitchPath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch");
+        return !(Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SwitchPath);
+    }
+
     FString PinName(EMaterialProperty Pin)
     {
         switch (Pin)
@@ -74,6 +98,7 @@ namespace RS::Thermal::Branch
         case MP_Specular:      return TEXT("Specular");
         case MP_Roughness:     return TEXT("Roughness");
         case MP_EmissiveColor: return TEXT("EmissiveColor");
+        case MP_Opacity:       return TEXT("Opacity");
         default:               return FString::Printf(TEXT("pin %d"), static_cast<int32>(Pin));
         }
     }

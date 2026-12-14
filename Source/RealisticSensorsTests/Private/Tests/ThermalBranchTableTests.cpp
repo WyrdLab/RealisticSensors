@@ -3,8 +3,9 @@
 // The sensor packs the table with these functions and ThermalSide.ush reads it at fixed positions, so the positions
 // are what these tests pin: a scalar moved in the C++ without the shader (or the reverse) draws a wrong value with no
 // error anywhere. The index tests pin the row rules: row 0 is "no number", equal objects share a row, a column an
-// object never named reads its kind's line, and a row stays with the components that hold it across resolves (a
-// hidden mesh that is not walked again never draws another object's row).
+// object never named reads its kind's line, a row stays with the components that hold it across resolves (a hidden
+// mesh that is not walked again never draws another object's row), and two sensors of one world share one row per
+// object, each reading its own cells there.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
@@ -110,52 +111,61 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchTableIndexRowsTest::RunTest(const FString& Parameters)
 {
-    FIndexBuilder B;
+    // One sensor, its world rows: what a key is, which row it gets, and what the sensor's index picture says there.
+    FSensorCells B;
+    TWorldRows<int32, int32> Rows;
+    B.BeginResolve();
     B.SetDefault(0, 1);   // untyped materials: the ambient line
     B.SetDefault(2, 2);   // type 1: its type line
     bool bConflict = false;
 
     // An object whose every slot reads its kind's line needs no number.
     const FCell Kind[] = { {0, 1}, {2, 2} };
-    TestEqual(TEXT("all defaults -> row 0"), B.RowFor(Kind, bConflict), 0);
+    TestTrue(TEXT("all defaults -> no key"), B.KeyFor(Kind, bConflict).IsEmpty());
     TestFalse(TEXT("no conflict"), bConflict);
-    TestEqual(TEXT("no cells -> row 0"), B.RowFor({}, bConflict), 0);
+    TestTrue(TEXT("no cells -> no key"), B.KeyFor({}, bConflict).IsEmpty());
 
-    // Its own value set (a bound actor, a member level) takes a row; an equal object shares it.
+    // Its own value set (a bound actor, a member level) gets a key; an equal object the same key.
     const FCell Own[] = { {0, 5} };
-    const int32 R1 = B.RowFor(Own, bConflict);
-    TestEqual(TEXT("first own row is 1"), R1, 1);
-    TestEqual(TEXT("an equal object shares it"), B.RowFor(Own, bConflict), R1);
     const FCell Other[] = { {0, 6}, {2, 2} };
-    TestEqual(TEXT("a different object takes row 2"), B.RowFor(Other, bConflict), 2);
-    TestEqual(TEXT("rows in use"), B.NumRows(), 3);
-
-    // Two slots of one column with different lines: the first is kept, the conflict is reported.
-    const FCell Clash[] = { {0, 7}, {0, 8} };
-    const int32 R3 = B.RowFor(Clash, bConflict);
-    TestTrue(TEXT("conflict reported"), bConflict);
-    // Columns out of range are skipped.
+    const FCell Clash[] = { {0, 7}, {0, 8} };   // two slots of one column, different lines: the first is kept
     const FCell Out[] = { {-1, 9}, {IndexColumns, 9} };
-    TestEqual(TEXT("out-of-range columns -> row 0"), B.RowFor(Out, bConflict), 0);
+    const FCell Hidden[] = { {0, 0} };          // Hide: line 0 differs from a default
+    TMap<int32, FString> KeyOf;
+    KeyOf.Add(10, B.KeyFor(Own, bConflict));
+    KeyOf.Add(11, B.KeyFor(Own, bConflict));
+    KeyOf.Add(12, B.KeyFor(Other, bConflict));
+    KeyOf.Add(13, B.KeyFor(Clash, bConflict));
+    TestTrue(TEXT("conflict reported"), bConflict);
+    TestTrue(TEXT("out-of-range columns -> no key"), B.KeyFor(Out, bConflict).IsEmpty());
+    KeyOf.Add(14, B.KeyFor(Hidden, bConflict));
+    TestEqual(TEXT("an equal object shares the key"), KeyOf[10], KeyOf[11]);
+    B.EndResolve();
+    TestEqual(TEXT("keys held"), B.NumKeys(), 4);
 
-    const TArray<float> T = B.BuildTexels();
+    Rows.SetSensor(1, MoveTemp(KeyOf));
+    TArray<TPair<int32, int32>> Changed;
+    TestEqual(TEXT("nothing full"), Rows.Recompute(Changed), 0);
+    TestEqual(TEXT("rows: 0 and four keys"), Rows.NumRows(), 5);
+    TestEqual(TEXT("five objects numbered"), Changed.Num(), 5);
+    TestEqual(TEXT("first own row is 1"), Rows.RowOfObject(10), 1);
+    TestEqual(TEXT("an equal object shares it"), Rows.RowOfObject(11), 1);
+    TestEqual(TEXT("a different object takes row 2"), Rows.RowOfObject(12), 2);
+    TestEqual(TEXT("an object with no key has row 0"), Rows.RowOfObject(99), 0);
+
+    const TArray<float> T = B.BuildTexels([&Rows](int32 Row) { return Rows.SensorKeyOfRow(Row, 1); });
     TestEqual(TEXT("texel count"), T.Num(), IndexColumns * TableRows);
     auto At = [&T](int32 Row, int32 Column) { return T[Row * IndexColumns + Column]; };
     TestEqual(TEXT("row 0 col 0 = default"), At(0, 0), 1.0f);
     TestEqual(TEXT("row 0 col 2 = default"), At(0, 2), 2.0f);
     TestEqual(TEXT("row 0 col 1 = none"), At(0, 1), 0.0f);
-    TestEqual(TEXT("row 1 col 0 = own"), At(R1, 0), 5.0f);
+    TestEqual(TEXT("row 1 col 0 = own"), At(1, 0), 5.0f);
     // A column the object never named reads its kind's line (another material of the object's).
-    TestEqual(TEXT("row 1 col 2 = default"), At(R1, 2), 2.0f);
+    TestEqual(TEXT("row 1 col 2 = default"), At(1, 2), 2.0f);
     TestEqual(TEXT("row 2 col 2 named = its line"), At(2, 2), 2.0f);
-    TestEqual(TEXT("row 3 col 0 = the first slot's"), At(R3, 0), 7.0f);
+    TestEqual(TEXT("the clash row reads the first slot's"), At(Rows.RowOfObject(13), 0), 7.0f);
+    TestEqual(TEXT("a line-0 cell keeps the 0"), At(Rows.RowOfObject(14), 0), 0.0f);
     TestEqual(TEXT("an unused row reads the defaults"), At(TableRows - 1, 0), 1.0f);
-
-    // A row that names a column with line 0 (Hide: nothing to draw) keeps the 0, not the default.
-    const FCell Hidden[] = { {0, 0} };
-    const int32 RH = B.RowFor(Hidden, bConflict);
-    TestTrue(TEXT("a line-0 cell differs from a default"), RH > 0);
-    TestEqual(TEXT("its cell reads 0"), B.BuildTexels()[RH * IndexColumns + 0], 0.0f);
     return true;
 }
 
@@ -165,19 +175,24 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchTableIndexFullTest::RunTest(const FString& Parameters)
 {
-    FIndexBuilder B;
+    FSensorCells B;
+    TWorldRows<int32, int32> Rows;
+    B.BeginResolve();
     bool bConflict = false;
-    int32 Last = 0;
-    for (int32 i = 1; i < TableRows; ++i)
+    TMap<int32, FString> KeyOf;
+    for (int32 i = 1; i <= TableRows; ++i)   // one object more than rows 1 .. TableRows - 1
     {
         const FCell C[] = { {0, i} };
-        Last = B.RowFor(C, bConflict);
+        KeyOf.Add(i, B.KeyFor(C, bConflict));
     }
-    TestEqual(TEXT("the last row is TableRows - 1"), Last, TableRows - 1);
-    const FCell Extra[] = { {0, TableRows + 7} };
-    TestEqual(TEXT("a full table refuses"), B.RowFor(Extra, bConflict), static_cast<int32>(INDEX_NONE));
-    const FCell Again[] = { {0, 3} };
-    TestEqual(TEXT("a known row is still found"), B.RowFor(Again, bConflict), 3);
+    B.EndResolve();
+    Rows.SetSensor(1, MoveTemp(KeyOf));
+    TArray<TPair<int32, int32>> Changed;
+    TestEqual(TEXT("one object finds no row"), Rows.Recompute(Changed), 1);
+    TestEqual(TEXT("every row is in use"), Rows.NumRows(), TableRows);
+    TestEqual(TEXT("the first object takes row 1"), Rows.RowOfObject(1), 1);
+    TestEqual(TEXT("the last row is TableRows - 1"), Rows.RowOfObject(TableRows - 1), TableRows - 1);
+    TestEqual(TEXT("past it: row 0"), Rows.RowOfObject(TableRows), 0);
     return true;
 }
 
@@ -187,67 +202,187 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchTableRowsStayTest::RunTest(const FString& Parameters)
 {
-    FIndexBuilder B;
+    FSensorCells B;
+    TWorldRows<int32, int32> Rows;
     bool bConflict = false;
-    auto Cell = [](int32 Column, int32 Line) { return FCell{ Column, Line }; };
+    TArray<TPair<int32, int32>> Changed;
+    const int32 A = 1, Bo = 2, C = 3;
+    auto Key = [&B, &bConflict](int32 Line)
+    {
+        const FCell Cell[] = { {0, Line} };
+        return B.KeyFor(Cell, bConflict);
+    };
 
     // Resolve 1: A and B each take a row of their own.
     B.BeginResolve();
     B.SetDefault(0, 1);
-    const FCell A1[] = { Cell(0, 5) };
-    const FCell B1[] = { Cell(0, 6) };
-    const int32 RowA = B.RowFor(A1, bConflict);
-    const int32 RowB = B.RowFor(B1, bConflict);
-    B.EndResolve();
-    TestEqual(TEXT("A takes row 1"), RowA, 1);
-    TestEqual(TEXT("B takes row 2"), RowB, 2);
+    {
+        TMap<int32, FString> KeyOf;
+        KeyOf.Add(A, Key(5));
+        KeyOf.Add(Bo, Key(6));
+        B.EndResolve();
+        Rows.SetSensor(1, MoveTemp(KeyOf));
+    }
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("A takes row 1"), Rows.RowOfObject(A), 1);
+    TestEqual(TEXT("B takes row 2"), Rows.RowOfObject(Bo), 2);
 
-    // Resolve 2: A is hidden (not walked) and keeps its row; B's values changed, so it takes another row. Row 1 must
-    // not go to B, and keeps A's cells.
+    // Resolve 2: A is hidden (not walked) and keeps its key, so its row; B's values changed. Row 1 must not go to B,
+    // and keeps A's cells.
     B.BeginResolve();
     B.SetDefault(0, 1);
-    TestTrue(TEXT("A keeps row 1"), B.KeepRow(RowA));
-    const FCell B2[] = { Cell(0, 7) };
-    const int32 RowB2 = B.RowFor(B2, bConflict);
-    B.EndResolve();
-    TestTrue(TEXT("B does not get A's row"), RowB2 != RowA);
-    TestEqual(TEXT("B takes a new row (its old one is still held during the walk)"), RowB2, 3);
-    TestEqual(TEXT("rows in use: 0, A, B"), B.NumRows(), 3);
     {
-        const TArray<float> T = B.BuildTexels();
-        TestEqual(TEXT("row 1 still reads A's line"), T[RowA * IndexColumns + 0], 5.0f);
-        TestEqual(TEXT("row 2, freed, reads the default"), T[RowB * IndexColumns + 0], 1.0f);
+        TMap<int32, FString> KeyOf;
+        const FString* HeldA = Rows.SensorKeyOf(1, A);
+        TestTrue(TEXT("A's key is known"), HeldA && B.KeepKey(*HeldA));
+        KeyOf.Add(A, *HeldA);
+        KeyOf.Add(Bo, Key(7));
+        B.EndResolve();
+        Rows.SetSensor(1, MoveTemp(KeyOf));
+    }
+    Changed.Reset();
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("A keeps row 1"), Rows.RowOfObject(A), 1);
+    TestEqual(TEXT("B's new key takes the row it freed"), Rows.RowOfObject(Bo), 2);
+    TestEqual(TEXT("nothing moved row"), Changed.Num(), 0);
+    TestEqual(TEXT("rows in use: 0, A, B"), Rows.NumRows(), 3);
+    {
+        const TArray<float> T = B.BuildTexels([&Rows](int32 Row) { return Rows.SensorKeyOfRow(Row, 1); });
+        TestEqual(TEXT("row 1 still reads A's line"), T[1 * IndexColumns + 0], 5.0f);
+        TestEqual(TEXT("row 2 reads B's new line"), T[2 * IndexColumns + 0], 7.0f);
         const TArray<bool> Read = B.LinesRead();
         TestTrue(TEXT("A's line is read"), Read[5]);
         TestFalse(TEXT("B's old line is not read"), Read[6]);
         TestTrue(TEXT("B's line is read"), Read[7]);
         TestTrue(TEXT("the default line is read"), Read[1]);
     }
-    TestFalse(TEXT("a freed row cannot be kept"), B.KeepRow(RowB));
-    TestFalse(TEXT("row 0 is not a kept row"), B.KeepRow(0));
-    TestFalse(TEXT("a row out of range is not a kept row"), B.KeepRow(TableRows + 3));
+    TestFalse(TEXT("an empty key is not kept"), B.KeepKey(FString()));
+    TestFalse(TEXT("an unknown key is not kept"), B.KeepKey(TEXT("0:6;")));
 
-    // Resolve 3: A still hidden; a new object C takes the lowest free row (B's old one), never A's.
+    // Resolve 3: A is gone: its row is freed and the next new object, C, takes it.
     B.BeginResolve();
     B.SetDefault(0, 1);
-    TestTrue(TEXT("A keeps row 1 again"), B.KeepRow(RowA));
-    TestEqual(TEXT("B is found at its row"), B.RowFor(B2, bConflict), RowB2);
-    const FCell C3[] = { Cell(0, 8) };
-    TestEqual(TEXT("C takes the freed row 2"), B.RowFor(C3, bConflict), 2);
-    B.EndResolve();
-
-    // Resolve 4: A is gone (nobody holds row 1): it is freed and handed out next.
-    B.BeginResolve();
-    B.SetDefault(0, 1);
-    TestEqual(TEXT("B"), B.RowFor(B2, bConflict), RowB2);
-    TestEqual(TEXT("C"), B.RowFor(C3, bConflict), 2);
-    B.EndResolve();
-    TestFalse(TEXT("A's row is free"), B.KeepRow(RowA));
+    {
+        TMap<int32, FString> KeyOf;
+        KeyOf.Add(Bo, Key(7));
+        KeyOf.Add(C, Key(8));
+        B.EndResolve();
+        Rows.SetSensor(1, MoveTemp(KeyOf));
+    }
+    Changed.Reset();
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("B stays"), Rows.RowOfObject(Bo), 2);
+    TestEqual(TEXT("C takes A's freed row"), Rows.RowOfObject(C), 1);
+    TestEqual(TEXT("A has row 0"), Rows.RowOfObject(A), 0);
     TestFalse(TEXT("A's line is not read"), B.LinesRead()[5]);
-    B.BeginResolve();
-    const FCell D[] = { Cell(0, 9) };
-    TestEqual(TEXT("D takes row 1"), B.RowFor(D, bConflict), 1);
-    B.EndResolve();
+    TestEqual(TEXT("A and C changed"), Changed.Num(), 2);
+
+    // A recompute with no change moves nothing.
+    Changed.Reset();
+    const uint32 Before = Rows.GetGeneration();
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("no change"), Changed.Num(), 0);
+    TestTrue(TEXT("the generation moves"), Rows.GetGeneration() != Before);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableTwoSensorsTest,
+    "RealisticSensors.Thermal.BranchTable.TwoSensors",
+    TestFlags)
+bool FRSThermalBranchTableTwoSensorsTest::RunTest(const FString& Parameters)
+{
+    // Two sensors of one world: an object carries one row for both, and each sensor's picture reads its own cells there.
+    FSensorCells S1, S2;
+    TWorldRows<int32, int32> Rows;
+    bool bConflict = false;
+    auto Key = [&bConflict](FSensorCells& Cells, int32 Line)
+    {
+        const FCell Cell[] = { {0, Line} };
+        return Cells.KeyFor(Cell, bConflict);
+    };
+    // Objects 1 and 2 are equal to sensor 1 (line 5) and differ to sensor 2 (lines 3 and 4); object 3 has a key only in
+    // sensor 2 (sensor 1 leaves it out or draws it at its kind's values).
+    S1.BeginResolve();
+    S1.SetDefault(0, 1);
+    {
+        TMap<int32, FString> KeyOf;
+        KeyOf.Add(1, Key(S1, 5));
+        KeyOf.Add(2, Key(S1, 5));
+        S1.EndResolve();
+        Rows.SetSensor(100, MoveTemp(KeyOf));
+    }
+    TArray<TPair<int32, int32>> Changed;
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("one sensor: 1 and 2 share a row"), Rows.RowOfObject(1), Rows.RowOfObject(2));
+
+    S2.BeginResolve();
+    S2.SetDefault(0, 2);
+    {
+        TMap<int32, FString> KeyOf;
+        KeyOf.Add(1, Key(S2, 3));
+        KeyOf.Add(2, Key(S2, 4));
+        KeyOf.Add(3, Key(S2, 6));
+        S2.EndResolve();
+        Rows.SetSensor(200, MoveTemp(KeyOf));
+    }
+    TestTrue(TEXT("a new view makes the rows dirty"), Rows.IsDirty());
+    Changed.Reset();
+    Rows.Recompute(Changed);
+    const int32 R1 = Rows.RowOfObject(1), R2 = Rows.RowOfObject(2), R3 = Rows.RowOfObject(3);
+    TestTrue(TEXT("two sensors: 1 and 2 apart"), R1 > 0 && R2 > 0 && R1 != R2);
+    TestTrue(TEXT("3 numbered"), R3 > 0 && R3 != R1 && R3 != R2);
+
+    const TArray<float> T1 = S1.BuildTexels([&Rows](int32 Row) { return Rows.SensorKeyOfRow(Row, 100); });
+    const TArray<float> T2 = S2.BuildTexels([&Rows](int32 Row) { return Rows.SensorKeyOfRow(Row, 200); });
+    TestEqual(TEXT("sensor 1 reads 5 on 1's row"), T1[R1 * IndexColumns], 5.0f);
+    TestEqual(TEXT("sensor 1 reads 5 on 2's row"), T1[R2 * IndexColumns], 5.0f);
+    TestEqual(TEXT("sensor 1 reads its default on 3's row"), T1[R3 * IndexColumns], 1.0f);
+    TestEqual(TEXT("sensor 2 reads 3 on 1's row"), T2[R1 * IndexColumns], 3.0f);
+    TestEqual(TEXT("sensor 2 reads 4 on 2's row"), T2[R2 * IndexColumns], 4.0f);
+    TestEqual(TEXT("sensor 2 reads 6 on 3's row"), T2[R3 * IndexColumns], 6.0f);
+
+    // Sensor 2 leaves: 1 and 2 share a row again, 3 goes back to row 0, and sensor 1's cells are unchanged.
+    Rows.RemoveSensor(200);
+    TestTrue(TEXT("leaving makes the rows dirty"), Rows.IsDirty());
+    Changed.Reset();
+    Rows.Recompute(Changed);
+    TestEqual(TEXT("1 and 2 share again"), Rows.RowOfObject(1), Rows.RowOfObject(2));
+    TestEqual(TEXT("3 has row 0"), Rows.RowOfObject(3), 0);
+    TestEqual(TEXT("sensor 2 has no key on any row"), Rows.SensorKeyOfRow(Rows.RowOfObject(1), 200), (const FString*)nullptr);
+    const TArray<float> T1b = S1.BuildTexels([&Rows](int32 Row) { return Rows.SensorKeyOfRow(Row, 100); });
+    TestEqual(TEXT("sensor 1 still reads 5"), T1b[Rows.RowOfObject(1) * IndexColumns], 5.0f);
+    Rows.RemoveSensor(100);
+    TestTrue(TEXT("no sensor left"), Rows.IsEmpty());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableHeatSourcesTest,
+    "RealisticSensors.Thermal.BranchTable.HeatSources",
+    TestFlags)
+bool FRSThermalBranchTableHeatSourcesTest::RunTest(const FString& Parameters)
+{
+    // ThermalSide.ush reads source i at texel ScalarTexels + i (position cm, T K) and ScalarTexels + HeatSourceSlots + i
+    // (visibility): these positions are what it reads.
+    TestEqual(TEXT("scalar texels"), ScalarTexels, 8);
+    TestEqual(TEXT("heat-source slots"), HeatSourceSlots, 64);
+    TestEqual(TEXT("line texels"), LineTexels, 8 + 2 * 64);
+    TestTrue(TEXT("the scalars fit before the sources"), LineWrittenFloat < ScalarTexels * 4);
+
+    FLine L = PackSurfaceLine([](FName) { return 0.0f; });
+    const FLinearColor Pos[] = { FLinearColor(1, 2, 3, 400), FLinearColor(5, 6, 7, 800) };
+    const FLinearColor Vis[] = { FLinearColor(0.5f, 0, 0, 0), FLinearColor(0.25f, 0, 0, 0) };
+    PackHeatSources(L, Pos, Vis);
+    auto Texel = [&L](int32 t, int32 c) { return L.V[t * 4 + c]; };
+    TestEqual(TEXT("source 0 x"), Texel(ScalarTexels + 0, 0), 1.0f);
+    TestEqual(TEXT("source 0 T"), Texel(ScalarTexels + 0, 3), 400.0f);
+    TestEqual(TEXT("source 1 z"), Texel(ScalarTexels + 1, 2), 7.0f);
+    TestEqual(TEXT("source 1 T"), Texel(ScalarTexels + 1, 3), 800.0f);
+    TestEqual(TEXT("source 0 visibility"), Texel(ScalarTexels + HeatSourceSlots + 0, 0), 0.5f);
+    TestEqual(TEXT("source 1 visibility"), Texel(ScalarTexels + HeatSourceSlots + 1, 0), 0.25f);
+    TestEqual(TEXT("an empty slot is 0"), Texel(ScalarTexels + 2, 3), 0.0f);
+    TestEqual(TEXT("the written mark stays"), L.V[LineWrittenFloat], 1.0f);
     return true;
 }
 

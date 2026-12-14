@@ -12,7 +12,12 @@
 //                      a material of no library type, 1 + i for library type i.
 //   the VALUES picture (RGBA32F, LineTexels x TableRows): line 0 is the SCENE line (sun, cast-shadow map, the id
 //                      pass's switch); every other line is one value set, the scalars one pass instance of material
-//                      mode holds, at the positions SurfaceScalarNames gives.
+//                      mode holds, at the positions SurfaceScalarNames gives, then the value set's heat sources
+//                      (texels ScalarTexels and up: what material mode puts into the set's own heat-source texture).
+//
+// The ROW an object carries belongs to its world, not to one sensor (TWorldRows): every branch-mode sensor of a world
+// draws through the same numbers, and each writes its own index and values pictures before its own capture, its own
+// value sets in its own lines (FSensorCells: which line each of an object's columns reads, for that sensor).
 //
 // One rule, one place: the sensor packs with these functions, the shader reads the same positions (ThermalSide.ush
 // names them again; a change here is a change there), and the automation tests call them on synthetic values.
@@ -22,8 +27,14 @@
 
 namespace RS::Thermal::Branch
 {
-    /** Texels (RGBA, 4 floats each) of one line of the values picture. */
-    inline constexpr int32 LineTexels = 8;
+    /** Texels of a line's scalars (the scalars, the written mark; texel 7 unused). */
+    inline constexpr int32 ScalarTexels = 8;
+    /** Heat sources a line holds: material mode's UThermalWorldSubsystem::MaxHeatSourceSlots (the sensor asserts it). */
+    inline constexpr int32 HeatSourceSlots = 64;
+    /** Texels (RGBA, 4 floats each) of one line of the values picture: the scalars, then source i's (position cm, T K)
+     *  at texel ScalarTexels + i and its (visibility, 0, 0, 0) at texel ScalarTexels + HeatSourceSlots + i, the layout of
+     *  material mode's heat-source texture (ThermalHeatSources.ush) laid out along the line. */
+    inline constexpr int32 LineTexels = ScalarTexels + 2 * HeatSourceSlots;
     /** Floats of one line. */
     inline constexpr int32 LineFloats = LineTexels * 4;
     /** Columns of the index picture: column 0 = no library type, 1 + i = library type i. */
@@ -57,9 +68,22 @@ namespace RS::Thermal::Branch
      * Pack one value set.
      * @param ReadScalar  Returns the value set's scalar of that name (the pass instance's value, or its parent's
      *                    default where the instance sets none).
-     * @return The line: the scalars at their positions, the written mark at LineWrittenFloat, the rest 0.
+     * @return The line: the scalars at their positions, the written mark at LineWrittenFloat, the rest 0 (no heat
+     *         source).
      */
     REALISTICSENSORS_API FLine PackSurfaceLine(TFunctionRef<float(FName)> ReadScalar);
+
+    /**
+     * Put a value set's heat sources into its line, as material mode puts them into the set's heat-source texture
+     * (UThermalSensor::PushPerActorHeatSourcesToMIDs): source i's (position cm, T K) at texel ScalarTexels + i, its
+     * (visibility, 0, 0, 0) at texel ScalarTexels + HeatSourceSlots + i. Sources past HeatSourceSlots are dropped; the
+     * line's NumHeatSources scalar says how many the shader reads.
+     * @param Line     The line, packed by PackSurfaceLine.
+     * @param PosTempK Row 0 of the texture: per source (x, y, z cm, T K).
+     * @param Vis      Row 1 of the texture: per source (visibility, 0, 0, 0).
+     */
+    REALISTICSENSORS_API void PackHeatSources(FLine& Line, TConstArrayView<FLinearColor> PosTempK,
+                                              TConstArrayView<FLinearColor> Vis);
 
     /** The scene-wide values the thermal side reads (M_ThermalPass reads them from MPC_ThermalScene). */
     struct FSceneValues
@@ -123,19 +147,18 @@ namespace RS::Thermal::Branch
     };
 
     /**
-     * The index picture, kept across resolves: the default line of each column (row 0) and one row per distinct set of
-     * cells. A row belongs to the components that hold it: it keeps its cells, and its number is never handed to another
-     * set of cells, until a resolve ends with no component holding it. So a component that a resolve does not walk (a
-     * hidden one) keeps drawing its own values, never another object's. Rows are handed out in the order objects are
-     * added, lowest free number first, so the same scene walked the same way gets the same rows.
+     * One sensor's half of the index picture: the default line of each column (row 0, an object with no number) and,
+     * per set of cells an object has, its cells under a key. The ROW that carries a key is the world's (TWorldRows): the
+     * sensor builds its index picture from the world's rows and its own cells, so each sensor of a world reads its own
+     * lines through the same numbers.
      *
-     * One resolve: BeginResolve, SetDefault for each column, RowFor for each walked component and KeepRow for each
-     * component that is not walked but keeps its number, then EndResolve.
+     * One resolve: BeginResolve, SetDefault for each column, KeyFor for each walked object and KeepKey for each object
+     * that is not walked but keeps its cells (a hidden one), then EndResolve.
      */
-    class REALISTICSENSORS_API FIndexBuilder
+    class REALISTICSENSORS_API FSensorCells
     {
     public:
-        /** Start a resolve: no row is held, and row 0's defaults are cleared. Every row keeps its cells. */
+        /** Start a resolve: no key is held, and row 0's defaults are cleared. Every key keeps its cells. */
         void BeginResolve();
 
         /**
@@ -146,58 +169,254 @@ namespace RS::Thermal::Branch
         void SetDefault(int32 Column, int32 Line);
 
         /**
-         * The row one object takes, held for this resolve.
+         * The key of one object's cells, held for this resolve.
          * @param Cells  The object's cells: one per material slot (several slots may share a column). Cells whose
          *               column is outside [0, IndexColumns) are skipped.
          * @param bOutConflict  Set when two of Cells name the same column with different lines (the first is kept:
          *                      one row cannot carry both).
-         * @return 0 when every cell equals its column's default (the object needs no number); else the row of this
-         *         set of cells (shared with every object that has the same set), or INDEX_NONE when the table has no
-         *         row left.
+         * @return Empty when every cell equals its column's default (the object needs no number); else the key of this
+         *         set of cells (equal for every object that has the same set). It names only the columns the object
+         *         named: a column it never named reads the column's default.
          */
-        int32 RowFor(TConstArrayView<FCell> Cells, bool& bOutConflict);
+        FString KeyFor(TConstArrayView<FCell> Cells, bool& bOutConflict);
 
         /**
-         * Keep a row an earlier resolve handed out, for a component this resolve does not walk: it stays held, with
-         * its cells unchanged.
-         * @param Row  The row the component carries.
-         * @return True when the row is in use (now held); false for row 0, a row out of range or a free row: the
-         *         component should go back to row 0.
+         * Keep a key an earlier resolve made, for an object this resolve does not walk: it stays held, with its cells.
+         * @param Key  The key the object had.
+         * @return True when the key is known (now held); false for an empty or unknown key: the object needs no number.
          */
-        bool KeepRow(int32 Row);
+        bool KeepKey(const FString& Key);
 
-        /** End a resolve: every row no component held since BeginResolve is freed (its number can be handed out
-         *  again, and it reads the defaults). */
+        /** End a resolve: every key no object held since BeginResolve is forgotten. */
         void EndResolve();
 
         /**
-         * The lines row 0 or a row in use reads.
+         * The lines row 0 or a held key reads.
          * @return TableRows flags, true at each line read (index 0, the scene line, is false).
          */
         TArray<bool> LinesRead() const;
 
-        /** @return The rows in use, row 0 included. */
-        int32 NumRows() const { return 1 + NumUsed; }
+        /** @return The keys held. */
+        int32 NumKeys() const { return CellsOfKey.Num(); }
 
         /**
-         * The whole index picture, row-major: IndexColumns floats per row, TableRows rows. A row's columns that the
-         * row's objects never named read the column's default, so an object drawn through another material of its own
-         * keeps its kind's values; so does every free row.
+         * The whole index picture, row-major: IndexColumns floats per row, TableRows rows. Row r reads the cells of the
+         * key RowKey(r) gives; a row with no key of this sensor (free, or another sensor's object only) and every column
+         * a key never named read the column's default, so an object drawn through another material of its own keeps
+         * its kind's values, and an object carrying a stale number draws its kind's values, never another object's.
+         * @param RowKey  This sensor's key on a row, or null.
          * @return The texels, IndexColumns * TableRows of them.
          */
-        TArray<float> BuildTexels() const;
+        TArray<float> BuildTexels(TFunctionRef<const FString*(int32 Row)> RowKey) const;
 
     private:
         int32 Defaults[IndexColumns] = {};
-        /** Row r's cells by column at r - 1 (INDEX_NONE = not named: the column's default); empty = a free row. */
-        TArray<TArray<int32>> Rows;
-        /** Row r's key at r - 1 (empty for a free row). */
-        TArray<FString> RowKeys;
-        /** Whether row r is held in this resolve, at r - 1. */
-        TArray<bool> Held;
-        /** Free row numbers, ascending. */
+        /** Each key's cells by column (INDEX_NONE = not named: the column's default). */
+        TMap<FString, TArray<int32>> CellsOfKey;
+        /** The keys held in this resolve. */
+        TSet<FString> Held;
+    };
+
+    /**
+     * The object rows of one world, shared by every branch-mode sensor of it. An object carries ONE number for the whole
+     * world (custom primitive data), so a row stands for the object's key in every sensor at once: objects that every
+     * sensor gives equal cells share a row; an object one sensor tells apart from another gets its own. A row stays with
+     * its set of keys while an object holds it and is handed out again only after; new rows take the lowest free number,
+     * in the order objects arrive, so the same world walked the same way gets the same rows.
+     *
+     * Each sensor hands in its view after its own resolve (SetSensor) and leaves at its teardown (RemoveSensor); the next
+     * Recompute gives the rows that changed, to be written on the objects.
+     * @tparam ObjectKey  How an object is named (hashable, comparable).
+     * @tparam SensorKey  How a sensor is named (hashable, comparable).
+     */
+    template <typename ObjectKey, typename SensorKey>
+    class TWorldRows
+    {
+    public:
+        /**
+         * One sensor's view of the objects, replacing its last.
+         * @param Sensor      The sensor.
+         * @param KeyOfObject Per object, the key of its cells for this sensor (FSensorCells::KeyFor; empty: its kind's
+         *                    values). An object left out has no number from this sensor.
+         */
+        void SetSensor(const SensorKey& Sensor, TMap<ObjectKey, FString>&& KeyOfObject)
+        {
+            FSensor* Found = Sensors.FindByPredicate([&Sensor](const FSensor& S) { return S.Key == Sensor; });
+            if (!Found)
+            {
+                Found = &Sensors.AddDefaulted_GetRef();
+                Found->Key = Sensor;
+                Found->Serial = NextSerial++;
+            }
+            Found->KeyOfObject = MoveTemp(KeyOfObject);
+            bDirty = true;
+        }
+
+        /** A sensor leaves: its keys no longer count. @param Sensor  The sensor. */
+        void RemoveSensor(const SensorKey& Sensor)
+        {
+            bDirty |= Sensors.RemoveAll([&Sensor](const FSensor& S) { return S.Key == Sensor; }) > 0;
+        }
+
+        /** @return True when no sensor is in the world. */
+        bool IsEmpty() const { return Sensors.Num() == 0; }
+
+        /** @return True when a sensor's view changed since the last Recompute. */
+        bool IsDirty() const { return bDirty; }
+
+        /**
+         * The key a sensor last gave an object.
+         * @param Sensor  The sensor.
+         * @param Object  The object.
+         * @return The key, or null when the sensor gave it none.
+         */
+        const FString* SensorKeyOf(const SensorKey& Sensor, const ObjectKey& Object) const
+        {
+            const FSensor* S = Sensors.FindByPredicate([&Sensor](const FSensor& X) { return X.Key == Sensor; });
+            return S ? S->KeyOfObject.Find(Object) : nullptr;
+        }
+
+        /**
+         * Hand out the rows for the sensors' views.
+         * @param OutChanged  Each object whose row is not the one the last Recompute gave it, with its new row (0: no
+         *                    number, its kind's values in every sensor).
+         * @return The objects that found no row left (the table is full): they take row 0.
+         */
+        int32 Recompute(TArray<TPair<ObjectKey, int32>>& OutChanged)
+        {
+            bDirty = false;
+            // Each object's key in the world: its sensors' keys, each named by the sensor's serial (stable while the
+            // sensor stays, so one sensor leaving changes only the keys it took part in).
+            TMap<ObjectKey, FString> Joined;
+            for (const FSensor& S : Sensors)
+            {
+                for (const TPair<ObjectKey, FString>& Pair : S.KeyOfObject)
+                {
+                    if (Pair.Value.IsEmpty()) { continue; }
+                    Joined.FindOrAdd(Pair.Key) += FString::Printf(TEXT("%d=%s|"), S.Serial, *Pair.Value);
+                }
+            }
+            for (TPair<FString, int32>& Pair : RowOfJoined) { HeldRows[Pair.Value - 1] = false; }
+            for (const TPair<ObjectKey, FString>& Pair : Joined)
+            {
+                if (const int32* Row = RowOfJoined.Find(Pair.Value)) { HeldRows[*Row - 1] = true; }
+            }
+            // Free every row no object holds now, then give each new key the lowest free row.
+            for (auto It = RowOfJoined.CreateIterator(); It; ++It)
+            {
+                if (HeldRows[It.Value() - 1]) { continue; }
+                JoinedOfRow[It.Value() - 1].Reset();
+                FreeRows.Add(It.Value());
+                It.RemoveCurrent();
+            }
+            FreeRows.Sort();
+            int32 Full = 0;
+            TMap<ObjectKey, int32> NewRowOf;
+            for (const TPair<ObjectKey, FString>& Pair : Joined)
+            {
+                int32 Row = 0;
+                if (const int32* Found = RowOfJoined.Find(Pair.Value))
+                {
+                    Row = *Found;
+                }
+                else if (FreeRows.Num() > 0 || 1 + JoinedOfRow.Num() < TableRows)
+                {
+                    if (FreeRows.Num() > 0)
+                    {
+                        Row = FreeRows[0];
+                        FreeRows.RemoveAt(0);
+                    }
+                    else
+                    {
+                        JoinedOfRow.AddDefaulted();
+                        HeldRows.Add(false);
+                        Row = JoinedOfRow.Num();   // row 0 is the defaults' own
+                    }
+                    JoinedOfRow[Row - 1] = Pair.Value;
+                    HeldRows[Row - 1] = true;
+                    RowOfJoined.Add(Pair.Value, Row);
+                }
+                else
+                {
+                    ++Full;
+                }
+                if (Row > 0) { NewRowOf.Add(Pair.Key, Row); }
+            }
+            for (const TPair<ObjectKey, int32>& Pair : NewRowOf)
+            {
+                const int32* Old = RowOf.Find(Pair.Key);
+                if (!Old || *Old != Pair.Value) { OutChanged.Emplace(Pair.Key, Pair.Value); }
+            }
+            for (const TPair<ObjectKey, int32>& Pair : RowOf)
+            {
+                if (!NewRowOf.Contains(Pair.Key)) { OutChanged.Emplace(Pair.Key, 0); }
+            }
+            RowOf = MoveTemp(NewRowOf);
+            ++Generation;
+            return Full;
+        }
+
+        /** @param Object  The object. @return The row the last Recompute gave it (0: none). */
+        int32 RowOfObject(const ObjectKey& Object) const
+        {
+            const int32* Row = RowOf.Find(Object);
+            return Row ? *Row : 0;
+        }
+
+        /**
+         * A sensor's key on a row: what that sensor's index picture puts there (FSensorCells::BuildTexels).
+         * @param Row     The row.
+         * @param Sensor  The sensor.
+         * @return The key, or null when the row is free or holds no key of this sensor (it reads the defaults there).
+         */
+        const FString* SensorKeyOfRow(int32 Row, const SensorKey& Sensor) const
+        {
+            if (Row < 1 || Row > JoinedOfRow.Num() || JoinedOfRow[Row - 1].IsEmpty()) { return nullptr; }
+            const FSensor* S = Sensors.FindByPredicate([&Sensor](const FSensor& X) { return X.Key == Sensor; });
+            if (!S) { return nullptr; }
+            // The row's key is "<serial>=<key>|" per sensor: this sensor's part.
+            const FString Prefix = FString::Printf(TEXT("%d="), S->Serial);
+            const FString& J = JoinedOfRow[Row - 1];
+            int32 Start = 0;
+            while (Start < J.Len())
+            {
+                int32 End = J.Find(TEXT("|"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+                if (End == INDEX_NONE) { End = J.Len(); }
+                if (J.Mid(Start, Prefix.Len()) == Prefix)
+                {
+                    Scratch = J.Mid(Start + Prefix.Len(), End - Start - Prefix.Len());
+                    return &Scratch;
+                }
+                Start = End + 1;
+            }
+            return nullptr;
+        }
+
+        /** @return The rows in use, row 0 included. */
+        int32 NumRows() const { return 1 + RowOfJoined.Num(); }
+
+        /** @return A number that changes at every Recompute: a sensor rebuilds its index picture when it moved. */
+        uint32 GetGeneration() const { return Generation; }
+
+    private:
+        struct FSensor
+        {
+            SensorKey Key;
+            int32 Serial = 0;
+            TMap<ObjectKey, FString> KeyOfObject;
+        };
+        TArray<FSensor> Sensors;
+        int32 NextSerial = 1;
+        bool bDirty = false;
+        uint32 Generation = 0;
+        /** Row r's world key at r - 1 (empty for a free row). */
+        TArray<FString> JoinedOfRow;
+        /** Whether row r is held, at r - 1 (during Recompute). */
+        TArray<bool> HeldRows;
+        TMap<FString, int32> RowOfJoined;
         TArray<int32> FreeRows;
-        int32 NumUsed = 0;
-        TMap<FString, int32> RowOfKey;
+        TMap<ObjectKey, int32> RowOf;
+        /** SensorKeyOfRow's answer (one row is asked at a time). */
+        mutable FString Scratch;
     };
 }

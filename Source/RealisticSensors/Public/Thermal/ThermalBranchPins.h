@@ -24,7 +24,7 @@ namespace RS::Thermal::Branch
 {
 #if WITH_EDITORONLY_DATA
     /** The root pins the scene tool feeds from MF_SensorSwitch.
-     *  @return BaseColor, Metallic, Specular, Roughness and EmissiveColor. */
+     *  @return BaseColor, Metallic, Specular, Roughness, EmissiveColor and Opacity. */
     REALISTICSENSORS_API TConstArrayView<EMaterialProperty> SwitchedPins();
 
     /**
@@ -47,6 +47,16 @@ namespace RS::Thermal::Branch
      *  @param Pin  The pin.
      *  @return Its name. */
     REALISTICSENSORS_API FString PinName(EMaterialProperty Pin);
+
+    /**
+     * Whether the material's Opacity reaches the thermal view through something other than MF_SensorSwitch: its
+     * Opacity pin (or its Make Material Attributes node's Opacity input) is wired, and not to the switch. A see-through
+     * slot on such a material would mix its thermal pixel with what is behind it in the thermal view, which the
+     * encoding does not survive (a material the scene tool edited before the switch carried Opacity).
+     * @param Material  The base material.
+     * @return True when the Opacity is wired past the switch; false when it is fed by the switch or not wired (1).
+     */
+    REALISTICSENSORS_API bool OpacityBypassesSwitch(const UMaterial& Material);
 #endif
 }
 

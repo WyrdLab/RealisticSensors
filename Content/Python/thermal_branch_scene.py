@@ -15,15 +15,18 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      copies chained onto the copy of the original, and the project's own instance nearest the original takes the top
      copy as its parent (a slot that drew a copied instance points at its copy);
   3. EDITS each base material: adds a scalar parameter ThermalColumn, MF_ThermalSide, and MF_SensorSwitch between the
-     material's own BaseColor, Metallic, Specular, Roughness and Emissive and its pins (an unconnected pin gets the
-     engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0). A material
+     material's own BaseColor, Metallic, Specular, Roughness, Emissive and Opacity and its pins (an unconnected pin gets
+     the engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0, Opacity 1).
+     The switch draws a see-through material solid in the thermal view (Opacity 1 there): glass is opaque to a thermal
+     camera, and an instance that makes an opaque material see-through draws solid the same way. A material
      that uses material attributes from one Make Material Attributes node is edited the same way at that node's
      inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). Every pin it
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
      the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
-     but for its column. Refused, with the reason: a material that is not a surface
-     material, that is not opaque or masked, that uses material attributes from anything else, or that has no editor
-     graph;
+     but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
+     now. Refused, with the reason: a material that is not a surface material, that is not opaque, masked or
+     translucent (additive and modulated blends cannot be drawn solid), that uses material attributes from anything
+     else, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
      1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
      value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
@@ -47,8 +50,8 @@ Config: `<out>/scene_config.json`:
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
-DEBT: materials that use material attributes from anything but one Make Material Attributes node, translucent
-materials, the landscape, instances of a material the project cannot edit that the project cannot save either, and
+DEBT: materials that use material attributes from anything but one Make Material Attributes node, additive and
+modulated materials, the landscape, instances of a material the project cannot edit that the project cannot save either, and
 packed level instances are refused or left out, not edited. The proper version edits each of them.
 """
 
@@ -76,6 +79,7 @@ PINS = (
     (MP.MP_SPECULAR, "Specular", 0.5),
     (MP.MP_ROUGHNESS, "Roughness", 0.5),
     (MP.MP_EMISSIVE_COLOR, "Emissive", (0.0, 0.0, 0.0)),
+    (MP.MP_OPACITY, "Opacity", 1.0),
 )
 
 LOG = []
@@ -138,7 +142,11 @@ def usage_needed(comp):
 
 # The Make Material Attributes node's input for each of PINS, by the pin's MF_SensorSwitch name.
 MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Specular", "Roughness": "Roughness",
-             "Emissive": "EmissiveColor"}
+             "Emissive": "EmissiveColor", "Opacity": "Opacity"}
+
+# The blend modes the switch can draw solid: opaque and masked draw so anyway; a translucent material draws its thermal
+# side at Opacity 1, which replaces what is behind it. An additive or modulated one would still add to or scale it.
+SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT")
 
 
 def attributes_node(mat):
@@ -154,8 +162,8 @@ def refusal(mat):
     try:
         if mat.get_editor_property("material_domain") != unreal.MaterialDomain.MD_SURFACE:
             return "not a surface material"
-        if mat.get_editor_property("blend_mode") not in (unreal.BlendMode.BLEND_OPAQUE, unreal.BlendMode.BLEND_MASKED):
-            return "not opaque or masked (translucent materials are a later stage)"
+        if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS]:
+            return "not opaque, masked or translucent (an additive or modulated blend cannot be drawn solid)"
         if mat.get_editor_property("use_material_attributes") and attributes_node(mat) is None:
             return "uses material attributes, not from one Make Material Attributes node (a later stage)"
     except Exception as e:  # noqa: BLE001
@@ -201,6 +209,35 @@ def make_input(mat, make, pin):
     return src, (got or "")
 
 
+def wire_pin(mat, sw, make, k, prop, name, default, x0):
+    """Put MF_SensorSwitch between one of PINS and what feeds it: the pin's own source (or the engine's default for an
+    unconnected pin, as a constant) into the switch's Own<name>, the switch's <name> into the pin. Returns the nodes
+    added."""
+    added = 0
+    if make is not None:
+        src, out = make_input(mat, make, MAKE_PINS[name])
+    else:
+        src = MEL.get_material_property_input_node(mat, prop)
+        out = (MEL.get_material_property_input_node_output_name(mat, prop) or "") if src is not None else ""
+    if src is not None:
+        wire(src, sw, "Own" + name, out)
+    else:
+        y = -1000 + 100 * k
+        if isinstance(default, tuple):
+            c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, y, "unconnected " + name)
+            c.set_editor_property("constant", unreal.LinearColor(default[0], default[1], default[2], 1.0))
+        else:
+            c = expr(mat, unreal.MaterialExpressionConstant, x0 + 300, y, "unconnected " + name)
+            c.set_editor_property("r", float(default))
+        wire(c, sw, "Own" + name)
+        added += 1
+    if make is not None:
+        wire(sw, make, MAKE_PINS[name], name)
+    elif not MEL.connect_material_property(sw, name, prop):
+        raise RuntimeError("could not connect MF_SensorSwitch.%s to the material's pin" % name)
+    return added
+
+
 def edit(mat, column):
     """Put the switch and the thermal side into one base material. Returns the nodes added."""
     make = attributes_node(mat)
@@ -218,28 +255,37 @@ def edit(mat, column):
     wire(side, sw, "SensorEmissive", "Emissive")
     added = 3
     for k, (prop, name, default) in enumerate(PINS):
-        if make is not None:
-            src, out = make_input(mat, make, MAKE_PINS[name])
-        else:
-            src = MEL.get_material_property_input_node(mat, prop)
-            out = (MEL.get_material_property_input_node_output_name(mat, prop) or "") if src is not None else ""
-        if src is not None:
-            wire(src, sw, "Own" + name, out)
-        else:
-            y = -1000 + 100 * k
-            if isinstance(default, tuple):
-                c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, y, "unconnected " + name)
-                c.set_editor_property("constant", unreal.LinearColor(default[0], default[1], default[2], 1.0))
-            else:
-                c = expr(mat, unreal.MaterialExpressionConstant, x0 + 300, y, "unconnected " + name)
-                c.set_editor_property("r", float(default))
-            wire(c, sw, "Own" + name)
-            added += 1
-        if make is not None:
-            wire(sw, make, MAKE_PINS[name], name)
-        elif not MEL.connect_material_property(sw, name, prop):
-            raise RuntimeError("could not connect MF_SensorSwitch.%s to the material's pin" % name)
+        added += wire_pin(mat, sw, make, k, prop, name, default, x0)
     return added
+
+
+def switch_call(mat):
+    """The material's MF_SensorSwitch call node, or None."""
+    for e in MEL.get_material_expressions(mat):
+        if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
+            f = e.get_editor_property("material_function")
+            if f is not None and path_of(f) == build_mod.P_SWITCH:
+                return e
+    return None
+
+
+def add_missing_pins(mat):
+    """An edited material whose switch call has an input no earlier edit wired (a pin a later switch carries, as
+    Opacity): wire that pin through the switch now. Returns the names of the pins wired."""
+    sw = switch_call(mat)
+    if sw is None:
+        return []
+    MEL.update_material_function(sw.get_editor_property("material_function"))
+    names = [str(n) for n in MEL.get_material_expression_input_names(sw)]
+    peers = list(MEL.get_inputs_for_material_expression(mat, sw))
+    loose = {n for n, peer in zip(names, peers) if peer is None}
+    make = attributes_node(mat)
+    done = []
+    for k, (prop, name, default) in enumerate(PINS):
+        if "Own" + name in loose:
+            wire_pin(mat, sw, make, k, prop, name, default, -1600)
+            done.append(name)
+    return done
 
 
 def clear_constant_pins(mat):
@@ -531,6 +577,10 @@ def run_map(map_path, cfg, libs, report):
             target_changed = set_column(target, column)
             entry.update(column=column)
             entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
+            wired = add_missing_pins(target)
+            if wired:
+                entry.setdefault("pins_added", []).extend(wired)
+                target_changed = True
         else:
             entry.update(state="edited", column=column, nodes_added=edit(target, column))
             target_changed = True
