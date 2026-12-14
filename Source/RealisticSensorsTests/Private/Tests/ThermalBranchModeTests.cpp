@@ -123,10 +123,9 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
 
     AddExpectedMessagePlain(TEXT("2 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
                             EAutomationExpectedMessageFlags::Contains, 1);
-    AddExpectedMessagePlain(TEXT("1 see-through slot(s) are not drawn"), ELogVerbosity::Warning,
-                            EAutomationExpectedMessageFlags::Contains, 1);
-    AddExpectedMessagePlain(TEXT("[1] (/Engine/Transient.RsBranchTestSeeThrough)"), ELogVerbosity::Warning,
-                            EAutomationExpectedMessageFlags::Contains, 1);
+    // One pattern: a log line meets one expected message only.
+    AddExpectedMessage(TEXT("1 see-through slot\\(s\\) are not drawn.*\\[1\\] \\(/Engine/Transient\\.RsBranchTestSeeThrough\\)"),
+                       ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     Sensor->ResolveBranchRows(*Fx.World);
 
     auto LeftOut = [Sensor](const UPrimitiveComponent* C)
