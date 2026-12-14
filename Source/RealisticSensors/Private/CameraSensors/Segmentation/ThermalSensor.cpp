@@ -36,6 +36,7 @@
 #include "Materials/Material.h"                      // GetUsageByFlag — pure read, no auto-fixup
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MaterialCachedData.h"                      // ADR-0055: a slot that shifts its depth (IsDepthShifting)
+#include "MaterialShared.h"                          // branch mode: IsTranslucentBlendMode
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "HAL/IConsoleManager.h"
@@ -6276,8 +6277,12 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     for (UMaterialInterface* SlotMat : Mats)
                     {
                         float Ignored = 0.0f;
+                        // A see-through slot (its own blend mode, or an instance's override) is left out too: its thermal
+                        // side would mix with what is behind it, and the encoding does not survive a mix.
+                        // DEBT: glass is opaque to a thermal camera; the proper version draws such a slot solid.
                         if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
-                                                                          Ignored))
+                                                                          Ignored)
+                            || IsTranslucentBlendMode(SlotMat->GetBlendMode()))
                         {
                             bUnswitched = true;
                             if (UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
@@ -6403,8 +6408,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Warning,
                 TEXT("ThermalSensor[branch] %s: %d component(s) left out of the thermal picture: a material they draw has ")
-                TEXT("no thermal switch (no '%s' parameter), or a usage flag it lacks would draw them with the engine's ")
-                TEXT("default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
+                TEXT("no thermal switch (no '%s' parameter) or is see-through, or a usage flag it lacks would draw them with ")
+                TEXT("the engine's default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
                 TEXT("scene tool (Content/Python/thermal_branch_scene.py) on them. First components: %s. First ")
                 TEXT("materials: %s"),
                 *GetName(), BranchLeftOut.Num(), *ColumnParameterName().ToString(),

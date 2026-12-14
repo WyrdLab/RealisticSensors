@@ -1,8 +1,8 @@
 // ThermalBranchModeTests.cpp — branch mode's walk and its test switch (UThermalSensor, EThermalSourceMode::Branch).
 //
 //   .LeavesOutUnswitched — the resolve walk (ResolveBranchRows) leaves out of the thermal picture every component
-//     that draws a material with no switch, a mesh and a component of another kind alike, and keeps a component
-//     whose material carries it: a surface without the switch would draw its own look, which decodes as a plausible
+//     that draws a material with no switch, a mesh and a component of another kind alike, and a see-through one, and
+//     keeps a component whose opaque material carries it: a surface without the switch would draw its own look, which decodes as a plausible
 //     temperature. Driven without a render target: the walk is called directly, as the capture calls it. NOT covered:
 //     a mesh with one switched and one unswitched slot (left out whole: the engine's cube has one slot).
 //   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
@@ -33,9 +33,10 @@ namespace
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 
     /** A material that carries the switch, as far as the walk can tell: the column parameter the scene tool adds. */
-    UMaterial* MakeSwitchedMaterial()
+    UMaterial* MakeSwitchedMaterial(const TCHAR* Name, EBlendMode Blend = BLEND_Opaque)
     {
-        UMaterial* Mat = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestSwitched"), RF_Transient);
+        UMaterial* Mat = NewObject<UMaterial>(GetTransientPackage(), Name, RF_Transient);
+        Mat->BlendMode = Blend;
         UMaterialExpressionScalarParameter* Column = NewObject<UMaterialExpressionScalarParameter>(Mat);
         Column->ParameterName = RS::Thermal::Branch::ColumnParameterName();
         Column->DefaultValue = 0.0f;
@@ -67,7 +68,8 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
-    UMaterial* Switched = MakeSwitchedMaterial();
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSwitched"));
+    UMaterial* SeeThrough = MakeSwitchedMaterial(TEXT("RsBranchTestSeeThrough"), BLEND_Translucent);
     float Column = -1.0f;
     if (!TestTrue(TEXT("precondition: the test material carries the column parameter"),
             Switched->GetScalarParameterValue(FHashedMaterialParameterInfo(RS::Thermal::Branch::ColumnParameterName()),
@@ -79,8 +81,10 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     AActor* Plain = Fx.World->SpawnActor<AActor>();
     AActor* Edited = Fx.World->SpawnActor<AActor>();
     AActor* Text = Fx.World->SpawnActor<AActor>();
+    AActor* Glass = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* PlainMesh = AddCube(Plain, nullptr);       // the engine's own material: no switch
     UStaticMeshComponent* EditedMesh = AddCube(Edited, Switched);
+    UStaticMeshComponent* GlassMesh = AddCube(Glass, SeeThrough);   // switched, but see-through
     UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Text);   // not a mesh, its own text material
     Text->AddInstanceComponent(Label);
     Label->RegisterComponent();
@@ -103,6 +107,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a mesh whose material has no switch is left out"), LeftOut(PlainMesh));
     TestTrue(TEXT("a component that is not a mesh, drawing a material with no switch, is left out"), LeftOut(Label));
     TestFalse(TEXT("a mesh whose material carries the switch is drawn"), LeftOut(EditedMesh));
+    TestTrue(TEXT("a see-through mesh is left out, switch or not"), LeftOut(GlassMesh));
     const TArray<float>& Data = PlainMesh->GetCustomPrimitiveData().Data;
     TestEqual(TEXT("a left-out mesh holds row 0"), Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f, 0.0f);
 
