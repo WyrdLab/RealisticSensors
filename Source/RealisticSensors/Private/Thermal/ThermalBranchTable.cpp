@@ -86,6 +86,12 @@ namespace RS::Thermal::Branch
         return bOn ? (Base | Mask) : (Base & ~Mask);
     }
 
+    void FIndexBuilder::BeginResolve()
+    {
+        for (int32 c = 0; c < IndexColumns; ++c) { Defaults[c] = 0; }
+        for (bool& H : Held) { H = false; }
+    }
+
     void FIndexBuilder::SetDefault(int32 Column, int32 Line)
     {
         if (Column >= 0 && Column < IndexColumns)
@@ -123,29 +129,83 @@ namespace RS::Thermal::Branch
         {
             if (Named[c]) { Key += FString::Printf(TEXT("%d:%d;"), c, ByColumn[c]); }
         }
-        if (const int32* Found = RowOfKey.Find(Key)) { return *Found; }
-        if (1 + Rows.Num() >= TableRows) { return INDEX_NONE; }
+        if (const int32* Found = RowOfKey.Find(Key))
+        {
+            Held[*Found - 1] = true;
+            return *Found;
+        }
+        int32 Row = INDEX_NONE;
+        if (FreeRows.Num() > 0)
+        {
+            Row = FreeRows[0];
+            FreeRows.RemoveAt(0);
+        }
+        else if (1 + Rows.Num() < TableRows)
+        {
+            Rows.AddDefaulted();
+            RowKeys.AddDefaulted();
+            Held.Add(false);
+            Row = Rows.Num();   // row 0 is the defaults' own
+        }
+        if (Row == INDEX_NONE) { return INDEX_NONE; }
         for (int32 c = 0; c < IndexColumns; ++c)
         {
             if (!Named[c]) { ByColumn[c] = INDEX_NONE; }   // not named: the column's default
         }
-        Rows.Add(MoveTemp(ByColumn));
-        const int32 Row = Rows.Num();   // row 0 is the defaults' own
+        Rows[Row - 1] = MoveTemp(ByColumn);
+        RowKeys[Row - 1] = Key;
+        Held[Row - 1] = true;
+        ++NumUsed;
         RowOfKey.Add(MoveTemp(Key), Row);
         return Row;
+    }
+
+    bool FIndexBuilder::KeepRow(int32 Row)
+    {
+        if (Row < 1 || Row > Rows.Num() || Rows[Row - 1].Num() == 0) { return false; }
+        Held[Row - 1] = true;
+        return true;
+    }
+
+    void FIndexBuilder::EndResolve()
+    {
+        for (int32 i = 0; i < Rows.Num(); ++i)
+        {
+            if (Held[i] || Rows[i].Num() == 0) { continue; }
+            RowOfKey.Remove(RowKeys[i]);
+            Rows[i].Reset();
+            RowKeys[i].Reset();
+            FreeRows.Add(i + 1);
+            --NumUsed;
+        }
+        FreeRows.Sort();
+    }
+
+    TArray<bool> FIndexBuilder::LinesRead() const
+    {
+        TArray<bool> Read;
+        Read.Init(false, TableRows);
+        auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < TableRows) { Read[Line] = true; } };
+        for (int32 c = 0; c < IndexColumns; ++c) { Mark(Defaults[c]); }
+        for (const TArray<int32>& Row : Rows)
+        {
+            for (const int32 Line : Row) { Mark(Line); }   // a free row is empty; INDEX_NONE is not a line
+        }
+        return Read;
     }
 
     TArray<float> FIndexBuilder::BuildTexels() const
     {
         TArray<float> Texels;
         Texels.SetNumZeroed(IndexColumns * TableRows);
-        // Every row, the unused ones too: they read the defaults, so an object still carrying a row number from an
-        // earlier resolve (one with more rows) draws its kind's values, never background.
+        // Every row, the free ones too: they read the defaults, so an object still carrying a number no row holds any
+        // more draws its kind's values, never background and never another object's.
         for (int32 Row = 0; Row < TableRows; ++Row)
         {
+            const bool bOwn = Row > 0 && Row <= Rows.Num() && Rows[Row - 1].Num() > 0;
             for (int32 c = 0; c < IndexColumns; ++c)
             {
-                const int32 Own = (Row == 0 || Row > Rows.Num()) ? INDEX_NONE : Rows[Row - 1][c];
+                const int32 Own = bOwn ? Rows[Row - 1][c] : INDEX_NONE;
                 Texels[Row * IndexColumns + c] = static_cast<float>(Own != INDEX_NONE ? Own : Defaults[c]);
             }
         }

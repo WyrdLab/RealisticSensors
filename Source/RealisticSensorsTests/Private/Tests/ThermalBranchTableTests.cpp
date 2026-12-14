@@ -3,7 +3,8 @@
 // The sensor packs the table with these functions and ThermalSide.ush reads it at fixed positions, so the positions
 // are what these tests pin: a scalar moved in the C++ without the shader (or the reverse) draws a wrong value with no
 // error anywhere. The index tests pin the row rules: row 0 is "no number", equal objects share a row, a column an
-// object never named reads its kind's line.
+// object never named reads its kind's line, and a row stays with the components that hold it across resolves (a
+// hidden mesh that is not walked again never draws another object's row).
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
@@ -177,6 +178,76 @@ bool FRSThermalBranchTableIndexFullTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("a full table refuses"), B.RowFor(Extra, bConflict), static_cast<int32>(INDEX_NONE));
     const FCell Again[] = { {0, 3} };
     TestEqual(TEXT("a known row is still found"), B.RowFor(Again, bConflict), 3);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableRowsStayTest,
+    "RealisticSensors.Thermal.BranchTable.RowsStay",
+    TestFlags)
+bool FRSThermalBranchTableRowsStayTest::RunTest(const FString& Parameters)
+{
+    FIndexBuilder B;
+    bool bConflict = false;
+    auto Cell = [](int32 Column, int32 Line) { return FCell{ Column, Line }; };
+
+    // Resolve 1: A and B each take a row of their own.
+    B.BeginResolve();
+    B.SetDefault(0, 1);
+    const FCell A1[] = { Cell(0, 5) };
+    const FCell B1[] = { Cell(0, 6) };
+    const int32 RowA = B.RowFor(A1, bConflict);
+    const int32 RowB = B.RowFor(B1, bConflict);
+    B.EndResolve();
+    TestEqual(TEXT("A takes row 1"), RowA, 1);
+    TestEqual(TEXT("B takes row 2"), RowB, 2);
+
+    // Resolve 2: A is hidden (not walked) and keeps its row; B's values changed, so it takes another row. Row 1 must
+    // not go to B, and keeps A's cells.
+    B.BeginResolve();
+    B.SetDefault(0, 1);
+    TestTrue(TEXT("A keeps row 1"), B.KeepRow(RowA));
+    const FCell B2[] = { Cell(0, 7) };
+    const int32 RowB2 = B.RowFor(B2, bConflict);
+    B.EndResolve();
+    TestTrue(TEXT("B does not get A's row"), RowB2 != RowA);
+    TestEqual(TEXT("B takes a new row (its old one is still held during the walk)"), RowB2, 3);
+    TestEqual(TEXT("rows in use: 0, A, B"), B.NumRows(), 3);
+    {
+        const TArray<float> T = B.BuildTexels();
+        TestEqual(TEXT("row 1 still reads A's line"), T[RowA * IndexColumns + 0], 5.0f);
+        TestEqual(TEXT("row 2, freed, reads the default"), T[RowB * IndexColumns + 0], 1.0f);
+        const TArray<bool> Read = B.LinesRead();
+        TestTrue(TEXT("A's line is read"), Read[5]);
+        TestFalse(TEXT("B's old line is not read"), Read[6]);
+        TestTrue(TEXT("B's line is read"), Read[7]);
+        TestTrue(TEXT("the default line is read"), Read[1]);
+    }
+    TestFalse(TEXT("a freed row cannot be kept"), B.KeepRow(RowB));
+    TestFalse(TEXT("row 0 is not a kept row"), B.KeepRow(0));
+    TestFalse(TEXT("a row out of range is not a kept row"), B.KeepRow(TableRows + 3));
+
+    // Resolve 3: A still hidden; a new object C takes the lowest free row (B's old one), never A's.
+    B.BeginResolve();
+    B.SetDefault(0, 1);
+    TestTrue(TEXT("A keeps row 1 again"), B.KeepRow(RowA));
+    TestEqual(TEXT("B is found at its row"), B.RowFor(B2, bConflict), RowB2);
+    const FCell C3[] = { Cell(0, 8) };
+    TestEqual(TEXT("C takes the freed row 2"), B.RowFor(C3, bConflict), 2);
+    B.EndResolve();
+
+    // Resolve 4: A is gone (nobody holds row 1): it is freed and handed out next.
+    B.BeginResolve();
+    B.SetDefault(0, 1);
+    TestEqual(TEXT("B"), B.RowFor(B2, bConflict), RowB2);
+    TestEqual(TEXT("C"), B.RowFor(C3, bConflict), 2);
+    B.EndResolve();
+    TestFalse(TEXT("A's row is free"), B.KeepRow(RowA));
+    TestFalse(TEXT("A's line is not read"), B.LinesRead()[5]);
+    B.BeginResolve();
+    const FCell D[] = { Cell(0, 9) };
+    TestEqual(TEXT("D takes row 1"), B.RowFor(D, bConflict), 1);
+    B.EndResolve();
     return true;
 }
 

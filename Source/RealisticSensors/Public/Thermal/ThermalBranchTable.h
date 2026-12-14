@@ -123,13 +123,21 @@ namespace RS::Thermal::Branch
     };
 
     /**
-     * The index picture under construction: the default line of each column (row 0) and one row per distinct set of
-     * cells. Rows are handed out in the order objects are added, so the same scene walked the same way gets the same
-     * rows.
+     * The index picture, kept across resolves: the default line of each column (row 0) and one row per distinct set of
+     * cells. A row belongs to the components that hold it: it keeps its cells, and its number is never handed to another
+     * set of cells, until a resolve ends with no component holding it. So a component that a resolve does not walk (a
+     * hidden one) keeps drawing its own values, never another object's. Rows are handed out in the order objects are
+     * added, lowest free number first, so the same scene walked the same way gets the same rows.
+     *
+     * One resolve: BeginResolve, SetDefault for each column, RowFor for each walked component and KeepRow for each
+     * component that is not walked but keeps its number, then EndResolve.
      */
     class REALISTICSENSORS_API FIndexBuilder
     {
     public:
+        /** Start a resolve: no row is held, and row 0's defaults are cleared. Every row keeps its cells. */
+        void BeginResolve();
+
         /**
          * Set row 0's line for a column: what an object with no number draws through a material of that column.
          * @param Column  The column, [0, IndexColumns).
@@ -138,7 +146,7 @@ namespace RS::Thermal::Branch
         void SetDefault(int32 Column, int32 Line);
 
         /**
-         * The row one object takes.
+         * The row one object takes, held for this resolve.
          * @param Cells  The object's cells: one per material slot (several slots may share a column). Cells whose
          *               column is outside [0, IndexColumns) are skipped.
          * @param bOutConflict  Set when two of Cells name the same column with different lines (the first is kept:
@@ -149,21 +157,47 @@ namespace RS::Thermal::Branch
          */
         int32 RowFor(TConstArrayView<FCell> Cells, bool& bOutConflict);
 
+        /**
+         * Keep a row an earlier resolve handed out, for a component this resolve does not walk: it stays held, with
+         * its cells unchanged.
+         * @param Row  The row the component carries.
+         * @return True when the row is in use (now held); false for row 0, a row out of range or a free row: the
+         *         component should go back to row 0.
+         */
+        bool KeepRow(int32 Row);
+
+        /** End a resolve: every row no component held since BeginResolve is freed (its number can be handed out
+         *  again, and it reads the defaults). */
+        void EndResolve();
+
+        /**
+         * The lines row 0 or a row in use reads.
+         * @return TableRows flags, true at each line read (index 0, the scene line, is false).
+         */
+        TArray<bool> LinesRead() const;
+
         /** @return The rows in use, row 0 included. */
-        int32 NumRows() const { return 1 + Rows.Num(); }
+        int32 NumRows() const { return 1 + NumUsed; }
 
         /**
          * The whole index picture, row-major: IndexColumns floats per row, TableRows rows. A row's columns that the
          * row's objects never named read the column's default, so an object drawn through another material of its own
-         * keeps its kind's values; so does every unused row.
+         * keeps its kind's values; so does every free row.
          * @return The texels, IndexColumns * TableRows of them.
          */
         TArray<float> BuildTexels() const;
 
     private:
         int32 Defaults[IndexColumns] = {};
-        /** Each assigned row's cells by column (INDEX_NONE = not named: the column's default). */
+        /** Row r's cells by column at r - 1 (INDEX_NONE = not named: the column's default); empty = a free row. */
         TArray<TArray<int32>> Rows;
+        /** Row r's key at r - 1 (empty for a free row). */
+        TArray<FString> RowKeys;
+        /** Whether row r is held in this resolve, at r - 1. */
+        TArray<bool> Held;
+        /** Free row numbers, ascending. */
+        TArray<int32> FreeRows;
+        int32 NumUsed = 0;
         TMap<FString, int32> RowOfKey;
     };
 }

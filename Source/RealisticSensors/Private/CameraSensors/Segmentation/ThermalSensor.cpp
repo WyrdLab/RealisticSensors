@@ -427,6 +427,16 @@ void UThermalSensor::TeardownSensor()
     StencilTable.Reset();
     CapturedStencilTable.Reset();
     ForgetMaterialClasses(nullptr);
+    // Branch mode: the rows and lines are this sensor's own; the next sensor that draws through the tables resolves its
+    // own, and a component still carrying one of these rows goes back to row 0 at that resolve (FIndexBuilder::KeepRow).
+    BranchIndex = RS::Thermal::Branch::FIndexBuilder();
+    BranchLineMIDs.Reset();
+    BranchLineKeys.Reset();
+    BranchLineOf.Reset();
+    BranchFreeLines.Reset();
+    BranchPendingIndexTexels.Reset();
+    bBranchRowsDirty = true;
+    bBranchWriteWholeValues = true;
 
     Super::TeardownSensor();
 
@@ -6038,22 +6048,37 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         }
     }
 
-    // Lines: one per pass instance an object or a default reads, numbered in the order they are met.
-    TMap<const UMaterialInstanceDynamic*, int32> LineOf;
-    TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Lines;
-    auto LineFor = [&LineOf, &Lines](UMaterialInstanceDynamic* MID) -> int32
+    // Lines: one per pass instance an object or a default reads. A pass instance keeps its line across resolves, and a
+    // line is freed only when no row reads it any more (the end of this function), so a row a hidden component keeps
+    // still reads its own value set. A new instance takes the lowest free line, else the next one.
+    auto LineFor = [this](UMaterialInstanceDynamic* MID) -> int32
     {
         if (!MID) { return 0; }
-        if (const int32* Found = LineOf.Find(MID)) { return *Found; }
-        Lines.Add(MID);
-        LineOf.Add(MID, Lines.Num());   // line 0 is the scene line
-        return Lines.Num();
+        const TObjectKey<UMaterialInstanceDynamic> Key(MID);
+        if (const int32* Found = BranchLineOf.Find(Key)) { return *Found; }
+        int32 Line;
+        if (BranchFreeLines.Num() > 0)
+        {
+            Line = BranchFreeLines[0];
+            BranchFreeLines.RemoveAt(0);
+            BranchLineMIDs[Line - 1] = MID;
+            BranchLineKeys[Line - 1] = Key;
+        }
+        else
+        {
+            BranchLineMIDs.Add(MID);
+            BranchLineKeys.Add(Key);
+            Line = BranchLineMIDs.Num();   // line 0 is the scene line
+        }
+        BranchLineOf.Add(Key, Line);
+        return Line;
     };
 
     // Row 0, per column: what a slot resolves to with no actor-level value set: the library type's instance (rung 3),
     // else the ambient one (Ambient, and StencilClass with no class). Hide draws an untagged surface as background.
     // Column 1 + i is library type i (the scene tool writes it the same way).
-    FIndexBuilder Index;
+    FIndexBuilder& Index = BranchIndex;
+    Index.BeginResolve();
     const bool bHide = Config.UntaggedFallback == EUntaggedFallback::Hide;
     if (bHide && !BranchReported.Contains(TEXT("hide")))
     {
@@ -6088,7 +6113,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
     // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
     MemberComponentsThisWalk.Reset();
-    int32 Components = 0, Numbered = 0, Rewritten = 0, Unswitched = 0, Conflicts = 0, Full = 0;
+    int32 Components = 0, Numbered = 0, Rewritten = 0, Hidden = 0, Unswitched = 0, Conflicts = 0, Full = 0;
     TArray<FString> UnswitchedNames;
     {
         FLevelColdStartDeferral ColdStartDeferral(this);
@@ -6099,10 +6124,25 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             const bool bActorBound = ActorNameToMID.Contains(It->GetName());
             for (UMeshComponent* Mesh : Meshes)
             {
-                // The swap walk's own skip: a hidden mesh mints no member level, as in material mode.
-                // DEBT: a mesh shown later keeps the row it had (0 = its kind's values) until the next resolve;
-                // the proper version resolves on a visibility change, which RS is not told of today.
-                if (!Mesh || !Mesh->IsVisible()) { continue; }
+                if (!Mesh) { continue; }
+                // The swap walk's own skip: a hidden mesh mints no member level, as in material mode. It keeps the
+                // row it holds, unchanged (FIndexBuilder::KeepRow), so when it is shown again it draws its own values
+                // of its last resolve, never another object's; a row no other row holds goes back to 0, its kind's.
+                // DEBT: until the next resolve a mesh shown again draws the values of its last resolve, and background
+                // where its value set has gone since (a member level swept while it was hidden). The proper version
+                // resolves on a visibility change, which RS is not told of today.
+                if (!Mesh->IsVisible())
+                {
+                    const TArray<float>& HeldData = Mesh->GetCustomPrimitiveData().Data;
+                    const int32 Held = HeldData.IsValidIndex(RowSlot) ? FMath::RoundToInt(HeldData[RowSlot]) : 0;
+                    if (Held != 0 && !Index.KeepRow(Held))
+                    {
+                        Mesh->SetCustomPrimitiveDataFloat(RowSlot, 0.0f);
+                        ++Rewritten;
+                    }
+                    ++Hidden;
+                    continue;
+                }
                 // The landscape draws its own permanent thermal material (#96, CaptureThermalPass); not drawn through the switch yet.
                 if (Mesh->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
                 ++Components;
@@ -6160,15 +6200,27 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         FoldRenderSetAfterWalk();
     }   // the deferral releases here: a member minted above seeds, then gets its values
 
-    BranchLineMIDs = MoveTemp(Lines);
+    Index.EndResolve();
+    // A line no row reads any more is freed (a hidden component's row still reads its own).
+    const TArray<bool> LinesRead = Index.LinesRead();
+    for (int32 Line = 1; Line <= BranchLineMIDs.Num(); ++Line)
+    {
+        TObjectKey<UMaterialInstanceDynamic>& Key = BranchLineKeys[Line - 1];
+        if (LinesRead[Line] || Key == TObjectKey<UMaterialInstanceDynamic>()) { continue; }   // read, or free already
+        BranchLineOf.Remove(Key);
+        Key = TObjectKey<UMaterialInstanceDynamic>();
+        BranchLineMIDs[Line - 1].Reset();
+        BranchFreeLines.Add(Line);
+    }
+    BranchFreeLines.Sort();
     BranchPendingIndexTexels = Index.BuildTexels();
     bBranchWriteWholeValues = true;
     bBranchRowsDirty = false;
 
     UE_LOG(LogRealisticSensors, Log,
-        TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d rows), %d rewritten, %d lines; ")
-        TEXT("row slot %d."), *GetName(), Components, Numbered, Index.NumRows() - 1, Rewritten, BranchLineMIDs.Num(),
-        RowSlot);
+        TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d rows), %d hidden (rows kept), ")
+        TEXT("%d rewritten, %d lines; row slot %d."), *GetName(), Components, Numbered, Index.NumRows() - 1, Hidden,
+        Rewritten, BranchLineMIDs.Num() - BranchFreeLines.Num(), RowSlot);
     if (Unswitched > 0)
     {
         const FString Key = FString::Printf(TEXT("unswitched:%s"), *FString::Join(UnswitchedNames, TEXT(",")));

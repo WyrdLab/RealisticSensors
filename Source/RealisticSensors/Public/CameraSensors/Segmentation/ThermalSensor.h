@@ -7,6 +7,7 @@
 #include "Control/ThermalEnvironment.h"   // FThermalEnvironment (resolved per-capture from the world)
 #include "Control/ThermalWorldSubsystem.h" // EThermalOwnerPhysicsClock (snapshotted per capture)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
+#include "Thermal/ThermalBranchTable.h"       // branch mode's index rows (FIndexBuilder)
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
 #include "Thermal/ThermalMotionHold.h"        // ADR-0055: moving meshes held still for the distance picture
 #include "Thermal/ThermalSky.h"               // ADR-0032: FSkyTiltTable, the per-capture eps_w(β) table
@@ -2191,8 +2192,19 @@ private:
     bool bBranchRowsDirty = true;
     /** The label generation the rows were resolved under. */
     uint32 BranchRowsLabelGeneration = 0;
-    /** Value line k + 1 reads this pass instance (line 0 is the scene line). Rebuilt by each resolve. */
+    /** Value line k + 1 reads this pass instance (line 0 is the scene line); null on a free line, and on a line whose
+     *  instance has gone while a kept row still reads it (it draws background). A line stays with its instance across
+     *  resolves and is freed when no row reads it. */
     TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> BranchLineMIDs;
+    /** The instance each line was handed to, at line - 1 (the null key on a free line). */
+    TArray<TObjectKey<UMaterialInstanceDynamic>> BranchLineKeys;
+    /** The line of each instance that holds one. */
+    TMap<TObjectKey<UMaterialInstanceDynamic>, int32> BranchLineOf;
+    /** Free line numbers, ascending: a new instance takes the lowest. */
+    TArray<int32> BranchFreeLines;
+    /** The index picture's rows, kept across resolves: a component's row stays its own while the component holds it
+     *  (RS::Thermal::Branch::FIndexBuilder). */
+    RS::Thermal::Branch::FIndexBuilder BranchIndex;
     /** The index picture the last resolve made, waiting for the next table write (empty once written). */
     TArray<float> BranchPendingIndexTexels;
     /** Whether the values picture still has to be written whole (after a resolve: stale lines go). */
