@@ -83,6 +83,15 @@ def test_cold_start_levels_returns_the_count(stub_server):
     assert stub_server.last_request["method"] == "thermal_cold_start_levels"
 
 
+def test_left_out_returns_the_sensors_list(stub_server):
+    sensors = [{"sensor": "Cam.Thermal", "resolved": True,
+                "left_out": [{"object": "Dome.Mesh", "material": "/Game/M_Sky.M_Sky", "reason": "a sky material"}]}]
+    stub_server.result = {"sensors": sensors}
+    assert _client(stub_server).thermal.left_out() == sensors
+    assert stub_server.last_request["method"] == "get_thermal_left_out"
+    assert stub_server.last_request["params"] == {}
+
+
 def test_attach_sun_driver_sends_only_the_settings_given(stub_server):
     stub_server.result = {"added": True}
     _client(stub_server).thermal.attach_sun_driver(azimuth_deg_per_hour=10)

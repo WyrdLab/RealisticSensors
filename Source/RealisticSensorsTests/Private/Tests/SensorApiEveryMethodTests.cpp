@@ -170,6 +170,7 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
         { TEXT("get_sun_driver_report"), TEXT("{}") },
         { TEXT("attach_sun_driver"),    TEXT("{}") },
         { TEXT("thermal_cold_start_levels"), TEXT("{}") },
+        { TEXT("get_thermal_left_out"), TEXT("{}") },
         { TEXT("get_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar"})") },
         { TEXT("set_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar", "value": "1"})") },
         // RS ADR-0047: the reply carries an entry, so its items are checked too.

@@ -6200,23 +6200,20 @@ namespace
     }
 }
 
-int32 UThermalSensor::WriteBranchLeftOutList(const FString& Path)
+TSharedRef<FJsonObject> UThermalSensor::BranchLeftOutJson(const UWorld& World)
 {
     TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
-    Root->SetStringField(TEXT("written_utc"), FDateTime::UtcNow().ToIso8601());
     TArray<TSharedPtr<FJsonValue>> Sensors;
-    int32 Entries = 0;
     for (TObjectIterator<UThermalSensor> It; It; ++It)
     {
         const UThermalSensor* Sensor = *It;
         if (Sensor->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || !Sensor->IsRegistered()
-            || Sensor->Config.SourceMode != EThermalSourceMode::Branch)
+            || Sensor->GetWorld() != &World || Sensor->Config.SourceMode != EThermalSourceMode::Branch)
         {
             continue;
         }
         TSharedRef<FJsonObject> One = MakeShared<FJsonObject>();
         One->SetStringField(TEXT("sensor"), FString::Printf(TEXT("%s.%s"), *GetNameSafe(Sensor->GetOwner()), *Sensor->GetName()));
-        One->SetStringField(TEXT("world"), GetNameSafe(Sensor->GetWorld()));
         One->SetBoolField(TEXT("resolved"), !Sensor->bBranchRowsDirty);
         TArray<TSharedPtr<FJsonValue>> List;
         for (const FBranchLeftOutEntry& E : Sensor->BranchLeftOutList)
@@ -6227,34 +6224,11 @@ int32 UThermalSensor::WriteBranchLeftOutList(const FString& Path)
             Entry->SetStringField(TEXT("reason"), E.Reason);
             List.Add(MakeShared<FJsonValueObject>(Entry));
         }
-        Entries += List.Num();
         One->SetArrayField(TEXT("left_out"), List);
         Sensors.Add(MakeShared<FJsonValueObject>(One));
     }
     Root->SetArrayField(TEXT("sensors"), Sensors);
-    FString Text;
-    const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Text);
-    if (!FJsonSerializer::Serialize(Root, Writer) || !FFileHelper::SaveStringToFile(Text, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-    {
-        UE_LOG(LogRealisticSensors, Error, TEXT("ThermalSensor[branch]: could not write the left-out list to %s"), *Path);
-        return -1;
-    }
-    UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[branch]: wrote the left-out list of %d sensor(s), %d entries, to %s"),
-           Sensors.Num(), Entries, *Path);
-    return Entries;
-}
-
-namespace
-{
-    FAutoConsoleCommand CmdThermalBranchWriteLeftOut(
-        TEXT("rs.Thermal.Branch.WriteLeftOut"),
-        TEXT("Branch mode: write what every branch-mode thermal sensor left out of its thermal picture at its last resolve ")
-        TEXT("(object, material, reason) to <project Saved>/ThermalBranch/left_out.json. Written on request only; no part ")
-        TEXT("of a recording."),
-        FConsoleCommandDelegate::CreateLambda([]()
-        {
-            UThermalSensor::WriteBranchLeftOutList(FPaths::ProjectSavedDir() / TEXT("ThermalBranch/left_out.json"));
-        }));
+    return Root;
 }
 
 bool UThermalSensor::ApplyBranchLaunchSwitch()
@@ -6578,7 +6552,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
 #endif
     // A left-out component is off the capture's list (BranchDrawn) and on the left-out list with its material and why
-    // (BranchLeftOutList, written to a file on request: WriteBranchLeftOutList). One the capture would not draw anyway
+    // (BranchLeftOutList, read on request: BranchLeftOutJson). One the capture would not draw anyway
     // (CouldBeDrawnBy) is neither counted nor named in the Warning: it names real surfaces only. Nor is one kept out on
     // purpose (bFault false: not a surface, or untagged in hide mode): those are told in a Log line of their own.
     int32 LeftOutCounted = 0, LeftOutNotDrawn = 0;

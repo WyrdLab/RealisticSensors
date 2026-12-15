@@ -1903,7 +1903,7 @@ private:
     friend class FRSThermalBranchGameInstanceKeptTest;
     friend class FRSThermalBranchKeepsNonSurfacesOutTest;
     friend class FRSThermalBranchHideTest;
-    friend class FRSThermalBranchLeftOutListFileTest;
+    friend class FRSThermalBranchLeftOutListTest;
     friend class FRSThermalBranchMixedComponentTest;
     friend class FRSThermalBranchLateContentTest;
     friend class FRSThermalBranchSceneChangesTest;
@@ -2343,7 +2343,7 @@ private:
         FString Material;   // its path; empty when none decided it
         FString Reason;
     };
-    /** Every component the last resolve left out, the ones the Warnings do not name included (WriteBranchLeftOutList). */
+    /** Every component the last resolve left out, the ones the Warnings do not name included (BranchLeftOutJson). */
     TArray<FBranchLeftOutEntry> BranchLeftOutList;
 
 public:
@@ -2354,12 +2354,12 @@ public:
      *  @return The hash; 0 for a world with no primitive component. */
     static uint64 SceneComponentsHash(const UWorld& World);
 
-    /** Write what every branch-mode thermal sensor of the process left out of its thermal picture at its last resolve
-     *  (object, material, reason) to a JSON file: the console command rs.Thermal.Branch.WriteLeftOut calls it. The file
-     *  is written only on request and is no part of a recording.
-     *  @param Path  The file to write.
-     *  @return The number of entries written, or -1 when the file could not be written. */
-    static int32 WriteBranchLeftOutList(const FString& Path);
+    /** What every branch-mode thermal sensor of a world left out of its thermal picture at its last resolve, as the
+     *  RPC get_thermal_left_out answers it: {"sensors": [{"sensor", "resolved", "left_out": [{"object", "material",
+     *  "reason"}]}]}. Built only on request; no part of a recording.
+     *  @param World  The world whose sensors are listed.
+     *  @return The list. */
+    static TSharedRef<class FJsonObject> BranchLeftOutJson(const UWorld& World);
 private:
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the

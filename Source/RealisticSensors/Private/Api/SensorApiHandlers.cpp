@@ -212,6 +212,7 @@ namespace RsApiHandlers
         Sub.RegisterMethod(TEXT("get_sun_driver_report"), MakeGetSunDriverReport(&Sub));
         Sub.RegisterMethod(TEXT("clear_stage_authoring"), MakeClearStageAuthoring(&Sub));
         Sub.RegisterMethod(TEXT("thermal_cold_start_levels"), MakeThermalColdStartLevels(&Sub));
+        Sub.RegisterMethod(TEXT("get_thermal_left_out"), MakeGetThermalLeftOut(&Sub));
         Sub.RegisterMethod(TEXT("get_cvar"), MakeGetCvar(&Sub));
         Sub.RegisterMethod(TEXT("set_cvar"), MakeSetCvar(&Sub));
         Sub.RegisterMethod(TEXT("set_context"), MakeSetContext(&Sub));

@@ -2,7 +2,7 @@
 //
 // The thermal environment, solver and level-registry methods: set_environment, get_environment,
 // solve_thermal_steady_state, advance_thermal_seconds, thermal_diurnal_spinup, pin_thermal_level,
-// release_thermal_level, get_thermal_levels, get_thermal_inputs and thermal_cold_start_levels.
+// release_thermal_level, get_thermal_levels, get_thermal_inputs, thermal_cold_start_levels and get_thermal_left_out.
 // RsApiHandlers::RegisterAll (Api/SensorApiHandlers.cpp) registers them.
 
 #include "Api/Handlers/RsApiHandlers.h"
@@ -1096,6 +1096,21 @@ namespace
             TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
             Result->SetNumberField(TEXT("levels_reseeded"), TWS->ColdStartLevels());
             return Result;
+        };
+    }
+
+    // ---- get_thermal_left_out ----
+    // What each branch-mode thermal sensor of the world left out of its thermal picture at its last resolve, with the
+    // material that decided it and why (UThermalSensor::BranchLeftOutJson).
+    // Test: RealisticSensors.Thermal.BranchMode.LeftOutList.
+    USensorApiSubsystem::FRpcHandler MakeGetThermalLeftOut(USensorApiSubsystem* Sub)
+    {
+        return [Sub](const TSharedPtr<FJsonObject>& Params)
+            -> FRsRpcReply
+        {
+            const UWorld* World = WorldOf(Sub);
+            if (!World) { return Fail(RsErr_InternalError, TEXT("No world"), RsReason::NoWorld); }
+            return TSharedPtr<FJsonObject>(UThermalSensor::BranchLeftOutJson(*World));
         };
     }
 }

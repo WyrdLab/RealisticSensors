@@ -55,8 +55,8 @@
 //     did not change makes no resolve.
 //   .SceneHashCost — the check's cost on 10,000 mesh components (told, not judged); the hash is stable and moves with
 //     one material.
-//   .LeftOutListFile — WriteBranchLeftOutList writes every left-out component of every branch-mode sensor, with its
-//     material and reason, as JSON; the count it returns is the entries written.
+//   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's branch-mode sensor,
+//     with its material and reason; a sensor in material mode is not listed.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
@@ -93,6 +93,7 @@
 #include "Thermal/ThermalNonSurface.h"
 #include "Components/MaterialBillboardComponent.h"
 #include "Particles/ParticleSystemComponent.h"
+#include "Api/SensorApiSubsystem.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -969,16 +970,22 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-    FRSThermalBranchLeftOutListFileTest,
-    "RealisticSensors.Thermal.BranchMode.LeftOutListFile",
+    FRSThermalBranchLeftOutListTest,
+    "RealisticSensors.Thermal.BranchMode.LeftOutList",
     TestFlags)
-bool FRSThermalBranchLeftOutListFileTest::RunTest(const FString& Parameters)
+bool FRSThermalBranchLeftOutListTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
+    USensorApiSubsystem* Api = Fx.World->GetSubsystem<USensorApiSubsystem>();
+    if (!TestNotNull(TEXT("precondition: the world's API subsystem"), Api)) { return false; }
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchListed"));
     Sensor->Config.SourceMode = EThermalSourceMode::Branch;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
+    UThermalSensor* Other = NewObject<UThermalSensor>(Fx.HostActor, TEXT("MaterialModeNotListed"));
+    Other->Config.SourceMode = EThermalSourceMode::Material;
+    Fx.HostActor->AddInstanceComponent(Other);
+    Other->RegisterComponent();
     UStaticMeshComponent* Plain = AddCube(Fx.World->SpawnActor<AActor>(), nullptr);   // no switch
     UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(),
                                           MakeSwitchedMaterial(TEXT("RsBranchTestListedSmoke"), BLEND_Additive));
@@ -986,25 +993,25 @@ bool FRSThermalBranchLeftOutListFileTest::RunTest(const FString& Parameters)
                             EAutomationExpectedMessageFlags::Contains, 1);
     Sensor->ResolveBranchRows(*Fx.World);
 
-    const FString Path = FPaths::AutomationTransientDir() / TEXT("RsBranchLeftOut.json");
-    const int32 Written = UThermalSensor::WriteBranchLeftOutList(Path);
-    FString Text;
-    if (!TestTrue(TEXT("the file is there"), FFileHelper::LoadFileToString(Text, *Path))) { return false; }
-    TSharedPtr<FJsonObject> Root;
-    if (!TestTrue(TEXT("it is JSON"), FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) && Root)) { return false; }
+    int32 Code = 0;
+    FString Message;
+    const TSharedPtr<FJsonObject> Root = Api->InvokeMethod(TEXT("get_thermal_left_out"), nullptr, Code, Message);
+    if (!TestTrue(FString::Printf(TEXT("get_thermal_left_out answers (%d %s)"), Code, *Message), Root.IsValid())) { return false; }
     const TArray<TSharedPtr<FJsonValue>>* Sensors = nullptr;
-    TestTrue(TEXT("with a sensors list"), Root->TryGetArrayField(TEXT("sensors"), Sensors));
+    if (!TestTrue(TEXT("with a sensors list"), Root->TryGetArrayField(TEXT("sensors"), Sensors))) { return false; }
     const FString Me = FString::Printf(TEXT("%s.%s"), *GetNameSafe(Fx.HostActor), *Sensor->GetName());
+    const FString NotMe = FString::Printf(TEXT("%s.%s"), *GetNameSafe(Fx.HostActor), *Other->GetName());
     const TSharedPtr<FJsonObject>* Mine = nullptr;
-    int32 Total = 0;
-    for (const TSharedPtr<FJsonValue>& V : Sensors ? *Sensors : TArray<TSharedPtr<FJsonValue>>())
+    bool bOtherListed = false;
+    for (const TSharedPtr<FJsonValue>& V : *Sensors)
     {
-        const TSharedPtr<FJsonObject>& O = V->AsObject();
-        Total += O->GetArrayField(TEXT("left_out")).Num();
-        if (O->GetStringField(TEXT("sensor")) == Me) { Mine = &V->AsObject(); }
+        const FString Name = V->AsObject()->GetStringField(TEXT("sensor"));
+        if (Name == Me) { Mine = &V->AsObject(); }
+        bOtherListed |= Name == NotMe;
     }
-    TestEqual(TEXT("the count returned is the entries written"), Written, Total);
-    if (!TestNotNull(TEXT("this sensor is in it"), Mine)) { return false; }
+    TestFalse(TEXT("a sensor in material mode is not listed"), bOtherListed);
+    if (!TestNotNull(TEXT("the branch-mode sensor is listed"), Mine)) { return false; }
+    TestTrue(TEXT("its rows are resolved"), (*Mine)->GetBoolField(TEXT("resolved")));
     TMap<FString, TPair<FString, FString>> ByObject;
     for (const TSharedPtr<FJsonValue>& V : (*Mine)->GetArrayField(TEXT("left_out")))
     {
@@ -1016,7 +1023,6 @@ bool FRSThermalBranchLeftOutListFileTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the unswitched cube, with its material and why"),
              PlainEntry && !PlainEntry->Key.IsEmpty() && PlainEntry->Value.Contains(TEXT("no thermal switch")));
     TestTrue(TEXT("the smoke, with why"), SmokeEntry && SmokeEntry->Value.Contains(TEXT("light-like")));
-    IFileManager::Get().Delete(*Path);
     Sensor->LeaveBranchWorld();
     return true;
 }

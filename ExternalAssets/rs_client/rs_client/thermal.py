@@ -479,6 +479,27 @@ class ThermalOps:
         """
         return int(self._c._call("thermal_cold_start_levels", {})["levels_reseeded"])
 
+    def left_out(self) -> list[dict]:
+        """List what each branch-mode thermal sensor left out of its thermal picture at its last resolve.
+
+        Every component left out, with the material that decided it and why: no thermal switch (run the
+        scene tool), a light-like or sky material, an effect, a sprite, a switched pin that compiles its
+        constant, a missing usage flag. A sensor in another source mode is not listed. Read on request; no
+        part of a recording.
+
+        Calls the typed ``get_thermal_left_out`` RPC.
+
+        Returns
+        -------
+        list[dict]
+            One per branch-mode thermal sensor of the world: ``{"sensor": str, "resolved": bool,
+            "left_out": [{"object": str, "material": str, "reason": str}, ...]}``. ``sensor`` and
+            ``object`` are ``"<actor>.<component>"`` by internal names; ``material`` is empty when none
+            decided it; ``resolved`` is False when the world changed since the sensor's last resolve
+            (its next capture resolves again).
+        """
+        return list(self._c._call("get_thermal_left_out", {})["sensors"])
+
     def attach_sun_driver(self, yaw_at_solar_noon_deg: Optional[float] = None,
                           azimuth_deg_per_hour: Optional[float] = None) -> dict:
         """Put a transient ``URsSunDriverComponent`` on the world's directional light.
