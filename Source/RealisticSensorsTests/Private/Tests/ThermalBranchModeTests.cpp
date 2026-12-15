@@ -52,7 +52,7 @@
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
 //     among surface slots whole, as it always did; it hides a mesh marked not a surface and one drawn with the stock
-//     sky material, never swapped.
+//     sky material, never swapped; the pass draws no decal (branch mode shares its show flags).
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -918,6 +918,7 @@ bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameter
     TestTrue(TEXT("so is the stock sky material's"), Pass->Hidden.Contains(SkyCube));
     TestTrue(TEXT("the marked mesh keeps its own material (never swapped)"), Pass->WatchedMaterials[1] == Opaque);
     TestTrue(TEXT("so does the stock sky material's"), Pass->WatchedMaterials[2] == StockSky);
+    TestFalse(TEXT("no decals in the pass (both modes share its show flags)"), Pass->bDecals);
     return true;
 }
 

@@ -222,6 +222,10 @@ namespace
         // only with both Particles and Niagara on).
         Flags.SetCloud(false);
         Flags.SetParticles(false);
+        // A decal is not a surface either: drawn in the pass, its colour (base colour, emissive) lands on the surface
+        // under it, where it decodes as a temperature (seen: an emissive decal moved a tagged cube's pixels by 3.9 C in
+        // both modes). Off, the surface under it shows its own value.
+        Flags.SetDecals(false);
         Flags.SetBloom(false);
         Flags.SetToneCurve(false);
         Flags.SetEyeAdaptation(false);

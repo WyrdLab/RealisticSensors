@@ -21,6 +21,7 @@ struct FTrueDepthRenderSeen
     TArray<const UPrimitiveComponent*> Hidden;
     bool bParticles = true;
     bool bCloud = true;
+    bool bDecals = true;
     /** The first material slot of each watched mesh, in WatchedMeshes' order. */
     TArray<const UMaterialInterface*> WatchedMaterials;
     bool bGlobalIllumination = true;
@@ -96,6 +97,7 @@ protected:
         }
         Seen.bParticles = ShowFlags.Particles != 0;
         Seen.bCloud = ShowFlags.Cloud != 0;
+        Seen.bDecals = ShowFlags.Decals != 0;
         for (const TWeakObjectPtr<UMeshComponent>& Mesh : WatchedMeshes)
         {
             Seen.WatchedMaterials.Add(Mesh.IsValid() ? Mesh->GetMaterial(0) : nullptr);
