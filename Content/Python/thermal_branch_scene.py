@@ -24,8 +24,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
      the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
      but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
-     now. Refused, with the reason: a material that is not a surface material, that is not opaque, masked or
-     translucent (additive and modulated blends cannot be drawn solid), that uses material attributes from anything
+     now. Refused, with the reason: a material that is not a surface material, that is not opaque, masked,
+     translucent or alpha composite (additive and modulated blends cannot be drawn solid), that uses material
+     attributes from anything
      else, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
      1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
@@ -145,8 +146,11 @@ MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Spec
              "Emissive": "EmissiveColor", "Opacity": "Opacity"}
 
 # The blend modes the switch can draw solid: opaque and masked draw so anyway; a translucent material draws its thermal
-# side at Opacity 1, which replaces what is behind it. An additive or modulated one would still add to or scale it.
-SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT")
+# side at Opacity 1, which replaces what is behind it, and so does a premultiplied (alpha composite) one: the engine
+# draws it in the same translucent pass (MaterialShared.cpp: it reuses MATERIALBLENDING_TRANSLUCENT), blended One,
+# InverseSourceAlpha, which at Opacity 1 keeps the surface's colour alone. The sensor accepts the same two
+# (ThermalSensor.cpp, ResolveBranchRows). An additive or modulated one would still add to or scale what is behind it.
+SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
 
 
 def attributes_node(mat):
@@ -163,7 +167,8 @@ def refusal(mat):
         if mat.get_editor_property("material_domain") != unreal.MaterialDomain.MD_SURFACE:
             return "not a surface material"
         if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS]:
-            return "not opaque, masked or translucent (an additive or modulated blend cannot be drawn solid)"
+            return ("not opaque, masked, translucent or alpha composite (an additive or modulated blend cannot be "
+                    "drawn solid)")
         if mat.get_editor_property("use_material_attributes") and attributes_node(mat) is None:
             return "uses material attributes, not from one Make Material Attributes node (a later stage)"
     except Exception as e:  # noqa: BLE001

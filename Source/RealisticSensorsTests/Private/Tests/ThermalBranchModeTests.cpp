@@ -8,7 +8,8 @@
 //     rows (UpdateBranchWorldRows), which take a planted row off a left-out mesh. A component without the switch
 //     that the capture would not draw anyway (here one made invisible) is kept out too but neither counted nor named.
 //   .SeeThroughSolid — a see-through slot whose material carries the switch is drawn (solid: the switch gives it
-//     Opacity 1 in the thermal view) and its mesh kept, named in a Log line; an additive one, which cannot be drawn
+//     Opacity 1 in the thermal view) and its mesh kept, named in a Log line, a premultiplied (alpha composite) one as a
+//     translucent one (the scene tool edits both); an additive one, which cannot be drawn
 //     solid, leaves its mesh out, named in a Warning. That the capture draws the switched one solid needs a GPU: the
 //     stage runs show it.
 //   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
@@ -175,6 +176,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
 
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSolid"));
     UMaterial* Glass = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedGlass"), BLEND_Translucent);
+    UMaterial* Composite = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedComposite"), BLEND_AlphaComposite);
     UMaterial* Additive = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedAdditive"), BLEND_Additive);
     TestFalse(TEXT("precondition: the test glass's Opacity is not wired past a switch"),
               RS::Thermal::Branch::OpacityBypassesSwitch(*Glass));
@@ -183,6 +185,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     AActor* Lamp = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* CarMesh = AddTwoSlotMesh(Car, Switched, Glass);
     UStaticMeshComponent* LampMesh = AddTwoSlotMesh(Lamp, Switched, Additive);
+    UStaticMeshComponent* PaneMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Composite);
 
     AddExpectedMessagePlain(TEXT("cannot be drawn solid"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessagePlain(TEXT("1 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
@@ -196,6 +199,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
         });
     };
     TestFalse(TEXT("a switched see-through slot keeps its mesh in the picture"), LeftOut(CarMesh));
+    TestFalse(TEXT("so does a switched premultiplied (alpha composite) one"), LeftOut(PaneMesh));
     TestTrue(TEXT("an additive slot leaves its mesh out"), LeftOut(LampMesh));
     Sensor->LeaveBranchWorld();
     return true;
