@@ -18,6 +18,9 @@ struct FTrueDepthRenderSeen
     const UTextureRenderTarget2D* Target = nullptr;
     ESceneCapturePrimitiveRenderMode RenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
     TArray<const UPrimitiveComponent*> ShowOnly;
+    TArray<const UPrimitiveComponent*> Hidden;
+    bool bParticles = true;
+    bool bCloud = true;
     /** The first material slot of each watched mesh, in WatchedMeshes' order. */
     TArray<const UMaterialInterface*> WatchedMaterials;
     bool bGlobalIllumination = true;
@@ -87,6 +90,12 @@ protected:
         {
             Seen.ShowOnly.Add(C.Get());
         }
+        for (const TWeakObjectPtr<UPrimitiveComponent>& C : HiddenComponents)
+        {
+            Seen.Hidden.Add(C.Get());
+        }
+        Seen.bParticles = ShowFlags.Particles != 0;
+        Seen.bCloud = ShowFlags.Cloud != 0;
         for (const TWeakObjectPtr<UMeshComponent>& Mesh : WatchedMeshes)
         {
             Seen.WatchedMaterials.Add(Mesh.IsValid() ? Mesh->GetMaterial(0) : nullptr);

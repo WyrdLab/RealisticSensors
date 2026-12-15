@@ -1901,6 +1901,9 @@ private:
     friend class FRSThermalBranchSeeThroughSolidTest;
     friend class FRSThermalBranchPrivateCopyOnceTest;
     friend class FRSThermalBranchGameInstanceKeptTest;
+    friend class FRSThermalBranchKeepsNonSurfacesOutTest;
+    friend class FRSThermalBranchHideTest;
+    friend class FRSThermalBranchLeftOutListFileTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2035,6 +2038,13 @@ private:
      *  fallback MID at the sensor location) from the MPC. Set active(+scalars) before
      *  CaptureScene, inactive after, so the landscape renders normally otherwise. */
     void PushLandscapePassScalarsToMPC(bool bActive) const;
+
+    /** The terrain's values of this capture: its level, its sun gain, sky view and pattern mean, and the weather
+     *  picture's rectangle (the picture is baked here, onto Config.EnvFieldRT, when the world has a landscape). Material
+     *  mode pushes them to MPC_ThermalScene (PushLandscapePassScalarsToMPC); branch mode writes them into the table's
+     *  scene line, where a landscape material reads them through MF_ThermalScene.
+     *  @param Out  Its Land* fields are set; the others are left as they are. */
+    void ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValues& Out) const;
 
     /** M3.10.7: resolve the world thermal environment at a world location via
      *  UThermalWorldSubsystem::GetEnvironmentAt(). With no subsystem (e.g. an editor preview
@@ -2202,7 +2212,9 @@ private:
     void ResolveBranchRows(UWorld& World);
 
     /** Leave the world's shared rows (TWorldRows), at this sensor's teardown: the world's next branch-mode capture
-     *  hands the rows out again without this sensor's keys, and this sensor's own rows and lines are forgotten. */
+     *  hands the rows out again without this sensor's keys, and this sensor's own rows and lines are forgotten. The
+     *  last one to leave switches off the custom depth branch mode switched on and puts back the slots' own materials
+     *  in place of their private copies. */
     void LeaveBranchWorld();
 
     /** Forget this sensor's rows and lines: the next capture resolves them afresh and writes the tables whole. */
@@ -2223,7 +2235,8 @@ private:
 
     /** An object's private copy of a slot's material, for a heat-pattern texture the table cannot carry: made once, the
      *  first time a resolve finds the slot reading a value set with a texture, and set on the slot; a later resolve finds
-     *  it there and only points it at the texture when that changed. The copy is an instance of the slot's own material,
+     *  it there and only points it at the texture when that changed. The slot gets its own material back when the
+     *  world's last branch-mode sensor leaves (LeaveBranchWorld). The copy is an instance of the slot's own material,
      *  so every other view draws it as before; only the thermal side reads the texture. A slot that already holds a
      *  dynamic instance (one the game made) gets no copy: the texture is set on that instance, its own parameters kept
      *  (the engine takes no dynamic instance as a parent).
@@ -2244,6 +2257,8 @@ private:
      *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass. */
     void EnqueueBranchTableWrite(float EmitMaterialId);
 
+    /** The terrain's values of this capture (ComputeLandscapePassValues), for the scene line. */
+    RS::Thermal::Branch::FSceneValues BranchLand;
     /** True until the next resolve walk: set by a rescan, a told change, a removal, a new label generation. */
     bool bBranchRowsDirty = true;
     /** The label generation the rows were resolved under. */
@@ -2288,6 +2303,27 @@ private:
      *  (ResolveBranchRows). Hidden from the branch capture only; one the capture would not draw anyway is listed too,
      *  but not counted in the Warning. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchLeftOut;
+    /** The components the last resolve put on the branch capture's show-only list: the capture draws these and nothing
+     *  else (ResolveBranchRows). */
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchDrawn;
+    /** One component the last resolve left out of the thermal picture: which, the material that decided it, and why. */
+    struct FBranchLeftOutEntry
+    {
+        FString Object;     // actor.component
+        FString Material;   // its path; empty when none decided it
+        FString Reason;
+    };
+    /** Every component the last resolve left out, the ones the Warnings do not name included (WriteBranchLeftOutList). */
+    TArray<FBranchLeftOutEntry> BranchLeftOutList;
+
+public:
+    /** Write what every branch-mode thermal sensor of the process left out of its thermal picture at its last resolve
+     *  (object, material, reason) to a JSON file: the console command rs.Thermal.Branch.WriteLeftOut calls it. The file
+     *  is written only on request and is no part of a recording.
+     *  @param Path  The file to write.
+     *  @return The number of entries written, or -1 when the file could not be written. */
+    static int32 WriteBranchLeftOutList(const FString& Path);
+private:
 
     /** Fill `OutPooled` for a POOLED class / library-type MID: its level key and the
      *  FMaterialThermal that key was registered with (ADR-0027 2b). No-ops on a null out-param,

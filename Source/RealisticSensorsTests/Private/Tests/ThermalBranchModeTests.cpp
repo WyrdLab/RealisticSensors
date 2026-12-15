@@ -11,14 +11,16 @@
 //     Opacity 1 in the thermal view) and its mesh kept, named in a Log line, a premultiplied (alpha composite) one as a
 //     translucent one (the scene tool edits both), and while a branch-mode sensor is in the world it renders custom
 //     depth (the thermal side keeps the nearest see-through surface by it), switched off again when the last one
-//     leaves, a mesh whose flag and stencil the labels set left as it was; an additive one, which cannot be drawn
-//     solid, leaves its mesh out, named in a Warning. That the capture draws the switched one solid needs a GPU: the
-//     stage runs show it.
+//     leaves, a mesh whose flag and stencil the labels set left as it was; a coloured-transmittance one, which cannot
+//     be drawn solid, leaves its mesh out, named in a Warning; an additive one is light-like, not a surface: its mesh is
+//     kept out without a Warning (.KeepsNonSurfacesOut). That the capture draws the switched one solid needs a GPU:
+//     the stage runs show it.
 //   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
 //     rows, each builds its index picture from the same rows (the later resolve makes the earlier sensor build its
 //     picture again), and leaving takes the rows away.
 //   .PrivateCopyOnce — the private copy of a slot's material that carries an object's heat-pattern texture is made at
-//     the first call and found on the slot at every later one: a new texture points the same copy at it.
+//     the first call and found on the slot at every later one: a new texture points the same copy at it. When the
+//     world's last branch-mode sensor leaves, the slot gets its own material back.
 //   .GameInstanceKept — a slot that already holds a dynamic instance of the game's own takes the heat-pattern texture on
 //     that instance: no copy is made (the engine takes no dynamic instance as a parent, so a copy would have none and
 //     draw the default material in every view), and the instance keeps its parent and its own parameter values.
@@ -28,6 +30,20 @@
 //     is editor-only data).
 //   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
 //     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
+//   .KeepsNonSurfacesOut — a particle effect, a sprite, a mesh with a sky material and a mesh with an additive material
+//     are kept off the capture's show-only list (BranchDrawn) whatever their materials carry, each on the left-out list
+//     with its reason and none in the left-out Warning; a switched mesh is on the list. A mesh added after the resolve
+//     is not on it (the capture draws nothing it was not given) until the next resolve; an effect attached after the
+//     resolve is not on it then, nor after the next resolve.
+//   .HideShowsWhatThePassDraws — UntaggedFallback Hide (material mode's version:
+//     RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws): the bound mesh is on the show-only list, the
+//     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
+//     drawn. With a renderer (not under -nullrhi, where the tables have no render resource) the capture is sent that
+//     list as a show-only list.
+//   .LeftOutListFile — WriteBranchLeftOutList writes every left-out component of every branch-mode sensor, with its
+//     material and reason, as JSON; the count it returns is the entries written.
+//   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
+//     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -49,6 +65,19 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture.h"
 #include "UObject/Package.h"
+#include "../TestTrueDepthThermalSensor.h"
+#include "../TestNullRhiReadback.h"
+#include "Thermal/ThermalNonSurface.h"
+#include "Components/MaterialBillboardComponent.h"
+#include "Particles/ParticleSystemComponent.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "HAL/FileManager.h"
+#include "Misc/OutputDevice.h"
+#include "Misc/OutputDeviceRedirector.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
@@ -82,6 +111,24 @@ namespace
         Mesh->RegisterComponent();
         return Mesh;
     }
+
+    /** Counts the Warning lines that contain Needle while it is registered with GLog. */
+    struct FWarningCounter : public FOutputDevice
+    {
+        FString Needle;
+        int32 Count = 0;
+        explicit FWarningCounter(const FString& InNeedle) : Needle(InNeedle) { GLog->AddOutputDevice(this); }
+        virtual ~FWarningCounter() override { GLog->RemoveOutputDevice(this); }
+        virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category) override
+        {
+            if (Verbosity == ELogVerbosity::Warning && FCString::Strstr(V, *Needle)) { ++Count; }
+        }
+        int32 Num() const
+        {
+            GLog->Flush();
+            return Count;
+        }
+    };
 
     UStaticMeshComponent* AddCube(AActor* Owner, UMaterialInterface* Material)
     {
@@ -180,6 +227,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     UMaterial* Glass = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedGlass"), BLEND_Translucent);
     UMaterial* Composite = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedComposite"), BLEND_AlphaComposite);
     UMaterial* Additive = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedAdditive"), BLEND_Additive);
+    UMaterial* Tinted = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedTinted"), BLEND_TranslucentColoredTransmittance);
     TestFalse(TEXT("precondition: the test glass's Opacity is not wired past a switch"),
               RS::Thermal::Branch::OpacityBypassesSwitch(*Glass));
 
@@ -187,6 +235,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     AActor* Lamp = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* CarMesh = AddTwoSlotMesh(Car, Switched, Glass);
     UStaticMeshComponent* LampMesh = AddTwoSlotMesh(Lamp, Switched, Additive);
+    UStaticMeshComponent* TintedMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Tinted);
     UStaticMeshComponent* PaneMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Composite);
     UStaticMeshComponent* SolidMesh = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
     // A mesh whose custom depth and stencil the labels set (RS ADR-0051) before the sensor came.
@@ -208,12 +257,13 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a switched see-through slot keeps its mesh in the picture"), LeftOut(CarMesh));
     TestFalse(TEXT("so does a switched premultiplied (alpha composite) one"), LeftOut(PaneMesh));
     TestTrue(TEXT("an additive slot leaves its mesh out"), LeftOut(LampMesh));
+    TestTrue(TEXT("so does a coloured-transmittance one"), LeftOut(TintedMesh));
     // The nearest see-through surface: a drawn see-through mesh renders custom depth while a branch-mode sensor is in
     // the world; one without a see-through slot, and one left out, are untouched; one the labels set keeps its values.
     TestTrue(TEXT("a drawn see-through mesh renders custom depth"),
              CarMesh->bRenderCustomDepth && PaneMesh->bRenderCustomDepth);
     TestFalse(TEXT("an opaque-only mesh does not"), SolidMesh->bRenderCustomDepth);
-    TestFalse(TEXT("nor a left-out one"), LampMesh->bRenderCustomDepth);
+    TestFalse(TEXT("nor a left-out one"), LampMesh->bRenderCustomDepth || TintedMesh->bRenderCustomDepth);
     TestTrue(TEXT("a labelled mesh keeps its custom depth"), LabelledMesh->bRenderCustomDepth);
     TestEqual(TEXT("and its stencil"), LabelledMesh->CustomDepthStencilValue, 5);
     Sensor->LeaveBranchWorld();
@@ -307,6 +357,9 @@ bool FRSThermalBranchPrivateCopyOnceTest::RunTest(const FString& Parameters)
     Copy->GetTextureParameterValue(FHashedMaterialParameterInfo(FName(TEXT("ThermalDataTex"))), Has);
     TestTrue(TEXT("and points it at the new texture"), Has == Second);
     TestTrue(TEXT("still one copy on the slot"), Cube->GetMaterial(0) == Copy);
+    // The world's last branch-mode sensor leaves: the slot's own material is back, the copy let go.
+    Sensor->LeaveBranchWorld();
+    TestTrue(TEXT("the last sensor out puts the slot's own material back"), Cube->GetMaterial(0) == Switched);
     return true;
 }
 
@@ -437,6 +490,268 @@ bool FRSThermalBranchLaunchSwitchTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("on: still stencil mode"), Sensor->Config.SourceMode == EThermalSourceMode::Stencil);
 
     Switch->Set(Before, ECVF_SetByCode);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchKeepsNonSurfacesOutTest,
+    "RealisticSensors.Thermal.BranchMode.KeepsNonSurfacesOut",
+    TestFlags)
+bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    // Every one of them carries the switch: what keeps it out is what it is, not its material.
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSurface"));
+    UMaterial* Sky = MakeSwitchedMaterial(TEXT("RsBranchTestSky"));
+    Sky->bIsSky = true;
+    UMaterial* Additive = MakeSwitchedMaterial(TEXT("RsBranchTestSmoke"), BLEND_Additive);
+
+    UStaticMeshComponent* Surface = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+    UStaticMeshComponent* Dome = AddCube(Fx.World->SpawnActor<AActor>(), Sky);
+    UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(), Additive);
+    AActor* FxActor = Fx.World->SpawnActor<AActor>();
+    UParticleSystemComponent* Sparks = NewObject<UParticleSystemComponent>(FxActor);
+    FxActor->AddInstanceComponent(Sparks);
+    Sparks->RegisterComponent();
+    AActor* SpriteActor = Fx.World->SpawnActor<AActor>();
+    UMaterialBillboardComponent* Sprite = NewObject<UMaterialBillboardComponent>(SpriteActor);
+    Sprite->AddElement(Switched, nullptr, false, 1.0f, 1.0f, nullptr);
+    SpriteActor->AddInstanceComponent(Sprite);
+    Sprite->RegisterComponent();
+
+    TestNull(TEXT("a switched cube is a surface"), RS::Thermal::NonSurfaceReason(*Surface));
+    TestNotNull(TEXT("a particle effect is not"), RS::Thermal::NonSurfaceReason(*Sparks));
+    TestNotNull(TEXT("nor a sprite"), RS::Thermal::NonSurfaceReason(*Sprite));
+    TestNotNull(TEXT("nor a mesh with a sky material"), RS::Thermal::NonSurfaceReason(*Dome));
+    TestNotNull(TEXT("nor one with an additive material"), RS::Thermal::NonSurfaceReason(*Smoke));
+
+    FWarningCounter LeftOutWarnings(TEXT("left out of the thermal picture"));
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestEqual(TEXT("none of them is named in the left-out Warning"), LeftOutWarnings.Num(), 0);
+    auto Drawn = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchDrawn.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    auto Reason = [Sensor](const UPrimitiveComponent* C) -> FString
+    {
+        const FString Object = FString::Printf(TEXT("%s.%s"), *GetNameSafe(C->GetOwner()), *C->GetName());
+        const auto* E = Sensor->BranchLeftOutList.FindByPredicate([&Object](const auto& X) { return X.Object == Object; });
+        return E ? E->Reason : FString();
+    };
+    TestTrue(TEXT("the surface is drawn"), Drawn(Surface));
+    for (const UPrimitiveComponent* C : { (const UPrimitiveComponent*)Dome, (const UPrimitiveComponent*)Smoke,
+                                          (const UPrimitiveComponent*)Sparks, (const UPrimitiveComponent*)Sprite })
+    {
+        TestFalse(*FString::Printf(TEXT("%s is not drawn"), *C->GetName()), Drawn(C));
+    }
+    TestTrue(TEXT("the sky's reason"), Reason(Dome).Contains(TEXT("sky")));
+    TestTrue(TEXT("the smoke's reason"), Reason(Smoke).Contains(TEXT("light-like")));
+    TestTrue(TEXT("the effect's reason"), Reason(Sparks).Contains(TEXT("effect")));
+    TestTrue(TEXT("the sprite's reason"), Reason(Sprite).Contains(TEXT("sprite")));
+
+    // A switched mesh attached after the resolve: not drawn until the next one.
+    UStaticMeshComponent* Late = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+    TestFalse(TEXT("a mesh added after the resolve is not on the list"), Drawn(Late));
+    // An effect attached to a drawn surface's actor after the resolve: not drawn now, nor after the next resolve.
+    UParticleSystemComponent* LateSparks = NewObject<UParticleSystemComponent>(Surface->GetOwner());
+    Surface->GetOwner()->AddInstanceComponent(LateSparks);
+    LateSparks->RegisterComponent();
+    TestFalse(TEXT("an effect attached after the resolve is not on the list"), Drawn(LateSparks));
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("the next resolve puts the late mesh on"), Drawn(Late));
+    TestFalse(TEXT("and leaves the late effect off"), Drawn(LateSparks));
+    TestTrue(TEXT("the late effect's reason"), Reason(LateSparks).Contains(TEXT("effect")));
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchHideTest,
+    "RealisticSensors.Thermal.BranchMode.HideShowsWhatThePassDraws",
+    TestFlags)
+bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
+{
+    // Material mode's version: RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestHide"));
+    AActor* BoundActor = Fx.World->SpawnActor<AActor>();
+    BoundActor->Tags.Add(FName(TEXT("RS_Thermal=45")));
+    UStaticMeshComponent* Bound = AddCube(BoundActor, Switched);
+    UStaticMeshComponent* Untagged = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+
+    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("BranchHide"));
+    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    S->GetCommonSettings().bExportConfigMetadata = false;
+    S->GetCommonSettings().bExportFrameMetadata = false;
+    S->ImageWidth = 16;
+    S->ImageHeight = 16;
+    S->Config.SourceMode = EThermalSourceMode::Branch;
+    S->Config.UntaggedFallback = EUntaggedFallback::Hide;
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
+    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
+    if (!TestTrue(TEXT("precondition: the tagged cube is bound"),
+            S->ActorMIDBindings.ContainsByPredicate([BoundActor](const FThermalMaterialModeBinding& B)
+            {
+                return B.Actor.Get() == BoundActor && B.MID != nullptr;
+            })))
+    {
+        return false;
+    }
+
+    auto Drawn = [S]()
+    {
+        TArray<const UPrimitiveComponent*> Out;
+        for (const TWeakObjectPtr<UPrimitiveComponent>& W : S->BranchDrawn) { Out.Add(W.Get()); }
+        return Out;
+    };
+    S->ResolveBranchRows(*Fx.World);
+    const TArray<const UPrimitiveComponent*> BoundOnly = { Bound };
+    TestTrue(TEXT("the list is the bound cube alone: the untagged one is not drawn, what is behind it shows"),
+             Drawn() == BoundOnly);
+    const FString UntaggedName = FString::Printf(TEXT("%s.%s"), *GetNameSafe(Untagged->GetOwner()), *Untagged->GetName());
+    const auto* Entry = S->BranchLeftOutList.FindByPredicate([&UntaggedName](const auto& E) { return E.Object == UntaggedName; });
+    TestTrue(TEXT("the untagged cube is on the left-out list as hide mode's"),
+             Entry && Entry->Reason.Contains(TEXT("hide mode")));
+    // With a renderer the capture is sent exactly that list, as a show-only list (under -nullrhi the tables have no
+    // render resource and the branch capture draws nothing).
+    if (FApp::CanEverRender())
+    {
+        const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
+        TestTrue(TEXT("capture 0 ran"), S->PerformCapture(Timing));
+        if (TestTrue(TEXT("the thermal pass rendered"), S->Renders.Num() >= 1))
+        {
+            TestEqual(TEXT("the branch pass shows only its list"), (int32)S->Renders[0].RenderMode,
+                      (int32)ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList);
+            TestTrue(TEXT("and the list is the bound cube alone"), S->Renders[0].ShowOnly == BoundOnly);
+        }
+    }
+
+    // Ambient: the untagged cube is drawn too, with the ambient values.
+    S->Config.UntaggedFallback = EUntaggedFallback::Ambient;
+    S->ResolveBranchRows(*Fx.World);
+    const TArray<const UPrimitiveComponent*> Both = Drawn();
+    FString Names;
+    for (const UPrimitiveComponent* C : Both) { Names += FString::Printf(TEXT("%s.%s "), *GetNameSafe(C ? C->GetOwner() : nullptr), *GetNameSafe(C)); }
+    TestTrue(*FString::Printf(TEXT("at Ambient both cubes are drawn (drawn: %s)"), *Names),
+             Both.Num() == 2 && Both.Contains(Bound) && Both.Contains(Untagged));
+    S->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLeftOutListFileTest,
+    "RealisticSensors.Thermal.BranchMode.LeftOutListFile",
+    TestFlags)
+bool FRSThermalBranchLeftOutListFileTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchListed"));
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    UStaticMeshComponent* Plain = AddCube(Fx.World->SpawnActor<AActor>(), nullptr);   // no switch
+    UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(),
+                                          MakeSwitchedMaterial(TEXT("RsBranchTestListedSmoke"), BLEND_Additive));
+    AddExpectedMessagePlain(TEXT("1 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+
+    const FString Path = FPaths::AutomationTransientDir() / TEXT("RsBranchLeftOut.json");
+    const int32 Written = UThermalSensor::WriteBranchLeftOutList(Path);
+    FString Text;
+    if (!TestTrue(TEXT("the file is there"), FFileHelper::LoadFileToString(Text, *Path))) { return false; }
+    TSharedPtr<FJsonObject> Root;
+    if (!TestTrue(TEXT("it is JSON"), FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) && Root)) { return false; }
+    const TArray<TSharedPtr<FJsonValue>>* Sensors = nullptr;
+    TestTrue(TEXT("with a sensors list"), Root->TryGetArrayField(TEXT("sensors"), Sensors));
+    const FString Me = FString::Printf(TEXT("%s.%s"), *GetNameSafe(Fx.HostActor), *Sensor->GetName());
+    const TSharedPtr<FJsonObject>* Mine = nullptr;
+    int32 Total = 0;
+    for (const TSharedPtr<FJsonValue>& V : Sensors ? *Sensors : TArray<TSharedPtr<FJsonValue>>())
+    {
+        const TSharedPtr<FJsonObject>& O = V->AsObject();
+        Total += O->GetArrayField(TEXT("left_out")).Num();
+        if (O->GetStringField(TEXT("sensor")) == Me) { Mine = &V->AsObject(); }
+    }
+    TestEqual(TEXT("the count returned is the entries written"), Written, Total);
+    if (!TestNotNull(TEXT("this sensor is in it"), Mine)) { return false; }
+    TMap<FString, TPair<FString, FString>> ByObject;
+    for (const TSharedPtr<FJsonValue>& V : (*Mine)->GetArrayField(TEXT("left_out")))
+    {
+        const TSharedPtr<FJsonObject>& E = V->AsObject();
+        ByObject.Add(E->GetStringField(TEXT("object")), { E->GetStringField(TEXT("material")), E->GetStringField(TEXT("reason")) });
+    }
+    const auto* PlainEntry = ByObject.Find(FString::Printf(TEXT("%s.%s"), *GetNameSafe(Plain->GetOwner()), *Plain->GetName()));
+    const auto* SmokeEntry = ByObject.Find(FString::Printf(TEXT("%s.%s"), *GetNameSafe(Smoke->GetOwner()), *Smoke->GetName()));
+    TestTrue(TEXT("the unswitched cube, with its material and why"),
+             PlainEntry && !PlainEntry->Key.IsEmpty() && PlainEntry->Value.Contains(TEXT("no thermal switch")));
+    TestTrue(TEXT("the smoke, with why"), SmokeEntry && SmokeEntry->Value.Contains(TEXT("light-like")));
+    IFileManager::Get().Delete(*Path);
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalNonSurfaceMaterialModeTest,
+    "RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem",
+    TestFlags)
+bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
+{
+    // Material mode keeps the same things out of its pass as branch mode (Thermal/ThermalNonSurface.h): a mesh with a
+    // sky material and one with an additive material are hidden for the pass and never swapped, a sprite is hidden,
+    // and the pass draws no particles and no clouds; an ordinary mesh is swapped and drawn.
+    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Sky = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeTestSky"), RF_Transient);
+    Sky->bIsSky = true;
+    UMaterial* Additive = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeTestSmoke"), RF_Transient);
+    Additive->BlendMode = BLEND_Additive;
+    UStaticMeshComponent* Surface = AddCube(Fx.World->SpawnActor<AActor>(), nullptr);
+    UStaticMeshComponent* Dome = AddCube(Fx.World->SpawnActor<AActor>(), Sky);
+    UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(), Additive);
+    AActor* SpriteActor = Fx.World->SpawnActor<AActor>();
+    UMaterialBillboardComponent* Sprite = NewObject<UMaterialBillboardComponent>(SpriteActor);
+    SpriteActor->AddInstanceComponent(Sprite);
+    Sprite->RegisterComponent();
+
+    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("MatModeNonSurface"));
+    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    S->GetCommonSettings().bExportConfigMetadata = false;
+    S->GetCommonSettings().bExportFrameMetadata = false;
+    S->ImageWidth = 16;
+    S->ImageHeight = 16;
+    S->Config.SourceMode = EThermalSourceMode::Material;
+    S->WatchedMeshes = { Surface, Dome, Smoke };
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
+    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
+    const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
+    TestTrue(TEXT("capture 0 ran"), S->PerformCapture(Timing));
+    // The thermal pass is the render whose watched surface carries the pass material (the distance picture before it
+    // draws the scene's own).
+    const FTrueDepthRenderSeen* Pass = S->Renders.FindByPredicate([Surface](const FTrueDepthRenderSeen& R)
+    {
+        return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Surface->GetMaterial(0);
+    });
+    if (!TestNotNull(TEXT("the thermal pass rendered with the surface swapped"), Pass)) { return false; }
+    TestTrue(TEXT("the sky mesh is hidden for the pass"), Pass->Hidden.Contains(Dome));
+    TestTrue(TEXT("so is the additive one"), Pass->Hidden.Contains(Smoke));
+    TestTrue(TEXT("and the sprite"), Pass->Hidden.Contains(Sprite));
+    TestFalse(TEXT("the surface is not"), Pass->Hidden.Contains(Surface));
+    TestTrue(TEXT("the sky mesh keeps its own material (never swapped)"), Pass->WatchedMaterials[1] == Sky);
+    TestTrue(TEXT("so does the additive one"), Pass->WatchedMaterials[2] == Additive);
+    TestFalse(TEXT("no particles in the pass"), Pass->bParticles);
+    TestFalse(TEXT("no clouds"), Pass->bCloud);
+    TestFalse(TEXT("the capture's own hidden list is back after the capture"),
+              S->HiddenComponents.ContainsByPredicate([Dome](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == Dome; }));
     return true;
 }
 

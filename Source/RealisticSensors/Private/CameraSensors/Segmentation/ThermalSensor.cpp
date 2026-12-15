@@ -17,6 +17,7 @@
 #include "Thermal/ThermalBranchTable.h"     // branch mode's table
 #include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit
 #include "Thermal/ThermalBranchPins.h"     // branch mode: a switched pin that still compiles its constant
+#include "Thermal/ThermalNonSurface.h"     // effects, sprites, the sky: never drawn as a surface
 #include "Interfaces/Interface_PostProcessVolume.h"   // branch mode: the view's user flags from the volumes
 #include "Core/RsNameRegistry.h"
 #include "Core/SensorExportUtils.h"
@@ -26,6 +27,10 @@
 #include "UObject/ConstructorHelpers.h"
 #include "EngineUtils.h"
 #include "Dom/JsonObject.h"
+#include "Serialization/JsonSerializer.h"   // branch mode: the left-out list
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "UObject/UObjectIterator.h"
 #include "Engine/Texture.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -34,6 +39,7 @@
 #include "Components/SkeletalMeshComponent.h" // ResolveMeshAsset — skeletal mesh asset (ADR-0022 rung 2)
 #include "Components/InstancedStaticMeshComponent.h" // usage-flag guard
 #include "Components/SplineMeshComponent.h"          // usage-flag guard
+#include "Components/MaterialBillboardComponent.h"   // a sprite: hidden from the thermal pass
 #include "Materials/MaterialInterface.h"             // usage-flag guard
 #include "Materials/Material.h"                      // GetUsageByFlag — pure read, no auto-fixup
 #include "Materials/MaterialInstanceDynamic.h"
@@ -181,21 +187,16 @@ namespace
             [&Prim](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == &Prim; });
     }
 
-    /** The first material that does not read a parameter collection (its base material's cached expression data
-     *  does not list it).
-     *  @param Mats        The materials (none null).
-     *  @param Collection  The collection; null: no material reads it.
-     *  @return that material, or null when every one reads Collection. */
-    UMaterialInterface* FirstNotReading(const TArray<UMaterialInterface*>& Mats, const UMaterialParameterCollection* Collection)
+    /** The first material that does not reference a texture (a texture object of its graph or of a function it calls,
+     *  as its cached expression data lists them; an instance lists its parent's).
+     *  @param Mats     The materials (none null).
+     *  @param Texture  The texture; null: no material references it.
+     *  @return that material, or null when every one references Texture. */
+    UMaterialInterface* FirstNotReferencing(const TArray<UMaterialInterface*>& Mats, const UTexture* Texture)
     {
         for (UMaterialInterface* M : Mats)
         {
-            const UMaterial* const Base = M->GetMaterial();
-            if (!Collection || !Base || !Base->GetCachedExpressionData().ParameterCollectionInfos.ContainsByPredicate(
-                    [Collection](const FMaterialParameterCollectionInfo& I) { return I.ParameterCollection == Collection; }))
-            {
-                return M;
-            }
+            if (!Texture || !M->GetReferencedTextures().Contains(Texture)) { return M; }
         }
         return nullptr;
     }
@@ -214,6 +215,13 @@ namespace
         Flags.SetFog(false);
         Flags.SetVolumetricFog(false);
         Flags.SetAtmosphere(false);
+        // The sky, clouds and particle effects are not surfaces: where the pass draws nothing the sky model fills the
+        // pixel, and an effect's own colour would decode as a temperature (Thermal/ThermalNonSurface.h). With
+        // Atmosphere off a sky material draws nothing either (the engine draws it in the sky pass only with the
+        // atmosphere on); Particles off keeps every particle effect out, one the walk never saw included (Niagara draws
+        // only with both Particles and Niagara on).
+        Flags.SetCloud(false);
+        Flags.SetParticles(false);
         Flags.SetBloom(false);
         Flags.SetToneCurve(false);
         Flags.SetEyeAdaptation(false);
@@ -1415,6 +1423,27 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
     MPCI->SetScalarParameterValue(TEXT("ThermalPassActive"), bActive ? 1.0f : 0.0f);
     if (!bActive) { return; }
 
+    RS::Thermal::Branch::FSceneValues Land;
+    ComputeLandscapePassValues(Land);
+    MPCI->SetScalarParameterValue(TEXT("Land_BaseT_C"),     Land.LandBaseT_C);
+    MPCI->SetScalarParameterValue(TEXT("Land_SolarGain_C"), Land.LandSolarGain_C);
+    MPCI->SetScalarParameterValue(TEXT("Land_SkyView"),     Land.LandSkyView);
+    MPCI->SetScalarParameterValue(TEXT("Land_PatternMean"), Land.LandPatternMean);
+    if (Land.LandEnvFieldActive > 0.5f)
+    {
+        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldMin"),
+                                      FLinearColor(Land.LandEnvFieldMin.X, Land.LandEnvFieldMin.Y, 0.f, 0.f));
+        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldSize"),
+                                      FLinearColor(Land.LandEnvFieldSize.X, Land.LandEnvFieldSize.Y, 0.f, 0.f));
+    }
+    MPCI->SetScalarParameterValue(TEXT("Land_EnvFieldActive"), Land.LandEnvFieldActive);
+}
+
+void UThermalSensor::ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValues& Out) const
+{
+    UWorld* World = GetWorld();
+    if (!World) { return; }
+
     // Flat single-class terrain: mirror the ambient-fallback MID (BaseT = air temp,
     // solar = surface-gain·α·atmospheric, sky-view = clamped openness) at the sensor
     // location. The material applies the per-pixel sun-shade itself from WorldNormal +
@@ -1514,7 +1543,7 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
         }
     }
 
-    MPCI->SetScalarParameterValue(TEXT("Land_BaseT_C"),     LandBaseT_C);
+    Out.LandBaseT_C = LandBaseT_C;
     // DEBT(stage): S09's landscape material feeds `region_alpha / REF_ALPHA` (REF_ALPHA = 0.90,
     // a graph constant in the testbed's stages/S09_Outdoor/source/ue_build_material.py) into
     // `MF_ThermalEnvT.GainScale`, which since Task 9 IS the shadow-visibility input — so it
@@ -1533,10 +1562,9 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
     // level it is a pattern about are read from two different environments, and the shaded-end
     // identity drifts by α·atm·(G_sensor − G_centre)·m. Every stage today has one bedrock
     // profile, so the two agree exactly; stated because nothing would report it if they stopped.
-    MPCI->SetScalarParameterValue(TEXT("Land_SolarGain_C"),
-                                  Env.SolarSurfaceGain_C * LandAlpha * AtmFac * LandDilution);
-    MPCI->SetScalarParameterValue(TEXT("Land_SkyView"),     FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f));
-    MPCI->SetScalarParameterValue(TEXT("Land_PatternMean"), PatternMean);
+    Out.LandSolarGain_C = Env.SolarSurfaceGain_C * LandAlpha * AtmFac * LandDilution;
+    Out.LandSkyView     = FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f);
+    Out.LandPatternMean = PatternMean;
     // Report the pushed number against the flat form so a stage log carries what relief bought.
     // Throttled to CHANGES: the mean only moves when the sun does, so a capture burst logs once.
     if (!FMath::IsNearlyEqual(PatternMean, LastLoggedPatternMean, 1.e-4f))
@@ -1547,9 +1575,9 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
         // Land_SolarGain_C·α — 0 when this sensor renders the depth map, and the size of S07's
         // unshadowed-pattern limitation when it does not.
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[material]: Land_PatternMean=%.4f (flat sin(elev)=%.4f, delta %+.4f, "
+            TEXT("ThermalSensor %s: Land_PatternMean=%.4f (flat sin(elev)=%.4f, delta %+.4f, "
                  "occlusion %s, shadowed %.3f); level m=%.4f, level_delta %+.4f"),
-            PatternMean, FMath::Max(0.0f, SinElev), PatternMean - FMath::Max(0.0f, SinElev),
+            *GetName(), PatternMean, FMath::Max(0.0f, SinElev), PatternMean - FMath::Max(0.0f, SinElev),
             bMeanUsedOcclusion ? TEXT("on") : TEXT("off"), MeanShadowedFrac,
             LevelPatternMean, PatternMean - LevelPatternMean);
     }
@@ -1608,14 +1636,14 @@ void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
         const float TraceZBot = static_cast<float>(LandscapeBounds.Min.Z) - kZMargin;
         ThermalSubsys->BakeEnvironmentField(Config.EnvFieldRT, MinXY, SizeXY, SampleZ, TraceZTop, TraceZBot);
         // Material UV = (AbsWorldPos.xy - Min) / Size — identical mapping to the bake (auto-consistent).
-        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldMin"),  FLinearColor(MinXY.X,  MinXY.Y,  0.f, 0.f));
-        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldSize"), FLinearColor(SizeXY.X, SizeXY.Y, 0.f, 0.f));
-        MPCI->SetScalarParameterValue(TEXT("Land_EnvFieldActive"), 1.0f);
+        Out.LandEnvFieldMin    = FVector2f(MinXY);
+        Out.LandEnvFieldSize   = FVector2f(SizeXY);
+        Out.LandEnvFieldActive = 1.0f;
     }
     else
     {
         // No field texture wired, or no landscape → material no-ops the weather term (dry terrain).
-        MPCI->SetScalarParameterValue(TEXT("Land_EnvFieldActive"), 0.0f);
+        Out.LandEnvFieldActive = 0.0f;
     }
 }
 
@@ -5476,6 +5504,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     UTextureRenderTarget2D* SavedTarget = TextureTarget;
     TArray<FWeightedBlendable> SavedBlendables = PostProcessSettings.WeightedBlendables.Array;
     TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedShowOnly = ShowOnlyComponents;
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
 
     // Configure for thermal pass: same flags as instance pass — Unlit material,
     // no lighting/shadows/AA/PP. Hide mode swaps to PRM_UseShowOnlyList so
@@ -5597,11 +5626,27 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // Swap materials on every visible mesh in the world.
     for (TActorIterator<AActor> It(World); It; ++It)
     {
+        // A sprite is no mesh, so the swap never reaches it: hidden for the pass, as an effect, the sky and a light-like
+        // mesh are below (Thermal/ThermalNonSurface.h); particle effects the pass's show flags keep out.
+        TArray<UMaterialBillboardComponent*> Sprites;
+        (*It)->GetComponents<UMaterialBillboardComponent>(Sprites);
+        for (UMaterialBillboardComponent* Sprite : Sprites)
+        {
+            if (Sprite) { HiddenComponents.Add(Sprite); }
+        }
         TArray<UMeshComponent*> Meshes;
         (*It)->GetComponents<UMeshComponent>(Meshes);
         for (UMeshComponent* Mesh : Meshes)
         {
             if (!Mesh || !Mesh->IsVisible()) { continue; }
+            // Not a surface (the sky, a light-like material): hidden for the pass, never swapped, so what is behind it
+            // shows, or the sky model where nothing is. A sky dome swapped to the pass material would draw as a surface
+            // around the world; an additive or modulated slot has no colour of its own to stand for.
+            if (RS::Thermal::NonSurfaceReason(*Mesh))
+            {
+                HiddenComponents.Add(Mesh);
+                continue;
+            }
 
             // #96: a landscape must NOT be swapped — it carries a permanent
             // M_ThermalLandscape that renders the thermal encoding itself, gated on the
@@ -6013,6 +6058,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     TextureTarget = SavedTarget;
     PostProcessSettings.WeightedBlendables.Array = MoveTemp(SavedBlendables);
     ShowOnlyComponents = MoveTemp(SavedShowOnly);
+    HiddenComponents = MoveTemp(SavedHidden);
 
     UE_LOG(LogRealisticSensors, Verbose,
         TEXT("ThermalSensor[material]: Captured pass (%d mesh swaps, fallback=%s)"),
@@ -6035,6 +6081,16 @@ namespace
         /** The components with a see-through slot whose custom depth branch mode switched on (it was off), so the
          *  world's last branch-mode sensor to leave switches each off again. */
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> CustomDepthOn;
+        /** The private copies branch mode set on slots (EnsureBranchPrivateCopy), with the material each replaced, so
+         *  the world's last branch-mode sensor to leave puts each slot's own material back and lets the copy go. */
+        struct FPrivateCopy
+        {
+            TWeakObjectPtr<UMeshComponent> Mesh;
+            int32 Slot = 0;
+            TWeakObjectPtr<UMaterialInterface> Original;
+            TWeakObjectPtr<UMaterialInstanceDynamic> Copy;
+        };
+        TArray<FPrivateCopy> PrivateCopies;
     };
     TMap<TObjectKey<UWorld>, FBranchWorld> GBranchWorlds;
 
@@ -6093,6 +6149,63 @@ namespace
     }
 }
 
+int32 UThermalSensor::WriteBranchLeftOutList(const FString& Path)
+{
+    TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetStringField(TEXT("written_utc"), FDateTime::UtcNow().ToIso8601());
+    TArray<TSharedPtr<FJsonValue>> Sensors;
+    int32 Entries = 0;
+    for (TObjectIterator<UThermalSensor> It; It; ++It)
+    {
+        const UThermalSensor* Sensor = *It;
+        if (Sensor->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || !Sensor->IsRegistered()
+            || Sensor->Config.SourceMode != EThermalSourceMode::Branch)
+        {
+            continue;
+        }
+        TSharedRef<FJsonObject> One = MakeShared<FJsonObject>();
+        One->SetStringField(TEXT("sensor"), FString::Printf(TEXT("%s.%s"), *GetNameSafe(Sensor->GetOwner()), *Sensor->GetName()));
+        One->SetStringField(TEXT("world"), GetNameSafe(Sensor->GetWorld()));
+        One->SetBoolField(TEXT("resolved"), !Sensor->bBranchRowsDirty);
+        TArray<TSharedPtr<FJsonValue>> List;
+        for (const FBranchLeftOutEntry& E : Sensor->BranchLeftOutList)
+        {
+            TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+            Entry->SetStringField(TEXT("object"), E.Object);
+            Entry->SetStringField(TEXT("material"), E.Material);
+            Entry->SetStringField(TEXT("reason"), E.Reason);
+            List.Add(MakeShared<FJsonValueObject>(Entry));
+        }
+        Entries += List.Num();
+        One->SetArrayField(TEXT("left_out"), List);
+        Sensors.Add(MakeShared<FJsonValueObject>(One));
+    }
+    Root->SetArrayField(TEXT("sensors"), Sensors);
+    FString Text;
+    const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Text);
+    if (!FJsonSerializer::Serialize(Root, Writer) || !FFileHelper::SaveStringToFile(Text, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+    {
+        UE_LOG(LogRealisticSensors, Error, TEXT("ThermalSensor[branch]: could not write the left-out list to %s"), *Path);
+        return -1;
+    }
+    UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[branch]: wrote the left-out list of %d sensor(s), %d entries, to %s"),
+           Sensors.Num(), Entries, *Path);
+    return Entries;
+}
+
+namespace
+{
+    FAutoConsoleCommand CmdThermalBranchWriteLeftOut(
+        TEXT("rs.Thermal.Branch.WriteLeftOut"),
+        TEXT("Branch mode: write what every branch-mode thermal sensor left out of its thermal picture at its last resolve ")
+        TEXT("(object, material, reason) to <project Saved>/ThermalBranch/left_out.json. Written on request only; no part ")
+        TEXT("of a recording."),
+        FConsoleCommandDelegate::CreateLambda([]()
+        {
+            UThermalSensor::WriteBranchLeftOutList(FPaths::ProjectSavedDir() / TEXT("ThermalBranch/left_out.json"));
+        }));
+}
+
 bool UThermalSensor::ApplyBranchLaunchSwitch()
 {
     if (Config.SourceMode != EThermalSourceMode::Material || CVarThermalBranchReplacesMaterial.GetValueOnGameThread() == 0)
@@ -6117,6 +6230,8 @@ void UThermalSensor::ResetBranchRows()
     BranchLineOf.Reset();
     BranchFreeLines.Reset();
     BranchLeftOut.Reset();
+    BranchDrawn.Reset();
+    BranchLeftOutList.Reset();
     BranchHeatTexels.Reset();
     bBranchRowsDirty = true;
 }
@@ -6130,13 +6245,33 @@ void UThermalSensor::LeaveBranchWorld()
     Shared->Rows.RemoveSensor(this);
     // The last one out: the world's rows go. Its objects keep their numbers until the next sensor's resolve puts each
     // one it walks right (every component of the world), and its index picture reads the defaults on every row it
-    // gives no key. The custom depth it switched on goes off again, so a world with no branch-mode sensor draws as it
-    // did before one came.
+    // gives no key. The custom depth it switched on goes off again, and each slot it gave a private copy gets its own
+    // material back (the copy, which no one holds then, goes with the next garbage collection), so a world with no
+    // branch-mode sensor draws as it did before one came. A slot that holds another material by then (the game set
+    // one) is left as it is.
     if (Shared->Rows.IsEmpty())
     {
         for (const auto& Pair : Shared->CustomDepthOn)
         {
             if (UPrimitiveComponent* Prim = Pair.Value.Get()) { Prim->SetRenderCustomDepth(false); }
+        }
+        int32 Restored = 0;
+        for (const FBranchWorld::FPrivateCopy& P : Shared->PrivateCopies)
+        {
+            UMeshComponent* const Mesh = P.Mesh.Get();
+            UMaterialInstanceDynamic* const Copy = P.Copy.Get();
+            if (Copy) { GBranchPrivateCopies.Remove(Copy); }
+            if (Mesh && Copy && Mesh->GetMaterial(P.Slot) == Copy)
+            {
+                Mesh->SetMaterial(P.Slot, P.Original.Get());
+                ++Restored;
+            }
+        }
+        if (Shared->PrivateCopies.Num() > 0)
+        {
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: the world's last branch-mode sensor left: %d of %d private copies let go, ")
+                TEXT("their slots' own materials back."), *GetName(), Restored, Shared->PrivateCopies.Num());
         }
         GBranchWorlds.Remove(World);
     }
@@ -6209,9 +6344,14 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureBranchPrivateCopy(UMeshComponent
         Copy->SetFlags(RF_Transient);
         GBranchPrivateCopies.Add(Copy);
         Mesh.SetMaterial(Slot, Copy);
+        if (UWorld* const World = Mesh.GetWorld())
+        {
+            BranchWorldOf(*World).PrivateCopies.Add({ &Mesh, Slot, Current, Copy });
+        }
         UE_LOG(LogRealisticSensors, Log,
             TEXT("ThermalSensor[branch] %s: made a private copy of '%s' for %s.%s[%d], for its heat-pattern texture '%s' ")
-            TEXT("(once: the copy stays on the slot)."), *GetName(), *Current->GetPathName(),
+            TEXT("(once: the copy stays on the slot while a branch-mode sensor is in the world)."), *GetName(),
+            *Current->GetPathName(),
             *GetNameSafe(Mesh.GetOwner()), *Mesh.GetName(), Slot, *Texture.GetName());
     }
     UTexture* Has = nullptr;
@@ -6329,19 +6469,13 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     };
 
     // Row 0, per column: what a slot resolves to with no actor-level value set: the library type's instance (rung 3),
-    // else the ambient one (Ambient, and StencilClass with no class). Hide draws an untagged surface as background.
-    // Column 1 + i is library type i (the scene tool writes it the same way).
+    // else the ambient one (Ambient, and StencilClass with no class). Column 1 + i is library type i (the scene tool
+    // writes it the same way). Hide: a mesh none of whose slots has a value set is not drawn at all (it is off the
+    // capture's list, as material mode's show-only list leaves it out), so what is behind it shows; an untagged slot of a
+    // mesh that is drawn reads line 0 and draws background (material mode draws such a slot with its own material).
     FSensorCells& Index = BranchCells;
     Index.BeginResolve();
     const bool bHide = Config.UntaggedFallback == EUntaggedFallback::Hide;
-    if (bHide && !BranchReported.Contains(TEXT("hide")))
-    {
-        BranchReported.Add(TEXT("hide"));
-        // DEBT: hide mode is not built here. The proper version keeps such a surface out of the render.
-        UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[branch] %s: UntaggedFallback=Hide draws an untagged surface as background, but it is still ")
-            TEXT("drawn: it hides what is behind it (material mode leaves it out). Not built in branch mode yet."), *GetName());
-    }
     // A default with no line left draws background (SetDefault keeps 0 for INDEX_NONE): there is no kind to fall to.
     Index.SetDefault(0, bHide ? 0 : LineFor(AmbientFallbackMID));
     TArray<FName> ColumnTypes;
@@ -6369,7 +6503,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
     MemberComponentsThisWalk.Reset();
     BranchLeftOut.Reset();
+    BranchLeftOutList.Reset();
+    BranchDrawn.Reset();
     int32 Components = 0, Numbered = 0, Hidden = 0, Conflicts = 0;
+    TArray<FString> NonSurfaceNames;     // the first components kept out as no surface, as actor.component (why)
+    int32 NonSurfaces = 0, HideUntagged = 0;
     TArray<FString> UnswitchedNames;     // the first materials with no switch, by path
     TArray<FString> LeftOutNames;        // the first components left out, as actor.component
     TArray<FString> SeeThroughNames;     // the first see-through slots drawn solid, as actor.component[slot] (material)
@@ -6381,13 +6519,20 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
 #endif
-    // A left-out component the capture would not draw anyway (CouldBeDrawnBy) is kept out of the branch capture all
-    // the same, in case it is shown before the next resolve, but it is neither counted nor named: the Warning names
-    // real surfaces only.
+    // A left-out component is off the capture's list (BranchDrawn) and on the left-out list with its material and why
+    // (BranchLeftOutList, written to a file on request: WriteBranchLeftOutList). One the capture would not draw anyway
+    // (CouldBeDrawnBy) is neither counted nor named in the Warning: it names real surfaces only. Nor is one kept out on
+    // purpose (bFault false: not a surface, or untagged in hide mode): those are told in a Log line of their own.
     int32 LeftOutCounted = 0, LeftOutNotDrawn = 0;
-    auto LeaveOut = [this, &LeftOutNames, &LeftOutCounted, &LeftOutNotDrawn](UPrimitiveComponent* Prim, const bool bDrawable)
+    auto LeaveOut = [this, &LeftOutNames, &LeftOutCounted, &LeftOutNotDrawn](UPrimitiveComponent* Prim, const bool bDrawable,
+                                                                           const UMaterialInterface* Material,
+                                                                           const FString& Why, const bool bFault)
     {
         BranchLeftOut.Add(Prim);
+        BranchLeftOutList.Add(FBranchLeftOutEntry{
+            FString::Printf(TEXT("%s.%s"), *GetNameSafe(Prim->GetOwner()), *Prim->GetName()), GetPathNameSafe(Material),
+            bDrawable ? Why : Why + TEXT(" (and the capture would not draw it anyway)") });
+        if (!bFault) { return; }
         if (!bDrawable)
         {
             ++LeftOutNotDrawn;
@@ -6410,12 +6555,29 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
             {
                 if (!Prim) { continue; }
                 const bool bDrawable = CouldBeDrawnBy(*Prim, *this);
-                // The landscape draws with its own permanent thermal material (#96: M_ThermalLandscape, which turns
-                // thermal on the scene collection's ThermalPassActive, PushLandscapePassScalarsToMPC), in branch mode as
-                // in material mode: not through the switch. A landscape whose material does not read that collection
-                // would draw its own look, decoded as numbers: it is left out and counted with the other left-out
-                // surfaces. (A landscape's Nanite component is a mesh component; its collision draws nothing.)
-                // TODO(thermal-branch): the landscape drawn through the switch, as every other surface is.
+                // Not a surface (an effect, a sprite, the sky, a light-like material: Thermal/ThermalNonSurface.h): kept
+                // out whatever its material carries, so what is behind it shows, or the sky model.
+                if (const TCHAR* const NotSurface = RS::Thermal::NonSurfaceReason(*Prim))
+                {
+                    TArray<UMaterialInterface*> Used;
+                    Prim->GetUsedMaterials(Used);
+                    Used.Remove(nullptr);
+                    LeaveOut(Prim, bDrawable, Used.Num() > 0 ? Used[0] : nullptr, NotSurface, false);
+                    if (bDrawable && ++NonSurfaces <= 8)
+                    {
+                        NonSurfaceNames.Add(FString::Printf(TEXT("%s.%s (%s)"), *GetNameSafe(Prim->GetOwner()),
+                                                            *Prim->GetName(), NotSurface));
+                    }
+                    continue;
+                }
+                // A landscape draws its thermal look through the switch when its material is built on the plugin's
+                // landscape functions (MF_Thermalize, MF_ThermalEnvT) and reads every value of the scene through
+                // MF_ThermalScene (the scene tool routes a landscape material's own reads there): the view's flag turns
+                // the thermal look on, and the terrain's values come from the table's scene line
+                // (ComputeLandscapePassValues), not from MPC_ThermalScene, which branch mode does not write for it.
+                // Such a material references the values table. One that does not would draw its own look, decoded as
+                // numbers: it is left out and counted with the other left-out surfaces. (A landscape's Nanite
+                // component is a mesh component; its collision draws nothing.)
                 if (Prim->GetClass()->GetName().Contains(TEXT("Landscape")))
                 {
                     // The materials it draws with: a landscape component's are its material instances (the engine's
@@ -6436,15 +6598,26 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         LandMats.Remove(nullptr);
                     }
                     if (LandMats.Num() == 0) { continue; }
-                    UMaterialInterface* const NotThermal = FirstNotReading(LandMats, Config.ThermalSceneMPC);
+                    UMaterialInterface* const NotThermal = FirstNotReferencing(LandMats, BranchValuesRT);
                     if (!NotThermal)
                     {
+                        // Hide: material mode's show-only list never holds the landscape (its swap walk skips it).
+                        if (bHide)
+                        {
+                            LeaveOut(Prim, bLandDrawable, LandMats[0], TEXT("hide mode: the landscape is not drawn"),
+                                     false);
+                            HideUntagged += bLandDrawable ? 1 : 0;
+                            continue;
+                        }
                         LandscapeThermal += bLandDrawable ? 1 : 0;
                         LandscapeMaterials.AddUnique(GetPathNameSafe(LandMats[0]->GetMaterial()));
+                        BranchDrawn.Add(Prim);
                         continue;
                     }
                     if (bLandDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(NotThermal)); }
-                    LeaveOut(Prim, bLandDrawable);
+                    LeaveOut(Prim, bLandDrawable, NotThermal,
+                             TEXT("a landscape whose material does not read the scene's values through MF_ThermalScene ")
+                             TEXT("(run the scene tool)"), true);
                     continue;
                 }
                 // Every other component is the world's to number: one this sensor leaves out or gives no key reads
@@ -6457,11 +6630,15 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // either), and a slot with no material at all. Checked whether the component is visible or not, so one
                 // shown again before the next resolve is still left out. One slot is enough: a component is drawn
                 // whole or not at all.
-                // DEBT: a component added to the world after the resolve is not on the list until the next resolve
-                // (the walk runs when RS is told of a change). The proper version marks the rows stale on every
-                // component the world registers. And a left-out surface shows what is behind it, not background; the
+                // The capture draws only what this walk put on its list (BranchDrawn, a show-only list), so a component
+                // added to the world after the resolve (an effect attached later, a mesh spawned) is not drawn until the
+                // next resolve, never drawn with its own look.
+                // DEBT: such a component is missing from the thermal picture until the next resolve (the walk runs when
+                // RS is told of a change). The proper version resolves when the world registers a component (the engine
+                // has no event for that today). And a left-out surface shows what is behind it, not background; the
                 // proper version draws it as one look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
+                bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
                 {
                     TArray<UMaterialInterface*> Mats;
                     if (Mesh)
@@ -6471,8 +6648,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     else
                     {
                         Prim->GetUsedMaterials(Mats);
+                        bNoMaterial = Mats.Num() == 0;
                     }
                     bool bUnswitched = false;
+                    const UMaterialInterface* WhyMaterial = nullptr;   // the first slot's material that leaves it out
+                    FString Why;                                       // and why
+                    auto Unswitched = [&bUnswitched, &WhyMaterial, &Why](const UMaterialInterface* M, FString W)
+                    {
+                        if (!bUnswitched) { WhyMaterial = M; Why = MoveTemp(W); }
+                        bUnswitched = true;
+                    };
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
@@ -6487,7 +6672,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                             const EBlendMode Blend = SlotMat->GetBlendMode();
                             if (Blend != BLEND_Translucent && Blend != BLEND_AlphaComposite)
                             {
-                                bUnswitched = true;
+                                Unswitched(SlotMat, FString::Printf(TEXT("a see-through blend that cannot be drawn solid (%s)"),
+                                    *StaticEnum<EBlendMode>()->GetNameStringByValue(Blend)));
                                 if (bDrawable && SeeThroughLeftOut.Num() < 8)
                                 {
                                     SeeThroughLeftOut.AddUnique(FString::Printf(TEXT("%s (blend mode %s)"),
@@ -6500,7 +6686,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
                                                                           Ignored))
                         {
-                            bUnswitched = true;
+                            Unswitched(SlotMat, SlotMat ? TEXT("its material has no thermal switch (run the scene tool)")
+                                                        : TEXT("a slot with no material"));
                             if (bDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
                             continue;
                         }
@@ -6515,14 +6702,14 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                             if (!Stuck) { Stuck = &ConstantPins.Add(BaseMat, SwitchedPinsDrawingTheirConstant(*BaseMat)); }
                             if (Stuck->Num() > 0)
                             {
-                                bUnswitched = true;
+                                Unswitched(SlotMat, TEXT("a switched pin still compiles its constant (run the scene tool)"));
                                 continue;
                             }
                             // A see-through slot whose Opacity reaches the thermal view past the switch (a material
                             // edited before the switch carried Opacity) would mix with what is behind it.
                             if (bSeeThrough && RS::Thermal::Branch::OpacityBypassesSwitch(*BaseMat))
                             {
-                                bUnswitched = true;
+                                Unswitched(SlotMat, TEXT("its Opacity does not pass the switch (run the scene tool again)"));
                                 if (bDrawable && SeeThroughLeftOut.Num() < 8)
                                 {
                                     SeeThroughLeftOut.AddUnique(FString::Printf(
@@ -6544,7 +6731,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
                         if (Mesh && BaseMat && RequiredThermalPassUsage(Mesh, NeededUsage) && !BaseMat->GetUsageByFlag(NeededUsage))
                         {
-                            bUnswitched = true;
+                            Unswitched(SlotMat, FString::Printf(TEXT("its material lacks the usage flag %s: the engine ")
+                                TEXT("would draw its default material"), *ThermalUsageName(NeededUsage)));
                             if (bDrawable)
                             {
                                 ++MissingUsage.FindOrAdd(FString::Printf(TEXT("%s|%s"), *BaseMat->GetPathName(),
@@ -6554,7 +6742,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     }
                     if (bUnswitched)
                     {
-                        LeaveOut(Prim, bDrawable);
+                        LeaveOut(Prim, bDrawable, WhyMaterial, Why, true);
                         continue;
                     }
                     bool bHasSeeThrough = false;
@@ -6585,7 +6773,25 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         Shared.CustomDepthOn.Add(Prim, Prim);
                     }
                 }
-                if (!Mesh) { continue; }   // every material it draws carries the switch: it draws row 0, its kind's
+                if (!Mesh)   // every material it draws carries the switch: it draws row 0, its kind's
+                {
+                    // One that names no material has no surface the switch could reach: what it draws (lines, a
+                    // brush) would be its own colour.
+                    if (bNoMaterial)
+                    {
+                        LeaveOut(Prim, bDrawable, nullptr, TEXT("a component with no material: no surface to draw"), false);
+                    }
+                    else if (bHide)   // row 0 is no value set in hide mode: not drawn, as material mode never swaps it
+                    {
+                        LeaveOut(Prim, bDrawable, nullptr, TEXT("hide mode: no value set of its own"), false);
+                        HideUntagged += bDrawable ? 1 : 0;
+                    }
+                    else
+                    {
+                        BranchDrawn.Add(Prim);
+                    }
+                    continue;
+                }
 
                 // The swap walk's own skip: a hidden mesh mints no member level, as in material mode. It keeps the
                 // key it holds, unchanged (FSensorCells::KeepKey), so when it is shown again it draws its own values
@@ -6596,7 +6802,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 if (!Mesh->IsVisible())
                 {
                     const FString* HeldKey = Shared.Rows.SensorKeyOf(this, Mesh);
-                    if (HeldKey && Index.KeepKey(*HeldKey)) { KeyOf.Add(Mesh, *HeldKey); }
+                    const bool bKept = HeldKey && Index.KeepKey(*HeldKey);
+                    if (bKept) { KeyOf.Add(Mesh, *HeldKey); }
+                    if (!bHide || bKept) { BranchDrawn.Add(Mesh); }   // drawn when it is shown again
                     ++Hidden;
                     continue;
                 }
@@ -6605,6 +6813,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, ActorNameToMID, &ActorPooled);
                 TSet<FThermalLevelKey> MemberKeysThisMesh;
                 TArray<FCell> Cells;
+                bool bAnyValueSet = false;   // hide mode draws a mesh one of whose slots has a value set, as material mode
                 const int32 NumMats = Mesh->GetNumMaterials();
                 for (int32 i = 0; i < NumMats; ++i)
                 {
@@ -6616,6 +6825,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         ? ResolvePerSlotMID(Mesh, i, ActorMID, ActorPooled, &SlotPooled) : nullptr;
                     if (SlotMID)
                     {
+                        bAnyValueSet = true;
                         FThermalLevelKey SlotMemberKey;
                         if (UMaterialInstanceDynamic* MemberMID =
                                 EnsureMemberMID(SlotPooled, *It, SlotMID, SunDirToward, bActorBound, &SlotMemberKey))
@@ -6640,6 +6850,14 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), Line });
                 }
                 for (const FThermalLevelKey& K : MemberKeysThisMesh) { ++MemberComponentsThisWalk.FindOrAdd(K); }
+                if (bHide && !bAnyValueSet)
+                {
+                    LeaveOut(Mesh, bDrawable, NumMats > 0 ? Mesh->GetMaterial(0) : nullptr,
+                             TEXT("hide mode: an untagged surface"), false);
+                    HideUntagged += bDrawable ? 1 : 0;
+                    continue;
+                }
+                BranchDrawn.Add(Mesh);
 
                 bool bConflict = false;
                 FString Key = Index.KeyFor(Cells, bConflict);
@@ -6696,6 +6914,29 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
         }
     }
+    if (NonSurfaces > 0)
+    {
+        const FString Key = FString::Printf(TEXT("nonsurface:%d:%s"), NonSurfaces, *FString::Join(NonSurfaceNames, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: %d component(s) are not surfaces and are kept out of the thermal picture ")
+                TEXT("(what is behind them shows, or the sky model). First: %s"),
+                *GetName(), NonSurfaces, *FString::Join(NonSurfaceNames, TEXT(", ")));
+        }
+    }
+    if (bHide)
+    {
+        const FString Key = FString::Printf(TEXT("hide:%d"), HideUntagged);
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: UntaggedFallback=Hide: %d component(s) with no value set of their own are not ")
+                TEXT("drawn (what is behind them shows)."), *GetName(), HideUntagged);
+        }
+    }
     if (LandscapeThermal > 0)
     {
         const FString Key = FString::Printf(TEXT("landscape:%d:%s"), LandscapeThermal,
@@ -6704,9 +6945,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: the landscape (%d component(s)) draws with its own thermal material (%s), ")
-                TEXT("as in material mode, not through the switch."), *GetName(), LandscapeThermal,
-                *FString::Join(LandscapeMaterials, TEXT(", ")));
+                TEXT("ThermalSensor[branch] %s: the landscape (%d component(s)) draws its thermal look through the switch ")
+                TEXT("(%s); its values come from the table's scene line, MPC_ThermalScene is not written for it."),
+                *GetName(), LandscapeThermal, *FString::Join(LandscapeMaterials, TEXT(", ")));
         }
     }
     if (SeeThroughSlots > 0)
@@ -6786,8 +7027,9 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     using namespace RS::Thermal::Branch;
     UWorld* World = GetWorld();
 
-    // The scene line: what M_ThermalPass reads from MPC_ThermalScene, read back from the same collection now.
-    FSceneValues Scene;
+    // The scene line: what M_ThermalPass reads from MPC_ThermalScene, read back from the same collection now, and the
+    // terrain's values of this capture (CaptureBranchPass).
+    FSceneValues Scene = BranchLand;
     Scene.EmitMaterialId = EmitMaterialId;
     if (UMaterialParameterCollectionInstance* MPCI =
             (World && Config.ThermalSceneMPC) ? World->GetParameterCollectionInstance(Config.ThermalSceneMPC) : nullptr)
@@ -6905,7 +7147,8 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     const uint32 SavedOverrideUserFlags = PostProcessSettings.bOverride_UserFlags;
     const int32 SavedUserFlags = PostProcessSettings.UserFlags;
     const float SavedBlendWeight = PostProcessBlendWeight;
-    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedShowOnly = ShowOnlyComponents;
+    TArray<TObjectPtr<AActor>> SavedShowOnlyActors = ShowOnlyActors;
 
     SetThermalPassShowFlags(ShowFlags);
     // A see-through slot draws in the translucency pass, solid: its switch gives Opacity 1 in this view, so its pixel
@@ -6916,9 +7159,28 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // slot can still shift the pixels around it.
     ShowFlags.SetTranslucency(true);
     ShowFlags.SetRefraction(false);
-    PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
+    // The capture draws what the resolve put on its list, and nothing else (ResolveBranchRows): a surface with no switch,
+    // an effect, the sky, a component added since (until the next resolve) and, in hide mode, an untagged surface are
+    // not drawn. A show-only list of the capture's own narrows it (an actor of ShowOnlyActors stands for its components).
+    PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+    if (SavedShowOnly.Num() > 0 || SavedShowOnlyActors.Num() > 0)
+    {
+        ShowOnlyComponents.Reset();
+        for (const TWeakObjectPtr<UPrimitiveComponent>& W : BranchDrawn)
+        {
+            const UPrimitiveComponent* const Prim = W.Get();
+            if (Prim && (SavedShowOnly.Contains(W) || SavedShowOnlyActors.Contains(Prim->GetOwner())))
+            {
+                ShowOnlyComponents.Add(W);
+            }
+        }
+    }
+    else
+    {
+        ShowOnlyComponents = BranchDrawn;
+    }
+    ShowOnlyActors.Reset();
     TextureTarget = ThermalDataRT;
-    HiddenComponents.Append(BranchLeftOut);   // the surfaces with no switch: not drawn (ResolveBranchRows)
     PostProcessSettings.WeightedBlendables.Array.Empty();
     // The switch: this view's own user flags with the thermal bit ADDED, never replaced, so a level's own bits stay as
     // they are. The capture's own setting wins over the volumes' when it has one at a weight above 0, as in the
@@ -6951,7 +7213,10 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // the blended settings move by a ten-thousandth.
     if (PostProcessBlendWeight <= 0.0f) { PostProcessBlendWeight = KINDA_SMALL_NUMBER; }
 
-    PushLandscapePassScalarsToMPC(/*bActive=*/true);   // the landscape's own permanent material, as in material mode
+    // The terrain's values for the scene line (and the weather picture, baked here): the landscape's material reads them
+    // from the table in this view; MPC_ThermalScene is not written for it.
+    BranchLand = RS::Thermal::Branch::FSceneValues();
+    ComputeLandscapePassValues(BranchLand);
     DrainGpuIntoStage(RS::Thermal::EStage::GpuPre);
     if (bThermalUsesSunShadowDepthMap && Config.ThermalSceneMPC)
     {
@@ -6993,7 +7258,6 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
             TextureTarget = ThermalDataRT;
         }
     }
-    PushLandscapePassScalarsToMPC(/*bActive=*/false);
 
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, Enqueue);
@@ -7007,7 +7271,8 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     PostProcessSettings.bOverride_UserFlags = SavedOverrideUserFlags;
     PostProcessSettings.UserFlags = SavedUserFlags;
     PostProcessBlendWeight = SavedBlendWeight;
-    HiddenComponents = MoveTemp(SavedHidden);
+    ShowOnlyComponents = MoveTemp(SavedShowOnly);
+    ShowOnlyActors = MoveTemp(SavedShowOnlyActors);
 }
 
 // ============================================================================
