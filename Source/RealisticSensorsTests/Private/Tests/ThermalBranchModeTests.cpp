@@ -49,6 +49,10 @@
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
 //     drawn. With a renderer (not under -nullrhi, where the tables have no render resource) the capture is sent that
 //     list as a show-only list.
+//   .AttributesFromAnyNode — a material whose attributes come from a function call or a blend: the scene tool's
+//     WireSwitchAroundAttributes puts the switch between them and the pin (Break, Set); before, no switched pin is fed
+//     by the switch, after every one is, the source's other attributes pass on, a see-through Opacity no longer
+//     bypasses the switch.
 //   .SceneChanges — each capture's check of the world (NoteBranchSceneChanges): a mesh attached to an actor already in
 //     the world, a material or a mesh replaced on a live component, a component taken away each make the next capture
 //     resolve; the attached mesh is then drawn, and a component given a material with no switch left out. A world that
@@ -83,6 +87,11 @@
 #include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunction.h"
+#include "Materials/MaterialExpressionBlendMaterialAttributes.h"
+#include "Materials/MaterialExpressionBreakMaterialAttributes.h"
+#include "Materials/MaterialExpressionMakeMaterialAttributes.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
+#include "Materials/MaterialAttributeDefinitionMap.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Control/SensorWorldSubsystem.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -868,6 +877,85 @@ bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
     TestTrue(*FString::Printf(TEXT("at Ambient both cubes are drawn (drawn: %s)"), *Names),
              Both.Num() == 2 && Both.Contains(Bound) && Both.Contains(Untagged));
     S->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchAttributesFromAnyNodeTest,
+    "RealisticSensors.Thermal.BranchMode.AttributesFromAnyNode",
+    TestFlags)
+bool FRSThermalBranchAttributesFromAnyNodeTest::RunTest(const FString& Parameters)
+{
+    // A material whose attributes come from a function call or a blend, not a Make node: the scene tool puts the
+    // switch between them and the attributes pin with a Break and a Set node (WireSwitchAroundAttributes). Before, no
+    // switched pin is fed by the switch; after, every one is, the Set node passes the source's own attributes on through
+    // its first input and sets those six only (a normal, a cut-out, offsets stay the source's), and a see-through one's
+    // Opacity no longer bypasses the switch.
+    UMaterialFunction* SwitchFn = LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch"));
+    UMaterialFunction* Thermalize = LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_Thermalize.MF_Thermalize"));
+    if (!TestNotNull(TEXT("precondition: MF_SensorSwitch"), SwitchFn) || !TestNotNull(TEXT("and a function that gives attributes"), Thermalize))
+    {
+        return false;
+    }
+    auto Add = [](UMaterial* Mat, UMaterialExpression* E) { Mat->GetExpressionCollection().AddExpression(E); return E; };
+    auto Try = [&](const TCHAR* Shape, UMaterial* Mat, UMaterialExpression* Source, const int32 SourceOut)
+    {
+        Mat->bUseMaterialAttributes = true;
+        Mat->GetEditorOnlyData()->MaterialAttributes.Connect(SourceOut, Source);
+        TestEqual(FString::Printf(TEXT("%s: before, no switched pin is fed by the switch"), Shape),
+                  RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Mat).Num(), 6);
+        TestTrue(FString::Printf(TEXT("%s: before, its Opacity bypasses the switch"), Shape),
+                 RS::Thermal::Branch::OpacityBypassesSwitch(*Mat));
+        UMaterialExpressionMaterialFunctionCall* Switch = NewObject<UMaterialExpressionMaterialFunctionCall>(Mat);
+        Add(Mat, Switch);
+        Switch->SetMaterialFunction(SwitchFn);
+        UMaterialExpression* Break = Add(Mat, NewObject<UMaterialExpressionBreakMaterialAttributes>(Mat));
+        UMaterialExpressionSetMaterialAttributes* Set = NewObject<UMaterialExpressionSetMaterialAttributes>(Mat);
+        Add(Mat, Set);
+        const FString Why = URsThermalBranchPinLibrary::WireSwitchAroundAttributes(Mat, Break, Switch, Set);
+        TestEqual(FString::Printf(TEXT("%s: wired"), Shape), Why, FString());
+        TestEqual(FString::Printf(TEXT("%s: after, the switch feeds every switched pin"), Shape),
+                  RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Mat).Num(), 0);
+        TestFalse(FString::Printf(TEXT("%s: after, its Opacity comes through the switch"), Shape),
+                  RS::Thermal::Branch::OpacityBypassesSwitch(*Mat));
+        TestTrue(FString::Printf(TEXT("%s: the attributes pin reads the Set node"), Shape),
+                 Mat->GetEditorOnlyData()->MaterialAttributes.Expression == Set);
+        TestTrue(FString::Printf(TEXT("%s: which passes the source's own attributes on"), Shape),
+                 Set->Inputs.Num() > 0 && Set->Inputs[0].Expression == Source && Set->Inputs[0].OutputIndex == SourceOut);
+        TestEqual(FString::Printf(TEXT("%s: and sets the six switched ones only (a normal, a cut-out, offsets stay the source's)"), Shape),
+                  Set->AttributeSetTypes.Num(), 6);
+        TestFalse(FString::Printf(TEXT("%s: a normal is not among them"), Shape),
+                  Set->AttributeSetTypes.Contains(FMaterialAttributeDefinitionMap::GetID(MP_Normal)));
+        TestFalse(FString::Printf(TEXT("%s: a second wiring is refused"), Shape),
+                  URsThermalBranchPinLibrary::WireSwitchAroundAttributes(Mat, Break, Switch, Set).IsEmpty());
+    };
+
+    UMaterial* FromCall = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestAttrCall"), RF_Transient);
+    FromCall->BlendMode = BLEND_Translucent;
+    UMaterialExpressionMaterialFunctionCall* Call = NewObject<UMaterialExpressionMaterialFunctionCall>(FromCall);
+    Add(FromCall, Call);
+    Call->SetMaterialFunction(Thermalize);
+    int32 CallOut = INDEX_NONE;
+    for (int32 i = 0; i < Call->GetOutputs().Num(); ++i)
+    {
+        if (Call->IsResultMaterialAttributes(i)) { CallOut = i; break; }
+    }
+    if (!TestTrue(TEXT("precondition: the function has an attributes output"), CallOut != INDEX_NONE)) { return false; }
+    Try(TEXT("a function call"), FromCall, Call, CallOut);
+
+    UMaterial* FromBlend = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestAttrBlend"), RF_Transient);
+    FromBlend->BlendMode = BLEND_Translucent;
+    UMaterialExpressionBlendMaterialAttributes* Blend = NewObject<UMaterialExpressionBlendMaterialAttributes>(FromBlend);
+    Add(FromBlend, Blend);
+    UMaterialExpressionMakeMaterialAttributes* A = NewObject<UMaterialExpressionMakeMaterialAttributes>(FromBlend);
+    UMaterialExpressionMakeMaterialAttributes* B = NewObject<UMaterialExpressionMakeMaterialAttributes>(FromBlend);
+    Add(FromBlend, A);
+    Add(FromBlend, B);
+    Blend->A.Connect(0, A);
+    Blend->B.Connect(0, B);
+    Try(TEXT("a blend"), FromBlend, Blend, 0);
     return true;
 }
 

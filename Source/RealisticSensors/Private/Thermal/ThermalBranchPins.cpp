@@ -3,7 +3,9 @@
 
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCollectionParameter.h"
+#include "Materials/MaterialExpressionBreakMaterialAttributes.h"
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunctionInterface.h"
 #include "Materials/MaterialFunction.h"
@@ -11,6 +13,7 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "UObject/Package.h"   // GetTransientPackage
 #include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
+#include "Materials/MaterialAttributeDefinitionMap.h"   // a Set node's attribute by its id
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
 
 namespace RS::Thermal::Branch
@@ -77,6 +80,39 @@ namespace RS::Thermal::Branch
         return Out;
     }
 
+    bool IsSwitchCall(const UMaterialExpression* Expression)
+    {
+        const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expression);
+        // The plugin's switch, named by its asset (Content/Python/thermal_branch_build.py, P_SWITCH).
+        static const FString SwitchPath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch");
+        return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SwitchPath;
+    }
+
+    namespace
+    {
+        /** A Set Material Attributes node's input for one attribute, or null when it does not set it. */
+        const FExpressionInput* SetInput(const UMaterialExpressionSetMaterialAttributes& Set, const EMaterialProperty Pin)
+        {
+            const int32 Index = Set.AttributeSetTypes.IndexOfByKey(FMaterialAttributeDefinitionMap::GetID(Pin));
+            return Index == INDEX_NONE || !Set.Inputs.IsValidIndex(Index + 1) ? nullptr : &Set.Inputs[Index + 1];
+        }
+
+        /** A Make Material Attributes node's input for one switched pin. */
+        const FExpressionInput* MakeInput(const UMaterialExpressionMakeMaterialAttributes& Make, const EMaterialProperty Pin)
+        {
+            switch (Pin)
+            {
+            case MP_BaseColor:     return &Make.BaseColor;
+            case MP_Metallic:      return &Make.Metallic;
+            case MP_Specular:      return &Make.Specular;
+            case MP_Roughness:     return &Make.Roughness;
+            case MP_EmissiveColor: return &Make.EmissiveColor;
+            case MP_Opacity:       return &Make.Opacity;
+            default:               return nullptr;
+            }
+        }
+    }
+
     bool OpacityBypassesSwitch(const UMaterial& Material)
     {
         const UMaterialEditorOnlyData* Data = Material.GetEditorOnlyData();
@@ -84,16 +120,55 @@ namespace RS::Thermal::Branch
         const FExpressionInput* Opacity = &Data->Opacity;
         if (Material.bUseMaterialAttributes)
         {
-            const UMaterialExpressionMakeMaterialAttributes* Make =
-                Cast<UMaterialExpressionMakeMaterialAttributes>(Data->MaterialAttributes.Expression);
-            if (!Make) { return false; }
-            Opacity = &Make->Opacity;
+            const UMaterialExpression* Root = Data->MaterialAttributes.Expression;
+            if (!Root) { return false; }
+            if (const UMaterialExpressionMakeMaterialAttributes* Make = Cast<UMaterialExpressionMakeMaterialAttributes>(Root))
+            {
+                Opacity = &Make->Opacity;
+            }
+            else if (const UMaterialExpressionSetMaterialAttributes* Set = Cast<UMaterialExpressionSetMaterialAttributes>(Root))
+            {
+                Opacity = SetInput(*Set, MP_Opacity);
+                // Not set there: the attributes its first input passes on carry an Opacity of their own.
+                if (!Opacity) { return Set->Inputs.Num() > 0 && Set->Inputs[0].Expression != nullptr; }
+            }
+            else
+            {
+                return true;   // a function call, a blend: its Opacity is its own
+            }
         }
         if (!Opacity->Expression) { return false; }
-        const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Opacity->Expression);
-        // The plugin's switch, named by its asset (Content/Python/thermal_branch_build.py, P_SWITCH).
-        static const FString SwitchPath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch");
-        return !(Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SwitchPath);
+        return !IsSwitchCall(Opacity->Expression);
+    }
+
+    TArray<EMaterialProperty> SwitchedPinsNotFedBySwitch(const UMaterial& Material)
+    {
+        TArray<EMaterialProperty> Out;
+        const UMaterialEditorOnlyData* Data = Material.GetEditorOnlyData();
+        const UMaterialExpression* Root = Data ? Data->MaterialAttributes.Expression : nullptr;
+        const UMaterialExpressionMakeMaterialAttributes* Make = Cast<UMaterialExpressionMakeMaterialAttributes>(Root);
+        const UMaterialExpressionSetMaterialAttributes* Set = Cast<UMaterialExpressionSetMaterialAttributes>(Root);
+        for (const EMaterialProperty Pin : SwitchedPins())
+        {
+            const FExpressionInput* In = nullptr;
+            if (!Data)
+            {
+            }
+            else if (!Material.bUseMaterialAttributes)
+            {
+                VisitSwitchedPin(*Data, Pin, [&In](const FExpressionInput& Input) { In = &Input; });
+            }
+            else if (Make)
+            {
+                In = MakeInput(*Make, Pin);
+            }
+            else if (Set && Set->Inputs.Num() > 0 && Set->Inputs[0].Expression)
+            {
+                In = SetInput(*Set, Pin);
+            }
+            if (!In || !IsSwitchCall(In->Expression)) { Out.Add(Pin); }
+        }
+        return Out;
     }
 
     FString DirectCollectionRead(const UMaterial& Material, const UMaterialParameterCollection* Collection)
@@ -192,6 +267,106 @@ bool URsThermalBranchPinLibrary::SetOpacityMaskClipOverride(UMaterialInstanceCon
     Instance->Modify();
     Instance->UpdateStaticPermutation(Instance->GetStaticParameters(), Overrides);
     return true;
+}
+
+namespace
+{
+    /** An expression's output of that name, by index; INDEX_NONE when it has none. */
+    int32 OutputNamed(UMaterialExpression& Expression, const FString& Name)
+    {
+        const TArray<FExpressionOutput>& Outputs = Expression.GetOutputs();
+        for (int32 i = 0; i < Outputs.Num(); ++i)
+        {
+            if (Outputs[i].OutputName.ToString() == Name) { return i; }
+        }
+        return INDEX_NONE;
+    }
+
+    FString OutputNames(UMaterialExpression& Expression)
+    {
+        TArray<FString> Out;
+        for (const FExpressionOutput& O : Expression.GetOutputs()) { Out.Add(O.OutputName.ToString()); }
+        return FString::Join(Out, TEXT(", "));
+    }
+
+    /** An input's name, as the graph shows it (a function call's without its type: GetInputName adds " (V3)"). */
+    FString NameOfInput(UMaterialExpression& Expression, const int32 Index)
+    {
+        if (const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(&Expression))
+        {
+            return Call->GetInputNameWithType(Index, false).ToString();
+        }
+        return Expression.GetInputName(Index).ToString();
+    }
+
+    FString InputNames(UMaterialExpression& Expression)
+    {
+        TArray<FString> Out;
+        for (int32 i = 0; Expression.GetInput(i); ++i) { Out.Add(NameOfInput(Expression, i)); }
+        return FString::Join(Out, TEXT(", "));
+    }
+
+    /** An expression's input of that name, or null. */
+    FExpressionInput* InputNamed(UMaterialExpression& Expression, const FString& Name)
+    {
+        for (int32 i = 0; FExpressionInput* Input = Expression.GetInput(i); ++i)
+        {
+            if (NameOfInput(Expression, i) == Name) { return Input; }
+        }
+        return nullptr;
+    }
+}
+
+FString URsThermalBranchPinLibrary::WireSwitchAroundAttributes(UMaterial* Material, UMaterialExpression* BreakNode,
+                                                               UMaterialExpression* Switch, UMaterialExpression* SetNode)
+{
+    UMaterialExpressionBreakMaterialAttributes* Break = Cast<UMaterialExpressionBreakMaterialAttributes>(BreakNode);
+    UMaterialExpressionSetMaterialAttributes* Set = Cast<UMaterialExpressionSetMaterialAttributes>(SetNode);
+    if (!Material || !Break || !Set || !RS::Thermal::Branch::IsSwitchCall(Switch))
+    {
+        return TEXT("wants the material, a Break and a Set Material Attributes node, and an MF_SensorSwitch call");
+    }
+    UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
+    if (!Data || !Material->bUseMaterialAttributes) { return TEXT("the material does not use material attributes"); }
+    UMaterialExpression* const Source = Data->MaterialAttributes.Expression;
+    const int32 SourceOut = Data->MaterialAttributes.OutputIndex;
+    if (!Source) { return TEXT("nothing is wired to its material attributes"); }
+    if (Source == Set || Source == Switch || Source == Break) { return TEXT("its attributes pin is fed by the nodes given"); }
+    Material->Modify();
+    Break->MaterialAttributes.Connect(SourceOut, Source);
+    if (!Set->ConnectInputAttribute(MP_MaterialAttributes, Source, SourceOut))
+    {
+        return TEXT("could not wire its attributes into the Set node");
+    }
+    for (const EMaterialProperty Pin : RS::Thermal::Branch::SwitchedPins())
+    {
+        const FString Attribute = RS::Thermal::Branch::PinName(Pin);   // the Break node's output names
+        const FString OnSwitch = Pin == MP_EmissiveColor ? FString(TEXT("Emissive")) : Attribute;   // MF_SensorSwitch's
+        const int32 BreakOut = OutputNamed(*Break, Attribute);
+        const int32 SwitchOut = OutputNamed(*Switch, OnSwitch);
+        FExpressionInput* const Own = InputNamed(*Switch, TEXT("Own") + OnSwitch);
+        if (BreakOut == INDEX_NONE || SwitchOut == INDEX_NONE || !Own)
+        {
+            return FString::Printf(TEXT("%s: the Break node's output %s, the switch's output %s, its input Own%s: %s, %s, %s ")
+                                   TEXT("(the switch's inputs: %s; outputs: %s)"), *Attribute, *Attribute, *OnSwitch, *OnSwitch,
+                                   BreakOut == INDEX_NONE ? TEXT("missing") : TEXT("found"),
+                                   SwitchOut == INDEX_NONE ? TEXT("missing") : TEXT("found"), Own ? TEXT("found") : TEXT("missing"),
+                                   *InputNames(*Switch), *OutputNames(*Switch));
+        }
+        Own->Connect(BreakOut, Break);
+        if (!Set->ConnectInputAttribute(Pin, Switch, SwitchOut))
+        {
+            return FString::Printf(TEXT("could not wire the switch's %s into the Set node"), *OnSwitch);
+        }
+    }
+    Data->MaterialAttributes.Connect(0, Set);
+    return FString();
+}
+
+TArray<FString> URsThermalBranchPinLibrary::SwitchedPinsNotFedBySwitch(UMaterial* Material)
+{
+    if (!Material) { return Names(TArray<EMaterialProperty>(RS::Thermal::Branch::SwitchedPins())); }
+    return Names(RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Material));
 }
 
 bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression)

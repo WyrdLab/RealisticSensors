@@ -54,9 +54,11 @@ namespace RS::Thermal::Branch
 
     /**
      * Whether the material's Opacity reaches the thermal view through something other than MF_SensorSwitch: its
-     * Opacity pin (or its Make Material Attributes node's Opacity input) is wired, and not to the switch. A see-through
-     * slot on such a material would mix its thermal pixel with what is behind it in the thermal view, which the
-     * encoding does not survive (a material the scene tool edited before the switch carried Opacity).
+     * Opacity pin (or its Make Material Attributes node's Opacity input) is wired, and not to the switch; or its
+     * attributes come from any other node (a function call, a blend) with no Set Material Attributes node after it
+     * whose Opacity the switch feeds. A see-through slot on such a material would mix its thermal pixel with what is
+     * behind it in the thermal view, which the encoding does not survive (a material the scene tool edited before the
+     * switch carried Opacity).
      * @param Material  The base material.
      * @return True when the Opacity is wired past the switch; false when it is fed by the switch or not wired (1).
      */
@@ -73,6 +75,22 @@ namespace RS::Thermal::Branch
      * @return That value's name; empty when every read of the collection goes through MF_ThermalScene.
      */
     REALISTICSENSORS_API FString DirectCollectionRead(const UMaterial& Material, const UMaterialParameterCollection* Collection);
+
+    /**
+     * Whether an expression is a call of the plugin's MF_SensorSwitch.
+     * @param Expression  The expression; null is none.
+     * @return True for a call of the switch.
+     */
+    REALISTICSENSORS_API bool IsSwitchCall(const UMaterialExpression* Expression);
+
+    /**
+     * The switched pins whose value does not come from MF_SensorSwitch: the material's own pins, or, for a material
+     * that uses material attributes, its Make Material Attributes node's inputs or its Set Material Attributes node's
+     * attributes (a Set node must also pass the material's own attributes on, through its first input).
+     * @param Material  The base material.
+     * @return Those pins, in SwitchedPins order; empty when the switch feeds every one.
+     */
+    REALISTICSENSORS_API TArray<EMaterialProperty> SwitchedPinsNotFedBySwitch(const UMaterial& Material);
 #endif
 }
 
@@ -135,5 +153,31 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static bool DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression);
+
+    /**
+     * Put MF_SensorSwitch between a material-attributes material's attributes and its one attributes pin, whatever
+     * feeds that pin (a function call, a blend, a layer stack): the source's BaseColor, Metallic, Specular, Roughness,
+     * EmissiveColor and Opacity, read by Break, into the switch's Own inputs; the source itself into Set's first input,
+     * so every other attribute (normal, cut-out, vertex and depth offsets, custom ones) passes on untouched; the
+     * switch's six outputs into Set's attributes of those names (added to it); Set into the attributes pin. Editor
+     * Python cannot add a Set node's attributes. Recompile and save the material after.
+     * @param Material  The base material; it must use material attributes, with something wired to them.
+     * @param Break     A Break Material Attributes node of its graph, unwired.
+     * @param Switch    Its MF_SensorSwitch call, its Own inputs unwired.
+     * @param Set       A Set Material Attributes node of its graph, unwired.
+     * @return Empty when wired; else why not (nothing is changed then, but for wires made before the failure).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static FString WireSwitchAroundAttributes(UMaterial* Material, UMaterialExpression* Break, UMaterialExpression* Switch,
+                                              UMaterialExpression* Set);
+
+    /**
+     * The switched pins of Material whose value does not come from MF_SensorSwitch (see
+     * RS::Thermal::Branch::SwitchedPinsNotFedBySwitch).
+     * @param Material  The base material; none gives every pin.
+     * @return Their names ("BaseColor", "EmissiveColor"); empty when the switch feeds every one.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static TArray<FString> SwitchedPinsNotFedBySwitch(UMaterial* Material);
 #endif
 };

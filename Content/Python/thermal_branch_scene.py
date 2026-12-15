@@ -22,13 +22,16 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      material also writes custom depth where its opacity is 1, which is the thermal view alone (its opacity mask clip
      value set to 1), so the thermal side keeps the nearest see-through surface. A material
      that uses material attributes from one Make Material Attributes node is edited the same way at that node's
-     inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). Every pin it
+     inputs; one whose attributes come from anything else (a function call, a blend, a layer stack) gets a Break
+     Material Attributes node after that source, feeding the switch, and a Set Material Attributes node that sets the
+     switch's six values on the source's attributes (URsThermalBranchPinLibrary::WireSwitchAroundAttributes). Either
+     way its other attributes (normal, the cut-out, vertex and depth offsets, custom ones) stay as they are. Every pin it
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
      the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
      but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
      now. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
      fills the sky), one that is not opaque, masked, translucent or alpha composite (additive and modulated blends
-     cannot be drawn solid), that uses material attributes from anything else, or that has no editor graph;
+     cannot be drawn solid), that uses material attributes with nothing wired to them, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
      1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
      value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
@@ -65,8 +68,7 @@ the mesh's surface slots are drawn and it adds nothing. On a component that is n
 or light-like, an effect, the stock sky sphere, the tag RS_ThermalNotSurface: Thermal/ThermalNonSurface.h) it is never
 drawn in the thermal picture and is left as it is.
 
-DEBT: materials that use material attributes from anything but one Make Material Attributes node, alpha-holdout
-materials, a landscape material not built on the plugin's landscape functions, instances of a material the project
+DEBT: alpha-holdout materials, a landscape material not built on the plugin's landscape functions, instances of a material the project
 cannot edit that the project cannot save either, and packed level instances are refused or left out, not edited. The
 proper version edits each of them.
 """
@@ -237,6 +239,13 @@ def attributes_node(mat):
     return node if isinstance(node, unreal.MaterialExpressionMakeMaterialAttributes) else None
 
 
+def attributes_source(mat):
+    """Whatever feeds a material-attributes material's one pin (a Make node, a function call, a blend), or None."""
+    if not mat.get_editor_property("use_material_attributes"):
+        return None
+    return MEL.get_material_property_input_node(mat, MP.MP_MATERIAL_ATTRIBUTES)
+
+
 def refusal(mat):
     """Why this base material cannot be edited, or None."""
     try:
@@ -247,8 +256,8 @@ def refusal(mat):
         if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS + LIGHT_BLENDS]:
             return ("not opaque, masked, translucent, alpha composite, additive or modulated (an alpha holdout cuts "
                     "what is behind it: no switch can make it draw nothing)")
-        if mat.get_editor_property("use_material_attributes") and attributes_node(mat) is None:
-            return "uses material attributes, not from one Make Material Attributes node (a later stage)"
+        if mat.get_editor_property("use_material_attributes") and attributes_source(mat) is None:
+            return "uses material attributes with nothing wired to them"
     except Exception as e:  # noqa: BLE001
         return "unreadable: %r" % e
     if MEL.get_num_material_expressions(mat) is None:
@@ -356,6 +365,16 @@ def edit(mat, column):
         c.set_editor_property("constant", unreal.LinearColor(factor, factor, factor, 1.0))
         wire(c, sw, "SensorEmissive")
         added += 1
+    if make is None and mat.get_editor_property("use_material_attributes"):
+        # Attributes from anything but a Make node: Break after the source into the switch, Set the switch's values on
+        # the source's attributes, so the source's other attributes pass on as they are.
+        brk = expr(mat, unreal.MaterialExpressionBreakMaterialAttributes, x0 + 300, -800, "the material's own attributes")
+        st = expr(mat, unreal.MaterialExpressionSetMaterialAttributes, x0 + 1100, -1200,
+                  "the switch's values set on the material's own attributes")
+        why = unreal.RsThermalBranchPinLibrary.wire_switch_around_attributes(mat, brk, sw, st)
+        if why:
+            raise RuntimeError("%s: %s" % (path_of(mat), why))
+        return added + 2
     for k, (prop, name, default) in enumerate(PINS):
         added += wire_pin(mat, sw, make, k, prop, name, default, x0)
     return added
@@ -382,6 +401,8 @@ def add_missing_pins(mat):
     peers = list(MEL.get_inputs_for_material_expression(mat, sw))
     loose = {n for n, peer in zip(names, peers) if peer is None}
     make = attributes_node(mat)
+    if make is None and mat.get_editor_property("use_material_attributes"):
+        return []   # edited through a Set node, every pin at once (edit); check_edit names a pin it lacks
     done = []
     for k, (prop, name, default) in enumerate(PINS):
         if "Own" + name in loose:
@@ -420,13 +441,9 @@ def check_edit(mat):
         loose = [n for n, peer in zip(names, peers) if peer is None]
         if loose:
             raise RuntimeError("%s: %s inputs not wired: %s" % (path_of(mat), f.rsplit("/", 1)[1], loose))
-    sw = calls[build_mod.P_SWITCH][0]
-    make = attributes_node(mat)
-    for prop, name, _ in PINS:
-        fed = make_input(mat, make, MAKE_PINS[name])[0] if make is not None else \
-            MEL.get_material_property_input_node(mat, prop)
-        if fed != sw:
-            raise RuntimeError("%s: pin %s is not fed by MF_SensorSwitch" % (path_of(mat), name))
+    unfed = [str(p) for p in unreal.RsThermalBranchPinLibrary.switched_pins_not_fed_by_switch(mat)]
+    if unfed:
+        raise RuntimeError("%s: pins %s are not fed by MF_SensorSwitch" % (path_of(mat), unfed))
     if is_see_through(mat) and (not mat.get_editor_property("allow_translucent_custom_depth_writes")
                                 or mat.get_editor_property("opacity_mask_clip_value") != 1.0):
         raise RuntimeError("%s: a see-through material without its custom depth set up (nearest_surface_settings): "
