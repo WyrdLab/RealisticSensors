@@ -6052,7 +6052,8 @@ namespace
     static_assert(RS::Thermal::Branch::HeatSourceSlots == UThermalWorldSubsystem::MaxHeatSourceSlots,
                   "a line holds as many heat sources as material mode's heat-source texture");
 
-    /** Every private copy branch mode made (EnsureBranchPrivateCopy), so a resolve knows a slot's copy as its own. */
+    /** Every private copy branch mode made (EnsureBranchPrivateCopy), so its log line tells its own copy from a dynamic
+     *  instance the game put on the slot. */
     TSet<TObjectKey<UMaterialInstanceDynamic>> GBranchPrivateCopies;
 
     /** The texture parameter of a heat-pattern texture: M_ThermalPass's, and MF_ThermalSide's. */
@@ -6186,7 +6187,11 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureBranchPrivateCopy(UMeshComponent
     UMaterialInterface* Current = Mesh.GetMaterial(Slot);
     if (!Current) { return nullptr; }
     UMaterialInstanceDynamic* Copy = Cast<UMaterialInstanceDynamic>(Current);
-    if (!Copy || !GBranchPrivateCopies.Contains(Copy))
+    // A dynamic instance on the slot already (this sensor's copy, or one the game made) takes the texture itself: the
+    // engine refuses a dynamic instance as a parent (MaterialInstance.cpp, SetParentInternal), so a copy of it would
+    // have none and draw the default material in every view, and the game's own parameters would be lost with it. The
+    // texture parameter belongs to the switch's thermal side, so no other view draws it.
+    if (!Copy)
     {
         Copy = UMaterialInstanceDynamic::Create(Current, &Mesh);
         if (!Copy) { return nullptr; }
@@ -6202,6 +6207,13 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureBranchPrivateCopy(UMeshComponent
     if (!Copy->GetTextureParameterValue(FHashedMaterialParameterInfo(BranchTextureParameter), Has) || Has != &Texture)
     {
         Copy->SetTextureParameterValue(BranchTextureParameter, &Texture);
+        if (!GBranchPrivateCopies.Contains(Copy))
+        {
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: set the heat-pattern texture '%s' on the dynamic instance %s.%s[%d] already ")
+                TEXT("holds ('%s'), its parameters kept."), *GetName(), *Texture.GetName(), *GetNameSafe(Mesh.GetOwner()),
+                *Mesh.GetName(), Slot, *GetPathNameSafe(Copy->Parent));
+        }
     }
     return Copy;
 }

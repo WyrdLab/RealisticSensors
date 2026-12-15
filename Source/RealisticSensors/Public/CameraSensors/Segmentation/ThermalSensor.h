@@ -1900,6 +1900,7 @@ private:
     friend class FRSThermalBranchSeveralSensorsTest;
     friend class FRSThermalBranchSeeThroughSolidTest;
     friend class FRSThermalBranchPrivateCopyOnceTest;
+    friend class FRSThermalBranchGameInstanceKeptTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2223,11 +2224,13 @@ private:
     /** An object's private copy of a slot's material, for a heat-pattern texture the table cannot carry: made once, the
      *  first time a resolve finds the slot reading a value set with a texture, and set on the slot; a later resolve finds
      *  it there and only points it at the texture when that changed. The copy is an instance of the slot's own material,
-     *  so every other view draws it as before; only the thermal side reads the texture.
+     *  so every other view draws it as before; only the thermal side reads the texture. A slot that already holds a
+     *  dynamic instance (one the game made) gets no copy: the texture is set on that instance, its own parameters kept
+     *  (the engine takes no dynamic instance as a parent).
      *  @param Mesh     The object's component.
      *  @param Slot     The slot.
      *  @param Texture  The value set's heat-pattern texture.
-     *  @return The copy on the slot, or null when the slot has no material. */
+     *  @return The dynamic instance on the slot that carries the texture, or null when the slot has no material. */
     UMaterialInstanceDynamic* EnsureBranchPrivateCopy(class UMeshComponent& Mesh, int32 Slot, class UTexture& Texture);
 
     /** Load and check the two table assets (size, format). Logs one Error and returns false when either is wrong:

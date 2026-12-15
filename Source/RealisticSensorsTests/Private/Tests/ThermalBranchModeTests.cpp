@@ -16,6 +16,9 @@
 //     picture again), and leaving takes the rows away.
 //   .PrivateCopyOnce — the private copy of a slot's material that carries an object's heat-pattern texture is made at
 //     the first call and found on the slot at every later one: a new texture points the same copy at it.
+//   .GameInstanceKept — a slot that already holds a dynamic instance of the game's own takes the heat-pattern texture on
+//     that instance: no copy is made (the engine takes no dynamic instance as a parent, so a copy would have none and
+//     draw the default material in every view), and the instance keeps its parent and its own parameter values.
 //   .LeavesOutConstantPins — a material that carries the switch but whose switched pin still compiles its constant
 //     (the "use constant" flag beside a wire, Thermal/ThermalBranchPins.h) is left out and named once, and is drawn
 //     after ClearConstantOnSwitchedPins; that call clears the flag on wired switched pins only. Editor builds (the flag
@@ -281,6 +284,51 @@ bool FRSThermalBranchPrivateCopyOnceTest::RunTest(const FString& Parameters)
     Copy->GetTextureParameterValue(FHashedMaterialParameterInfo(FName(TEXT("ThermalDataTex"))), Has);
     TestTrue(TEXT("and points it at the new texture"), Has == Second);
     TestTrue(TEXT("still one copy on the slot"), Cube->GetMaterial(0) == Copy);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchGameInstanceKeptTest,
+    "RealisticSensors.Thermal.BranchMode.GameInstanceKept",
+    TestFlags)
+bool FRSThermalBranchGameInstanceKeptTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    // The game's own dynamic instance of a switched material, with a parameter of its own set.
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestGameOwned"));
+    UMaterialExpressionScalarParameter* Tint = NewObject<UMaterialExpressionScalarParameter>(Switched);
+    Tint->ParameterName = TEXT("RsGameTint");
+    Tint->DefaultValue = 0.0f;
+    Switched->GetExpressionCollection().AddExpression(Tint);
+    Switched->UpdateCachedExpressionData();
+    UStaticMeshComponent* Cube = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+    UMaterialInstanceDynamic* Game = UMaterialInstanceDynamic::Create(Switched, Cube);
+    if (!TestNotNull(TEXT("precondition: the game's instance"), Game)) { return false; }
+    Game->SetScalarParameterValue(TEXT("RsGameTint"), 0.25f);
+    Cube->SetMaterial(0, Game);
+    UTexture* Pattern = LoadObject<UTexture>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+    if (!TestNotNull(TEXT("precondition: texture"), Pattern)) { return false; }
+
+    UMaterialInstanceDynamic* Got = Sensor->EnsureBranchPrivateCopy(*Cube, 0, *Pattern);
+    UMaterialInterface* const OnSlot = Cube->GetMaterial(0);
+    TestTrue(TEXT("the game's instance is still on the slot"), OnSlot == Game);
+    TestTrue(TEXT("and it is the one that carries the texture"), Got == Game);
+    const UMaterialInstanceDynamic* Slot = Cast<UMaterialInstanceDynamic>(OnSlot);
+    if (!TestNotNull(TEXT("the slot holds a dynamic instance"), Slot)) { return false; }
+    TestTrue(TEXT("whose parent is valid (the switched material)"), Slot->Parent == Switched);
+    float Value = -1.0f;
+    TestTrue(TEXT("it keeps the game's parameter"),
+             Slot->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(TEXT("RsGameTint"))), Value));
+    TestEqual(TEXT("at the game's value"), Value, 0.25f);
+    UTexture* Has = nullptr;
+    Slot->GetTextureParameterValue(FHashedMaterialParameterInfo(FName(TEXT("ThermalDataTex"))), Has);
+    TestTrue(TEXT("and has the heat-pattern texture"), Has == Pattern);
+    TestTrue(TEXT("a second call keeps it"), Sensor->EnsureBranchPrivateCopy(*Cube, 0, *Pattern) == Game);
     return true;
 }
 
