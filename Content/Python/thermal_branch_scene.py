@@ -41,8 +41,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   5. sets the usage flags each edited material needs for the components that draw it;
   6. saves ONLY the packages it changed itself (an edited material, a copy, an instance whose column it set, an actor
      or map whose slots it pointed at a copy, a library it added a binding to), each backed up first when it exists
-     on disk (`backup_dir`, the project-relative path kept). It never saves a package outside /Game/ (the plugin's own
-     functions included): a change that would need one refuses the material;
+     on disk (`backup_dir`, the project-relative path kept; its manifest.json holds each original's sha256 and each
+     file the tool made, and the first backup of a file wins: backup_and_save). It never saves a package outside
+     /Game/ (the plugin's own functions included): a change that would need one refuses the material;
   7. reports, into `<out>/scene_result.json`: edited / refused and why, per material; the files backed up, saved and
      new; and, per map, the materials it still draws that carry no switch (`unswitched`);
   8. routes each landscape's material: a landscape material built on the plugin's landscape functions (MF_Thermalize,
@@ -51,14 +52,20 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      reads of those values (a weather picture's rectangle, say): the tool routes them the same way
      (build_mod.route_scene_reads). The thermal view then draws the landscape's thermal look by the view's bit, with
      the table's values. Reported per map under `landscapes`; one without those functions is refused (the sensor
-     leaves it out of the thermal picture).
+     leaves it out of the thermal picture);
+  9. edits the materials no map places, which the game puts on objects at run time: those `materials` names and every
+     material under the folders `folders` names (run_sweep; reported under `swept`).
+
+The way back: thermal_branch_restore.py, with plain Python and the editor closed, puts every backed-up file back,
+deletes every file the tool made, and checks each restored file by its sha256 (the manifest's).
 
 The thermal side's assets are made by thermal_branch_build.py; with "build": true the tool runs it first.
 
 Config: `<out>/scene_config.json`:
     {"maps": ["/Game/Stages/S00_Static/S00_Static", ...], "copy_folder": "/Game/Stages/Materials/SensorSwitch",
      "libraries": ["/Game/.../DA_Library", ...] (the thermal libraries the project's sensors use; may be empty),
-     "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
+     "materials": ["/Game/.../M_SetAtRunTime", ...], "folders": ["/Game/.../RunTimeMaterials", ...] (step 9; both
+     may be left out), "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
@@ -73,6 +80,7 @@ cannot edit that the project cannot save either, and packed level instances are 
 proper version edits each of them.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -380,6 +388,43 @@ def edit(mat, column):
     return added
 
 
+def edit_base(target, column, entry, see_through_users, usage_flags):
+    """Edit one base material the project can save (or bring an earlier edit up to date): the switch and the thermal
+    side, its column, the switched pins' constants cleared, its custom depth set up when it or an instance of it draws
+    see-through, the usage flags its users need; recompiled and checked (check_edit). Fills entry; True when the
+    material changed."""
+    if is_edited(target):
+        target_changed = set_column(target, column)
+        entry.update(column=column)
+        entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
+        wired = add_missing_pins(target)
+        if wired:
+            entry.setdefault("pins_added", []).extend(wired)
+            target_changed = True
+    else:
+        entry.update(state="edited", column=column, nodes_added=edit(target, column))
+        target_changed = True
+    cleared = clear_constant_pins(target)
+    if cleared:
+        entry["constant_pins_cleared"] = cleared
+        target_changed = True
+    nearest = nearest_surface_settings(target, see_through_users)
+    if nearest:
+        entry["nearest_surface_set"] = nearest
+        target_changed = True
+    for flag in sorted(usage_flags):
+        if not target.get_editor_property(flag):
+            target.set_editor_property(flag, True)
+            entry.setdefault("usage_set", []).append(flag)
+            target_changed = True
+    MEL.recompile_material(target)
+    check_edit(target)
+    st = MEL.get_statistics(target)
+    entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
+    entry["samplers"] = st.get_editor_property("num_samplers")
+    return target_changed
+
+
 def switch_call(mat):
     """The material's MF_SensorSwitch call node, or None."""
     for e in MEL.get_material_expressions(mat):
@@ -606,26 +651,67 @@ def disk_file(package_name):
     return None
 
 
+MANIFEST = "manifest.json"
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def backup_and_save(backup_dir, packages, report):
-    """Back up, then save, exactly the packages the tool changed (each a unreal.Package under /Game/)."""
+    """Back up, then save, exactly the packages the tool changed (each a unreal.Package under /Game/). The backup
+    folder's manifest.json records each file backed up with its sha256, and each file the tool made (no original): the
+    restore command (thermal_branch_restore.py) puts the first back and deletes the second. The first backup of a file
+    wins: a later run that changes it again neither copies it again nor records it, so the backup always holds the
+    file as it was before the tool first changed it; a file the tool made is never taken for an original."""
     project = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
+    manifest_path = os.path.join(backup_dir, MANIFEST)
+    manifest = {"project": project, "files": {}, "new_files": []}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+
+    def write_manifest():
+        os.makedirs(backup_dir, exist_ok=True)
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2, sort_keys=True)
+
     by_name = {}
     for p in packages:
         by_name[p.get_name()] = p
+    made = []
     for name in sorted(by_name):
         if not name.startswith("/Game/"):
             raise RuntimeError("refusing to save %s: the tool saves the project's own content only" % name)
         f = disk_file(name)
         if f is None:
             report["new_files"].append(name)
+            made.append(name)
             continue
-        dst = os.path.join(backup_dir, os.path.relpath(f, project))
+        rel = os.path.relpath(f, project).replace("\\", "/")
+        if rel in manifest["files"] or rel in manifest["new_files"]:
+            continue
+        dst = os.path.join(backup_dir, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(f, dst)
-        report["backed_up"].append(os.path.relpath(f, project).replace("\\", "/"))
+        if sha256_of(dst) != sha256_of(f):
+            raise RuntimeError("the backup of %s differs from the file" % rel)
+        manifest["files"][rel] = sha256_of(f)
+        report["backed_up"].append(rel)
+    write_manifest()   # before the save: a save that fails half-way leaves the backups recorded
     if by_name:
         ok = unreal.EditorLoadingAndSavingUtils.save_packages([by_name[n] for n in sorted(by_name)], False)
         report["saved"] = bool(ok) and report.get("saved", True)
+        for name in made:
+            f = disk_file(name)
+            rel = os.path.relpath(f, project).replace("\\", "/") if f else None
+            if rel and rel not in manifest["new_files"]:
+                manifest["new_files"].append(rel)
+        write_manifest()
         if not ok:
             raise RuntimeError("saving failed: %s" % sorted(by_name))
     report["saved_packages"] += sorted(by_name)
@@ -756,35 +842,8 @@ def run_map(map_path, cfg, libs, report):
         if cfg.get("dry_run"):
             entry.update(state="would edit", column=column)
             continue
-        if is_edited(target):
-            target_changed = set_column(target, column)
-            entry.update(column=column)
-            entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
-            wired = add_missing_pins(target)
-            if wired:
-                entry.setdefault("pins_added", []).extend(wired)
-                target_changed = True
-        else:
-            entry.update(state="edited", column=column, nodes_added=edit(target, column))
-            target_changed = True
-        cleared = clear_constant_pins(target)
-        if cleared:
-            entry["constant_pins_cleared"] = cleared
-            target_changed = True
-        nearest = nearest_surface_settings(target, any(is_see_through(sl) for _, _, _, sl in uses))
-        if nearest:
-            entry["nearest_surface_set"] = nearest
-            target_changed = True
-        for flag in sorted({usage_needed(c) for _, c, _, _ in uses} - {None}):
-            if not target.get_editor_property(flag):
-                target.set_editor_property(flag, True)
-                entry.setdefault("usage_set", []).append(flag)
-                target_changed = True
-        MEL.recompile_material(target)
-        check_edit(target)
-        st = MEL.get_statistics(target)
-        entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
-        entry["samplers"] = st.get_editor_property("num_samplers")
+        target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
+                                   {usage_needed(c) for _, c, _, _ in uses} - {None})
         if target_changed:
             changed.append(target.get_package())
         # The copies of the instances the project cannot edit, chained onto the copy of the original; the project's
@@ -890,15 +949,94 @@ def run_map(map_path, cfg, libs, report):
     report["unswitched"][map_path] = sorted(unswitched)
 
 
+def swept_materials(cfg):
+    """Step 9's materials: those `materials` names and every material or instance under the folders `folders` names
+    (their subfolders too), by path."""
+    out = set(p.split(".")[0] for p in (cfg.get("materials") or []))
+    for folder in cfg.get("folders") or []:
+        if not EAL.does_directory_exist(folder):
+            raise RuntimeError("no folder " + folder)
+        for a in EAL.list_assets(folder, recursive=True, include_folder=False):
+            obj = EAL.load_asset(a.split(".")[0])
+            if isinstance(obj, (unreal.Material, unreal.MaterialInstanceConstant)):
+                out.add(path_of(obj))
+    return sorted(out)
+
+
+def run_sweep(cfg, libs, report):
+    """Step 9: the materials no map places, which the game puts on objects at run time, edited as a map's are. A
+    material's base is edited (or brought up to date) with its column; an instance bound to a type of its own carries
+    its column, and a see-through one its opacity mask clip value. Refused, with the reason, per material: a base the
+    tool refuses anyway, and a base the project cannot edit (the game names the material by its own path, so no copy
+    can stand in for it). The usage flags are not set here (the components that will draw it are not known): a
+    component that needs one leaves it out of the thermal picture, named in the sensor's left-out list. Reported
+    under `swept`: material path -> "switched", "would edit" or "refused: why"."""
+    paths = swept_materials(cfg)
+    swept = report["swept"]
+    by_base = {}
+    for p in paths:
+        m = EAL.load_asset(p)
+        if not isinstance(m, (unreal.Material, unreal.MaterialInstanceConstant)):
+            swept[p] = "refused: not a material or a material instance"
+            continue
+        by_base.setdefault(path_of(m.get_base_material()), []).append(m)
+    changed = []
+    for base_path, mats in sorted(by_base.items()):
+        names = [path_of(m) for m in mats]
+        base = EAL.load_asset(base_path)
+        why = refusal(base)
+        if not why and not is_editable(base_path):
+            why = ("not the project's own content (the game names the material by its own path, so no copy can stand "
+                   "in for it)")
+        column = 0
+        if not why:
+            try:
+                column = libs.column(base_path)
+            except ValueError as e:
+                why = str(e)
+        if why:
+            swept.update({n: "refused: " + why for n in names})
+            continue
+        if cfg.get("dry_run"):
+            swept.update({n: "would edit" for n in names})
+            continue
+        entry = report["materials"].setdefault(base_path, {"maps": [], "slots": 0})
+        entry.setdefault("swept", []).extend(names)
+        if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set()):
+            changed.append(base.get_package())
+        for m in mats:
+            mp = path_of(m)
+            if isinstance(m, unreal.MaterialInstanceConstant):
+                if not is_editable(mp) and (libs.bound(mp) or is_see_through(m)):
+                    swept[mp] = "refused: an instance that needs a value of its own, and not the project's own content"
+                    continue
+                if libs.bound(mp):
+                    try:
+                        own = libs.column(mp)
+                    except ValueError as e:
+                        swept[mp] = "refused: " + str(e)
+                        continue
+                    entry.setdefault("instance_columns", {})[mp] = own
+                    if set_column(m, own):
+                        changed.append(m.get_package())
+                if is_see_through(m) and instance_nearest_surface(m):
+                    entry.setdefault("nearest_surface_instances", []).append(mp)
+                    changed.append(m.get_package())
+            swept[mp] = "switched"
+    if changed:
+        backup_and_save(cfg["backup_dir"], changed, report)
+
+
 def run(cfg):
-    report = {"maps": cfg["maps"], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
-              "saved_packages": [], "unswitched": {}, "landscapes": {}}
+    report = {"maps": cfg.get("maps") or [], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
+              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}}
     if cfg.get("build"):
         report["build"] = build_mod.build()
     libs = Libraries(cfg.get("libraries"))
     report["libraries"] = [p for p, _, _ in libs.libs]
-    for m in cfg["maps"]:
+    for m in cfg.get("maps") or []:
         run_map(m, cfg, libs, report)
+    run_sweep(cfg, libs, report)
     report["summary"] = {s: sorted(p for p, e in report["materials"].items() if e.get("state") == s)
                          for s in sorted({e.get("state") for e in report["materials"].values()})}
     for p, e in sorted(report["materials"].items()):
@@ -906,6 +1044,8 @@ def run(cfg):
     for m, ls in sorted(report["landscapes"].items()):
         for p, e in sorted(ls.items()):
             log("%s landscape %s: %s%s" % (m, p, e["state"], (" (%s)" % e["why"]) if "why" in e else ""))
+    for p, state in sorted(report["swept"].items()):
+        log("swept %s: %s" % (p, state))
     for m, us in sorted(report["unswitched"].items()):
         log("%s draws %d material(s) with no switch%s" % (m, len(us), (": " + ", ".join(us)) if us else ""))
     return report
