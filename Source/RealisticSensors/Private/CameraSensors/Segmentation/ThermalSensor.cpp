@@ -7,6 +7,7 @@
 #include "Control/VertexMotionHoldSubsystem.h"  // ADR-0055: Config.bDisableWorldPositionOffset, the world's hold
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
 #include "LandscapeComponent.h"              // branch mode: a landscape component's materials, its Nanite switch
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"   // branch mode: the landscape grass components
 #include "Materials/MaterialInstanceConstant.h"
 #include "Thermal/SlotKeyResolve.h"     // ResolveOverrideSlotIndices — per-slot override keying (ADR-0022)
 #include "Thermal/MaterialTypeId.h"     // debug_material_type A-channel codec (ADR-0023)
@@ -199,6 +200,23 @@ namespace
             if (!Texture || !M->GetReferencedTextures().Contains(Texture)) { return M; }
         }
         return nullptr;
+    }
+
+    /** The landscape grass components a world holds now, as an order-independent hash of their identities: the
+     *  engine builds and drops them around the cameras without an event, so branch mode compares this per capture.
+     *  @param World  The world.
+     *  @return The hash; 0 with no grass component. */
+    uint64 GrassComponentsHash(const UWorld& World)
+    {
+        uint64 Hash = 0;
+        for (TActorIterator<ALandscapeProxy> It(const_cast<UWorld*>(&World)); It; ++It)
+        {
+            for (const TObjectPtr<UHierarchicalInstancedStaticMeshComponent>& C : It->FoliageComponents)
+            {
+                if (C) { Hash += (uint64(GetTypeHash(C.Get())) + 1) * 0x9E3779B97F4A7C15ull; }
+            }
+        }
+        return Hash;
     }
 
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
@@ -404,6 +422,12 @@ void UThermalSensor::InitializeSensor()
 
     FramesExported = 0;
 
+    if (!LevelAddedHandle.IsValid())
+    {
+        LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddUObject(this, &UThermalSensor::HandleLevelAdded);
+        LevelRemovedHandle = FWorldDelegates::LevelRemovedFromWorld.AddUObject(this, &UThermalSensor::HandleLevelRemoved);
+    }
+
     const USemanticPaletteAsset* Palette = WorldLabelPalette();
     FString PaletteName = Palette ? Palette->PaletteName : TEXT("(none)");
     int32 ClassCount = Palette ? Palette->Classes.Num() : 0;
@@ -471,8 +495,31 @@ FString UThermalSensor::AllocationName(const AActor* Actor) const
     return FRsNameRegistry::NameForLookup(Actor);
 }
 
+void UThermalSensor::HandleLevelAdded(ULevel* Level, UWorld* InWorld)
+{
+    if (!Level || !InWorld || InWorld != GetWorld()) { return; }
+    // NOTE: broadcast at the end of UWorld::AddToWorld, after the level's actors were initialized (and, in a world
+    // that has begun play, have begun play): their tags are read now, as a spawned actor's are a tick after its spawn
+    // (USensorWorldSubsystem::HandleActorSpawned).
+    for (AActor* Actor : Level->Actors)
+    {
+        if (IsValid(Actor)) { RescanActor(Actor); }
+    }
+    bBranchRowsDirty = true;
+}
+
+void UThermalSensor::HandleLevelRemoved(ULevel* /*Level*/, UWorld* InWorld)
+{
+    if (!InWorld || InWorld != GetWorld()) { return; }
+    bBranchRowsDirty = true;
+}
+
 void UThermalSensor::TeardownSensor()
 {
+    FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
+    FWorldDelegates::LevelRemovedFromWorld.Remove(LevelRemovedHandle);
+    LevelAddedHandle.Reset();
+    LevelRemovedHandle.Reset();
     RestoreOriginalStencils();
     ShutdownMaterialMode();
 
@@ -6505,6 +6552,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 
     // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
     // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
+    const double ResolveStart = FPlatformTime::Seconds();
     MemberComponentsThisWalk.Reset();
     BranchLeftOut.Reset();
     BranchLeftOutList.Reset();
@@ -6656,11 +6704,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // shown again before the next resolve is still left out. One slot is enough: a component is drawn
                 // whole or not at all.
                 // The capture draws only what this walk put on its list (BranchDrawn, a show-only list), so a component
-                // added to the world after the resolve (an effect attached later, a mesh spawned) is not drawn until the
-                // next resolve, never drawn with its own look.
-                // DEBT: such a component is missing from the thermal picture until the next resolve (the walk runs when
-                // RS is told of a change). The proper version resolves when the world registers a component (the engine
-                // has no event for that today). And a left-out surface shows what is behind it, not background; the
+                // added to the world after the resolve is not drawn until the next resolve, never drawn with its own
+                // look. A spawned actor (USensorWorldSubsystem::HandleActorSpawned, then RescanActor), a level streamed
+                // in or out (HandleLevelAdded, HandleLevelRemoved) and the landscape's grass (GrassComponentsHash, per
+                // capture) each make the next capture resolve again.
+                // DEBT: a component added to an actor already in the world (a mesh attached to it, its construction
+                // re-run) is missing from the thermal picture until the next resolve. The engine has no event for a
+                // component's registration in a game (MarkRenderStateDirtyEvent is a registered component's render
+                // state; FStaticLightingSystemInterface::OnPrimitiveComponentRegistered is editor-only;
+                // GlobalCreatePhysicsDelegate only a component with physics). The proper version resolves when the
+                // world registers a component. And a left-out surface shows what is behind it, not background; the
                 // proper version draws it as one look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
                 bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
@@ -6948,9 +7001,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
 
     UE_LOG(LogRealisticSensors, Log,
         TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
-        TEXT("%d left out (and %d more the capture would not draw anyway), %d lines."),
+        TEXT("%d left out (and %d more the capture would not draw anyway), %d lines, in %.2f ms."),
         *GetName(), Components, Numbered, Index.NumKeys(), Hidden, LeftOutCounted, LeftOutNotDrawn,
-        BranchLineMIDs.Num() - BranchFreeLines.Num());
+        BranchLineMIDs.Num() - BranchFreeLines.Num(), 1000.0 * (FPlatformTime::Seconds() - ResolveStart));
     if (LeftOutCounted > 0)
     {
         const FString Key = FString::Printf(TEXT("leftout:%d:%s:%s"), LeftOutCounted,
@@ -7211,6 +7264,12 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         if (Generation != BranchRowsLabelGeneration)
         {
             BranchRowsLabelGeneration = Generation;
+            bBranchRowsDirty = true;
+        }
+        const uint64 GrassHash = GrassComponentsHash(*World);
+        if (GrassHash != BranchGrassHash)
+        {
+            BranchGrassHash = GrassHash;
             bBranchRowsDirty = true;
         }
         if (bBranchRowsDirty)

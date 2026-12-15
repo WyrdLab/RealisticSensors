@@ -2261,8 +2261,24 @@ private:
 
     /** The terrain's values of this capture (ComputeLandscapePassValues), for the scene line. */
     RS::Thermal::Branch::FSceneValues BranchLand;
-    /** True until the next resolve walk: set by a rescan, a told change, a removal, a new label generation. */
+    /** True until the next resolve walk: set by a rescan, a told change, a removal, a new label generation, a level
+     *  added to or removed from the world (HandleLevelAdded, HandleLevelRemoved), a change of the landscape's grass
+     *  components (BranchGrassHash). */
     bool bBranchRowsDirty = true;
+    /** The landscape grass components the rows were resolved with (GrassComponentsHash): the engine builds and drops
+     *  them itself, telling no one, so a branch-mode capture compares them with the world's. */
+    uint64 BranchGrassHash = 0;
+    /** A level streamed into the sensor's world: its actors were loaded, not spawned, so no spawn tells the sensors of
+     *  them. Each is rescanned here (its tags bound, both modes) and the rows are resolved again at the next capture.
+     *  @param Level  The level added.
+     *  @param InWorld  The world it was added to; another world's is ignored. */
+    void HandleLevelAdded(ULevel* Level, UWorld* InWorld);
+    /** A level streamed out of the sensor's world: the rows are resolved again at the next capture.
+     *  @param Level  The level removed (null: every level).
+     *  @param InWorld  The world it was removed from; another world's is ignored. */
+    void HandleLevelRemoved(ULevel* Level, UWorld* InWorld);
+    /** The bindings of HandleLevelAdded and HandleLevelRemoved, held from InitializeSensor to TeardownSensor. */
+    FDelegateHandle LevelAddedHandle, LevelRemovedHandle;
     /** The label generation the rows were resolved under. */
     uint32 BranchRowsLabelGeneration = 0;
     /** Value line k + 1 reads this pass instance (line 0 is the scene line); null on a free line, and on a line whose

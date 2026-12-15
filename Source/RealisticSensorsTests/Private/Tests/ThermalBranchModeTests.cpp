@@ -32,15 +32,16 @@
 //     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
 //   .KeepsNonSurfacesOut — a particle effect, a sprite, a mesh with a sky material and a mesh with an additive material
 //     are kept off the capture's show-only list (BranchDrawn) whatever their materials carry, each on the left-out list
-//     with its reason and none in the left-out Warning; a switched mesh is on the list. A mesh added after the resolve
-//     is not on it (the capture draws nothing it was not given) until the next resolve; an effect attached after the
-//     resolve is not on it then, nor after the next resolve.
+//     with its reason and none in the left-out Warning; a switched mesh is on the list. The next resolve puts a mesh
+//     added after the resolve on it, and leaves an effect attached after it off.
 //   .MixedComponent — a mesh with one switched light-like slot among surface slots is drawn and on no left-out list;
 //     one whose light-like slot has no switch, or with an alpha-holdout or a sky slot among surface slots, is left out,
 //     the slot named, in the left-out Warning; a mesh all light-like is not a surface. A light-like object on a
 //     labelled actor is told in a Warning, one marked not a surface (RS_ThermalNotSurface) is not, and is kept out with
 //     that reason. The engine's stock sky material (an instance too) is the sky, and every component of the stock sky
 //     sphere is not a surface.
+//   .LateContent — a spawned actor's rescan, a level added to or removed from the sensor's world make the next capture
+//     resolve; another world's levels do not.
 //   .HideShowsWhatThePassDraws — UntaggedFallback Hide (material mode's version:
 //     RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws): the bound mesh is on the show-only list, the
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
@@ -567,14 +568,12 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the effect's reason"), Reason(Sparks).Contains(TEXT("effect")));
     TestTrue(TEXT("the sprite's reason"), Reason(Sprite).Contains(TEXT("sprite")));
 
-    // A switched mesh attached after the resolve: not drawn until the next one.
+    // A switched mesh attached after the resolve, and an effect attached to a drawn surface's actor: the next resolve
+    // puts the mesh on and leaves the effect off. (What makes the next capture resolve: .LateContent.)
     UStaticMeshComponent* Late = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
-    TestFalse(TEXT("a mesh added after the resolve is not on the list"), Drawn(Late));
-    // An effect attached to a drawn surface's actor after the resolve: not drawn now, nor after the next resolve.
     UParticleSystemComponent* LateSparks = NewObject<UParticleSystemComponent>(Surface->GetOwner());
     Surface->GetOwner()->AddInstanceComponent(LateSparks);
     LateSparks->RegisterComponent();
-    TestFalse(TEXT("an effect attached after the resolve is not on the list"), Drawn(LateSparks));
     Sensor->ResolveBranchRows(*Fx.World);
     TestTrue(TEXT("the next resolve puts the late mesh on"), Drawn(Late));
     TestFalse(TEXT("and leaves the late effect off"), Drawn(LateSparks));
@@ -683,6 +682,47 @@ bool FRSThermalBranchMixedComponentTest::RunTest(const FString& Parameters)
                      FString(RS::Thermal::NonSurfaceReason(*P)).Contains(TEXT("stock sky sphere")));
         }
     }
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLateContentTest,
+    "RealisticSensors.Thermal.BranchMode.LateContent",
+    TestFlags)
+bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
+{
+    // What makes the next capture resolve the rows again: an actor spawned (the world's dispatch rescans it a tick
+    // later: RescanActor), a level added to or removed from the sensor's world, the landscape's grass components
+    // changing (GrassComponentsHash, compared per capture: not driven here). A level of another world does not.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchLateSurface"));
+    AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("precondition: resolved"), Sensor->bBranchRowsDirty);
+
+    AActor* Spawned = Fx.World->SpawnActor<AActor>();
+    AddCube(Spawned, Switched);
+    Sensor->RescanActor(Spawned);
+    TestTrue(TEXT("a spawned actor's rescan makes the next capture resolve"), Sensor->bBranchRowsDirty);
+
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->HandleLevelAdded(Fx.World->PersistentLevel, Fx.World);
+    TestTrue(TEXT("a level added to its world does"), Sensor->bBranchRowsDirty);
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->HandleLevelRemoved(Fx.World->PersistentLevel, Fx.World);
+    TestTrue(TEXT("a level removed from it does"), Sensor->bBranchRowsDirty);
+
+    Sensor->ResolveBranchRows(*Fx.World);
+    UWorld* Other = UWorld::CreateWorld(EWorldType::Game, false, TEXT("RsBranchLateOther"));
+    Sensor->HandleLevelAdded(Other->PersistentLevel, Other);
+    Sensor->HandleLevelRemoved(Other->PersistentLevel, Other);
+    TestFalse(TEXT("another world's levels do not"), Sensor->bBranchRowsDirty);
+    Other->DestroyWorld(false);
     Sensor->LeaveBranchWorld();
     return true;
 }
