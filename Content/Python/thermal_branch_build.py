@@ -1,7 +1,7 @@
 r"""thermal_branch_build.py — builds branch mode's plugin assets (EThermalSourceMode::Branch).
 
 Branch mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
-switch on for its own view with one bit of the view's post-process user flags. This script makes the four plugin assets
+switch on for its own view with one bit of the view's post-process user flags. This script makes the five plugin assets
 that needs (the scene tool, thermal_branch_scene.py, puts them into a project's materials):
 
   /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
@@ -30,6 +30,14 @@ that needs (the scene tool, thermal_branch_scene.py, puts them into a project's 
            alone; Opacity 1: a see-through material draws solid, its pixel unmixed with what is behind it, as glass is
            to a thermal camera).
       It names no sensor: any sensor that draws through emissive can sit behind it.
+  /RealisticSensors/Materials/MaterialFunctions/MF_ThermalScene
+      out: one per value of MPC_ThermalScene that a landscape's thermal look reads (SCENE_READS): the collection's
+           value in a view without the bit, as before; in the thermal view the table's scene line (texels 8 to 10,
+           Thermal/ThermalBranchTable.h, PackSceneLine), and ThermalPassActive is 1 there. So the landscape's thermal
+           look is on in the thermal view, behind the same bit, with values the sensor writes into the table, not the
+           collection. MF_Thermalize and MF_ThermalEnvT (the plugin's landscape functions) read these values through it
+           (route_scene_reads, run here on both); a project's landscape material reads its own through it once the
+           scene tool has routed it.
 
 IDEMPOTENCE: each asset is made when missing and rebuilt in place when present (its nodes cleared and made again), so
 the materials that call the functions keep their references. Proof: run twice and compare `<out>/*.nodes.txt`.
@@ -59,6 +67,30 @@ P_SHADOW = P_RENDER + "/RT_SunShadowDepth"
 DEFAULT_TEXTURE = "/Engine/EngineResources/DefaultTexture"   # M_ThermalPass's ThermalDataTex default
 P_SIDE = P_FUNCS + "/MF_ThermalSide"
 P_SWITCH = P_FUNCS + "/MF_SensorSwitch"
+P_SCENE = P_FUNCS + "/MF_ThermalScene"
+P_MPC = "/RealisticSensors/Materials/MPC_ThermalScene"
+# The plugin's landscape functions: their reads of SCENE_READS go through MF_ThermalScene.
+LANDSCAPE_FUNCTIONS = (P_FUNCS + "/MF_Thermalize", P_FUNCS + "/MF_ThermalEnvT")
+
+# (MPC_ThermalScene parameter = MF_ThermalScene output, its HLSL in the thermal view). NOTE: the texels are
+# PackSceneLine's (Thermal/ThermalBranchTable.h), line 0; a vector parameter keeps (x, y) and has z, w at 0, as the
+# sensor pushes it to the collection in material mode.
+SCENE_READS = (
+    ("ThermalPassActive", "1.0"),
+    ("Land_BaseT_C", "ValuesTex.Load(int3(8, 0, 0)).x"),
+    ("Land_SolarGain_C", "ValuesTex.Load(int3(8, 0, 0)).y"),
+    ("Land_SkyView", "ValuesTex.Load(int3(8, 0, 0)).z"),
+    ("Land_PatternMean", "ValuesTex.Load(int3(8, 0, 0)).w"),
+    ("Land_EnvFieldMin", "float4(ValuesTex.Load(int3(9, 0, 0)).xy, 0.0, 0.0)"),
+    ("Land_EnvFieldSize", "float4(ValuesTex.Load(int3(9, 0, 0)).zw, 0.0, 0.0)"),
+    ("Land_EnvFieldActive", "ValuesTex.Load(int3(10, 0, 0)).x"),
+)
+SCENE_VECTORS = ("Land_EnvFieldMin", "Land_EnvFieldSize")
+# A material's pins a read could feed directly (route_scene_reads).
+MATERIAL_PINS = ("MP_BASE_COLOR", "MP_METALLIC", "MP_SPECULAR", "MP_ROUGHNESS", "MP_ANISOTROPY", "MP_EMISSIVE_COLOR",
+                 "MP_OPACITY", "MP_OPACITY_MASK", "MP_NORMAL", "MP_TANGENT", "MP_WORLD_POSITION_OFFSET",
+                 "MP_SUBSURFACE_COLOR", "MP_AMBIENT_OCCLUSION", "MP_REFRACTION", "MP_PIXEL_DEPTH_OFFSET",
+                 "MP_SHADING_MODEL", "MP_MATERIAL_ATTRIBUTES", "MP_CUSTOM_DATA0", "MP_CUSTOM_DATA1")
 
 # NOTE: Thermal/ThermalBranchTable.h's IndexColumns, LineTexels and TableRows. The sensor checks the sizes it loads.
 INDEX_SIZE = (64, 4096)
@@ -84,7 +116,9 @@ INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
 # the orthographic camera, and exact with the pane's fogging switched off. So a see-through pixel leaves scaled up by
 # 2^-14, far below any half-float step (2^-11 relative at most) and far above that rounding: a value already within
 # 2^-14 of the next step up reads one step high, the worst error this adds. Every channel is scaled alike: the sky
-# view's +2 for a temperature below 0 C keeps its place (S15's pane read -10 and -0.3 C exactly with it).
+# view's +2 for a temperature below 0 C keeps its place (S15's pane read -10 and -0.3 C exactly with it). An alpha
+# composite (premultiplied) material takes both guards: the engine compiles it with MATERIALBLENDING_TRANSLUCENT set
+# beside MATERIALBLENDING_ALPHACOMPOSITE (MaterialShared.cpp, the blend mode defines), and fogs it the same way.
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
              "#if defined(IS_BASE_PASS) && MATERIALBLENDING_TRANSLUCENT\n"
@@ -371,16 +405,139 @@ def build_sensor_switch():
     log("MF_SensorSwitch: %d nodes" % nodes)
 
 
+def build_thermal_scene(values_rt, bit):
+    fn = fresh_function(P_SCENE, "Branch mode: the scene values a landscape's thermal look reads, from the table in "
+                                 "the thermal view and from MPC_ThermalScene elsewhere. Built by "
+                                 "Content/Python/thermal_branch_build.py; do not edit by hand.")
+    mpc = EAL.load_asset(P_MPC)
+    if mpc is None:
+        raise RuntimeError("missing " + P_MPC)
+    flag = fn_expr(fn, unreal.MaterialExpressionPostVolumeUserFlagTest, -1200, 0)
+    flag.set_editor_property("const_bit_index", bit)
+    t_values = texture_object(fn, values_rt, -1200, 100)
+    for k, (name, thermal) in enumerate(SCENE_READS):
+        y = 250 * (k + 1)
+        read = fn_expr(fn, unreal.MaterialExpressionCollectionParameter, -900, y)
+        read.set_editor_property("collection", mpc)
+        read.set_editor_property("parameter_name", name)
+        vector = name in SCENE_VECTORS
+        out_type = (unreal.CustomMaterialOutputType.CMOT_FLOAT4 if vector
+                    else unreal.CustomMaterialOutputType.CMOT_FLOAT1)
+        # NOTE: a branch, as MF_SensorSwitch's: where Flag is 0 the collection's value is returned as it came.
+        node = custom(fn, -400, y, "ThermalScene " + name,
+                      "[branch] if (Flag > 0.5) { return %s; }\nreturn Mpc;" % thermal, out_type,
+                      ("Flag", "ValuesTex", "Mpc"))
+        wire(flag, node, "Flag")
+        wire(t_values, node, "ValuesTex")
+        wire(read, node, "Mpc")
+        wire(node, fn_output(fn, name, k, y), "")
+    drop_unused_pins(fn)
+    MEL.update_material_function(fn)
+    if not EAL.save_asset(P_SCENE, only_if_is_dirty=False):
+        raise RuntimeError("could not save " + P_SCENE)
+    nodes = dump_nodes(fn, "MF_ThermalScene")
+    if nodes != 2 + 3 * len(SCENE_READS):
+        raise RuntimeError("MF_ThermalScene has %d nodes, built %d" % (nodes, 2 + 3 * len(SCENE_READS)))
+    log("MF_ThermalScene: %d nodes, bit %d" % (nodes, bit))
+
+
+def route_scene_reads(graph):
+    """Route a material's or a material function's reads of SCENE_READS through one MF_ThermalScene call: every input
+    a read fed (an expression's, a function input's preview, a material's pin) is fed by the call's output of the same
+    name, and the read goes. Reads of the collection's other values (the sun's) stay. Returns the names routed (none
+    when the graph had none left: a second run changes nothing)."""
+    is_fn = isinstance(graph, unreal.MaterialFunction)
+    exprs = list(MEL.get_material_function_expressions(graph) if is_fn else MEL.get_material_expressions(graph))
+    names = {n for n, _ in SCENE_READS}
+    reads = [e for e in exprs if isinstance(e, unreal.MaterialExpressionCollectionParameter)
+             and e.get_editor_property("collection") is not None
+             and e.get_editor_property("collection").get_path_name().split(".")[0] == P_MPC
+             and str(e.get_editor_property("parameter_name")) in names]
+    if not reads:
+        return []
+    call = None
+    for e in exprs:
+        if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
+            f = e.get_editor_property("material_function")
+            if f is not None and f.get_path_name().split(".")[0] == P_SCENE:
+                call = e
+    if call is None:
+        x = min(r.get_editor_property("material_expression_editor_x") for r in reads) - 400
+        y = min(r.get_editor_property("material_expression_editor_y") for r in reads)
+        call = (MEL.create_material_expression_in_function(graph, unreal.MaterialExpressionMaterialFunctionCall, x, y)
+                if is_fn else
+                MEL.create_material_expression(graph, unreal.MaterialExpressionMaterialFunctionCall, x, y))
+        if call is None or not call.set_material_function(EAL.load_asset(P_SCENE)):
+            raise RuntimeError("could not call MF_ThermalScene in %s" % graph.get_path_name())
+    named = [(r, str(r.get_editor_property("parameter_name"))) for r in reads]
+
+    def read_name(node):
+        """The routed name a node reads, or None when it is not one of the reads."""
+        return next((n for r, n in named if node is not None and node == r), None)
+
+    for e in exprs:
+        if read_name(e):
+            continue
+        pins = [str(n) for n in MEL.get_material_expression_input_names(e)]
+        peers = list(MEL.get_inputs_for_material_function_expression(graph, e) if is_fn
+                     else MEL.get_inputs_for_material_expression(graph, e))
+        for pin, peer in zip(pins, peers):
+            if read_name(peer):
+                wire(call, e, pin, read_name(peer))
+    if not is_fn:
+        for prop in MATERIAL_PINS:
+            if not hasattr(unreal.MaterialProperty, prop):
+                continue
+            try:
+                src = MEL.get_material_property_input_node(graph, getattr(unreal.MaterialProperty, prop))
+            except Exception:  # noqa: BLE001 - a pin the material has no input for
+                continue
+            if read_name(src) and not MEL.connect_material_property(call, read_name(src),
+                                                                    getattr(unreal.MaterialProperty, prop)):
+                raise RuntimeError("could not connect MF_ThermalScene.%s to %s" % (read_name(src), prop))
+    for r in reads:
+        if is_fn:
+            MEL.delete_material_expression_in_function(graph, r)
+        else:
+            MEL.delete_material_expression(graph, r)
+    return sorted({n for _, n in named})
+
+
+def route_landscape_functions():
+    """Route the plugin's landscape functions' scene reads through MF_ThermalScene; saved when changed."""
+    out = {}
+    for path in LANDSCAPE_FUNCTIONS:
+        fn = EAL.load_asset(path)
+        if fn is None:
+            raise RuntimeError("missing " + path)
+        routed = route_scene_reads(fn)
+        out[path] = routed
+        if routed:
+            MEL.update_material_function(fn)
+            if not EAL.save_asset(path, only_if_is_dirty=False):
+                raise RuntimeError("could not save " + path)
+        left = [str(e.get_editor_property("parameter_name")) for e in MEL.get_material_function_expressions(fn)
+                if isinstance(e, unreal.MaterialExpressionCollectionParameter)
+                and str(e.get_editor_property("parameter_name")) in {n for n, _ in SCENE_READS}]
+        if left:
+            raise RuntimeError("%s still reads %s from the collection" % (path, left))
+        log("%s: routed %s" % (path, routed or "nothing (done before)"))
+    return out
+
+
 def build():
-    """Make or rebuild the four assets. Returns a dict for the result file; raises on any failure."""
+    """Make or rebuild the five assets, and route the landscape functions. Returns a dict for the result file; raises
+    on any failure."""
     os.makedirs(OUT_DIR, exist_ok=True)
     row_slot, bit = settings()
     index_rt = make_table(P_INDEX, unreal.TextureRenderTargetFormat.RTF_R32F, INDEX_SIZE)
     values_rt = make_table(P_VALUES, unreal.TextureRenderTargetFormat.RTF_RGBA32F, VALUES_SIZE)
     build_thermal_side(index_rt, values_rt, row_slot, bit)
     build_sensor_switch()
+    build_thermal_scene(values_rt, bit)
+    routed = route_landscape_functions()
     return {"row_slot": row_slot, "view_user_flag_bit": bit, "index": P_INDEX, "values": P_VALUES,
-            "functions": [P_SIDE, P_SWITCH]}
+            "functions": [P_SIDE, P_SWITCH, P_SCENE], "routed": routed}
 
 
 def main():

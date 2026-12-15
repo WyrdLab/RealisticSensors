@@ -90,6 +90,13 @@ bool FRSThermalBranchTableSceneLineTest::RunTest(const FString& Parameters)
     S.SunShadowForward = FLinearColor(13, 14, 15, 16);
     S.SunShadowParams  = FLinearColor(17, 18, 19, 20);
     S.SunShadowBias    = FLinearColor(21, 22, 23, 24);
+    S.LandBaseT_C = 31.0f;
+    S.LandSolarGain_C = 32.0f;
+    S.LandSkyView = 0.5f;
+    S.LandPatternMean = 0.25f;
+    S.LandEnvFieldMin = FVector2f(-100.0f, -200.0f);
+    S.LandEnvFieldSize = FVector2f(300.0f, 400.0f);
+    S.LandEnvFieldActive = 1.0f;
     const FLine L = PackSceneLine(S);
     TestEqual(TEXT("sun x"), L.V[0], 0.1f);
     TestEqual(TEXT("sun z"), L.V[2], 0.3f);
@@ -101,6 +108,12 @@ bool FRSThermalBranchTableSceneLineTest::RunTest(const FString& Parameters)
     for (int32 k = 0; k < 24; ++k)
     {
         TestEqual(*FString::Printf(TEXT("shadow float %d"), k), L.V[8 + k], 1.0f + k);
+    }
+    // The terrain's values, where MF_ThermalScene reads them: texels 8, 9 and 10.
+    const float Land[] = { 31.0f, 32.0f, 0.5f, 0.25f, -100.0f, -200.0f, 300.0f, 400.0f, 1.0f, 0.0f, 0.0f, 0.0f };
+    for (int32 k = 0; k < 12; ++k)
+    {
+        TestEqual(*FString::Printf(TEXT("terrain float %d"), k), L.V[32 + k], Land[k]);
     }
     return true;
 }

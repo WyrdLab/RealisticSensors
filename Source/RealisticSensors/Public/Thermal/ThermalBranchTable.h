@@ -98,11 +98,24 @@ namespace RS::Thermal::Branch
         FLinearColor SunShadowForward  = FLinearColor::Transparent;
         FLinearColor SunShadowParams   = FLinearColor::Transparent;
         FLinearColor SunShadowBias     = FLinearColor::Transparent;
+        // The terrain's values (material mode pushes them to MPC_ThermalScene as Land_*): a landscape's material reads
+        // them through MF_ThermalScene, one terrain per world (the landscape's one level).
+        float LandBaseT_C       = 0.0f;
+        float LandSolarGain_C   = 0.0f;
+        float LandSkyView       = 0.0f;
+        float LandPatternMean   = 0.0f;
+        /** The weather picture's world rectangle (Land_EnvFieldMin, Land_EnvFieldSize: x, y used). */
+        FVector2f LandEnvFieldMin  = FVector2f::ZeroVector;
+        FVector2f LandEnvFieldSize = FVector2f::ZeroVector;
+        float LandEnvFieldActive = 0.0f;
     };
 
     /**
      * Pack the scene line (line 0). Layout, texel by texel: 0 = (SunDirectionToward.xyz, SunVisibility);
-     * 1 = (SunShadowEnabled, EmitMaterialId, 0, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias.
+     * 1 = (SunShadowEnabled, EmitMaterialId, 0, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias;
+     * 8 = (LandBaseT_C, LandSolarGain_C, LandSkyView, LandPatternMean); 9 = (LandEnvFieldMin.xy, LandEnvFieldSize.xy);
+     * 10 = (LandEnvFieldActive, 0, 0, 0). MF_ThermalScene (Content/Python/thermal_branch_build.py) reads these
+     * positions.
      * @param Scene  The scene-wide values of this capture.
      * @return The scene line.
      */

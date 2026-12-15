@@ -3,8 +3,8 @@ r"""thermal_branch_scene.py — the scene tool of branch mode, first form (ETher
 Branch mode swaps no material: each scene material carries a switch and a thermal side, which the thermal camera turns
 on in its own view. This tool puts them into the materials a map uses. Per map it:
 
-  1. walks every mesh component of every actor (the landscape left out: it draws its own thermal material) and
-     collects each slot's material and the base material under it;
+  1. walks every mesh component of every actor (the landscape apart: step 8) and collects each slot's material and
+     the base material under it;
   2. COPIES a base material that the project cannot edit (an engine or another plugin's material: its path is not
      under /Game/) into `copy_folder`, named from its full path (/Engine/BasicShapes/BasicShapeMaterial ->
      Engine_BasicShapes_BasicShapeMaterial, so two materials of one name never share a copy), and points every slot of
@@ -26,9 +26,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
      the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
      but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
-     now. Refused, with the reason: a material that is not a surface material, that is not opaque, masked,
-     translucent or alpha composite (additive and modulated blends cannot be drawn solid), that uses material
-     attributes from anything else, or that has no editor graph;
+     now. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
+     fills the sky), one that is not opaque, masked, translucent or alpha composite (additive and modulated blends
+     cannot be drawn solid), that uses material attributes from anything else, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
      1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
      value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
@@ -41,7 +41,14 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      on disk (`backup_dir`, the project-relative path kept). It never saves a package outside /Game/ (the plugin's own
      functions included): a change that would need one refuses the material;
   7. reports, into `<out>/scene_result.json`: edited / refused and why, per material; the files backed up, saved and
-     new; and, per map, the materials it still draws that carry no switch (`unswitched`).
+     new; and, per map, the materials it still draws that carry no switch (`unswitched`);
+  8. routes each landscape's material: a landscape material built on the plugin's landscape functions (MF_Thermalize,
+     MF_ThermalEnvT) has its thermal look already, behind the collection's ThermalPassActive; the functions read the
+     scene's values through MF_ThermalScene (thermal_branch_build.py routes them), and so must the material's own
+     reads of those values (a weather picture's rectangle, say): the tool routes them the same way
+     (build_mod.route_scene_reads). The thermal view then draws the landscape's thermal look by the view's bit, with
+     the table's values. Reported per map under `landscapes`; one without those functions is refused (the sensor
+     leaves it out of the thermal picture).
 
 The thermal side's assets are made by thermal_branch_build.py; with "build": true the tool runs it first.
 
@@ -53,8 +60,9 @@ Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The e
 the result file.
 
 DEBT: materials that use material attributes from anything but one Make Material Attributes node, additive and
-modulated materials, the landscape, instances of a material the project cannot edit that the project cannot save either, and
-packed level instances are refused or left out, not edited. The proper version edits each of them.
+modulated materials, a landscape material not built on the plugin's landscape functions, instances of a material the
+project cannot edit that the project cannot save either, and packed level instances are refused or left out, not
+edited. The proper version edits each of them.
 """
 
 import json
@@ -198,6 +206,8 @@ def refusal(mat):
     try:
         if mat.get_editor_property("material_domain") != unreal.MaterialDomain.MD_SURFACE:
             return "not a surface material"
+        if mat.get_editor_property("is_sky"):
+            return "a sky material (the sensor keeps the sky out of the thermal picture: the sky model fills it)"
         if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS]:
             return ("not opaque, masked, translucent or alpha composite (an additive or modulated blend cannot be "
                     "drawn solid)")
@@ -549,6 +559,56 @@ def backup_and_save(backup_dir, packages, report):
     report["saved_packages"] += sorted(by_name)
 
 
+def uses_landscape_functions(mat):
+    """Whether a base material calls one of the plugin's landscape functions (MF_Thermalize, MF_ThermalEnvT)."""
+    for e in MEL.get_material_expressions(mat):
+        if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
+            f = e.get_editor_property("material_function")
+            if f is not None and path_of(f) in build_mod.LANDSCAPE_FUNCTIONS:
+                return True
+    return False
+
+
+def route_landscapes(world, cfg, report, map_path, changed):
+    """Step 8: route each landscape material's own scene reads through MF_ThermalScene. Fills
+    report["landscapes"][map_path] = {material path: {"state", "why" or "routed"}}."""
+    out = report["landscapes"].setdefault(map_path, {})
+    for actor in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.LandscapeProxy):
+        mat = actor.get_editor_property("landscape_material")
+        base = mat.get_base_material() if mat is not None else None
+        if base is None:
+            continue
+        bp = path_of(base)
+        if bp in out:
+            continue
+        entry = out[bp] = {"actors": [actor.get_name()]}
+        if not uses_landscape_functions(base):
+            entry.update(state="refused", why="no thermal look of its own (the plugin's landscape functions)")
+            continue
+        names = {n for n, _ in build_mod.SCENE_READS}
+        direct = sorted({str(e.get_editor_property("parameter_name")) for e in MEL.get_material_expressions(base)
+                         if isinstance(e, unreal.MaterialExpressionCollectionParameter)
+                         and str(e.get_editor_property("parameter_name")) in names})
+        if not direct:
+            entry.update(state="routed by the functions")
+            errs = [str(e) for e in unreal.RsThermalBranchPinLibrary.compile_errors_when_compiled(base)]
+            if errs:
+                raise RuntimeError("%s does not compile with the routed functions: %s" % (bp, errs))
+            continue
+        if not is_editable(bp):
+            entry.update(state="refused", why="reads %s itself and is not the project's own content" % direct)
+            continue
+        if cfg.get("dry_run"):
+            entry.update(state="would route", reads=direct)
+            continue
+        entry.update(state="routed", routed=build_mod.route_scene_reads(base))
+        MEL.recompile_material(base)
+        errs = [str(e) for e in unreal.RsThermalBranchPinLibrary.compile_errors_when_compiled(base)]
+        if errs:
+            raise RuntimeError("%s does not compile after the routing: %s" % (bp, errs))
+        changed.append(base.get_package())
+
+
 def run_map(map_path, cfg, libs, report):
     les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not les.load_level(map_path):
@@ -741,6 +801,7 @@ def run_map(map_path, cfg, libs, report):
                 comp.set_material(i, new_slot[(actor, comp, i)])
                 changed.append(actor.get_package())
                 entry["repointed_slots"] = entry.get("repointed_slots", 0) + 1
+    route_landscapes(world, cfg, report, map_path, changed)
     if not cfg.get("dry_run"):
         backup_and_save(cfg["backup_dir"], changed, report)
     # What the map still draws without a switch, after the edits.
@@ -755,7 +816,7 @@ def run_map(map_path, cfg, libs, report):
 
 def run(cfg):
     report = {"maps": cfg["maps"], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
-              "saved_packages": [], "unswitched": {}}
+              "saved_packages": [], "unswitched": {}, "landscapes": {}}
     if cfg.get("build"):
         report["build"] = build_mod.build()
     libs = Libraries(cfg.get("libraries"))
@@ -766,6 +827,9 @@ def run(cfg):
                          for s in sorted({e.get("state") for e in report["materials"].values()})}
     for p, e in sorted(report["materials"].items()):
         log("%-60s %s%s" % (p, e.get("state"), (" (%s)" % e["why"]) if "why" in e else ""))
+    for m, ls in sorted(report["landscapes"].items()):
+        for p, e in sorted(ls.items()):
+            log("%s landscape %s: %s%s" % (m, p, e["state"], (" (%s)" % e["why"]) if "why" in e else ""))
     for m, us in sorted(report["unswitched"].items()):
         log("%s draws %d material(s) with no switch%s" % (m, len(us), (": " + ", ".join(us)) if us else ""))
     return report

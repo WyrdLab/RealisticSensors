@@ -78,6 +78,10 @@ namespace RS::Thermal::Branch
         Put(5, Scene.SunShadowForward);
         Put(6, Scene.SunShadowParams);
         Put(7, Scene.SunShadowBias);
+        Put(8, FLinearColor(Scene.LandBaseT_C, Scene.LandSolarGain_C, Scene.LandSkyView, Scene.LandPatternMean));
+        Put(9, FLinearColor(Scene.LandEnvFieldMin.X, Scene.LandEnvFieldMin.Y, Scene.LandEnvFieldSize.X,
+                            Scene.LandEnvFieldSize.Y));
+        Put(10, FLinearColor(Scene.LandEnvFieldActive, 0.0f, 0.0f, 0.0f));
         return Line;
     }
 
