@@ -6508,6 +6508,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     int32 Components = 0, Numbered = 0, Hidden = 0, Conflicts = 0;
     TArray<FString> NonSurfaceNames;     // the first components kept out as no surface, as actor.component (why)
     int32 NonSurfaces = 0, HideUntagged = 0;
+    TArray<FString> TaggedNonSurfaceNames;   // the first of them whose actor is tagged or labelled
+    int32 TaggedNonSurfaces = 0;
+    int32 LightLikeSlots = 0;            // light-like slots of drawn surfaces, drawing nothing through their switch
+    TArray<FString> LightLikeNames;      // the first of them, as actor.component[slot]
+    const FString LabelPrefix = USensorWorldSubsystem::ResolveLabelTagPrefix(this).TrimStartAndEnd();
     TArray<FString> UnswitchedNames;     // the first materials with no switch, by path
     TArray<FString> LeftOutNames;        // the first components left out, as actor.component
     TArray<FString> SeeThroughNames;     // the first see-through slots drawn solid, as actor.component[slot] (material)
@@ -6563,10 +6568,26 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     Prim->GetUsedMaterials(Used);
                     Used.Remove(nullptr);
                     LeaveOut(Prim, bDrawable, Used.Num() > 0 ? Used[0] : nullptr, NotSurface, false);
-                    if (bDrawable && ++NonSurfaces <= 8)
+                    // One whose actor carries a thermal value set or a label was meant as an object: its tag does not
+                    // make it a surface, and that is told in a Warning. Marked not a surface on purpose, or a pure
+                    // effect, sprite or sky: a Log line.
+                    const bool bMarked = Prim->ComponentHasTag(RS::Thermal::NotSurfaceTag)
+                                      || It->ActorHasTag(RS::Thermal::NotSurfaceTag);
+                    bool bTaggedOrLabelled = bActorBound;
+                    for (const FName& Tag : It->Tags)
                     {
-                        NonSurfaceNames.Add(FString::Printf(TEXT("%s.%s (%s)"), *GetNameSafe(Prim->GetOwner()),
-                                                            *Prim->GetName(), NotSurface));
+                        bTaggedOrLabelled |= !LabelPrefix.IsEmpty() && Tag.ToString().StartsWith(LabelPrefix);
+                    }
+                    if (!bDrawable) { continue; }
+                    const FString Named = FString::Printf(TEXT("%s.%s (%s)"), *GetNameSafe(Prim->GetOwner()),
+                                                          *Prim->GetName(), NotSurface);
+                    if (bTaggedOrLabelled && !bMarked)
+                    {
+                        if (++TaggedNonSurfaces <= 8) { TaggedNonSurfaceNames.Add(Named); }
+                    }
+                    else if (++NonSurfaces <= 8)
+                    {
+                        NonSurfaceNames.Add(Named);
                     }
                     continue;
                 }
@@ -6661,12 +6682,28 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
+                        // A component reaches here with at least one surface slot (NonSurfaceReason). A sky slot among
+                        // them has no thermal look to switch to, and an alpha holdout cuts what is behind it: either
+                        // leaves the component out, the slot named. A light-like slot (additive, modulated) draws
+                        // through its switch, which the scene tool makes draw nothing in the thermal view (0 added, or a
+                        // factor of 1): the surface slots are drawn and it adds nothing. It must carry the switch, as
+                        // any slot must; it takes no row cell and no custom depth.
+                        if (SlotMat && RS::Thermal::IsSkyMaterial(*SlotMat))
+                        {
+                            Unswitched(SlotMat, FString::Printf(TEXT("slot %d is the sky among surface slots"), SlotIndex));
+                            continue;
+                        }
+                        const bool bLightLike = SlotMat && RS::Thermal::IsLightLikeMaterial(*SlotMat);
+                        if (bLightLike && SlotMat->GetBlendMode() == BLEND_AlphaHoldout)
+                        {
+                            Unswitched(SlotMat, FString::Printf(TEXT("slot %d is an alpha holdout among surface slots"),
+                                                                SlotIndex));
+                            continue;
+                        }
                         // A see-through slot (its own blend mode, or an instance's override) draws in the branch capture's
                         // translucency, solid: its switch gives Opacity 1 in the thermal view (glass is opaque to a
-                        // thermal camera), so its pixel replaces what is behind it, unmixed. A blend that adds to or
-                        // scales what is behind (additive, modulated) cannot be drawn so: its component is left out,
-                        // as an unswitched one is, and named below.
-                        const bool bSeeThrough = SlotMat && IsTranslucentBlendMode(SlotMat->GetBlendMode());
+                        // thermal camera), so its pixel replaces what is behind it, unmixed.
+                        const bool bSeeThrough = !bLightLike && SlotMat && IsTranslucentBlendMode(SlotMat->GetBlendMode());
                         if (bSeeThrough)
                         {
                             const EBlendMode Blend = SlotMat->GetBlendMode();
@@ -6686,8 +6723,10 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         if (!SlotMat || !SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()),
                                                                           Ignored))
                         {
-                            Unswitched(SlotMat, SlotMat ? TEXT("its material has no thermal switch (run the scene tool)")
-                                                        : TEXT("a slot with no material"));
+                            Unswitched(SlotMat, !SlotMat ? FString(TEXT("a slot with no material"))
+                                : bLightLike ? FString::Printf(TEXT("slot %d is light-like and its material has no thermal ")
+                                                               TEXT("switch (run the scene tool)"), SlotIndex)
+                                : FString(TEXT("its material has no thermal switch (run the scene tool)")));
                             if (bDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(SlotMat)); }
                             continue;
                         }
@@ -6749,7 +6788,17 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
-                        if (!bDrawable || !SlotMat || !IsTranslucentBlendMode(SlotMat->GetBlendMode())) { continue; }
+                        if (!bDrawable || !SlotMat) { continue; }
+                        if (RS::Thermal::IsLightLikeMaterial(*SlotMat))
+                        {
+                            if (++LightLikeSlots <= 8)
+                            {
+                                LightLikeNames.Add(FString::Printf(TEXT("%s.%s[%d] (%s)"), *GetNameSafe(Prim->GetOwner()),
+                                                                   *Prim->GetName(), SlotIndex, *SlotMat->GetPathName()));
+                            }
+                            continue;
+                        }
+                        if (!IsTranslucentBlendMode(SlotMat->GetBlendMode())) { continue; }
                         bHasSeeThrough = true;
                         if (++SeeThroughSlots <= 8)
                         {
@@ -6818,6 +6867,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 for (int32 i = 0; i < NumMats; ++i)
                 {
                     UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
+                    if (RS::Thermal::IsLightLikeMaterial(*SlotMat)) { continue; }   // draws nothing: no value set, no cell
                     float ColumnValue = 0.0f;
                     SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
                     FThermalPooledSlot SlotPooled;
@@ -6924,6 +6974,32 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 TEXT("ThermalSensor[branch] %s: %d component(s) are not surfaces and are kept out of the thermal picture ")
                 TEXT("(what is behind them shows, or the sky model). First: %s"),
                 *GetName(), NonSurfaces, *FString::Join(NonSurfaceNames, TEXT(", ")));
+        }
+    }
+    if (TaggedNonSurfaces > 0)
+    {
+        const FString Key = FString::Printf(TEXT("taggednonsurface:%d:%s"), TaggedNonSurfaces,
+                                            *FString::Join(TaggedNonSurfaceNames, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: %d component(s) of tagged or labelled actors are not surfaces and are ")
+                TEXT("kept out of the thermal picture (what is behind them shows, or the sky model): a tag does not make ")
+                TEXT("one a surface. First: %s"),
+                *GetName(), TaggedNonSurfaces, *FString::Join(TaggedNonSurfaceNames, TEXT(", ")));
+        }
+    }
+    if (LightLikeSlots > 0)
+    {
+        const FString Key = FString::Printf(TEXT("lightlike:%d:%s"), LightLikeSlots, *FString::Join(LightLikeNames, TEXT(",")));
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: %d light-like slot(s) of surfaces draw nothing through their switch; the ")
+                TEXT("surface slots are drawn. First slots: %s"),
+                *GetName(), LightLikeSlots, *FString::Join(LightLikeNames, TEXT(", ")));
         }
     }
     if (bHide)

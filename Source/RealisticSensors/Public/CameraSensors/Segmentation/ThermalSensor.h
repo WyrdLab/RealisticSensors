@@ -1904,6 +1904,8 @@ private:
     friend class FRSThermalBranchKeepsNonSurfacesOutTest;
     friend class FRSThermalBranchHideTest;
     friend class FRSThermalBranchLeftOutListFileTest;
+    friend class FRSThermalBranchMixedComponentTest;
+    friend class FRSThermalBranchLateContentTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled

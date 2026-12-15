@@ -12,8 +12,8 @@
 //     translucent one (the scene tool edits both), and while a branch-mode sensor is in the world it renders custom
 //     depth (the thermal side keeps the nearest see-through surface by it), switched off again when the last one
 //     leaves, a mesh whose flag and stencil the labels set left as it was; a coloured-transmittance one, which cannot
-//     be drawn solid, leaves its mesh out, named in a Warning; an additive one is light-like, not a surface: its mesh is
-//     kept out without a Warning (.KeepsNonSurfacesOut). That the capture draws the switched one solid needs a GPU:
+//     be drawn solid, leaves its mesh out, named in a Warning; a switched additive one among surface slots keeps its
+//     mesh in, drawing nothing through its switch (.MixedComponent). That the capture draws the switched one solid needs a GPU:
 //     the stage runs show it.
 //   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
 //     rows, each builds its index picture from the same rows (the later resolve makes the earlier sensor build its
@@ -35,6 +35,12 @@
 //     with its reason and none in the left-out Warning; a switched mesh is on the list. A mesh added after the resolve
 //     is not on it (the capture draws nothing it was not given) until the next resolve; an effect attached after the
 //     resolve is not on it then, nor after the next resolve.
+//   .MixedComponent — a mesh with one switched light-like slot among surface slots is drawn and on no left-out list;
+//     one whose light-like slot has no switch, or with an alpha-holdout or a sky slot among surface slots, is left out,
+//     the slot named, in the left-out Warning; a mesh all light-like is not a surface. A light-like object on a
+//     labelled actor is told in a Warning, one marked not a surface (RS_ThermalNotSurface) is not, and is kept out with
+//     that reason. The engine's stock sky material (an instance too) is the sky, and every component of the stock sky
+//     sphere is not a surface.
 //   .HideShowsWhatThePassDraws — UntaggedFallback Hide (material mode's version:
 //     RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws): the bound mesh is on the show-only list, the
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
@@ -44,6 +50,9 @@
 //     material and reason, as JSON; the count it returns is the entries written.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
+//   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
+//     among surface slots whole, as it always did; it hides a mesh marked not a surface and one drawn with the stock
+//     sky material, never swapped.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -62,6 +71,7 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Control/SensorWorldSubsystem.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture.h"
 #include "UObject/Package.h"
@@ -256,14 +266,17 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     };
     TestFalse(TEXT("a switched see-through slot keeps its mesh in the picture"), LeftOut(CarMesh));
     TestFalse(TEXT("so does a switched premultiplied (alpha composite) one"), LeftOut(PaneMesh));
-    TestTrue(TEXT("an additive slot leaves its mesh out"), LeftOut(LampMesh));
+    TestFalse(TEXT("a switched additive slot keeps its mesh in: it draws nothing through its switch (.MixedComponent)"),
+              LeftOut(LampMesh));
     TestTrue(TEXT("so does a coloured-transmittance one"), LeftOut(TintedMesh));
     // The nearest see-through surface: a drawn see-through mesh renders custom depth while a branch-mode sensor is in
-    // the world; one without a see-through slot, and one left out, are untouched; one the labels set keeps its values.
+    // the world; one without a see-through slot (a light-like slot is none), and one left out, are untouched; one the
+    // labels set keeps its values.
     TestTrue(TEXT("a drawn see-through mesh renders custom depth"),
              CarMesh->bRenderCustomDepth && PaneMesh->bRenderCustomDepth);
     TestFalse(TEXT("an opaque-only mesh does not"), SolidMesh->bRenderCustomDepth);
-    TestFalse(TEXT("nor a left-out one"), LampMesh->bRenderCustomDepth || TintedMesh->bRenderCustomDepth);
+    TestFalse(TEXT("nor one whose other slot is light-like"), LampMesh->bRenderCustomDepth);
+    TestFalse(TEXT("nor a left-out one"), TintedMesh->bRenderCustomDepth);
     TestTrue(TEXT("a labelled mesh keeps its custom depth"), LabelledMesh->bRenderCustomDepth);
     TestEqual(TEXT("and its stencil"), LabelledMesh->CustomDepthStencilValue, 5);
     Sensor->LeaveBranchWorld();
@@ -571,6 +584,110 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchMixedComponentTest,
+    "RealisticSensors.Thermal.BranchMode.MixedComponent",
+    TestFlags)
+bool FRSThermalBranchMixedComponentTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    UMaterial* Surface = MakeSwitchedMaterial(TEXT("RsBranchMixSurface"));
+    UMaterial* Glow = MakeSwitchedMaterial(TEXT("RsBranchMixGlow"), BLEND_Additive);
+    UMaterial* PlainGlow = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchMixPlainGlow"), RF_Transient);
+    PlainGlow->BlendMode = BLEND_Additive;
+    UMaterial* Holdout = MakeSwitchedMaterial(TEXT("RsBranchMixHoldout"), BLEND_AlphaHoldout);
+    UMaterial* Sky = MakeSwitchedMaterial(TEXT("RsBranchMixSky"));
+    Sky->bIsSky = true;
+
+    UStaticMeshComponent* Mixed = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Surface, Glow);
+    UStaticMeshComponent* Unswitched = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Surface, PlainGlow);
+    UStaticMeshComponent* HoldoutMix = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Surface, Holdout);
+    UStaticMeshComponent* SkyMix = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Surface, Sky);
+    UStaticMeshComponent* AllLight = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Glow, Glow);
+
+    TestNull(TEXT("one light-like slot among surface slots does not make a component not a surface"),
+             RS::Thermal::NonSurfaceReason(*Mixed));
+    TestNull(TEXT("nor one sky slot among them"), RS::Thermal::NonSurfaceReason(*SkyMix));
+    TestNotNull(TEXT("every slot light-like: not a surface"), RS::Thermal::NonSurfaceReason(*AllLight));
+
+    FWarningCounter LeftOutWarnings(TEXT("left out of the thermal picture"));
+    Sensor->ResolveBranchRows(*Fx.World);
+    auto Drawn = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchDrawn.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    auto Reason = [Sensor](const UPrimitiveComponent* C) -> FString
+    {
+        const FString Object = FString::Printf(TEXT("%s.%s"), *GetNameSafe(C->GetOwner()), *C->GetName());
+        const auto* E = Sensor->BranchLeftOutList.FindByPredicate([&Object](const auto& X) { return X.Object == Object; });
+        return E ? E->Reason : FString();
+    };
+    TestTrue(TEXT("the mixed component is drawn: its surface slot, and its switched light-like slot adds nothing"),
+             Drawn(Mixed));
+    TestEqual(TEXT("and it is not on the left-out list"), Reason(Mixed), FString());
+    TestFalse(TEXT("a light-like slot with no switch leaves its component out"), Drawn(Unswitched));
+    TestTrue(TEXT("named by its slot"), Reason(Unswitched).Contains(TEXT("slot 1 is light-like")));
+    TestFalse(TEXT("an alpha holdout slot among surface slots leaves its component out"), Drawn(HoldoutMix));
+    TestTrue(TEXT("named by its slot"), Reason(HoldoutMix).Contains(TEXT("slot 1 is an alpha holdout")));
+    TestFalse(TEXT("a sky slot among surface slots leaves its component out"), Drawn(SkyMix));
+    TestTrue(TEXT("named by its slot"), Reason(SkyMix).Contains(TEXT("slot 1 is the sky")));
+    TestFalse(TEXT("a component all light-like is not drawn"), Drawn(AllLight));
+    TestTrue(TEXT("the three left out are told in the left-out Warning"), LeftOutWarnings.Num() > 0);
+
+    // Not a surface on a tagged or labelled actor: a Warning (its tag does not make it one); marked not a surface on
+    // purpose, or on an actor with neither: no Warning.
+    const FString LabelPrefix = USensorWorldSubsystem::ResolveLabelTagPrefix(Sensor).TrimStartAndEnd();
+    if (!TestFalse(TEXT("precondition: the world has a label tag prefix"), LabelPrefix.IsEmpty())) { return false; }
+    AActor* Labelled = Fx.World->SpawnActor<AActor>();
+    Labelled->Tags.Add(FName(*(LabelPrefix + TEXT("Lamp"))));
+    AddCube(Labelled, Glow);
+    AActor* Marked = Fx.World->SpawnActor<AActor>();
+    Marked->Tags.Add(FName(*(LabelPrefix + TEXT("Lamp"))));
+    Marked->Tags.Add(RS::Thermal::NotSurfaceTag);
+    UStaticMeshComponent* MarkedCube = AddCube(Marked, Surface);
+    TestTrue(TEXT("the tag marks a surface as not one"),
+             FString(RS::Thermal::NonSurfaceReason(*MarkedCube)).Contains(TEXT("RS_ThermalNotSurface")));
+    FWarningCounter TaggedWarnings(TEXT("tagged or labelled"));
+    FWarningCounter MarkedNamed(Marked->GetName());
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestEqual(TEXT("a labelled light-like object is told in a Warning"), TaggedWarnings.Num(), 1);
+    TestEqual(TEXT("one marked not a surface is not"), MarkedNamed.Num(), 0);
+    TestFalse(TEXT("the marked surface is not drawn"), Drawn(MarkedCube));
+    TestTrue(TEXT("its reason names the tag"), Reason(MarkedCube).Contains(TEXT("RS_ThermalNotSurface")));
+
+    // The engine's stock sky sphere: its material has no sky flag, its actor is known by class.
+    UMaterialInterface* StockSky = LoadObject<UMaterialInterface>(nullptr,
+        TEXT("/Engine/EngineSky/M_Sky_Panning_Clouds2.M_Sky_Panning_Clouds2"));
+    UMaterialInterface* StockSkyInstance = LoadObject<UMaterialInterface>(nullptr,
+        TEXT("/Engine/EngineSky/M_Sky_Panning_Clouds2_Inst.M_Sky_Panning_Clouds2_Inst"));
+    if (!TestNotNull(TEXT("precondition: the engine's stock sky material"), StockSky)) { return false; }
+    TestTrue(TEXT("the stock sky material is the sky"), RS::Thermal::IsSkyMaterial(*StockSky));
+    if (StockSkyInstance) { TestTrue(TEXT("so is its instance"), RS::Thermal::IsSkyMaterial(*StockSkyInstance)); }
+    UStaticMeshComponent* SkyCube = AddCube(Fx.World->SpawnActor<AActor>(), StockSky);
+    TestTrue(TEXT("a mesh drawn with it is not a surface"),
+             FString(RS::Thermal::NonSurfaceReason(*SkyCube)).Contains(TEXT("sky")));
+    UClass* SkySphereClass = LoadClass<AActor>(nullptr, TEXT("/Engine/EngineSky/BP_Sky_Sphere.BP_Sky_Sphere_C"));
+    if (TestNotNull(TEXT("precondition: the stock sky sphere's class"), SkySphereClass))
+    {
+        AActor* SkySphere = Fx.World->SpawnActor<AActor>(SkySphereClass);
+        TArray<UPrimitiveComponent*> Prims;
+        if (SkySphere) { SkySphere->GetComponents<UPrimitiveComponent>(Prims); }
+        TestTrue(TEXT("the stock sky sphere has a component"), Prims.Num() > 0);
+        for (const UPrimitiveComponent* P : Prims)
+        {
+            TestTrue(*FString::Printf(TEXT("%s of the stock sky sphere is not a surface"), *P->GetName()),
+                     FString(RS::Thermal::NonSurfaceReason(*P)).Contains(TEXT("stock sky sphere")));
+        }
+    }
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalBranchHideTest,
     "RealisticSensors.Thermal.BranchMode.HideShowsWhatThePassDraws",
     TestFlags)
@@ -752,6 +869,55 @@ bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("no clouds"), Pass->bCloud);
     TestFalse(TEXT("the capture's own hidden list is back after the capture"),
               S->HiddenComponents.ContainsByPredicate([Dome](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == Dome; }));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalNonSurfaceMaterialModeMixedTest,
+    "RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole",
+    TestFlags)
+bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameters)
+{
+    // Material mode: a mesh with one light-like slot among surface slots is a surface, swapped whole and drawn as it
+    // always was; one marked not a surface (the tag RS_ThermalNotSurface) and one drawn with the engine's stock sky
+    // material are hidden for the pass and never swapped.
+    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Opaque = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeMixSurface"), RF_Transient);
+    UMaterial* Additive = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeMixGlow"), RF_Transient);
+    Additive->BlendMode = BLEND_Additive;
+    UMaterialInterface* StockSky = LoadObject<UMaterialInterface>(nullptr,
+        TEXT("/Engine/EngineSky/M_Sky_Panning_Clouds2.M_Sky_Panning_Clouds2"));
+    if (!TestNotNull(TEXT("precondition: the engine's stock sky material"), StockSky)) { return false; }
+    UStaticMeshComponent* Mixed = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Opaque, Additive);
+    AActor* MarkedActor = Fx.World->SpawnActor<AActor>();
+    MarkedActor->Tags.Add(RS::Thermal::NotSurfaceTag);
+    UStaticMeshComponent* Marked = AddCube(MarkedActor, Opaque);
+    UStaticMeshComponent* SkyCube = AddCube(Fx.World->SpawnActor<AActor>(), StockSky);
+
+    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("MatModeMixed"));
+    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    S->GetCommonSettings().bExportConfigMetadata = false;
+    S->GetCommonSettings().bExportFrameMetadata = false;
+    S->ImageWidth = 16;
+    S->ImageHeight = 16;
+    S->Config.SourceMode = EThermalSourceMode::Material;
+    S->WatchedMeshes = { Mixed, Marked, SkyCube };
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
+    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
+    TestTrue(TEXT("capture 0 ran"), S->PerformCapture(FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE)));
+    const FTrueDepthRenderSeen* Pass = S->Renders.FindByPredicate([Opaque](const FTrueDepthRenderSeen& R)
+    {
+        return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Opaque;
+    });
+    if (!TestNotNull(TEXT("the thermal pass rendered with the mixed mesh swapped"), Pass)) { return false; }
+    TestFalse(TEXT("the mixed mesh is not hidden"), Pass->Hidden.Contains(Mixed));
+    TestTrue(TEXT("the marked mesh is hidden for the pass"), Pass->Hidden.Contains(Marked));
+    TestTrue(TEXT("so is the stock sky material's"), Pass->Hidden.Contains(SkyCube));
+    TestTrue(TEXT("the marked mesh keeps its own material (never swapped)"), Pass->WatchedMaterials[1] == Opaque);
+    TestTrue(TEXT("so does the stock sky material's"), Pass->WatchedMaterials[2] == StockSky);
     return true;
 }
 

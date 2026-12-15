@@ -59,10 +59,16 @@ Config: `<out>/scene_config.json`:
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
-DEBT: materials that use material attributes from anything but one Make Material Attributes node, additive and
-modulated materials, a landscape material not built on the plugin's landscape functions, instances of a material the
-project cannot edit that the project cannot save either, and packed level instances are refused or left out, not
-edited. The proper version edits each of them.
+A light-like material (an additive or modulated blend) is edited only where it is one slot of a mesh that has a
+surface slot too: its switch draws nothing of its own in the thermal view (Emissive 0 added, or a factor of 1), so
+the mesh's surface slots are drawn and it adds nothing. On a component that is not a surface at all (every slot sky
+or light-like, an effect, the stock sky sphere, the tag RS_ThermalNotSurface: Thermal/ThermalNonSurface.h) it is never
+drawn in the thermal picture and is left as it is.
+
+DEBT: materials that use material attributes from anything but one Make Material Attributes node, alpha-holdout
+materials, a landscape material not built on the plugin's landscape functions, instances of a material the project
+cannot edit that the project cannot save either, and packed level instances are refused or left out, not edited. The
+proper version edits each of them.
 """
 
 import json
@@ -125,17 +131,45 @@ def has_switch(mat):
         return is_edited(base)
 
 
+NOT_SURFACE_TAG = "RS_ThermalNotSurface"   # Thermal/ThermalNonSurface.h, NotSurfaceTag
+STOCK_SKY_CLASS = "/Engine/EngineSky/BP_Sky_Sphere.BP_Sky_Sphere_C"
+STOCK_SKY_MATERIAL = "/Engine/EngineSky/M_Sky_Panning_Clouds2"
+
+
+def is_stock_sky_sphere(actor):
+    """An actor of the engine's stock sky sphere, or of a blueprint made from it."""
+    sky = unreal.load_object(None, STOCK_SKY_CLASS)
+    return sky is not None and unreal.MathLibrary.class_is_child_of(actor.get_class(), sky)
+
+
 def mesh_components(world):
+    """The mesh components a thermal picture may draw as surfaces: not a landscape's, not editor-only, and not marked
+    or known as not a surface (the tag RS_ThermalNotSurface on the component or its actor, the stock sky sphere)."""
     out = []
     for actor in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Actor):
+        actor_not_surface = NOT_SURFACE_TAG in [str(t) for t in actor.tags] or is_stock_sky_sphere(actor)
         for comp in actor.get_components_by_class(unreal.MeshComponent):
             if "Landscape" in comp.get_class().get_name():
                 continue
             # An editor-only component (a camera's proxy mesh) is never in a game's picture: not edited.
             if comp.get_editor_property("is_editor_only") or actor.get_editor_property("is_editor_only_actor"):
                 continue
+            if actor_not_surface or NOT_SURFACE_TAG in [str(t) for t in comp.component_tags]:
+                continue
             out.append((actor, comp))
     return out
+
+
+def slot_kind(slot):
+    """'sky', 'light' (additive, modulated or holdout) or 'surface', as the sensor reads a slot
+    (Thermal/ThermalNonSurface.h, IsSkyMaterial and IsLightLikeMaterial)."""
+    base = slot.get_base_material()
+    if base is not None and (base.get_editor_property("is_sky") or path_of(base) == STOCK_SKY_MATERIAL):
+        return "sky"
+    blend = slot.get_editor_property("blend_mode") if isinstance(slot, unreal.Material) else slot.get_blend_mode()
+    if blend in (unreal.BlendMode.BLEND_ADDITIVE, unreal.BlendMode.BLEND_MODULATE, unreal.BlendMode.BLEND_ALPHA_HOLDOUT):
+        return "light"
+    return "surface"
 
 
 def usage_needed(comp):
@@ -161,6 +195,8 @@ MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Spec
 # (ThermalSensor.cpp, ResolveBranchRows). An additive or modulated one would still add to or scale what is behind it.
 SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
 SEE_THROUGH_BLENDS = ("BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
+# The light-like blends the switch can make draw nothing in the thermal view: Emissive 0 added, or a factor of 1.
+LIGHT_BLENDS = ("BLEND_ADDITIVE", "BLEND_MODULATE")
 
 
 def is_see_through(mat):
@@ -206,11 +242,11 @@ def refusal(mat):
     try:
         if mat.get_editor_property("material_domain") != unreal.MaterialDomain.MD_SURFACE:
             return "not a surface material"
-        if mat.get_editor_property("is_sky"):
+        if mat.get_editor_property("is_sky") or path_of(mat) == STOCK_SKY_MATERIAL:
             return "a sky material (the sensor keeps the sky out of the thermal picture: the sky model fills it)"
-        if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS]:
-            return ("not opaque, masked, translucent or alpha composite (an additive or modulated blend cannot be "
-                    "drawn solid)")
+        if mat.get_editor_property("blend_mode") not in [getattr(unreal.BlendMode, b) for b in SOLID_BLENDS + LIGHT_BLENDS]:
+            return ("not opaque, masked, translucent, alpha composite, additive or modulated (an alpha holdout cuts "
+                    "what is behind it: no switch can make it draw nothing)")
         if mat.get_editor_property("use_material_attributes") and attributes_node(mat) is None:
             return "uses material attributes, not from one Make Material Attributes node (a later stage)"
     except Exception as e:  # noqa: BLE001
@@ -285,8 +321,20 @@ def wire_pin(mat, sw, make, k, prop, name, default, x0):
     return added
 
 
+def light_factor(mat):
+    """What a light-like material draws in the thermal view, so that it changes nothing behind it: 0 added for an
+    additive blend, a factor of 1 for a modulated one; None for any other blend."""
+    blend = mat.get_editor_property("blend_mode")
+    if blend == unreal.BlendMode.BLEND_ADDITIVE:
+        return 0.0
+    if blend == unreal.BlendMode.BLEND_MODULATE:
+        return 1.0
+    return None
+
+
 def edit(mat, column):
-    """Put the switch and the thermal side into one base material. Returns the nodes added."""
+    """Put the switch and the thermal side into one base material. Returns the nodes added. A light-like material's
+    switch draws a constant in the thermal view (light_factor), not the thermal side's value: it adds nothing."""
     make = attributes_node(mat)
     x0 = -1600
     col = expr(mat, unreal.MaterialExpressionScalarParameter, x0, -1200, "the material's thermal column")
@@ -299,8 +347,15 @@ def edit(mat, column):
     sw = expr(mat, unreal.MaterialExpressionMaterialFunctionCall, x0 + 700, -1200, "MF_SensorSwitch")
     sw.set_editor_property("material_function", EAL.load_asset(build_mod.P_SWITCH))
     wire(side, sw, "Flag", "Flag")
-    wire(side, sw, "SensorEmissive", "Emissive")
     added = 3
+    factor = light_factor(mat)
+    if factor is None:
+        wire(side, sw, "SensorEmissive", "Emissive")
+    else:
+        c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, -1400, "light-like: draws nothing")
+        c.set_editor_property("constant", unreal.LinearColor(factor, factor, factor, 1.0))
+        wire(c, sw, "SensorEmissive")
+        added += 1
     for k, (prop, name, default) in enumerate(PINS):
         added += wire_pin(mat, sw, make, k, prop, name, default, x0)
     return added
@@ -618,8 +673,12 @@ def run_map(map_path, cfg, libs, report):
     changed = []   # the packages this map's edits changed: the only ones saved
     users = {}     # base material path -> [(actor, comp, slot, slot material)]
     for actor, comp in mesh_components(world):
-        for i in range(comp.get_num_materials()):
-            slot = comp.get_material(i)
+        slots = [comp.get_material(i) for i in range(comp.get_num_materials())]
+        # A component every slot of which is sky or light-like is not a surface (Thermal/ThermalNonSurface.h): the
+        # thermal picture never draws it, so its materials are not edited for it. An empty slot is a surface.
+        if slots and all(s is not None and slot_kind(s) != "surface" for s in slots):
+            continue
+        for i, slot in enumerate(slots):
             if slot is None:
                 continue
             base = slot.get_base_material()

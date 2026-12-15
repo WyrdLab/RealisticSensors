@@ -8,19 +8,43 @@
 // it off the capture's show-only list (UThermalSensor::ResolveBranchRows). The thermal pictures' show flags also
 // switch particles and clouds off (SetThermalPassShowFlags), so an effect the walk never saw (one attached after it)
 // draws nothing either.
+//
+// A component is not a surface only when EVERY slot is one (sky or light-like): a mesh with one light-like slot among
+// surface slots is a surface. Material mode draws such a mesh whole, as it always has; branch mode draws its surface
+// slots and lets the light-like slot add nothing (its switch: UThermalSensor::ResolveBranchRows).
 #pragma once
 
 #include "CoreMinimal.h"
 
+class UMaterialInterface;
 class UPrimitiveComponent;
 
 namespace RS::Thermal
 {
+    /** The actor or component tag that marks a primitive as not a surface, in both modes ("RS_ThermalNotSurface"). */
+    REALISTICSENSORS_API extern const FName NotSurfaceTag;
+
+    /**
+     * Whether a material is the sky's: its base material's IsSky, or the engine's stock sky material
+     * (M_Sky_Panning_Clouds2, which carries no IsSky), an instance of either included.
+     * @param Material  The material.
+     * @return True for a sky material.
+     */
+    REALISTICSENSORS_API bool IsSkyMaterial(const UMaterialInterface& Material);
+
+    /**
+     * Whether a material is light-like: an additive, modulated or alpha-holdout blend, its own or an instance's.
+     * @param Material  The material.
+     * @return True for a light-like material.
+     */
+    REALISTICSENSORS_API bool IsLightLikeMaterial(const UMaterialInterface& Material);
+
     /**
      * Why a component is kept out of a thermal picture whatever its material carries, or null when it is not.
-     * In order: a particle effect (any FX system component: Niagara, Cascade); a material billboard (a sprite);
-     * a material of the sky (its base material's IsSky); a light-like material (an additive, modulated or alpha-holdout
-     * blend, its own or an instance's).
+     * In order: the tag NotSurfaceTag on the component or its actor; a particle effect (any FX system component:
+     * Niagara, Cascade); a material billboard (a sprite); the engine's stock sky sphere (an actor of BP_Sky_Sphere or a
+     * blueprint made from it); a component every slot of which is the sky (IsSkyMaterial) or light-like
+     * (IsLightLikeMaterial). An empty slot draws the engine's default material, a surface.
      * @param Prim  The component.
      * @return A short reason, for a log line and the left-out list; null for a component drawn as a surface.
      */
