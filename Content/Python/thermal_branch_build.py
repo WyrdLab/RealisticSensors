@@ -77,14 +77,26 @@ INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
 # nearer. Read in the base pass only (the custom depth pass runs this material too, and must write every surface).
 # NOTE: device depth is reversed (nearer is larger); a surface farther than the custom depth by more than a ten-
 # thousandth of its distance is dropped.
+# A see-through surface's colour leaves the base pass multiplied by its fog transmittance (BasePassPixelShader.usf:
+# Color * Fogging.a + Fogging.rgb, with "Apply Fogging" on). The thermal view has fog off, so the factor is 1 to float
+# rounding only, interpolated per vertex in a perspective view, and the half-float target then took a value a hair
+# under its step one or two steps lower: S15's pane read 0.125 C (2 steps) low on every perspective pixel and exact on
+# the orthographic camera, and exact with the pane's fogging switched off. So a see-through pixel leaves scaled up by
+# 2^-14, far below any half-float step (2^-11 relative at most) and far above that rounding: a value already within
+# 2^-14 of the next step up reads one step high, the worst error this adds. Every channel is scaled alike: the sky
+# view's +2 for a temperature below 0 C keeps its place (S15's pane read -10 and -0.3 C exactly with it).
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
              "#if defined(IS_BASE_PASS) && MATERIALBLENDING_TRANSLUCENT\n"
              "    float RsNearestZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Parameters.SvPosition.xy, 0)).r;\n"
              "    clip(Parameters.SvPosition.z - RsNearestZ * 0.9999);\n"
              "#endif\n"
-             "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
-             "                         ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR);\n"
+             "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
+             "                                   ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR);\n"
+             "#if MATERIALBLENDING_TRANSLUCENT\n"
+             "    RsPixel *= 1.00006103515625;\n"
+             "#endif\n"
+             "    return RsPixel;\n"
              "}\n"
              "return float3(0.0, 0.0, 0.0);")
 
