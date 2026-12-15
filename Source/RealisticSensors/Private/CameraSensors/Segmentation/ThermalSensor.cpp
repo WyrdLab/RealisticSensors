@@ -6737,16 +6737,13 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 // whole or not at all.
                 // The capture draws only what this walk put on its list (BranchDrawn, a show-only list), so a component
                 // added to the world after the resolve is not drawn until the next resolve, never drawn with its own
-                // look. A spawned actor (USensorWorldSubsystem::HandleActorSpawned, then RescanActor), a level streamed
-                // in or out (HandleLevelAdded, HandleLevelRemoved) and the landscape's grass (GrassComponentsHash, per
-                // capture) each make the next capture resolve again.
-                // DEBT: a component added to an actor already in the world (a mesh attached to it, its construction
-                // re-run) is missing from the thermal picture until the next resolve. The engine has no event for a
-                // component's registration in a game (MarkRenderStateDirtyEvent is a registered component's render
-                // state; FStaticLightingSystemInterface::OnPrimitiveComponentRegistered is editor-only;
-                // GlobalCreatePhysicsDelegate only a component with physics). The proper version resolves when the
-                // world registers a component. And a left-out surface shows what is behind it, not background; the
-                // proper version draws it as one look-up value where a labelled mesh is under it.
+                // look. A spawned actor (USensorWorldSubsystem::HandleActorSpawned, then RescanActor) and a level
+                // streamed in or out (HandleLevelAdded, HandleLevelRemoved) make the next capture resolve again; so does
+                // each capture's check of the world (NoteBranchSceneChanges): the landscape's grass, a component added
+                // to an actor already in the world, a mesh or a material replaced on one (a material with no switch put
+                // on a drawn component would otherwise be drawn, its own look decoded as a temperature).
+                // DEBT: a left-out surface shows what is behind it, not background; the proper version draws it as one
+                // look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
                 bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
                 {
@@ -7030,6 +7027,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     Shared.Rows.SetSensor(this, MoveTemp(KeyOf));
     BranchIndexGeneration.Reset();
     bBranchRowsDirty = false;
+    // After the walk: the private copies it put on slots are part of the world it resolved.
+    BranchSceneHash = SceneComponentsHash(World);
 
     UE_LOG(LogRealisticSensors, Log,
         TEXT("ThermalSensor[branch] %s: rows resolved: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
@@ -7265,6 +7264,69 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
         });
 }
 
+uint64 UThermalSensor::SceneComponentsHash(const UWorld& World)
+{
+    // splitmix64's finaliser: every input bit moves every output bit, so the sum below changes when any one
+    // component's identity, mesh or slot changes.
+    auto Mix = [](uint64 X)
+    {
+        X ^= X >> 30; X *= 0xbf58476d1ce4e5b9ull;
+        X ^= X >> 27; X *= 0x94d049bb133111ebull;
+        return X ^ (X >> 31);
+    };
+    uint64 Sum = 0;
+    for (TActorIterator<AActor> It(const_cast<UWorld*>(&World)); It; ++It)
+    {
+        It->ForEachComponent<UPrimitiveComponent>(/*bIncludeFromChildActors=*/false, [&Sum, &Mix](UPrimitiveComponent* Prim)
+        {
+            if (!Prim->IsRegistered()) { return; }
+            // Identity: the address and the object's index (a component made again at a freed address takes a new
+            // index unless the slot was freed too).
+            uint64 H = Mix(UPTRINT(Prim) ^ (uint64(uint32(Prim->GetUniqueID())) << 48));
+            if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Prim))
+            {
+                const UObject* Asset = nullptr;
+                if (const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(Mesh)) { Asset = Static->GetStaticMesh(); }
+                else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Mesh)) { Asset = Skinned->GetSkinnedAsset(); }
+                H = Mix(H ^ UPTRINT(Asset));
+                const int32 NumMats = Mesh->GetNumMaterials();
+                for (int32 i = 0; i < NumMats; ++i)
+                {
+                    H = Mix(H ^ (UPTRINT(Mesh->GetMaterial(i)) + uint64(i)));
+                }
+            }
+            Sum += H;
+        });
+    }
+    return Sum;
+}
+
+void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
+{
+    const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
+    const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
+    if (Generation != BranchRowsLabelGeneration)
+    {
+        BranchRowsLabelGeneration = Generation;
+        bBranchRowsDirty = true;
+    }
+    const uint64 GrassHash = GrassComponentsHash(World);
+    if (GrassHash != BranchGrassHash)
+    {
+        BranchGrassHash = GrassHash;
+        bBranchRowsDirty = true;
+    }
+    // NOTE: a hash of the whole world per capture, not an event: the engine has none for a component registered on an
+    // actor already in the world in a game (MarkRenderStateDirtyEvent fires for a component that already has a render
+    // state; FStaticLightingSystemInterface::OnPrimitiveComponentRegistered is editor-only; GlobalCreatePhysicsDelegate
+    // fires for a component with physics only), nor for SetMaterial or SetStaticMesh as such. Its cost is one pass over
+    // the actors' components (the branch_scene stage of rs.Thermal.StageTiming).
+    if (SceneComponentsHash(World) != BranchSceneHash)
+    {
+        bBranchRowsDirty = true;
+    }
+}
+
 void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
 {
     if (!ThermalDataRT || !ThermalDataAsyncReadback) { return; }
@@ -7289,21 +7351,12 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
 
     // The rows: once, and again only when something told RS of a change.
     {
+        RS_THERMAL_STAGE_SCOPE(StageClock, BranchScene);
+        NoteBranchSceneChanges(*World);
+    }
+    {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchRows);
         RefreshMaterialClasses();
-        const USensorWorldSubsystem* Labels = World->GetSubsystem<USensorWorldSubsystem>();
-        const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
-        if (Generation != BranchRowsLabelGeneration)
-        {
-            BranchRowsLabelGeneration = Generation;
-            bBranchRowsDirty = true;
-        }
-        const uint64 GrassHash = GrassComponentsHash(*World);
-        if (GrassHash != BranchGrassHash)
-        {
-            BranchGrassHash = GrassHash;
-            bBranchRowsDirty = true;
-        }
         if (bBranchRowsDirty)
         {
             ResolveBranchRows(*World);

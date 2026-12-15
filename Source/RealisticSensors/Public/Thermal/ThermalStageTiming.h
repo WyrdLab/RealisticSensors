@@ -62,7 +62,9 @@ namespace RS::Thermal
                         //   end-of-frame updates sent before the hold reads the meshes (ADR-0055)
         TrueDepthHold,  // the moving meshes held still for the distance picture and given their own value back, alone
                         //   (ADR-0055)
-        BranchRows,     // branch mode: the label check and, when stale, the resolve walk
+        BranchScene,    // branch mode: the per-capture check that the world is as the rows were resolved (labels,
+                        //   landscape grass, every component with its mesh and materials)
+        BranchRows,     // branch mode: when stale, the resolve walk; the world's rows
         BranchTable,    // branch mode: the table read from the pass instances and queued
         Num
     };
@@ -79,7 +81,7 @@ namespace RS::Thermal
             TEXT("gpu_pre"), TEXT("gpu_swap"), TEXT("gpu_shadow"), TEXT("gpu_thermal"), TEXT("gpu_id"), TEXT("gpu_restore"),
             TEXT("readback_flush"), TEXT("poll"), TEXT("decode"), TEXT("temp_field"), TEXT("range"),
             TEXT("out_raw"), TEXT("out_png"), TEXT("metadata"), TEXT("visualization"), TEXT("true_depth"),
-            TEXT("true_depth_hold"), TEXT("branch_rows"), TEXT("branch_table"),
+            TEXT("true_depth_hold"), TEXT("branch_scene"), TEXT("branch_rows"), TEXT("branch_table"),
         };
         static_assert(UE_ARRAY_COUNT(Names) == static_cast<int32>(EStage::Num), "one name per stage");
         return Names[static_cast<int32>(Stage)];

@@ -1906,6 +1906,7 @@ private:
     friend class FRSThermalBranchLeftOutListFileTest;
     friend class FRSThermalBranchMixedComponentTest;
     friend class FRSThermalBranchLateContentTest;
+    friend class FRSThermalBranchSceneChangesTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2261,13 +2262,24 @@ private:
 
     /** The terrain's values of this capture (ComputeLandscapePassValues), for the scene line. */
     RS::Thermal::Branch::FSceneValues BranchLand;
-    /** True until the next resolve walk: set by a rescan, a told change, a removal, a new label generation, a level
-     *  added to or removed from the world (HandleLevelAdded, HandleLevelRemoved), a change of the landscape's grass
-     *  components (BranchGrassHash). */
+    /** True until the next resolve walk: set by a rescan, a told change, a removal, a level added to or removed from
+     *  the world (HandleLevelAdded, HandleLevelRemoved), and by each capture's check of the world
+     *  (NoteBranchSceneChanges): a new label generation, a change of the landscape's grass components, of any
+     *  component, its mesh or its materials. */
     bool bBranchRowsDirty = true;
     /** The landscape grass components the rows were resolved with (GrassComponentsHash): the engine builds and drops
      *  them itself, telling no one, so a branch-mode capture compares them with the world's. */
     uint64 BranchGrassHash = 0;
+    /** The world's components as the last resolve left them (SceneComponentsHash), compared at every capture. */
+    uint64 BranchSceneHash = 0;
+    /** Branch mode's check before each capture that the world is as the rows were resolved: sets bBranchRowsDirty
+     *  when the label generation, the landscape's grass components or the world's components (SceneComponentsHash: a
+     *  component added to or taken from any actor, a mesh or a material replaced on one) changed since. The engine
+     *  tells no one of a component registered on an actor already in the world, nor of SetMaterial or SetStaticMesh,
+     *  so this is how a mesh attached later is drawn, and a material with no switch put on a drawn component is left
+     *  out, in the first picture after the change.
+     *  @param World  The sensor's world. */
+    void NoteBranchSceneChanges(UWorld& World);
     /** A level streamed into the sensor's world: its actors were loaded, not spawned, so no spawn tells the sensors of
      *  them. Each is rescanned here (its tags bound, both modes) and the rows are resolved again at the next capture.
      *  @param Level  The level added.
@@ -2335,6 +2347,13 @@ private:
     TArray<FBranchLeftOutEntry> BranchLeftOutList;
 
 public:
+    /** The world's components as an order-independent hash: each registered primitive component of each actor, by its
+     *  identity, and for a mesh component its mesh and every slot's material. Equal hashes: no component came, went,
+     *  or changed its mesh or a material. Cost: one pass over the world's actors and their components, no allocation.
+     *  @param World  The world.
+     *  @return The hash; 0 for a world with no primitive component. */
+    static uint64 SceneComponentsHash(const UWorld& World);
+
     /** Write what every branch-mode thermal sensor of the process left out of its thermal picture at its last resolve
      *  (object, material, reason) to a JSON file: the console command rs.Thermal.Branch.WriteLeftOut calls it. The file
      *  is written only on request and is no part of a recording.

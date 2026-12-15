@@ -49,6 +49,12 @@
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
 //     drawn. With a renderer (not under -nullrhi, where the tables have no render resource) the capture is sent that
 //     list as a show-only list.
+//   .SceneChanges — each capture's check of the world (NoteBranchSceneChanges): a mesh attached to an actor already in
+//     the world, a material or a mesh replaced on a live component, a component taken away each make the next capture
+//     resolve; the attached mesh is then drawn, and a component given a material with no switch left out. A world that
+//     did not change makes no resolve.
+//   .SceneHashCost — the check's cost on 10,000 mesh components (told, not judged); the hash is stable and moves with
+//     one material.
 //   .LeftOutListFile — WriteBranchLeftOutList writes every left-out component of every branch-mode sensor, with its
 //     material and reason, as JSON; the count it returns is the entries written.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
@@ -861,6 +867,104 @@ bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
     TestTrue(*FString::Printf(TEXT("at Ambient both cubes are drawn (drawn: %s)"), *Names),
              Both.Num() == 2 && Both.Contains(Bound) && Both.Contains(Untagged));
     S->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchSceneChangesTest,
+    "RealisticSensors.Thermal.BranchMode.SceneChanges",
+    TestFlags)
+bool FRSThermalBranchSceneChangesTest::RunTest(const FString& Parameters)
+{
+    // The engine tells no one of a mesh attached to an actor already in the world, nor of SetMaterial or SetStaticMesh
+    // on a live component: each capture's check (NoteBranchSceneChanges) finds them, and the next resolve draws the
+    // attached mesh and leaves out a component that now draws a material with no switch. A world that did not change
+    // makes no resolve.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSceneSwitched"));
+    UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestScenePlain"), RF_Transient);
+    UThermalSensor* S = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchScene"));
+    S->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    AActor* Live = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* First = AddCube(Live, Switched);
+    auto Drawn = [S](const UPrimitiveComponent* C)
+    {
+        return S->BranchDrawn.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    auto Stale = [S, &Fx]()
+    {
+        S->bBranchRowsDirty = false;
+        S->NoteBranchSceneChanges(*Fx.World);
+        return S->bBranchRowsDirty;
+    };
+
+    S->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("precondition: the live actor's cube is drawn"), Drawn(First));
+    TestFalse(TEXT("a world that did not change: no resolve"), Stale());
+
+    UStaticMeshComponent* Attached = AddCube(Live, Switched);
+    TestTrue(TEXT("(a) a mesh attached to an actor already in the world: the next capture resolves"), Stale());
+    S->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("(a) ... and draws it"), Drawn(Attached));
+    TestFalse(TEXT("after that resolve the world is as resolved"), Stale());
+
+    AddExpectedMessagePlain(TEXT("1 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    First->SetMaterial(0, Plain);
+    TestTrue(TEXT("(b) a material replaced on a drawn component: the next capture resolves"), Stale());
+    S->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("(b) ... and a material with no switch leaves it out, never drawn"), Drawn(First));
+    TestTrue(TEXT("(b) ... on the left-out list"),
+             S->BranchLeftOut.ContainsByPredicate([First](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == First; }));
+    First->SetMaterial(0, Switched);
+    TestTrue(TEXT("(b) its own material put back: the next capture resolves"), Stale());
+    S->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("(b) ... and draws it again"), Drawn(First));
+
+    Attached->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere")));
+    TestTrue(TEXT("(b) a mesh replaced on a live component: the next capture resolves"), Stale());
+    S->ResolveBranchRows(*Fx.World);
+    Attached->DestroyComponent();
+    TestTrue(TEXT("a component taken away: the next capture resolves"), Stale());
+    S->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchSceneHashCostTest,
+    "RealisticSensors.Thermal.BranchMode.SceneHashCost",
+    TestFlags)
+bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
+{
+    // What the per-capture check costs (UThermalSensor::SceneComponentsHash): a world of 100 actors with 100 cubes each,
+    // 10,000 components; the time is told, not judged (it is the machine's), and the hash is the same twice and
+    // changes with one material.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestHashCost"));
+    UStaticMeshComponent* One = nullptr;
+    for (int32 a = 0; a < 100; ++a)
+    {
+        AActor* Actor = Fx.World->SpawnActor<AActor>();
+        for (int32 c = 0; c < 100; ++c) { One = AddCube(Actor, Switched); }
+    }
+    const uint64 H0 = UThermalSensor::SceneComponentsHash(*Fx.World);
+    TArray<double> Ms;
+    for (int32 k = 0; k < 21; ++k)
+    {
+        const double T0 = FPlatformTime::Seconds();
+        const uint64 H = UThermalSensor::SceneComponentsHash(*Fx.World);
+        Ms.Add(1000.0 * (FPlatformTime::Seconds() - T0));
+        TestEqual(TEXT("the same world, the same hash"), H, H0);
+    }
+    Ms.Sort();
+    UE_LOG(LogTemp, Display, TEXT("SceneHashCost: 10000 mesh components, hash median %.3f ms, max %.3f ms (21 runs)"),
+           Ms[10], Ms.Last());
+    AddInfo(FString::Printf(TEXT("10000 mesh components: median %.3f ms, max %.3f ms"), Ms[10], Ms.Last()));
+    One->SetMaterial(0, NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestHashCostPlain"), RF_Transient));
+    TestNotEqual(TEXT("one material replaced among 10000 components changes it"),
+                 UThermalSensor::SceneComponentsHash(*Fx.World), H0);
     return true;
 }
 
