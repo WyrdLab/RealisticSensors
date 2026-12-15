@@ -14,8 +14,9 @@ that needs (the scene tool, thermal_branch_scene.py, puts them into a project's 
       out: Flag (1 in a view whose user flags carry the bit, else 0), Emissive (the thermal pixel where Flag is 1,
            else 0)
       The object's heat-pattern texture is a texture parameter of the function, ThermalDataTex, read at the mesh's UV
-      0 by a sample node of its own, as M_ThermalPass reads it: the engine's default texture until an object's private
-      copy of its material sets its own (the sensor makes that copy once, for an object with such a texture).
+      0 by a sample node of its own, as M_ThermalPass reads it, through the view's shared sampler (no sampler slot of
+      the material's own): the engine's default texture until an object's private copy of its material sets its own
+      (the sensor makes that copy once, for an object with such a texture).
       One Custom node, so the branch is a real one: the legacy material translator turns an If node into a lerp, and
       both sides would then run in every view. The pixel is M_ThermalPass's, node for node, from
       Shaders/Private/ThermalSide.ush. The object's row is custom primitive data slot RowSlot (a ScalarParameter
@@ -226,7 +227,7 @@ def dump_nodes(fn, label):
     for e in MEL.get_material_function_expressions(fn):
         bits = [e.get_class().get_name()]
         for p in ("input_name", "output_name", "description", "code", "parameter_name", "primitive_data_index",
-                  "const_bit_index", "texture"):
+                  "const_bit_index", "texture", "sampler_source"):
             try:
                 v = e.get_editor_property(p)
             except Exception:  # noqa: BLE001 - the class has no such property
@@ -268,6 +269,13 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     t_shadow = texture_object(fn, shadow, -1200, 900)
     # The heat-pattern texture, as M_ThermalPass samples it (ThermalDataTex at UV 0, colour sampler); its R is the
     # texture's term. The sample sits outside the branch, so the engine takes its UV derivatives as for any sample.
+    # Its sampler is the view's shared one (wrap, the world group's filter), not the texture's own: a sampler of its own
+    # took one more of the 16 sampler slots of every edited material, in every view, and a scene material near the
+    # limit then fails to compile and draws the engine's default material. The shared one takes no slot in a material
+    # that already samples through it, one in a material that does not (measured 2026-12-15 on a copy of the engine's
+    # BasicShapeMaterial with one texture: 2 slots before the edit, 4 after it with the texture's own sampler, 3 with
+    # the shared one). The index and values tables are read by Load and take none; the shadow table's own sampler is
+    # the one slot the thermal side always adds.
     t_heat = fn_expr(fn, unreal.MaterialExpressionTextureObjectParameter, -1600, 1000)
     t_heat.set_editor_property("parameter_name", "ThermalDataTex")
     t_heat.set_editor_property("texture", EAL.load_asset(DEFAULT_TEXTURE))
@@ -276,6 +284,7 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     uv0.set_editor_property("coordinate_index", 0)
     t_sample = fn_expr(fn, unreal.MaterialExpressionTextureSample, -1200, 1000)
     t_sample.set_editor_property("sampler_type", unreal.MaterialSamplerType.SAMPLERTYPE_COLOR)
+    t_sample.set_editor_property("sampler_source", unreal.SamplerSourceMode.SSM_WRAP_WORLD_GROUP_SETTINGS)
     wire(t_heat, t_sample, "Tex")
     wire(uv0, t_sample, "UVs")
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass

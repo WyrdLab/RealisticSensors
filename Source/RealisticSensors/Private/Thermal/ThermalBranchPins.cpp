@@ -5,6 +5,8 @@
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunctionInterface.h"
+#include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
+#include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
 
 namespace RS::Thermal::Branch
 {
@@ -126,5 +128,24 @@ TArray<FString> URsThermalBranchPinLibrary::ClearConstantOnSwitchedPins(UMateria
     if (!Material) { return {}; }
     Material->Modify();
     return Names(RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Material));
+}
+
+TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterial* Material)
+{
+    if (!Material) { return { TEXT("no material") }; }
+    FMaterialResource* Resource = Material->GetMaterialResource(GMaxRHIShaderPlatform);
+    if (!Resource) { return { TEXT("no material resource for this shader platform") }; }
+    // As UMaterialEditingLibrary::GetStatistics waits for a material's shaders.
+    if (!Resource->IsGameThreadShaderMapComplete())
+    {
+        Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::High);
+    }
+    Resource->FinishCompilation();
+    TArray<FString> Errors = Resource->GetCompileErrors();
+    if (Errors.Num() == 0 && !Resource->GetGameThreadShaderMap())
+    {
+        Errors.Add(TEXT("no shader map after compiling"));
+    }
+    return Errors;
 }
 #endif

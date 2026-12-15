@@ -26,8 +26,7 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
      now. Refused, with the reason: a material that is not a surface material, that is not opaque, masked,
      translucent or alpha composite (additive and modulated blends cannot be drawn solid), that uses material
-     attributes from anything
-     else, or that has no editor graph;
+     attributes from anything else, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
      1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
      value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
@@ -304,8 +303,10 @@ def clear_constant_pins(mat):
 
 def check_edit(mat):
     """Raise unless the edit is whole: every input of both calls wired, every switched pin fed by the switch and
-    compiling it, not its constant. A call whose function was rebuilt with new input or output nodes loses its wires
-    silently, and the material still compiles (seen 2026-12-14); so does a pin that keeps its "use constant" flag."""
+    compiling it, not its constant, and the material compiled. A call whose function was rebuilt with new input or
+    output nodes loses its wires silently, and the material still compiles (seen 2026-12-14); so does a pin that keeps
+    its "use constant" flag. A material that does not compile draws the engine's default material, silently in a game;
+    its errors are read once its shaders have finished compiling. Call it after the material was recompiled."""
     calls = {}
     for e in MEL.get_material_expressions(mat):
         if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
@@ -332,6 +333,10 @@ def check_edit(mat):
     if stuck:
         raise RuntimeError("%s: pins %s are fed by MF_SensorSwitch but compile their constant (the 'use constant' "
                            "flag is set): the thermal view would draw a wrong number" % (path_of(mat), stuck))
+    errs = [str(e) for e in unreal.RsThermalBranchPinLibrary.compile_errors_when_compiled(mat)]
+    if errs:
+        raise RuntimeError("%s does not compile after the edit (it would draw the engine's default material): %s" %
+                           (path_of(mat), errs))
 
 
 def set_column(mat_or_inst, column):
@@ -593,16 +598,13 @@ def run_map(map_path, cfg, libs, report):
         if cleared:
             entry["constant_pins_cleared"] = cleared
             target_changed = True
-        check_edit(target)
         for flag in sorted({usage_needed(c) for _, c, _, _ in uses} - {None}):
             if not target.get_editor_property(flag):
                 target.set_editor_property(flag, True)
                 entry.setdefault("usage_set", []).append(flag)
                 target_changed = True
-        errs = [str(e) for e in (MEL.recompile_material(target) or [])]
-        entry["compile_errors"] = errs
-        if errs:
-            raise RuntimeError("%s does not compile: %s" % (target_path, errs))
+        MEL.recompile_material(target)
+        check_edit(target)
         st = MEL.get_statistics(target)
         entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
         entry["samplers"] = st.get_editor_property("num_samplers")

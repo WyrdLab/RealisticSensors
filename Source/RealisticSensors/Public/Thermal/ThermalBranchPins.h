@@ -60,7 +60,8 @@ namespace RS::Thermal::Branch
 #endif
 }
 
-/** The scene tool's door to the switched pins' "use constant" flag (Content/Python/thermal_branch_scene.py). */
+/** The scene tool's door to what editor Python cannot reach (Content/Python/thermal_branch_scene.py): the switched
+ *  pins' "use constant" flag, and a material's compile errors once its shaders have finished compiling. */
 UCLASS()
 class REALISTICSENSORS_API URsThermalBranchPinLibrary : public UBlueprintFunctionLibrary
 {
@@ -83,5 +84,16 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static TArray<FString> ClearConstantOnSwitchedPins(UMaterial* Material);
+
+    /**
+     * The compile errors of Material for the shader platform this editor runs, read after its shaders have FINISHED
+     * compiling (it waits for them, as UMaterialEditingLibrary::GetStatistics does), so the answer does not hang on
+     * whether the compile that came before it ran to its end. A material that does not compile draws the engine's
+     * default material, silently in a game.
+     * @param Material  The base material; none gives one error.
+     * @return The errors; empty when it compiled.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static TArray<FString> CompileErrorsWhenCompiled(UMaterial* Material);
 #endif
 };
