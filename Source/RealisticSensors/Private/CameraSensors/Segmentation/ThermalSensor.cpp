@@ -6032,6 +6032,9 @@ namespace
     {
         RS::Thermal::Branch::TWorldRows<TObjectKey<UPrimitiveComponent>, TObjectKey<UThermalSensor>> Rows;
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> Components;
+        /** The components with a see-through slot whose custom depth branch mode switched on (it was off), so the
+         *  world's last branch-mode sensor to leave switches each off again. */
+        TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> CustomDepthOn;
     };
     TMap<TObjectKey<UWorld>, FBranchWorld> GBranchWorlds;
 
@@ -6127,8 +6130,16 @@ void UThermalSensor::LeaveBranchWorld()
     Shared->Rows.RemoveSensor(this);
     // The last one out: the world's rows go. Its objects keep their numbers until the next sensor's resolve puts each
     // one it walks right (every component of the world), and its index picture reads the defaults on every row it
-    // gives no key.
-    if (Shared->Rows.IsEmpty()) { GBranchWorlds.Remove(World); }
+    // gives no key. The custom depth it switched on goes off again, so a world with no branch-mode sensor draws as it
+    // did before one came.
+    if (Shared->Rows.IsEmpty())
+    {
+        for (const auto& Pair : Shared->CustomDepthOn)
+        {
+            if (UPrimitiveComponent* Prim = Pair.Value.Get()) { Prim->SetRenderCustomDepth(false); }
+        }
+        GBranchWorlds.Remove(World);
+    }
 }
 
 void UThermalSensor::UpdateBranchWorldRows(UWorld& World)
@@ -6546,15 +6557,32 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         LeaveOut(Prim, bDrawable);
                         continue;
                     }
+                    bool bHasSeeThrough = false;
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
                         if (!bDrawable || !SlotMat || !IsTranslucentBlendMode(SlotMat->GetBlendMode())) { continue; }
+                        bHasSeeThrough = true;
                         if (++SeeThroughSlots <= 8)
                         {
                             SeeThroughNames.Add(FString::Printf(TEXT("%s.%s[%d] (%s)"), *GetNameSafe(Prim->GetOwner()),
                                                                 *Prim->GetName(), SlotIndex, *SlotMat->GetPathName()));
                         }
+                    }
+                    // A see-through slot keeps only its nearest surface in the thermal view: the translucency pass
+                    // keeps no depth between its surfaces, so the switch's thermal side drops a see-through pixel that
+                    // lies behind the custom depth at its place (MF_ThermalSide; the material writes custom depth only
+                    // where its opacity is 1, which is the thermal view alone: the scene tool sets that up). The
+                    // component must render custom depth for it: switched on here where it was off (a mesh the labels
+                    // already switched on keeps its flag and stencil as they are), and off again when the world's last
+                    // branch-mode sensor leaves (LeaveBranchWorld).
+                    // DEBT: a label written after this (the world's resting labels, ADR-0051) may switch it off until
+                    // the next resolve, or take it as the mesh's own, and the last sensor's leave then switches off a
+                    // flag a label wants; the proper version has the world own the flag for both.
+                    if (bHasSeeThrough && !Prim->bRenderCustomDepth)
+                    {
+                        Prim->SetRenderCustomDepth(true);
+                        Shared.CustomDepthOn.Add(Prim, Prim);
                     }
                 }
                 if (!Mesh) { continue; }   // every material it draws carries the switch: it draws row 0, its kind's

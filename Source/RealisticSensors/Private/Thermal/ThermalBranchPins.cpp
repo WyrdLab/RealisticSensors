@@ -5,6 +5,7 @@
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunctionInterface.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
 
@@ -147,5 +148,17 @@ TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterial*
         Errors.Add(TEXT("no shader map after compiling"));
     }
     return Errors;
+}
+
+bool URsThermalBranchPinLibrary::SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, const float Value)
+{
+    if (!Instance) { return false; }
+    FMaterialInstanceBasePropertyOverrides Overrides = Instance->BasePropertyOverrides;
+    if (Overrides.bOverride_OpacityMaskClipValue && Overrides.OpacityMaskClipValue == Value) { return false; }
+    Overrides.bOverride_OpacityMaskClipValue = true;
+    Overrides.OpacityMaskClipValue = Value;
+    Instance->Modify();
+    Instance->UpdateStaticPermutation(Instance->GetStaticParameters(), Overrides);
+    return true;
 }
 #endif

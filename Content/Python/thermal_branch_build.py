@@ -65,20 +65,26 @@ INDEX_SIZE = (64, 4096)
 VALUES_SIZE = (136, 4096)
 
 INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
-# A see-through surface draws in the translucency pass, which keeps no depth between its surfaces: a two-sided sheet's
-# far side (a car's far window, seen through its near one) can then land on top of its near side. In the thermal view
-# a see-through surface draws its front faces only, the near side, as an opaque one would show it.
-# DEBT: two front faces of see-through surfaces over one pixel still land in draw order, not nearest first (seen on a
-# car from the side: a few percent of its pixels, at the windscreen and the rear window), and a camera that sees only a sheet's back faces
-# (one inside a car) does not see the sheet. The proper version keeps the nearest see-through surface per pixel (a depth
-# written for it in the thermal view).
+# A see-through surface draws in the translucency pass, which keeps no depth between its surfaces: two see-through
+# surfaces over one pixel (a car's windscreen and its rear window, seen from the side) land in draw order, not nearest
+# first. So in the thermal view a see-through pixel that lies behind the custom depth at its place is dropped, and only
+# the nearest see-through surface stays, a two-sided one seen from either side (a camera inside a car sees its glass
+# from behind; a one-sided material's back faces the engine never draws, in any view). The
+# custom depth holds it because a see-through material the scene tool edited writes custom depth where its opacity is 1
+# (its opacity mask clip value is 1: that is the thermal view alone, where the switch gives Opacity 1; elsewhere its own
+# opacity, below 1, writes none), and the sensor switches custom depth on for the component while it is in the world.
+# The custom depth's other surfaces (labelled opaque meshes) are hidden by the scene depth already where they are
+# nearer. Read in the base pass only (the custom depth pass runs this material too, and must write every surface).
+# NOTE: device depth is reversed (nearer is larger); a surface farther than the custom depth by more than a ten-
+# thousandth of its distance is dropped.
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
-             "#if MATERIALBLENDING_TRANSLUCENT || MATERIALBLENDING_ALPHACOMPOSITE\n"
-             "    clip(Parameters.TwoSidedSign);\n"
+             "#if defined(IS_BASE_PASS) && MATERIALBLENDING_TRANSLUCENT\n"
+             "    float RsNearestZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Parameters.SvPosition.xy, 0)).r;\n"
+             "    clip(Parameters.SvPosition.z - RsNearestZ * 0.9999);\n"
              "#endif\n"
              "    return RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
-             "                         ShadowPos, ShadowNormal, TexR);\n"
+             "                         ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR);\n"
              "}\n"
              "return float3(0.0, 0.0, 0.0);")
 

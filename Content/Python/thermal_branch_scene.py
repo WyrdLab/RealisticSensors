@@ -18,7 +18,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      material's own BaseColor, Metallic, Specular, Roughness, Emissive and Opacity and its pins (an unconnected pin gets
      the engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0, Opacity 1).
      The switch draws a see-through material solid in the thermal view (Opacity 1 there): glass is opaque to a thermal
-     camera, and an instance that makes an opaque material see-through draws solid the same way. A material
+     camera, and an instance that makes an opaque material see-through draws solid the same way. A see-through
+     material also writes custom depth where its opacity is 1, which is the thermal view alone (its opacity mask clip
+     value set to 1), so the thermal side keeps the nearest see-through surface. A material
      that uses material attributes from one Make Material Attributes node is edited the same way at that node's
      inputs (its other attributes, the cut-out, vertex and depth offsets among them, stay as they are). Every pin it
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
@@ -150,6 +152,37 @@ MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Spec
 # InverseSourceAlpha, which at Opacity 1 keeps the surface's colour alone. The sensor accepts the same two
 # (ThermalSensor.cpp, ResolveBranchRows). An additive or modulated one would still add to or scale what is behind it.
 SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
+SEE_THROUGH_BLENDS = ("BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
+
+
+def is_see_through(mat):
+    """Whether a material or instance draws see-through (its own blend mode, or an instance's override of it)."""
+    blend = mat.get_editor_property("blend_mode") if isinstance(mat, unreal.Material) else mat.get_blend_mode()
+    return blend in [getattr(unreal.BlendMode, b) for b in SEE_THROUGH_BLENDS]
+
+
+def nearest_surface_settings(mat, see_through_users):
+    """A see-through surface writes custom depth where its opacity is 1, which is the thermal view alone (the switch
+    gives Opacity 1 there; its own opacity, below 1, writes none elsewhere): the thermal side keeps the nearest
+    see-through surface by it (thermal_branch_build.py, SIDE_CODE). On the base material: custom depth writes allowed
+    when it or an instance of it in the map draws see-through (the flag acts on see-through draws only), and its opacity
+    mask clip value 1 when it is see-through itself (an opaque or masked base keeps its own: an instance that makes it
+    see-through carries 1 as an override, instance_nearest_surface). Returns the settings changed, by name."""
+    changed = []
+    allow = "allow_translucent_custom_depth_writes"
+    if (is_see_through(mat) or see_through_users) and not mat.get_editor_property(allow):
+        mat.set_editor_property(allow, True)
+        changed.append(allow)
+    if is_see_through(mat) and mat.get_editor_property("opacity_mask_clip_value") != 1.0:
+        mat.set_editor_property("opacity_mask_clip_value", 1.0)
+        changed.append("opacity_mask_clip_value")
+    return changed
+
+
+def instance_nearest_surface(inst):
+    """A see-through instance carries an opacity mask clip value of 1 as an override of its own
+    (nearest_surface_settings). True when it changed."""
+    return unreal.RsThermalBranchPinLibrary.set_opacity_mask_clip_override(inst, 1.0)
 
 
 def attributes_node(mat):
@@ -329,6 +362,10 @@ def check_edit(mat):
             MEL.get_material_property_input_node(mat, prop)
         if fed != sw:
             raise RuntimeError("%s: pin %s is not fed by MF_SensorSwitch" % (path_of(mat), name))
+    if is_see_through(mat) and (not mat.get_editor_property("allow_translucent_custom_depth_writes")
+                                or mat.get_editor_property("opacity_mask_clip_value") != 1.0):
+        raise RuntimeError("%s: a see-through material without its custom depth set up (nearest_surface_settings): "
+                           "its surfaces would land in draw order in the thermal view" % path_of(mat))
     stuck = [str(p) for p in unreal.RsThermalBranchPinLibrary.switched_pins_drawing_their_constant(mat)]
     if stuck:
         raise RuntimeError("%s: pins %s are fed by MF_SensorSwitch but compile their constant (the 'use constant' "
@@ -598,6 +635,10 @@ def run_map(map_path, cfg, libs, report):
         if cleared:
             entry["constant_pins_cleared"] = cleared
             target_changed = True
+        nearest = nearest_surface_settings(target, any(is_see_through(sl) for _, _, _, sl in uses))
+        if nearest:
+            entry["nearest_surface_set"] = nearest
+            target_changed = True
         for flag in sorted({usage_needed(c) for _, c, _, _ in uses} - {None}):
             if not target.get_editor_property(flag):
                 target.set_editor_property(flag, True)
@@ -679,6 +720,17 @@ def run_map(map_path, cfg, libs, report):
             entry.setdefault("instance_columns", {})[sp] = own
             if set_column(slot, own):
                 changed.append(slot.get_package())
+        # A see-through instance: its opacity mask clip value at 1, so only the thermal view writes its custom depth.
+        for (actor, comp, i, _slot) in uses:
+            inst = new_slot.get((actor, comp, i), _slot)
+            if isinstance(inst, unreal.MaterialInstanceConstant) and is_see_through(inst):
+                if not is_editable(path_of(inst)):
+                    raise RuntimeError("%s: a see-through instance the tool cannot save" % path_of(inst))
+                if instance_nearest_surface(inst):
+                    entry.setdefault("nearest_surface_instances", []).append(path_of(inst))
+                    changed.append(inst.get_package())
+                if not inst.get_base_material().get_editor_property("allow_translucent_custom_depth_writes"):
+                    raise RuntimeError("%s: its base does not allow custom depth writes" % path_of(inst))
         # Point this map's slots at the copies: a slot that drew the original or an instance the project cannot edit.
         if target_path != base_path:
             for actor, comp, i, slot in uses:

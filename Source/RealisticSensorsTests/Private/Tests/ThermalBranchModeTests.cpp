@@ -9,7 +9,9 @@
 //     that the capture would not draw anyway (here one made invisible) is kept out too but neither counted nor named.
 //   .SeeThroughSolid — a see-through slot whose material carries the switch is drawn (solid: the switch gives it
 //     Opacity 1 in the thermal view) and its mesh kept, named in a Log line, a premultiplied (alpha composite) one as a
-//     translucent one (the scene tool edits both); an additive one, which cannot be drawn
+//     translucent one (the scene tool edits both), and while a branch-mode sensor is in the world it renders custom
+//     depth (the thermal side keeps the nearest see-through surface by it), switched off again when the last one
+//     leaves, a mesh whose flag and stencil the labels set left as it was; an additive one, which cannot be drawn
 //     solid, leaves its mesh out, named in a Warning. That the capture draws the switched one solid needs a GPU: the
 //     stage runs show it.
 //   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
@@ -186,6 +188,11 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     UStaticMeshComponent* CarMesh = AddTwoSlotMesh(Car, Switched, Glass);
     UStaticMeshComponent* LampMesh = AddTwoSlotMesh(Lamp, Switched, Additive);
     UStaticMeshComponent* PaneMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Composite);
+    UStaticMeshComponent* SolidMesh = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
+    // A mesh whose custom depth and stencil the labels set (RS ADR-0051) before the sensor came.
+    UStaticMeshComponent* LabelledMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Glass);
+    LabelledMesh->SetRenderCustomDepth(true);
+    LabelledMesh->SetCustomDepthStencilValue(5);
 
     AddExpectedMessagePlain(TEXT("cannot be drawn solid"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessagePlain(TEXT("1 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
@@ -201,7 +208,19 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a switched see-through slot keeps its mesh in the picture"), LeftOut(CarMesh));
     TestFalse(TEXT("so does a switched premultiplied (alpha composite) one"), LeftOut(PaneMesh));
     TestTrue(TEXT("an additive slot leaves its mesh out"), LeftOut(LampMesh));
+    // The nearest see-through surface: a drawn see-through mesh renders custom depth while a branch-mode sensor is in
+    // the world; one without a see-through slot, and one left out, are untouched; one the labels set keeps its values.
+    TestTrue(TEXT("a drawn see-through mesh renders custom depth"),
+             CarMesh->bRenderCustomDepth && PaneMesh->bRenderCustomDepth);
+    TestFalse(TEXT("an opaque-only mesh does not"), SolidMesh->bRenderCustomDepth);
+    TestFalse(TEXT("nor a left-out one"), LampMesh->bRenderCustomDepth);
+    TestTrue(TEXT("a labelled mesh keeps its custom depth"), LabelledMesh->bRenderCustomDepth);
+    TestEqual(TEXT("and its stencil"), LabelledMesh->CustomDepthStencilValue, 5);
     Sensor->LeaveBranchWorld();
+    TestFalse(TEXT("the last branch-mode sensor out switches it off again"),
+              CarMesh->bRenderCustomDepth || PaneMesh->bRenderCustomDepth);
+    TestTrue(TEXT("but not on the labelled mesh"), LabelledMesh->bRenderCustomDepth);
+    TestEqual(TEXT("whose stencil is unchanged"), LabelledMesh->CustomDepthStencilValue, 5);
     return true;
 }
 

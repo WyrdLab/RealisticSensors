@@ -86,19 +86,24 @@ float RsThermalSideHeatSources(Texture2D ValuesTex, int Line, int NumSrc, float3
 //   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none)
 //   WorldPos      world position, as M_ThermalPass hands it to MF_ThermalCore (masked to xyz)
 //   ShadowPos     world position, as MF_SunShadowVis reads it
-//   ShadowNormal  vertex world normal, as MF_SunShadowVis reads it; also the normal of the sun, sky and heat-source
-//                 terms (N below)
+//   ShadowNormal  vertex world normal, as MF_SunShadowVis reads it, and of the heat-source term (as M_ThermalPass's
+//                 own vertex normal); turned by FacingSign, the normal of the sun and sky terms (N below)
+//   FacingSign    the material's TwoSidedSign: -1 on the back face of a two-sided material, else 1
 //   TexR          the R channel of the object's heat-pattern texture at the mesh's UV 0 (the material's own sample
 //                 node; the engine's default texture where the object has none, and then not used)
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
 float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
-                     float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float TexR)
+                     float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
+                     float TexR)
 {
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
     // replaces the scene material, so the scene's normal map never reaches it there. Here the scene material's own normal
     // map would reach PixelNormalWS and bend the sun and sky terms: a normal-mapped surface then differed from material
     // mode by up to a quarter of a degree. With the mesh's normal the two modes agreed on it pixel for pixel.
-    const float3 N = normalize(ShadowNormal);
+    // The engine turns PixelNormalWS on a two-sided material's back face (MaterialTemplate.ush, TwoSidedSign), and
+    // M_ThermalPass is two-sided: a back face seen (glass from behind) takes the sun and sky as material mode gives them.
+    // The shadow lookup and the heat sources keep the vertex normal as it is, as material mode reads them.
+    const float3 N = normalize(ShadowNormal) * FacingSign;
     int2 Cell = int2(floor(Column + 0.5), floor(Row + 0.5));
     int Line = (int)floor(IndexTex.Load(int3(Cell, 0)).r + 0.5);
     if (Cell.x < 0 || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
@@ -114,7 +119,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
 
-    float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal, ShadowTex, ShadowTexSampler, S1.x,
+    float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal * FacingSign, ShadowTex, ShadowTexSampler, S1.x,
         ValuesTex.Load(int3(2, 0, 0)), ValuesTex.Load(int3(3, 0, 0)), ValuesTex.Load(int3(4, 0, 0)),
         ValuesTex.Load(int3(5, 0, 0)), ValuesTex.Load(int3(6, 0, 0)), ValuesTex.Load(int3(7, 0, 0)));
 

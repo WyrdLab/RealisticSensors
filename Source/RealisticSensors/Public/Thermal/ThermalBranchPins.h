@@ -19,6 +19,7 @@
 #include "ThermalBranchPins.generated.h"
 
 class UMaterial;
+class UMaterialInstanceConstant;
 
 namespace RS::Thermal::Branch
 {
@@ -61,7 +62,8 @@ namespace RS::Thermal::Branch
 }
 
 /** The scene tool's door to what editor Python cannot reach (Content/Python/thermal_branch_scene.py): the switched
- *  pins' "use constant" flag, and a material's compile errors once its shaders have finished compiling. */
+ *  pins' "use constant" flag, a material's compile errors once its shaders have finished compiling, and an
+ *  instance's opacity mask clip value override. */
 UCLASS()
 class REALISTICSENSORS_API URsThermalBranchPinLibrary : public UBlueprintFunctionLibrary
 {
@@ -95,5 +97,15 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static TArray<FString> CompileErrorsWhenCompiled(UMaterial* Material);
+
+    /**
+     * Give Instance an opacity mask clip value of its own (an override, which editor Python cannot reach: the
+     * overrides' struct is not exposed to it), and update its static permutation. Save it after.
+     * @param Instance  The instance; none changes nothing.
+     * @param Value     The clip value.
+     * @return True when it changed; false when it carried that override already.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static bool SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, float Value);
 #endif
 };
