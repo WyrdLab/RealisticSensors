@@ -32,8 +32,9 @@ that needs (the scene tool, thermal_branch_scene.py, puts them into a project's 
       It names no sensor: any sensor that draws through emissive can sit behind it.
   /RealisticSensors/Materials/MaterialFunctions/MF_ThermalScene
       out: one per value of MPC_ThermalScene that a landscape's thermal look reads (SCENE_READS): the collection's
-           value in a view without the bit, as before; in the thermal view the table's scene line (texels 8 to 10,
-           Thermal/ThermalBranchTable.h, PackSceneLine), and ThermalPassActive is 1 there. So the landscape's thermal
+           value in a view without the bit, as before; in the thermal view the table's scene line (texels 0 to 10,
+           Thermal/ThermalBranchTable.h, PackSceneLine: the sun, its shadow and the terrain), and ThermalPassActive is
+           1 there. So the landscape's thermal
            look is on in the thermal view, behind the same bit, with values the sensor writes into the table, not the
            collection. MF_Thermalize and MF_ThermalEnvT (the plugin's landscape functions) read these values through it
            (route_scene_reads, run here on both); a project's landscape material reads its own through it once the
@@ -69,14 +70,29 @@ P_SIDE = P_FUNCS + "/MF_ThermalSide"
 P_SWITCH = P_FUNCS + "/MF_SensorSwitch"
 P_SCENE = P_FUNCS + "/MF_ThermalScene"
 P_MPC = "/RealisticSensors/Materials/MPC_ThermalScene"
-# The plugin's landscape functions: their reads of SCENE_READS go through MF_ThermalScene.
-LANDSCAPE_FUNCTIONS = (P_FUNCS + "/MF_Thermalize", P_FUNCS + "/MF_ThermalEnvT")
+# The plugin's functions a landscape's thermal look calls: their reads of SCENE_READS go through MF_ThermalScene.
+# MF_ThermalCore (the sun's direction) and MF_SunShadowVis (the sun's shadow) are called by M_ThermalPass too, where the
+# view has no bit and MF_ThermalScene returns the collection's value as it came.
+LANDSCAPE_FUNCTIONS = (P_FUNCS + "/MF_Thermalize", P_FUNCS + "/MF_ThermalEnvT", P_FUNCS + "/MF_ThermalCore",
+                       P_FUNCS + "/MF_SunShadowVis")
 
 # (MPC_ThermalScene parameter = MF_ThermalScene output, its HLSL in the thermal view). NOTE: the texels are
 # PackSceneLine's (Thermal/ThermalBranchTable.h), line 0; a vector parameter keeps (x, y) and has z, w at 0, as the
 # sensor pushes it to the collection in material mode.
 SCENE_READS = (
     ("ThermalPassActive", "1.0"),
+    # NOTE: texel 0's w is the sun's visibility, not the collection's w of Sun_Direction_Toward (1 with a directional
+    # sun, 0 without, when xyz is 0 too): it is rebuilt from xyz, a unit vector or none.
+    ("Sun_Direction_Toward", "float4(ValuesTex.Load(int3(0, 0, 0)).xyz, "
+                             "dot(ValuesTex.Load(int3(0, 0, 0)).xyz, ValuesTex.Load(int3(0, 0, 0)).xyz) > 0.25 ? 1.0 : 0.0)"),
+    ("Sun_Visibility", "ValuesTex.Load(int3(0, 0, 0)).w"),
+    ("SunShadow_Enabled", "ValuesTex.Load(int3(1, 0, 0)).x"),
+    ("SunShadow_Center", "ValuesTex.Load(int3(2, 0, 0))"),
+    ("SunShadow_Right", "ValuesTex.Load(int3(3, 0, 0))"),
+    ("SunShadow_Up", "ValuesTex.Load(int3(4, 0, 0))"),
+    ("SunShadow_Forward", "ValuesTex.Load(int3(5, 0, 0))"),
+    ("SunShadow_Params", "ValuesTex.Load(int3(6, 0, 0))"),
+    ("SunShadow_Bias", "ValuesTex.Load(int3(7, 0, 0))"),
     ("Land_BaseT_C", "ValuesTex.Load(int3(8, 0, 0)).x"),
     ("Land_SolarGain_C", "ValuesTex.Load(int3(8, 0, 0)).y"),
     ("Land_SkyView", "ValuesTex.Load(int3(8, 0, 0)).z"),
@@ -85,7 +101,8 @@ SCENE_READS = (
     ("Land_EnvFieldSize", "float4(ValuesTex.Load(int3(9, 0, 0)).zw, 0.0, 0.0)"),
     ("Land_EnvFieldActive", "ValuesTex.Load(int3(10, 0, 0)).x"),
 )
-SCENE_VECTORS = ("Land_EnvFieldMin", "Land_EnvFieldSize")
+SCENE_VECTORS = ("Land_EnvFieldMin", "Land_EnvFieldSize", "Sun_Direction_Toward", "SunShadow_Center", "SunShadow_Right",
+                 "SunShadow_Up", "SunShadow_Forward", "SunShadow_Params", "SunShadow_Bias")
 # A material's pins a read could feed directly (route_scene_reads).
 MATERIAL_PINS = ("MP_BASE_COLOR", "MP_METALLIC", "MP_SPECULAR", "MP_ROUGHNESS", "MP_ANISOTROPY", "MP_EMISSIVE_COLOR",
                  "MP_OPACITY", "MP_OPACITY_MASK", "MP_NORMAL", "MP_TANGENT", "MP_WORLD_POSITION_OFFSET",
@@ -444,7 +461,7 @@ def build_thermal_scene(values_rt, bit):
 def route_scene_reads(graph):
     """Route a material's or a material function's reads of SCENE_READS through one MF_ThermalScene call: every input
     a read fed (an expression's, a function input's preview, a material's pin) is fed by the call's output of the same
-    name, and the read goes. Reads of the collection's other values (the sun's) stay. Returns the names routed (none
+    name, and the read goes. Reads of the collection's other values stay. Returns the names routed (none
     when the graph had none left: a second run changes nothing)."""
     is_fn = isinstance(graph, unreal.MaterialFunction)
     exprs = list(MEL.get_material_function_expressions(graph) if is_fn else MEL.get_material_expressions(graph))
@@ -497,7 +514,10 @@ def route_scene_reads(graph):
                 raise RuntimeError("could not connect MF_ThermalScene.%s to %s" % (read_name(src), prop))
     for r in reads:
         if is_fn:
-            MEL.delete_material_expression_in_function(graph, r)
+            # NOTE: not MEL.delete_material_expression_in_function: it asserts on a function the engine keeps rooted
+            # (MF_ThermalCore and MF_SunShadowVis, called by the thermal pass material a class default object loads).
+            if not unreal.RsThermalBranchPinLibrary.delete_expression_in_function(graph, r):
+                raise RuntimeError("could not delete a read from %s" % graph.get_path_name())
         else:
             MEL.delete_material_expression(graph, r)
     return sorted({n for _, n in named})

@@ -20,6 +20,9 @@
 
 class UMaterial;
 class UMaterialInstanceConstant;
+class UMaterialParameterCollection;
+class UMaterialExpression;
+class UMaterialFunction;
 
 namespace RS::Thermal::Branch
 {
@@ -58,6 +61,18 @@ namespace RS::Thermal::Branch
      * @return True when the Opacity is wired past the switch; false when it is fed by the switch or not wired (1).
      */
     REALISTICSENSORS_API bool OpacityBypassesSwitch(const UMaterial& Material);
+
+    /**
+     * The first value of a collection that a material's graph reads directly, not through MF_ThermalScene: its own
+     * graph and every function it calls, at any depth (MF_ThermalScene itself excepted). Branch mode accepts a
+     * landscape only when its thermal look reads every value of MPC_ThermalScene through MF_ThermalScene (the table's
+     * scene line): the collection is not written for one capture's view, so a direct read would draw another view's
+     * values.
+     * @param Material    The base material.
+     * @param Collection  The collection (MPC_ThermalScene); null gives none.
+     * @return That value's name; empty when every read of the collection goes through MF_ThermalScene.
+     */
+    REALISTICSENSORS_API FString DirectCollectionRead(const UMaterial& Material, const UMaterialParameterCollection* Collection);
 #endif
 }
 
@@ -107,5 +122,18 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static bool SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, float Value);
+
+    /**
+     * Take one expression out of a material function's graph, as UMaterialEditingLibrary::DeleteMaterialExpressionInFunction
+     * does, also for a function the engine keeps rooted (one a class default object loaded at start, as the thermal
+     * pass material's functions): the engine's call asserts there, marking a rooted object as garbage. The expression
+     * leaves the graph and the package; it is marked garbage only when it is not rooted. Wires into it are not
+     * touched: rewire them first. Save the function after.
+     * @param Function    The function; none changes nothing.
+     * @param Expression  An expression of its graph; another changes nothing.
+     * @return True when it was taken out.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static bool DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression);
 #endif
 };

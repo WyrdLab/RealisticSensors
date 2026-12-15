@@ -42,6 +42,8 @@
 //     sphere is not a surface.
 //   .LateContent — a spawned actor's rescan, a level added to or removed from the sensor's world make the next capture
 //     resolve; another world's levels do not.
+//   .LandscapeDirectRead — DirectCollectionRead names a material's direct read of MPC_ThermalScene, in its graph or a
+//     function it calls, and none through MF_ThermalScene; the plugin's landscape and sun functions read none directly.
 //   .HideShowsWhatThePassDraws — UntaggedFallback Hide (material mode's version:
 //     RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws): the bound mesh is on the show-only list, the
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
@@ -72,6 +74,10 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialFunction.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Control/SensorWorldSubsystem.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture.h"
@@ -724,6 +730,62 @@ bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("another world's levels do not"), Sensor->bBranchRowsDirty);
     Other->DestroyWorld(false);
     Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLandscapeDirectReadTest,
+    "RealisticSensors.Thermal.BranchMode.LandscapeDirectRead",
+    TestFlags)
+bool FRSThermalBranchLandscapeDirectReadTest::RunTest(const FString& Parameters)
+{
+    // A landscape's thermal look must read MPC_ThermalScene through MF_ThermalScene only (the table's scene line):
+    // DirectCollectionRead names a direct read in the material's own graph and in a function it calls, and none in
+    // MF_ThermalScene itself. ResolveBranchRows leaves such a landscape out with it.
+    UMaterialParameterCollection* Mpc = LoadObject<UMaterialParameterCollection>(nullptr,
+        TEXT("/RealisticSensors/Materials/MPC_ThermalScene.MPC_ThermalScene"));
+    UMaterialFunction* Scene = LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalScene.MF_ThermalScene"));
+    UMaterialFunction* Thermalize = LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_Thermalize.MF_Thermalize"));
+    if (!TestNotNull(TEXT("precondition: MPC_ThermalScene"), Mpc) || !TestNotNull(TEXT("and MF_ThermalScene"), Scene)
+        || !TestNotNull(TEXT("and MF_Thermalize"), Thermalize))
+    {
+        return false;
+    }
+    auto MakeMaterial = [](const TCHAR* Name) { return NewObject<UMaterial>(GetTransientPackage(), Name, RF_Transient); };
+    auto Call = [](UMaterial* Mat, UMaterialFunctionInterface* Fn)
+    {
+        UMaterialExpressionMaterialFunctionCall* C = NewObject<UMaterialExpressionMaterialFunctionCall>(Mat);
+        C->MaterialFunction = Fn;
+        Mat->GetExpressionCollection().AddExpression(C);
+    };
+
+    UMaterial* Direct = MakeMaterial(TEXT("RsBranchLandDirect"));
+    Call(Direct, Thermalize);
+    UMaterialExpressionCollectionParameter* Read = NewObject<UMaterialExpressionCollectionParameter>(Direct);
+    Read->Collection = Mpc;
+    Read->ParameterName = FName(TEXT("Land_BaseT_C"));
+    Direct->GetExpressionCollection().AddExpression(Read);
+    TestEqual(TEXT("a direct read of the collection is named"),
+              RS::Thermal::Branch::DirectCollectionRead(*Direct, Mpc), FString(TEXT("Land_BaseT_C")));
+
+    UMaterial* Routed = MakeMaterial(TEXT("RsBranchLandRouted"));
+    Call(Routed, Thermalize);
+    Call(Routed, Scene);
+    TestEqual(TEXT("the plugin's landscape functions read the collection through MF_ThermalScene only"),
+              RS::Thermal::Branch::DirectCollectionRead(*Routed, Mpc), FString());
+    UMaterial* ThroughScene = MakeMaterial(TEXT("RsBranchLandScene"));
+    Call(ThroughScene, Scene);
+    TestEqual(TEXT("MF_ThermalScene's own reads are not direct ones"),
+              RS::Thermal::Branch::DirectCollectionRead(*ThroughScene, Mpc), FString());
+    UMaterial* Core = MakeMaterial(TEXT("RsBranchLandCore"));
+    Call(Core, LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalCore.MF_ThermalCore")));
+    Call(Core, LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SunShadowVis.MF_SunShadowVis")));
+    TestEqual(TEXT("nor do the sun's functions read it directly (the sun is in the scene line too)"),
+              RS::Thermal::Branch::DirectCollectionRead(*Core, Mpc), FString());
     return true;
 }
 

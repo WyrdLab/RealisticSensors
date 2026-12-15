@@ -6575,6 +6575,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
+    TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
 #endif
     // A left-out component is off the capture's list (BranchDrawn) and on the left-out list with its material and why
     // (BranchLeftOutList, written to a file on request: WriteBranchLeftOutList). One the capture would not draw anyway
@@ -6682,6 +6683,37 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                             HideUntagged += bLandDrawable ? 1 : 0;
                             continue;
                         }
+#if WITH_EDITORONLY_DATA
+                        // Every value of MPC_ThermalScene its thermal look reads must come through MF_ThermalScene: the
+                        // collection is not written for one capture's view (another sensor's capture, or material
+                        // mode, writes it), so a direct read would draw values that are not this capture's.
+                        FString DirectRead;
+                        const UMaterialInterface* DirectMaterial = nullptr;
+                        for (UMaterialInterface* M : LandMats)
+                        {
+                            const UMaterial* const Base = M->GetMaterial();
+                            if (!Base) { continue; }
+                            const FString* Found = LandscapeDirectReads.Find(Base);
+                            if (!Found)
+                            {
+                                Found = &LandscapeDirectReads.Add(Base,
+                                    RS::Thermal::Branch::DirectCollectionRead(*Base, Config.ThermalSceneMPC));
+                            }
+                            if (!Found->IsEmpty()) { DirectRead = *Found; DirectMaterial = M; break; }
+                        }
+                        if (!DirectRead.IsEmpty())
+                        {
+                            if (bLandDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(DirectMaterial)); }
+                            LeaveOut(Prim, bLandDrawable, DirectMaterial, FString::Printf(
+                                TEXT("a landscape whose thermal look reads '%s' from MPC_ThermalScene directly, not ")
+                                TEXT("through MF_ThermalScene (run the scene tool)"), *DirectRead), true);
+                            continue;
+                        }
+#else
+                        // NOTE: a cooked build carries no material graph, so this walk cannot see a landscape material
+                        // that reads MPC_ThermalScene directly; the scene tool's routing (route_landscapes in
+                        // Content/Python/thermal_branch_scene.py) is the gate for that.
+#endif
                         LandscapeThermal += bLandDrawable ? 1 : 0;
                         LandscapeMaterials.AddUnique(GetPathNameSafe(LandMats[0]->GetMaterial()));
                         BranchDrawn.Add(Prim);

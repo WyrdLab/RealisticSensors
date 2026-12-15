@@ -2,10 +2,14 @@
 #include "Thermal/ThermalBranchPins.h"
 
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunctionInterface.h"
+#include "Materials/MaterialFunction.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "UObject/Package.h"   // GetTransientPackage
 #include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
 
@@ -92,6 +96,34 @@ namespace RS::Thermal::Branch
         return !(Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SwitchPath);
     }
 
+    FString DirectCollectionRead(const UMaterial& Material, const UMaterialParameterCollection* Collection)
+    {
+        if (!Collection) { return FString(); }
+        // The plugin's scene function, named by its asset (Content/Python/thermal_branch_build.py, P_SCENE).
+        static const FString ScenePath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalScene.MF_ThermalScene");
+        TSet<const UMaterialFunctionInterface*> Seen;
+        TFunction<FString(TConstArrayView<TObjectPtr<UMaterialExpression>>)> Walk =
+            [&](TConstArrayView<TObjectPtr<UMaterialExpression>> Expressions) -> FString
+        {
+            for (const UMaterialExpression* E : Expressions)
+            {
+                if (const UMaterialExpressionCollectionParameter* Read = Cast<UMaterialExpressionCollectionParameter>(E))
+                {
+                    if (Read->Collection == Collection) { return Read->ParameterName.ToString(); }
+                    continue;
+                }
+                const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(E);
+                const UMaterialFunctionInterface* Fn = Call ? Call->MaterialFunction.Get() : nullptr;
+                if (!Fn || Seen.Contains(Fn) || Fn->GetPathName() == ScenePath) { continue; }
+                Seen.Add(Fn);
+                const FString Found = Walk(Fn->GetExpressions());
+                if (!Found.IsEmpty()) { return Found; }
+            }
+            return FString();
+        };
+        return Walk(Material.GetExpressions());
+    }
+
     FString PinName(EMaterialProperty Pin)
     {
         switch (Pin)
@@ -159,6 +191,17 @@ bool URsThermalBranchPinLibrary::SetOpacityMaskClipOverride(UMaterialInstanceCon
     Overrides.OpacityMaskClipValue = Value;
     Instance->Modify();
     Instance->UpdateStaticPermutation(Instance->GetStaticParameters(), Overrides);
+    return true;
+}
+
+bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression)
+{
+    if (!Function || !Expression || !Function->GetExpressions().Contains(Expression)) { return false; }
+    Function->Modify();
+    Function->GetExpressionCollection().RemoveExpression(Expression);
+    // NOTE: out of the package, so the save cannot keep it; garbage only where the engine allows it.
+    Expression->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+    if (!Expression->IsRooted()) { Expression->MarkAsGarbage(); }
     return true;
 }
 #endif
