@@ -84,9 +84,11 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API bool IsSwitchCall(const UMaterialExpression* Expression);
 
     /**
-     * The switched pins whose value does not come from MF_SensorSwitch: the material's own pins, or, for a material
-     * that uses material attributes, its Make Material Attributes node's inputs or its Set Material Attributes node's
-     * attributes (a Set node must also pass the material's own attributes on, through its first input).
+     * The switched pins whose value does not come from MF_SensorSwitch's output of the same name (Emissive for
+     * EmissiveColor): the material's own pins, or, for a material that uses material attributes, its Make Material
+     * Attributes node's inputs or its Set Material Attributes node's attributes (a Set node must also pass the
+     * material's own attributes on, through its first input). A pin fed by another of the switch's outputs (two pins
+     * swapped) is one of them.
      * @param Material  The base material.
      * @return Those pins, in SwitchedPins order; empty when the switch feeds every one.
      */

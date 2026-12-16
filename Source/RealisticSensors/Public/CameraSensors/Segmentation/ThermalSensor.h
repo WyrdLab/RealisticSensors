@@ -1907,6 +1907,7 @@ private:
     friend class FRSThermalBranchMixedComponentTest;
     friend class FRSThermalBranchLateContentTest;
     friend class FRSThermalBranchSceneChangesTest;
+    friend class FRSThermalBranchLeavesOutUnfedPinsTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
@@ -2280,6 +2281,12 @@ private:
      *  out, in the first picture after the change.
      *  @param World  The sensor's world. */
     void NoteBranchSceneChanges(UWorld& World);
+    /** Whether the world is as this sensor's last resolve left it, asked now (NoteBranchSceneChanges's checks, without
+     *  setting anything): no change was told since, and the label generation, the landscape's grass components and the
+     *  world's components are as they were. What get_thermal_left_out answers as "resolved".
+     *  @param World  The sensor's world.
+     *  @return True when the next capture would not resolve again. */
+    bool BranchRowsMatchWorld(const UWorld& World) const;
     /** A level streamed into the sensor's world: its actors were loaded, not spawned, so no spawn tells the sensors of
      *  them. Each is rescanned here (its tags bound, both modes) and the rows are resolved again at the next capture.
      *  @param Level  The level added.
@@ -2328,8 +2335,9 @@ private:
     /** One-line reports already given (unswitched materials, usage flags, textures and heat sources per object, Hide,
      *  library columns, a refusal). */
     TSet<FString> BranchReported;
-    /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, has a
-     *  switched pin that compiles its constant (editor builds), or lacks a usage flag their type needs
+    /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, has
+     *  a switched pin that compiles its constant or is not fed by the switch (editor builds), or lacks a usage flag
+     *  their type needs
      *  (ResolveBranchRows). Hidden from the branch capture only; one the capture would not draw anyway is listed too,
      *  but not counted in the Warning. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchLeftOut;

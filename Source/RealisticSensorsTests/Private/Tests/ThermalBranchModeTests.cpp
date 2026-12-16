@@ -60,7 +60,11 @@
 //   .SceneHashCost — the check's cost on 10,000 mesh components (told, not judged); the hash is stable and moves with
 //     one material.
 //   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's branch-mode sensor,
-//     with its material and reason; a sensor in material mode is not listed.
+//     with its material and reason; a sensor in material mode is not listed; "resolved" is asked when the list is (a
+//     material replaced since the resolve says false before any capture).
+//   .LeavesOutUnfedPins — a material with the column parameter whose switched pins are not fed by the switch's outputs
+//     of their names (no switch call; two outputs swapped) is left out and named once; one wired as the tool wires it
+//     is drawn. Editor builds (the graph is editor-only data).
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
@@ -119,8 +123,20 @@ namespace
     constexpr EAutomationTestFlags TestFlags =
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 
-    /** A material that carries the switch, as far as the walk can tell: the column parameter the scene tool adds. */
-    UMaterial* MakeSwitchedMaterial(const TCHAR* Name, EBlendMode Blend = BLEND_Opaque)
+    /** The output of an expression by its name; 0 when it has none of that name. */
+    int32 OutputIndexNamed(const UMaterialExpression& Expression, const TCHAR* Name)
+    {
+        for (int32 i = 0; i < Expression.Outputs.Num(); ++i)
+        {
+            if (Expression.Outputs[i].OutputName.ToString() == Name) { return i; }
+        }
+        return 0;
+    }
+
+    /** A material that carries the column parameter the scene tool adds and, unless bFeedPins is false, an
+     *  MF_SensorSwitch call whose outputs feed the six switched pins, each from its output of the pin's name, as the
+     *  scene tool wires them. Without the call it is a material the walk judges by its column alone in a cooked build. */
+    UMaterial* MakeSwitchedMaterial(const TCHAR* Name, EBlendMode Blend = BLEND_Opaque, const bool bFeedPins = true)
     {
         UMaterial* Mat = NewObject<UMaterial>(GetTransientPackage(), Name, RF_Transient);
         Mat->BlendMode = Blend;
@@ -128,8 +144,33 @@ namespace
         Column->ParameterName = RS::Thermal::Branch::ColumnParameterName();
         Column->DefaultValue = 0.0f;
         Mat->GetExpressionCollection().AddExpression(Column);
+        UMaterialFunction* SwitchFn = bFeedPins ? LoadObject<UMaterialFunction>(nullptr,
+            TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch")) : nullptr;
+        if (SwitchFn)
+        {
+            UMaterialExpressionMaterialFunctionCall* Call = NewObject<UMaterialExpressionMaterialFunctionCall>(Mat);
+            Mat->GetExpressionCollection().AddExpression(Call);
+            Call->SetMaterialFunction(SwitchFn);
+            UMaterialEditorOnlyData* Data = Mat->GetEditorOnlyData();
+            Data->BaseColor.Connect(OutputIndexNamed(*Call, TEXT("BaseColor")), Call);
+            Data->Metallic.Connect(OutputIndexNamed(*Call, TEXT("Metallic")), Call);
+            Data->Specular.Connect(OutputIndexNamed(*Call, TEXT("Specular")), Call);
+            Data->Roughness.Connect(OutputIndexNamed(*Call, TEXT("Roughness")), Call);
+            Data->EmissiveColor.Connect(OutputIndexNamed(*Call, TEXT("Emissive")), Call);
+            Data->Opacity.Connect(OutputIndexNamed(*Call, TEXT("Opacity")), Call);
+        }
         Mat->UpdateCachedExpressionData();
         return Mat;
+    }
+
+    /** The switch call of a material MakeSwitchedMaterial made, or null. */
+    UMaterialExpressionMaterialFunctionCall* SwitchCallOf(UMaterial& Mat)
+    {
+        for (UMaterialExpression* E : Mat.GetExpressions())
+        {
+            if (RS::Thermal::Branch::IsSwitchCall(E)) { return Cast<UMaterialExpressionMaterialFunctionCall>(E); }
+        }
+        return nullptr;
     }
 
     /** A mesh of two slots, (Solid, Glass), with no render data: the walk reads its slots only. */
@@ -456,20 +497,20 @@ bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameter
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
-    // A switched material whose Emissive is wired (here to a constant node, standing in for the switch) and keeps the
-    // flag, as a material saved in the material editor before the tool wired it does; its Specular is unwired and
-    // keeps the flag too, which is harmless (the pin is a constant either way) and must be left alone.
+    // A switched material whose Emissive is wired to the switch and keeps the flag, as a material saved in the material
+    // editor before the tool wired it does. Another material's Specular is unwired and keeps the flag too, which is
+    // harmless (the pin is a constant either way) and must be left alone.
     UMaterial* Stuck = MakeSwitchedMaterial(TEXT("RsBranchTestStuckPins"));
-    UMaterialExpressionConstant* Wire = NewObject<UMaterialExpressionConstant>(Stuck);
-    Stuck->GetExpressionCollection().AddExpression(Wire);
     UMaterialEditorOnlyData* Data = Stuck->GetEditorOnlyData();
     if (!TestNotNull(TEXT("precondition: the material has editor-only data"), Data)) { return false; }
-    Data->EmissiveColor.Connect(0, Wire);
     Data->EmissiveColor.UseConstant = 1;
-    Data->Specular.UseConstant = 1;
+    UMaterial* Unwired = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestUnwiredFlag"), RF_Transient);
+    UMaterialEditorOnlyData* UnwiredData = Unwired->GetEditorOnlyData();
+    UnwiredData->Specular.UseConstant = 1;
     TArray<EMaterialProperty> Found = RS::Thermal::Branch::SwitchedPinsDrawingTheirConstant(*Stuck);
-    TestEqual(TEXT("the wired pin with the flag is found, the unwired one is not"), Found.Num(), 1);
+    TestEqual(TEXT("the wired pin with the flag is found"), Found.Num(), 1);
     TestTrue(TEXT("it is Emissive"), Found.Num() == 1 && Found[0] == MP_EmissiveColor);
+    TestEqual(TEXT("an unwired pin with the flag is not"), RS::Thermal::Branch::SwitchedPinsDrawingTheirConstant(*Unwired).Num(), 0);
 
     AActor* Owner = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* Mesh = AddCube(Owner, Stuck);
@@ -491,7 +532,8 @@ bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameter
     const TArray<EMaterialProperty> Cleared = RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Stuck);
     TestTrue(TEXT("the clear reaches the wired pin only"), Cleared.Num() == 1 && Cleared[0] == MP_EmissiveColor);
     TestFalse(TEXT("the wired pin compiles its wire now"), Data->EmissiveColor.UseConstant != 0);
-    TestTrue(TEXT("the unwired pin keeps its flag"), Data->Specular.UseConstant != 0);
+    TestEqual(TEXT("the clear leaves an unwired pin alone"), RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Unwired).Num(), 0);
+    TestTrue(TEXT("the unwired pin keeps its flag"), UnwiredData->Specular.UseConstant != 0);
     Sensor->ResolveBranchRows(*Fx.World);
     TestFalse(TEXT("after the clear it is drawn"), LeftOut());
     return true;
@@ -1100,6 +1142,22 @@ bool FRSThermalBranchLeftOutListTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("a sensor in material mode is not listed"), bOtherListed);
     if (!TestNotNull(TEXT("the branch-mode sensor is listed"), Mine)) { return false; }
     TestTrue(TEXT("its rows are resolved"), (*Mine)->GetBoolField(TEXT("resolved")));
+    // "resolved" is asked when the list is: a material replaced since the resolve, before any capture, says false.
+    {
+        UMaterial* Replacement = MakeSwitchedMaterial(TEXT("RsBranchTestListedOther"));
+        UMaterialInterface* Was = Plain->GetMaterial(0);
+        Plain->SetMaterial(0, Replacement);
+        int32 Code2 = 0;
+        FString Message2;
+        const TSharedPtr<FJsonObject> Again = Api->InvokeMethod(TEXT("get_thermal_left_out"), nullptr, Code2, Message2);
+        bool bResolved = true;
+        for (const TSharedPtr<FJsonValue>& V : Again.IsValid() ? Again->GetArrayField(TEXT("sensors")) : TArray<TSharedPtr<FJsonValue>>())
+        {
+            if (V->AsObject()->GetStringField(TEXT("sensor")) == Me) { bResolved = V->AsObject()->GetBoolField(TEXT("resolved")); }
+        }
+        TestFalse(TEXT("a material replaced since the resolve: not resolved, asked before any capture"), bResolved);
+        Plain->SetMaterial(0, Was);
+    }
     TMap<FString, TPair<FString, FString>> ByObject;
     for (const TSharedPtr<FJsonValue>& V : (*Mine)->GetArrayField(TEXT("left_out")))
     {
@@ -1111,6 +1169,62 @@ bool FRSThermalBranchLeftOutListTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the unswitched cube, with its material and why"),
              PlainEntry && !PlainEntry->Key.IsEmpty() && PlainEntry->Value.Contains(TEXT("no thermal switch")));
     TestTrue(TEXT("the smoke, with why"), SmokeEntry && SmokeEntry->Value.Contains(TEXT("light-like")));
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLeavesOutUnfedPinsTest,
+    "RealisticSensors.Thermal.BranchMode.LeavesOutUnfedPins",
+    TestFlags)
+bool FRSThermalBranchLeavesOutUnfedPinsTest::RunTest(const FString& Parameters)
+{
+    // "Carries the switch" is not the column parameter alone (editor builds): a material whose switched pins are not
+    // fed by the switch's outputs of their names draws its own values there in the thermal view. One that has the
+    // parameter and no switch call at all, and one whose BaseColor and Emissive are swapped at the switch, are left
+    // out and each named once (two resolves); one wired as the scene tool wires it is drawn.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    UMaterial* Fed = MakeSwitchedMaterial(TEXT("RsBranchTestFed"));
+    UMaterial* ColumnOnly = MakeSwitchedMaterial(TEXT("RsBranchTestColumnOnly"), BLEND_Opaque, /*bFeedPins=*/false);
+    UMaterial* Swapped = MakeSwitchedMaterial(TEXT("RsBranchTestSwapped"));
+    UMaterialExpressionMaterialFunctionCall* Call = SwitchCallOf(*Swapped);
+    if (!TestNotNull(TEXT("precondition: the switch call"), Call)) { return false; }
+    Swapped->GetEditorOnlyData()->BaseColor.Connect(OutputIndexNamed(*Call, TEXT("Emissive")), Call);
+    Swapped->GetEditorOnlyData()->EmissiveColor.Connect(OutputIndexNamed(*Call, TEXT("BaseColor")), Call);
+    TestEqual(TEXT("a material wired as the tool wires it: every pin fed"),
+              RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Fed).Num(), 0);
+    TestEqual(TEXT("no switch call: no pin fed"), RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*ColumnOnly).Num(), 6);
+    const TArray<EMaterialProperty> SwappedPins = RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Swapped);
+    TestTrue(TEXT("two outputs swapped: those two pins are not fed"), SwappedPins.Num() == 2
+             && SwappedPins.Contains(MP_BaseColor) && SwappedPins.Contains(MP_EmissiveColor));
+
+    UStaticMeshComponent* FedMesh = AddCube(Fx.World->SpawnActor<AActor>(), Fed);
+    UStaticMeshComponent* ColumnOnlyMesh = AddCube(Fx.World->SpawnActor<AActor>(), ColumnOnly);
+    UStaticMeshComponent* SwappedMesh = AddCube(Fx.World->SpawnActor<AActor>(), Swapped);
+    if (!TestNotNull(TEXT("precondition: the cube mesh loaded"), FedMesh->GetStaticMesh().Get())) { return false; }
+    auto LeftOut = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchLeftOut.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    AddExpectedMessagePlain(TEXT("are not fed by the switch's outputs of their names"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 2);
+    AddExpectedMessagePlain(TEXT("2 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("the fed material's cube is drawn"), LeftOut(FedMesh));
+    TestTrue(TEXT("the column-only material's cube is left out"), LeftOut(ColumnOnlyMesh));
+    TestTrue(TEXT("the swapped material's cube is left out"), LeftOut(SwappedMesh));
+    const bool bNamed = Sensor->BranchLeftOutList.ContainsByPredicate([](const UThermalSensor::FBranchLeftOutEntry& E)
+    {
+        return E.Material.Contains(TEXT("RsBranchTestSwapped")) && E.Reason.Contains(TEXT("not fed by the thermal switch"));
+    });
+    TestTrue(TEXT("listed with its material and why"), bNamed);
     Sensor->LeaveBranchWorld();
     return true;
 }

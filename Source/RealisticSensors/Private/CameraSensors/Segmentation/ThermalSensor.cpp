@@ -6214,7 +6214,7 @@ TSharedRef<FJsonObject> UThermalSensor::BranchLeftOutJson(const UWorld& World)
         }
         TSharedRef<FJsonObject> One = MakeShared<FJsonObject>();
         One->SetStringField(TEXT("sensor"), FString::Printf(TEXT("%s.%s"), *GetNameSafe(Sensor->GetOwner()), *Sensor->GetName()));
-        One->SetBoolField(TEXT("resolved"), !Sensor->bBranchRowsDirty);
+        One->SetBoolField(TEXT("resolved"), Sensor->BranchRowsMatchWorld(World));
         TArray<TSharedPtr<FJsonValue>> List;
         for (const FBranchLeftOutEntry& E : Sensor->BranchLeftOutList)
         {
@@ -6549,6 +6549,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
+    TMap<const UMaterial*, TArray<EMaterialProperty>> UnfedPins;      // switched pins the switch does not feed
     TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
 #endif
     // A left-out component is off the capture's list (BranchDrawn) and on the left-out list with its material and why
@@ -6722,6 +6723,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                 bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
                 {
                     TArray<UMaterialInterface*> Mats;
+                    // NOTE: a component's overlay material (UMeshComponent::OverlayMaterial, and its slots') is not
+                    // judged: measured on two test scenes, a see-through overlay put on a live drawn mesh changed about
+                    // 53,000 pixels of the colour camera's picture and none of the thermal picture, in both modes, so
+                    // leaving such a component out would lose a surface the thermal view draws right. Why the thermal
+                    // captures do not draw it is not known.
                     if (Mesh)
                     {
                         for (int32 i = 0; i < Mesh->GetNumMaterials(); ++i) { Mats.Add(Mesh->GetMaterial(i)); }
@@ -6804,6 +6810,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                                 Unswitched(SlotMat, TEXT("a switched pin still compiles its constant (run the scene tool)"));
                                 continue;
                             }
+                            // A material whose switched pins are not all fed by the switch's outputs of their names
+                            // (a pin wired around the switch, two outputs swapped) draws its own value on those pins
+                            // in the thermal view: left out as an unswitched one is, named once per material.
+                            const TArray<EMaterialProperty>* Unfed = UnfedPins.Find(BaseMat);
+                            if (!Unfed) { Unfed = &UnfedPins.Add(BaseMat, RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*BaseMat)); }
+                            if (Unfed->Num() > 0)
+                            {
+                                Unswitched(SlotMat, TEXT("a switched pin is not fed by the thermal switch (run the scene tool)"));
+                                continue;
+                            }
                             // A see-through slot whose Opacity reaches the thermal view past the switch (a material
                             // edited before the switch carried Opacity) would mix with what is behind it.
                             if (bSeeThrough && RS::Thermal::Branch::OpacityBypassesSwitch(*BaseMat))
@@ -6820,8 +6836,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
                         }
 #else
                         // NOTE: a cooked build carries no editor-only data, so this walk cannot see a switched pin that
-                        // still compiles its constant (it draws 0.018 grey, read as a wrong number). The scene tool's
-                        // check (check_edit in Content/Python/thermal_branch_scene.py) is the gate for that.
+                        // still compiles its constant (it draws 0.018 grey, read as a wrong number), nor one the switch
+                        // does not feed: it judges a material by its column parameter alone. The scene tool's check
+                        // (check_edit in Content/Python/thermal_branch_scene.py) is the gate for both.
 #endif
                         // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage
                         // flag the slot's own material lacks is drawn with the engine's DEFAULT material. A pure read of
@@ -7113,6 +7130,22 @@ void UThermalSensor::ResolveBranchRows(UWorld& World)
         }
     }
 #if WITH_EDITORONLY_DATA
+    for (const TPair<const UMaterial*, TArray<EMaterialProperty>>& Pair : UnfedPins)
+    {
+        if (Pair.Value.Num() == 0) { continue; }
+        TArray<FString> PinNames;
+        for (const EMaterialProperty Pin : Pair.Value) { PinNames.Add(PinName(Pin)); }
+        const FString Joined = FString::Join(PinNames, TEXT(", "));
+        if (!BranchReported.Contains(TEXT("unfedpins:") + Pair.Key->GetPathName() + Joined))
+        {
+            BranchReported.Add(TEXT("unfedpins:") + Pair.Key->GetPathName() + Joined);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[branch] %s: '%s' carries the thermal switch, but its %s are not fed by the switch's ")
+                TEXT("outputs of their names, so the thermal view would draw its own value there. Its components are ")
+                TEXT("left out. Run the scene tool (Content/Python/thermal_branch_scene.py) on it."),
+                *GetName(), *Pair.Key->GetPathName(), *Joined);
+        }
+    }
     for (const TPair<const UMaterial*, TArray<EMaterialProperty>>& Pair : ConstantPins)
     {
         if (Pair.Value.Num() == 0) { continue; }
@@ -7273,6 +7306,13 @@ uint64 UThermalSensor::SceneComponentsHash(const UWorld& World)
         });
     }
     return Sum;
+}
+
+bool UThermalSensor::BranchRowsMatchWorld(const UWorld& World) const
+{
+    const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
+    return !bBranchRowsDirty && (Labels ? Labels->GetLabelGeneration() : 0) == BranchRowsLabelGeneration
+        && GrassComponentsHash(World) == BranchGrassHash && SceneComponentsHash(World) == BranchSceneHash;
 }
 
 void UThermalSensor::NoteBranchSceneChanges(UWorld& World)

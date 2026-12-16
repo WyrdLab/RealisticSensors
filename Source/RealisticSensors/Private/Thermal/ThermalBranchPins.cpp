@@ -166,7 +166,15 @@ namespace RS::Thermal::Branch
             {
                 In = SetInput(*Set, Pin);
             }
-            if (!In || !IsSwitchCall(In->Expression)) { Out.Add(Pin); }
+            if (!In || !IsSwitchCall(In->Expression)) { Out.Add(Pin); continue; }
+            // The switch's output of this pin's name, not another one (BaseColor wired from its Emissive draws the
+            // wrong value in every view): MF_SensorSwitch names its outputs as the pins, Emissive for EmissiveColor.
+            const FString Want = Pin == MP_EmissiveColor ? FString(TEXT("Emissive")) : PinName(Pin);
+            const TArray<FExpressionOutput>& Outputs = In->Expression->Outputs;
+            if (!Outputs.IsValidIndex(In->OutputIndex) || Outputs[In->OutputIndex].OutputName.ToString() != Want)
+            {
+                Out.Add(Pin);
+            }
         }
         return Out;
     }
