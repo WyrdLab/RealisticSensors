@@ -78,6 +78,11 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   9. edits the materials no map places, which the game puts on objects at run time: those `materials` names and every
      material under the folders `folders` names (run_sweep; reported under `swept`).
 
+A material whose edit fails its check (check_edit: a failed compile, past the 64-texture limit, a pin the switch does
+not feed) is put back (read again from its file, or a copy this run made deleted), refused by name with the reason,
+and the run goes on (put_back_failed_edit). Garbage is collected between materials. The report is written whatever
+happens, with what the run did up to an exception.
+
 The way back: thermal_branch_restore.py, with plain Python and the editor closed, checks every file first (each still
 as the tool left it, each backup whole), then puts every backed-up file back, deletes every file the tool made, checks
 each restored file by its sha256 (the manifest's), and retires the manifest.
@@ -584,6 +589,27 @@ def edit_base(target, column, entry, see_through_users, usage_flags):
     entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
     entry["samplers"] = st.get_editor_property("num_samplers")
     return target_changed
+
+
+def put_back_failed_edit(target, entry, error):
+    """A material whose edit failed its check (edit_base raised: a failed compile, past the 64-texture limit, a pin the
+    switch does not feed) is put back as it was before this run: a copy this run made is deleted, any other material
+    read again from its file (nothing is saved before every material of a map is edited). It is refused, by name, with
+    the reason; the run goes on."""
+    path = path_of(target)
+    if entry.get("copied"):
+        EAL.delete_asset(path)
+        back = "the copy this run made deleted"
+    else:
+        reloaded, err = unreal.EditorLoadingAndSavingUtils.reload_packages(
+            [target.get_package()], unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
+        back = "read again from its file" if reloaded else "NOT read again from its file: %s" % err
+    for k in ("nodes_added", "pins_added", "constant_pins_cleared", "nearest_surface_set", "usage_set",
+              "thin_glass_routed", "pixel_instructions", "samplers", "copy", "copied"):
+        entry.pop(k, None)
+    entry.update(state="refused", why="its edit failed the check and was put back (%s): %s" % (back, error),
+                 put_back=back)
+    log("%s: REFUSED, put back (%s): %s" % (path, back, error))
 
 
 def switch_call(mat):
@@ -1107,8 +1133,13 @@ def run_map(map_path, cfg, libs, report):
         if cfg.get("dry_run"):
             entry.update(state="would edit", column=column)
             continue
-        target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
-                                   {usage_needed(c) for _, c, _, _ in uses} - {None})
+        unreal.SystemLibrary.collect_garbage()   # between materials: the editor's handles do not run out on a city
+        try:
+            target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
+                                       {usage_needed(c) for _, c, _, _ in uses} - {None})
+        except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
+            put_back_failed_edit(target, entry, e)
+            continue
         if target_changed:
             changed.append(target.get_package())
         # The copies of the instances the project cannot edit, chained onto the copy of the original; the project's
@@ -1280,8 +1311,14 @@ def run_sweep(cfg, libs, report):
             continue
         entry = report["materials"].setdefault(base_path, {"maps": [], "slots": 0})
         entry.setdefault("swept", []).extend(names)
-        if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set()):
-            changed.append(base.get_package())
+        unreal.SystemLibrary.collect_garbage()   # between materials, as in run_map
+        try:
+            if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set()):
+                changed.append(base.get_package())
+        except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
+            put_back_failed_edit(base, entry, e)
+            swept.update({n: "refused: " + entry["why"] for n in names})
+            continue
         for m in mats:
             mp = path_of(m)
             if isinstance(m, unreal.MaterialInstanceConstant):
@@ -1307,10 +1344,16 @@ def run_sweep(cfg, libs, report):
         backup_and_save(cfg["backup_dir"], changed, report)
 
 
-def run(cfg):
-    report = {"maps": cfg.get("maps") or [], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
-              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {},
-              "partitioned": {}, "not_drawn": {}, "not_surfaces": {}, "actor_files": {}}
+def new_report():
+    """The report's empty form."""
+    return {"maps": [], "materials": {}, "components": {}, "backed_up": [], "new_files": [], "saved_packages": [],
+            "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {}, "partitioned": {},
+            "not_drawn": {}, "not_surfaces": {}, "actor_files": {}}
+
+
+def run(cfg, report):
+    """Run the tool on cfg, filling report (new_report) as it goes, so that a run that dies leaves what it did."""
+    report["maps"] = cfg.get("maps") or []
     if cfg.get("build"):
         report["build"] = build_mod.build()
     libs = Libraries(cfg.get("libraries"))
@@ -1329,25 +1372,26 @@ def run(cfg):
         log("swept %s: %s" % (p, state))
     for m, us in sorted(report["unswitched"].items()):
         log("%s draws %d material(s) with no switch%s" % (m, len(us), (": " + ", ".join(us)) if us else ""))
-    return report
 
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    result = {}
+    result = new_report()   # written whatever happens: what the run did up to an exception included
     try:
         with open(os.path.join(OUT_DIR, "scene_config.json"), "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
-        result.update(run(cfg))
+        run(cfg, result)
         result["status"] = "ok"
     except Exception:  # noqa: BLE001 - reported in the result file
         result.update(status="error", traceback=traceback.format_exc())
         unreal.log_error("[BRANCH-SCENE] FAILED:\n" + result["traceback"])
-    result["log"] = LOG + build_mod.LOG
-    with open(os.path.join(OUT_DIR, "scene_result.json"), "w", encoding="utf-8") as fh:
-        json.dump(result, fh, indent=2, default=str)
-    unreal.log("[BRANCH-SCENE] DONE status=%s" % result["status"])
-    unreal.SystemLibrary.quit_editor()
+    try:
+        result["log"] = LOG + build_mod.LOG
+        with open(os.path.join(OUT_DIR, "scene_result.json"), "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2, default=str)
+        unreal.log("[BRANCH-SCENE] DONE status=%s" % result["status"])
+    finally:
+        unreal.SystemLibrary.quit_editor()
 
 
 if __name__ == "__main__":
