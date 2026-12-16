@@ -10,6 +10,9 @@ It checks everything first and changes nothing unless every check passes; a refu
   - every file the tool changed is in the project and still holds what the tool left (a file edited since is refused:
     `--force` overwrites it, and names it);
   - every file the tool made that is still there holds what the tool left (the same, with `--force`);
+  - a save that did not finish left no sha256 of what it wrote: a file it made that is there, and a file it changed
+    that is not its original, are refused (the same, with `--force`): nothing tells the tool's half-written file from
+    an edit made since;
   - every backup is there and holds the original's sha256.
 Then it deletes the files the tool made, copies the backups back, checks each restored file by its sha256, and retires
 the manifest with its backups into <backup_dir>/restored-<UTC time>/, so that the tool's next run into the same folder
@@ -89,7 +92,10 @@ def check(backup_dir, manifest, project, force):
                                                                                          rec["original"])])
             continue
         now = sha256_of(dst)
-        if rec["left"] is not None and now != rec["left"] and now != rec["original"]:
+        if rec["left"] is None and now != rec["original"]:
+            (forced if force else refusals).append([rel, "a save of the tool that did not finish: no record of what it "
+                                                    "wrote, and the file is not the original (sha256 %s)" % now])
+        elif rec["left"] is not None and now != rec["left"] and now != rec["original"]:
             (forced if force else refusals).append([rel, "edited since the tool left it (sha256 %s, the tool left %s)"
                                                     % (now, rec["left"])])
     for rel, left in sorted(manifest["new_files"].items()):
@@ -100,7 +106,10 @@ def check(backup_dir, manifest, project, force):
         if not os.path.isfile(f):
             continue   # gone already: nothing to delete
         now = sha256_of(f)
-        if left is not None and now != left:
+        if left is None:
+            (forced if force else refusals).append([rel, "a file the tool made in a save that did not finish: no "
+                                                    "record of what it wrote (sha256 %s)" % now])
+        elif now != left:
             (forced if force else refusals).append([rel, "a file the tool made, edited since (sha256 %s, the tool "
                                                     "left %s)" % (now, left)])
     return refusals, forced

@@ -3,7 +3,7 @@ with a stand-in for the editor's module) and the restore (Content/Python/thermal
 
 A restore puts the originals back, deletes what the tool made, checks each file by its sha256 and retires its manifest.
 It refuses, naming the file and touching nothing, when: a file was edited after the tool; a file the tool made was
-edited since; the project folder given is not the project; a backup is damaged or missing; a manifest path leaves the
+edited since; a save died and left no record of what it wrote; the project folder given is not the project; a backup is damaged or missing; a manifest path leaves the
 project. `--force` overwrites an edited file and names it. The tool, run again on a restored backup folder, backs up the
 user's version; run again on a file edited since it left it, it refuses."""
 import hashlib
@@ -165,15 +165,23 @@ def test_a_manifest_path_that_leaves_the_project_is_refused(env, rel):
     assert victim.exists() and env.copy.exists() and env.asset.read_bytes() == b"v1+switch"
 
 
-def test_a_save_that_dies_leaves_the_made_files_on_record(env):
+@pytest.mark.parametrize("written", ["copy", "asset"])
+def test_a_save_that_dies_is_named_and_restored_only_with_force(env, written):
+    """A save that died left no sha256 of what it wrote: a file it may have written that is not the original (a made
+    file that is there, a changed file that differs from its original) is named and refused without --force."""
     def die(_packages, _only_dirty):
-        env.copy.write_bytes(b"half a copy")
+        (env.copy if written == "copy" else env.asset).write_bytes(b"half a save")
         raise RuntimeError("the editor died in the save")
 
     sys.modules["unreal"].EditorLoadingAndSavingUtils.save_packages.side_effect = die
     with pytest.raises(RuntimeError):
         env.tool(b"v1+switch")
     manifest = json.loads((env.backup / "manifest.json").read_text())
-    assert "Content/Copy.uasset" in manifest["new_files"]
-    rc, _ = _restore(env)
-    assert rc == 0 and not env.copy.exists() and env.asset.read_bytes() == b"v1"
+    assert "Content/Copy.uasset" in manifest["new_files"], "the made files are on record"
+    named = "Content/Copy.uasset" if written == "copy" else "Content/M.uasset"
+    rc, result = _restore(env)
+    assert rc == 1 and _refused(result) == {named}
+    assert (env.copy if written == "copy" else env.asset).read_bytes() == b"half a save", "nothing touched"
+    rc, result = _restore(env, "--force")
+    assert rc == 0 and [rel for rel, _ in result["forced"]] == [named]
+    assert not env.copy.exists() and env.asset.read_bytes() == b"v1"
