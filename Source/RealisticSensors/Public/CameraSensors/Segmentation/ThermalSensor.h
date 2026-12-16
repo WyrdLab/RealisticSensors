@@ -793,6 +793,9 @@ struct REALISTICSENSORS_API FThermalMemberMID
     UPROPERTY()
     TWeakObjectPtr<AActor> Actor;
 
+    /** The type's material bundle its level is registered with (a re-registration for a moved actor takes it). */
+    FMaterialThermal Mat;
+
     /** Set by the capture swap loop every time it resolves this actor to this key, cleared by the
      *  post-walk sweep. FALSE after a complete walk means the actor STOPPED resolving to that type
      *  — retagged, hidden, its library binding changed — which is when an unpinned member level is
@@ -1771,6 +1774,14 @@ protected:
      * seeded by nobody renders its struct default — or a stale pin — for the whole of a run at
      * clock rate 0.
      */
+    /** A member's level registered again at its actor, when it is gone, has no probe, or its probe is more than 1 m
+     *  from the actor, and cold-started when that register armed it (EnsureMemberMID's hit, shared with branch mode's
+     *  FollowBranchMembers).
+     *  @param MemberKey  The member's level key.
+     *  @param Entry      Its entry (its Mat is registered).
+     *  @param Owner      Its actor. */
+    void RestampMemberIfMoved(const FThermalLevelKey& MemberKey, FThermalMemberMID& Entry, AActor& Owner);
+
     UMaterialInstanceDynamic* EnsureMemberMID(const FThermalPooledSlot& Pooled, AActor* Owner,
                                               UMaterialInstanceDynamic* PooledMID,
                                               const FVector& SunDirToward, bool bActorBound,
@@ -2408,6 +2419,17 @@ private:
      *  @return False when every actor must be walked instead (no states kept, or more than an eighth of the actors and
      *          at least 64 changed). */
     bool FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor);
+    /** A member level's probe follows its actor in branch mode as material mode's swap walk makes it (EnsureMemberMID
+     *  at every capture): each member whose actor moved more than 1 m from its probe is registered again there
+     *  (RestampMemberIfMoved). Branch mode walks only on a change, and a move changes no row. Called per capture.
+     *  Cost: one level look-up per member, and for each moved member a registration (the DEBT at EnsureMemberMID). */
+    void FollowBranchMembers();
+    /** The sensor's settings and its library's and palette's contents as a hash (their bytes, object references by
+     *  address): a change while the sensor runs makes every row resolve again (NoteBranchSceneChanges).
+     *  @return The hash. */
+    uint64 BranchSettingsHash() const;
+    /** BranchSettingsHash at the last walk of every actor. */
+    uint64 BranchSettingsHashAtResolve = 0;
 
 public:
     /** The world's components as an order-independent hash: each registered primitive component of each actor, by its

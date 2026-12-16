@@ -1,4 +1,6 @@
 #include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Serialization/ObjectWriter.h"   // BranchSettingsHash
+#include "Hash/CityHash.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalRadiancePipeline.h"
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalWorldSubsystem.h"
@@ -4092,6 +4094,94 @@ int32 UThermalSensor::ReleaseOrphanedActorMIDBindings()
     return NumSwept;
 }
 
+void UThermalSensor::RestampMemberIfMoved(const FThermalLevelKey& MemberKey, FThermalMemberMID& Entry, AActor& Owner)
+{
+    UWorld* World = GetWorld();
+    UThermalWorldSubsystem* ThermalSubsys = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!ThermalSubsys) { return; }
+    const FThermalLevel* Live = ThermalSubsys->GetLevel(MemberKey);
+    const FVector Here = Owner.GetActorLocation();
+    // 1 m: under the scale anything in the environment field varies on, and far enough above
+    // the jitter of a nominally static actor to keep a rock's cache entry for the whole run.
+    constexpr double ProbeRestampToleranceSq = 100.0 * 100.0;
+    const bool bNeedsRegister =
+        !Live || !Live->bHasProbe
+        || FVector::DistSquared(Live->EnvProbeLocation, Here) > ProbeRestampToleranceSq;
+    if (bNeedsRegister)
+    {
+        const bool bRecreated = (Live == nullptr);
+        RegisterLevelKey(MemberKey, Entry.Mat, Here);
+
+        // WHO SEEDS IT is the registry's answer, not "did I just create it". RegisterLevel
+        // arms the cold-start sentinel (LastThermalSeconds < 0) in TWO cases: a level it
+        // created, and an existing UNPINNED level whose level-consumed material changed —
+        // which is exactly what a pin-created member level looks like the moment this call
+        // hands it its type's FMaterialThermal. Seeding only on re-create left that second
+        // one armed and never fired: `Tick` advances levels only while the clock RUNS, every
+        // stage pins its hour at rate 0, and the level would render the stale pinned number
+        // for the rest of the run. A key created or re-seeded under a frozen clock must be
+        // cold-started by whoever did it.
+        const FThermalLevel* After = ThermalSubsys->GetLevel(MemberKey);
+        // NOT a level that is holding a non-finite value (the non-finite hold's latches): a held
+        // seed KEEPS the cold-start sentinel on purpose, so it is retried at the next advance. Taken
+        // as "armed" here it logged a false "cold-started at its equilibrium" and ran a world-wide
+        // RequestColdStart on every probe move over 1 m, all to be held again (review fix,
+        // 2026-11-01). Test: RealisticSensors.Thermal.SolarShape.HeldMemberNotReseededOnMove.
+        // The DEEP latch counts only for a level whose surface reads its ground: a no-ground level's
+        // held ground holds nothing it renders, and its surface seeds. A material change clears both
+        // latches (RegisterLevel: a new episode), so a stale latch cannot swallow the seed it is owed.
+        const bool bHoldingNonFinite = After
+            && (After->bHoldingNonFinite
+                || (After->bDeepHoldingNonFinite && RS::Thermal::HasGroundTerm(After->Mat.GroundThermalInertia_tiu)));
+        if (After && After->LastThermalSeconds < 0.0 && !bHoldingNonFinite)
+        {
+            // LOUD for the re-create, because the number the actor renders after it is NOT
+            // its history: the level comes back at its equilibrium for the current hour and
+            // everything it had integrated is gone. Silent, that is a level which "just looks
+            // a bit different" between two frames of the same run. The re-seed of a
+            // pin-created level is ordinary adoption, so it goes at Log.
+            if (bRecreated)
+            {
+                UE_LOG(LogRealisticSensors, Warning,
+                    TEXT("ThermalSensor[material]: MEMBER level (scope=%d name=%s class_id=%d "
+                         "actor=%s) had gone while its MID was still live — another "
+                         "material-mode sensor's sweep removed it — so it is re-created COLD "
+                         "at its equilibrium and its accumulated history is lost. "
+                         "Ref: ADR-0027 2b."),
+                    (int32)MemberKey.Scope, *MemberKey.Name.ToString(), (int32)MemberKey.ClassId,
+                    *MemberKey.Actor.ToString());
+            }
+            else
+            {
+                UE_LOG(LogRealisticSensors, Log,
+                    TEXT("ThermalSensor[material]: MEMBER level (scope=%d name=%s class_id=%d "
+                         "actor=%s) took its type's material and probe (it had a client's pin "
+                         "and nothing else) — cold-started at its equilibrium. "
+                         "Ref: ADR-0027 2b."),
+                    (int32)MemberKey.Scope, *MemberKey.Name.ToString(), (int32)MemberKey.ClassId,
+                    *MemberKey.Actor.ToString());
+            }
+            // Seeded — and its MID re-pushed — through the SAME deferral the mint below uses,
+            // because a level created mid-walk cannot be seeded during it.
+            ThermalSubsys->RequestColdStart();
+            if (ColdStartScopesHeld > 0)
+            {
+                MIDsMintedDuringWalk.Emplace(Entry.MID, MemberKey);
+            }
+        }
+    }
+}
+
+void UThermalSensor::FollowBranchMembers()
+{
+    // Material mode re-stamps a moved member's probe at every capture, through its swap walk (EnsureMemberMID); branch
+    // mode walks only on a change, and a move is none (the rows do not change), so it follows its members here.
+    for (TPair<FThermalLevelKey, FThermalMemberMID>& Pair : MemberMIDs)
+    {
+        if (AActor* Owner = Pair.Value.Actor.Get()) { RestampMemberIfMoved(Pair.Key, Pair.Value, *Owner); }
+    }
+}
+
 UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSlot& Pooled,
                                                           AActor* Owner,
                                                           UMaterialInstanceDynamic* PooledMID,
@@ -4161,77 +4251,8 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
         // cache signature and give the registry a probe-only update that does not drop the entry;
         // then neither case needs a re-registration. Pay it when a moving object's absolute
         // matters — M1's vehicles are the first that could.
-        const FThermalLevel* Live = ThermalSubsys->GetLevel(MemberKey);
-        const FVector Here = Owner->GetActorLocation();
-        // 1 m: under the scale anything in the environment field varies on, and far enough above
-        // the jitter of a nominally static actor to keep a rock's cache entry for the whole run.
-        constexpr double ProbeRestampToleranceSq = 100.0 * 100.0;
-        const bool bNeedsRegister =
-            !Live || !Live->bHasProbe
-            || FVector::DistSquared(Live->EnvProbeLocation, Here) > ProbeRestampToleranceSq;
-        if (bNeedsRegister)
-        {
-            const bool bRecreated = (Live == nullptr);
-            RegisterLevelKey(MemberKey, Pooled.Mat, Here);
-
-            // WHO SEEDS IT is the registry's answer, not "did I just create it". RegisterLevel
-            // arms the cold-start sentinel (LastThermalSeconds < 0) in TWO cases: a level it
-            // created, and an existing UNPINNED level whose level-consumed material changed —
-            // which is exactly what a pin-created member level looks like the moment this call
-            // hands it its type's FMaterialThermal. Seeding only on re-create left that second
-            // one armed and never fired: `Tick` advances levels only while the clock RUNS, every
-            // stage pins its hour at rate 0, and the level would render the stale pinned number
-            // for the rest of the run. A key created or re-seeded under a frozen clock must be
-            // cold-started by whoever did it.
-            const FThermalLevel* After = ThermalSubsys->GetLevel(MemberKey);
-            // NOT a level that is holding a non-finite value (the non-finite hold's latches): a held
-            // seed KEEPS the cold-start sentinel on purpose, so it is retried at the next advance. Taken
-            // as "armed" here it logged a false "cold-started at its equilibrium" and ran a world-wide
-            // RequestColdStart on every probe move over 1 m, all to be held again (review fix,
-            // 2026-11-01). Test: RealisticSensors.Thermal.SolarShape.HeldMemberNotReseededOnMove.
-            // The DEEP latch counts only for a level whose surface reads its ground: a no-ground level's
-            // held ground holds nothing it renders, and its surface seeds. A material change clears both
-            // latches (RegisterLevel: a new episode), so a stale latch cannot swallow the seed it is owed.
-            const bool bHoldingNonFinite = After
-                && (After->bHoldingNonFinite
-                    || (After->bDeepHoldingNonFinite && RS::Thermal::HasGroundTerm(After->Mat.GroundThermalInertia_tiu)));
-            if (After && After->LastThermalSeconds < 0.0 && !bHoldingNonFinite)
-            {
-                // LOUD for the re-create, because the number the actor renders after it is NOT
-                // its history: the level comes back at its equilibrium for the current hour and
-                // everything it had integrated is gone. Silent, that is a level which "just looks
-                // a bit different" between two frames of the same run. The re-seed of a
-                // pin-created level is ordinary adoption, so it goes at Log.
-                if (bRecreated)
-                {
-                    UE_LOG(LogRealisticSensors, Warning,
-                        TEXT("ThermalSensor[material]: MEMBER level (scope=%d name=%s class_id=%d "
-                             "actor=%s) had gone while its MID was still live — another "
-                             "material-mode sensor's sweep removed it — so it is re-created COLD "
-                             "at its equilibrium and its accumulated history is lost. "
-                             "Ref: ADR-0027 2b."),
-                        (int32)MemberKey.Scope, *MemberKey.Name.ToString(), (int32)MemberKey.ClassId,
-                        *MemberKey.Actor.ToString());
-                }
-                else
-                {
-                    UE_LOG(LogRealisticSensors, Log,
-                        TEXT("ThermalSensor[material]: MEMBER level (scope=%d name=%s class_id=%d "
-                             "actor=%s) took its type's material and probe (it had a client's pin "
-                             "and nothing else) — cold-started at its equilibrium. "
-                             "Ref: ADR-0027 2b."),
-                        (int32)MemberKey.Scope, *MemberKey.Name.ToString(), (int32)MemberKey.ClassId,
-                        *MemberKey.Actor.ToString());
-                }
-                // Seeded — and its MID re-pushed — through the SAME deferral the mint below uses,
-                // because a level created mid-walk cannot be seeded during it.
-                ThermalSubsys->RequestColdStart();
-                if (ColdStartScopesHeld > 0)
-                {
-                    MIDsMintedDuringWalk.Emplace(Existing->MID, MemberKey);
-                }
-            }
-        }
+        Existing->Mat = Pooled.Mat;
+        RestampMemberIfMoved(MemberKey, *Existing, *Owner);
         return Existing->MID;
     }
 
@@ -4279,6 +4300,7 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
     FThermalMemberMID Entry;
     Entry.MID            = MID;
     Entry.Actor          = Owner;
+    Entry.Mat            = Pooled.Mat;
     Entry.bSeenThisWalk  = true;
     MemberMIDs.Add(MemberKey, Entry);
 
@@ -7055,11 +7077,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 }
 
                 // The swap walk's own skip: a hidden mesh mints no member level, as in material mode. It keeps the
-                // key it holds, unchanged (FSensorCells::KeepKey), so when it is shown again it draws its own values
-                // of its last resolve, never another object's; a row no other row holds goes back to 0, its kind's.
-                // DEBT: until the next resolve a mesh shown again draws the values of its last resolve, and background
-                // where its value set has gone since (a member level swept while it was hidden). The proper version
-                // resolves on a visibility change, which RS is not told of today.
+                // key it holds, unchanged (FSensorCells::KeepKey); a row no other row holds goes back to 0, its kind's.
+                // Its visibility is part of the capture's check of the world (ComponentHash), so the capture after it
+                // is shown again resolves it afresh, before the picture.
                 if (!Mesh->IsVisible())
                 {
                     const FString* HeldKey = Shared.Rows.SensorKeyOf(this, Mesh);
@@ -7210,6 +7230,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     if (!bPartial)
     {
         BranchActorHashes.Reset();
+        BranchSettingsHashAtResolve = BranchSettingsHash();
     }
     else
     {
@@ -7494,18 +7515,33 @@ uint64 UThermalSensor::ComponentHash(const UPrimitiveComponent& Prim)
         return X ^ (X >> 31);
     };
     // Identity: the address and the object's index (a component made again at a freed address takes a new index
-    // unless the slot was freed too).
+    // unless the slot was freed too); and whether it is visible (a mesh shown again is resolved before the picture).
     uint64 H = Mix(UPTRINT(&Prim) ^ (uint64(uint32(Prim.GetUniqueID())) << 48));
+    H = Mix(H ^ (Prim.IsVisible() ? 0x5bd1e995ull : 0ull));
     if (const UMeshComponent* Mesh = Cast<UMeshComponent>(&Prim))
     {
+        // What decides a slot's material, read directly: the mesh, the component's own materials (SetMaterial writes
+        // them) and, for a static mesh, the switches that decide whether it draws through Nanite. Not GetMaterial: on a
+        // Nanite mesh each call audits every slot, so the check grew with the slots squared (77 ms at 47,000
+        // components of a city). NOTE: two changes this does not see: the mesh asset's own materials, and a material's
+        // Nanite override material, exchanged while the world runs (neither is done by a game; a rescan resolves them).
         const UObject* Asset = nullptr;
-        if (const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(Mesh)) { Asset = Static->GetStaticMesh(); }
+        if (const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(Mesh))
+        {
+            Asset = Static->GetStaticMesh();
+            uint64 Nanite = (Static->IsDisallowNanite() ? 1u : 0u) | (Static->IsForceDisableNanite() ? 2u : 0u)
+                          | (Static->IsForceNaniteForMasked() ? 4u : 0u);
+#if WITH_EDITORONLY_DATA
+            Nanite |= Static->IsDisplayNaniteFallbackMesh() ? 8u : 0u;
+#endif
+            H = Mix(H ^ (Nanite << 56));
+        }
         else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Mesh)) { Asset = Skinned->GetSkinnedAsset(); }
         H = Mix(H ^ UPTRINT(Asset));
-        const int32 NumMats = Mesh->GetNumMaterials();
-        for (int32 i = 0; i < NumMats; ++i)
+        const TArray<TObjectPtr<UMaterialInterface>>& Own = Mesh->OverrideMaterials;
+        for (int32 i = 0; i < Own.Num(); ++i)
         {
-            H = Mix(H ^ (UPTRINT(Mesh->GetMaterial(i)) + uint64(i)));
+            H = Mix(H ^ (UPTRINT(Own[i].Get()) + uint64(i)));
         }
     }
     return H;
@@ -7590,13 +7626,39 @@ void UThermalSensor::NoteBranchActorChanged(AActor* Actor)
 bool UThermalSensor::BranchRowsMatchWorld(const UWorld& World) const
 {
     const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
-    return !bBranchRowsDirty && BranchTouchedActors.Num() == 0
+    return !bBranchRowsDirty && BranchTouchedActors.Num() == 0 && BranchSettingsHash() == BranchSettingsHashAtResolve
         && (Labels ? Labels->GetLabelGeneration() : 0) == BranchRowsLabelGeneration
         && GrassComponentsHash(World) == BranchGrassHash && SceneComponentsHash(World) == BranchSceneHash;
 }
 
+uint64 UThermalSensor::BranchSettingsHash() const
+{
+    // The settings' bytes as the engine serializes them, object references by address (FObjectWriter): any setting
+    // changed, a library or palette given or taken, a type or a binding added to one, moves it.
+    // NOTE: one array per writer: a memory writer starts at the array's first byte, so a second writer on the same array
+    // writes over the first one's bytes.
+    TArray<uint8> Bytes;
+    {
+        FObjectWriter Ar(Bytes);
+        FThermalConfig::StaticStruct()->SerializeBin(Ar, const_cast<FThermalConfig*>(&Config));
+    }
+    uint64 Hash = CityHash64(reinterpret_cast<const char*>(Bytes.GetData()), Bytes.Num());
+    for (UObject* Asset : { static_cast<UObject*>(Config.MaterialLibrary.Get()), static_cast<UObject*>(Config.PaletteAsset.Get()) })
+    {
+        TArray<uint8> AssetBytes;
+        if (Asset) { FObjectWriter Ar(Asset, AssetBytes); }
+        Hash = CityHash128to64(Uint128_64(Hash, CityHash64(reinterpret_cast<const char*>(AssetBytes.GetData()), AssetBytes.Num())));
+    }
+    return Hash;
+}
+
 void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
 {
+    // A setting of the sensor or of its library changed while it runs: every row.
+    if (bBranchStatesValid && BranchSettingsHash() != BranchSettingsHashAtResolve)
+    {
+        bBranchRowsDirty = true;
+    }
     const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
     const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
     if (Generation != BranchRowsLabelGeneration)
@@ -7613,10 +7675,12 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     // NOTE: a hash of the whole world per capture, not an event: the engine has none for a component registered on an
     // actor already in the world in a game (MarkRenderStateDirtyEvent fires for a component that already has a render
     // state; FStaticLightingSystemInterface::OnPrimitiveComponentRegistered is editor-only; GlobalCreatePhysicsDelegate
-    // fires for a component with physics only), nor for SetMaterial or SetStaticMesh as such. Its cost is one pass over
-    // the actors' components (the branch_scene stage of rs.Thermal.StageTiming). When it moved, a second pass finds the
-    // actors whose components changed (FindBranchChangedActors), and the next resolve walks those alone; with no
-    // states to compare, or many actors changed, every actor.
+    // fires for a component with physics only), nor for SetMaterial, SetStaticMesh or SetVisibility as such. Its cost
+    // is one pass over the actors' components that reads, per component, its visibility, its mesh, its own materials
+    // and its Nanite switches (ComponentHash; no GetMaterial, which audits every slot of a Nanite mesh per call): the
+    // branch_scene stage of rs.Thermal.StageTiming. When it moved, the actors whose components changed are found from
+    // the same pass (FindBranchChangedActors), and the next resolve walks those alone; with no states to compare, or
+    // many actors changed, every actor.
     TArray<TPair<TObjectKey<AActor>, uint64>> PerActor;
     PerActor.Reserve(BranchActorHashes.Num() + 16);
     if (SceneActorHashes(World, &PerActor) != BranchSceneHash && !bBranchRowsDirty && !FindBranchChangedActors(PerActor))
@@ -7651,6 +7715,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchScene);
         NoteBranchSceneChanges(*World);
+        FollowBranchMembers();
     }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchRows);
