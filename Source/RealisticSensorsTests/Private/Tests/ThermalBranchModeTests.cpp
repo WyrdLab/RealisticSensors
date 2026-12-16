@@ -59,6 +59,12 @@
 //     did not change makes no resolve.
 //   .SceneHashCost — the check's cost on 10,000 mesh components (told, not judged); the hash is stable and moves with
 //     one material.
+//   .ChangeCost — a picture's branch stages at 10,000 and 50,000 mesh components, the world still and with one component
+//     coming or going before every picture, beside a walk of every actor (told, not judged).
+//   .ChangedActorsOnly — after each kind of change (an actor spawned, found by the check or told by a rescan; a mesh
+//     attached; a material or a mesh replaced; an actor removed; a component destroyed) the capture walks the changed
+//     actors alone, and what that leaves equals what a walk of every actor leaves: the capture's lists, each component's
+//     key and row, the index picture, the lines, the member counts and the world's hash.
 //   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's branch-mode sensor,
 //     with its material and reason; a sensor in material mode is not listed; "resolved" is asked when the list is (a
 //     material replaced since the resolve says false before any capture).
@@ -81,6 +87,7 @@
 #include "Thermal/ThermalBranchTable.h"
 #include "Thermal/ThermalBranchSettings.h"
 #include "Thermal/ThermalBranchPins.h"
+#include "Thermal/MaterialThermalLibrary.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/StaticMesh.h"
@@ -772,7 +779,8 @@ bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
     AActor* Spawned = Fx.World->SpawnActor<AActor>();
     AddCube(Spawned, Switched);
     Sensor->RescanActor(Spawned);
-    TestTrue(TEXT("a spawned actor's rescan makes the next capture resolve"), Sensor->bBranchRowsDirty);
+    TestTrue(TEXT("a spawned actor's rescan makes the next capture resolve it"),
+             Sensor->bBranchRowsDirty || Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Spawned)));
 
     Sensor->ResolveBranchRows(*Fx.World);
     Sensor->HandleLevelAdded(Fx.World->PersistentLevel, Fx.World);
@@ -1024,11 +1032,13 @@ bool FRSThermalBranchSceneChangesTest::RunTest(const FString& Parameters)
     {
         return S->BranchDrawn.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
     };
+    // The next capture resolves: every actor, or the actors the check found changed.
     auto Stale = [S, &Fx]()
     {
         S->bBranchRowsDirty = false;
+        S->BranchTouchedActors.Reset();
         S->NoteBranchSceneChanges(*Fx.World);
-        return S->bBranchRowsDirty;
+        return S->bBranchRowsDirty || S->BranchTouchedActors.Num() > 0;
     };
 
     S->ResolveBranchRows(*Fx.World);
@@ -1096,6 +1106,247 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
     One->SetMaterial(0, NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestHashCostPlain"), RF_Transient));
     TestNotEqual(TEXT("one material replaced among 10000 components changes it"),
                  UThermalSensor::SceneComponentsHash(*Fx.World), H0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchChangeCostTest,
+    "RealisticSensors.Thermal.BranchMode.ChangeCost",
+    TestFlags)
+bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
+{
+    // A picture's branch stages on the game thread, as CaptureBranchPass runs them (the check of the world,
+    // NoteBranchSceneChanges; the rows, ResolveBranchRows when the world changed, then UpdateBranchWorldRows), in a
+    // world of N mesh components (N / 100 actors of 100 cubes): (a) nothing changes between pictures, (b) one component
+    // comes or goes before every picture, as crowds and traffic do. The times are told, not judged (they are the
+    // machine's).
+    for (const int32 N : { 10000, 50000 })
+    {
+        RealisticSensorsTests::FControllerFixture Fx;
+        UMaterial* Switched = MakeSwitchedMaterial(*FString::Printf(TEXT("RsBranchTestChangeCost%d"), N));
+        UThermalSensor* S = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchChangeCost"));
+        S->Config.SourceMode = EThermalSourceMode::Branch;
+        Fx.HostActor->AddInstanceComponent(S);
+        S->RegisterComponent();
+        for (int32 a = 0; a < N / 100; ++a)
+        {
+            AActor* Actor = Fx.World->SpawnActor<AActor>();
+            for (int32 c = 0; c < 100; ++c) { AddCube(Actor, Switched); }
+        }
+        double SceneMs = 0.0, RowsMs = 0.0;
+        auto Picture = [S, &Fx, &SceneMs, &RowsMs]()
+        {
+            const double T0 = FPlatformTime::Seconds();
+            S->NoteBranchSceneChanges(*Fx.World);
+            const double T1 = FPlatformTime::Seconds();
+            S->ResolveStaleBranchRows(*Fx.World);
+            S->UpdateBranchWorldRows(*Fx.World);
+            const double T2 = FPlatformTime::Seconds();
+            SceneMs = 1000.0 * (T1 - T0);
+            RowsMs = 1000.0 * (T2 - T1);
+            return SceneMs + RowsMs;
+        };
+        Picture();   // the first resolve
+        TArray<double> Still, Changing, StillScene, ChangingScene, ChangingRows;
+        for (int32 k = 0; k < 11; ++k)
+        {
+            Still.Add(Picture());
+            StillScene.Add(SceneMs);
+        }
+        AActor* Comer = nullptr;
+        for (int32 k = 0; k < 11; ++k)
+        {
+            if (Comer)
+            {
+                Comer->Destroy();
+                Comer = nullptr;
+            }
+            else
+            {
+                Comer = Fx.World->SpawnActor<AActor>();
+                AddCube(Comer, Switched);
+            }
+            Changing.Add(Picture());
+            ChangingScene.Add(SceneMs);
+            ChangingRows.Add(RowsMs);
+            TestFalse(TEXT("the rows are resolved after each picture"), S->bBranchRowsDirty);
+        }
+        // For comparison: what every one of those pictures cost when any change walked every actor.
+        TArray<double> FullWalk;
+        for (int32 k = 0; k < 5; ++k)
+        {
+            S->bBranchRowsDirty = true;
+            const double T0 = FPlatformTime::Seconds();
+            S->ResolveStaleBranchRows(*Fx.World);
+            S->UpdateBranchWorldRows(*Fx.World);
+            FullWalk.Add(1000.0 * (FPlatformTime::Seconds() - T0));
+        }
+        for (TArray<double>* A : { &Still, &Changing, &StillScene, &ChangingScene, &ChangingRows, &FullWalk }) { A->Sort(); }
+        const FString Told = FString::Printf(
+            TEXT("ChangeCost: %d mesh components, per picture (median / max of 11, ms): (a) nothing changes %.3f / %.3f ")
+            TEXT("(the check %.3f); (b) one component comes or goes %.3f / %.3f (the check %.3f, the rows %.3f / %.3f); ")
+            TEXT("the rows of a walk of every actor, median of 5: %.3f"),
+            N, Still[5], Still.Last(), StillScene[5], Changing[5], Changing.Last(), ChangingScene[5], ChangingRows[5],
+            ChangingRows.Last(), FullWalk[2]);
+        UE_LOG(LogTemp, Display, TEXT("%s"), *Told);
+        AddInfo(Told);
+        S->LeaveBranchWorld();
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchChangedActorsOnlyTest,
+    "RealisticSensors.Thermal.BranchMode.ChangedActorsOnly",
+    TestFlags)
+bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
+{
+    // A change of a few actors walks those actors alone (ResolveBranchRows with OnlyActors), every other component as
+    // the last resolve left it. What that leaves must equal what a walk of every actor leaves, after every kind of
+    // change the capture meets: the capture's lists, each component's key and row, the index picture, the lines, the
+    // member counts and the world's hash.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestChangedSteel"));
+    UMaterial* Other = MakeSwitchedMaterial(TEXT("RsBranchTestChangedOther"));
+    UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestChangedPlain"), RF_Transient);
+    UMaterialThermalLibrary* Lib = NewObject<UMaterialThermalLibrary>(GetTransientPackage());
+    FMaterialTypeEntry Steel;
+    Steel.TypeName = FName("Steel");
+    Lib->Types = { Steel };
+    FMaterialBinding Binding;
+    Binding.Material = Switched;
+    Binding.TypeName = FName("Steel");
+    Lib->MaterialBindings = { Binding };
+
+    TArray<AActor*> Actors;
+    for (int32 a = 0; a < 6; ++a)
+    {
+        AActor* Actor = Fx.World->SpawnActor<AActor>();
+        if (a % 2 == 0) { Actor->Tags.Add(FName(*FString::Printf(TEXT("RS_Thermal=%d"), 40 + 5 * a))); }
+        AddCube(Actor, Switched);
+        AddCube(Actor, a % 3 == 0 ? Other : Switched);
+        Actors.Add(Actor);
+    }
+    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnly"));
+    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    S->GetCommonSettings().bExportConfigMetadata = false;
+    S->GetCommonSettings().bExportFrameMetadata = false;
+    S->ImageWidth = 16;
+    S->ImageHeight = 16;
+    S->Config.SourceMode = EThermalSourceMode::Branch;
+    S->Config.MaterialLibrary = Lib;
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
+    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
+
+    struct FSnap
+    {
+        TArray<FString> Drawn, LeftOut, Keys, Rows, Lines, Members;
+        TArray<float> Index;
+        uint64 Hash = 0;
+    };
+    const int32 RowSlot = GetDefault<URsThermalBranchSettings>()->RowSlot;
+    auto Take = [S, RowSlot]()
+    {
+        FSnap Out;
+        for (const TWeakObjectPtr<UPrimitiveComponent>& W : S->BranchDrawn) { Out.Drawn.Add(GetPathNameSafe(W.Get())); }
+        for (const auto& E : S->BranchLeftOutList) { Out.LeftOut.Add(E.Object + TEXT("|") + E.Material + TEXT("|") + E.Reason); }
+        for (const auto& Pair : S->BranchStates)
+        {
+            const UPrimitiveComponent* P = Pair.Value.Prim.Get();
+            Out.Keys.Add(GetPathNameSafe(P) + TEXT("=") + Pair.Value.Key);
+            const TArray<float>& Data = P ? P->GetCustomPrimitiveData().Data : TArray<float>();
+            Out.Rows.Add(FString::Printf(TEXT("%s=%g"), *GetPathNameSafe(P), Data.IsValidIndex(RowSlot) ? Data[RowSlot] : 0.0f));
+        }
+        for (const auto& Pair : S->BranchLineOf) { Out.Lines.Add(FString::Printf(TEXT("%s=%d"), *GetPathNameSafe(Pair.Key.ResolveObjectPtr()), Pair.Value)); }
+        for (const auto& Pair : S->MemberComponentsThisWalk)
+        {
+            Out.Members.Add(FString::Printf(TEXT("%s/%s=%d"), *Pair.Key.Actor.ToString(), *Pair.Key.Name.ToString(), Pair.Value));
+        }
+        for (TArray<FString>* A : { &Out.Drawn, &Out.LeftOut, &Out.Keys, &Out.Rows, &Out.Lines, &Out.Members }) { A->Sort(); }
+        Out.Index = S->BranchIndexTexels;
+        Out.Hash = S->BranchSceneHash;
+        return Out;
+    };
+    auto Picture = [S, &Fx]()
+    {
+        S->NoteBranchSceneChanges(*Fx.World);
+        S->ResolveStaleBranchRows(*Fx.World);
+        S->UpdateBranchWorldRows(*Fx.World);
+    };
+    auto Same = [this](const TCHAR* Step, const FSnap& A, const FSnap& B)
+    {
+        auto Join = [](const TArray<FString>& L) { return FString::Join(L, TEXT(", ")); };
+        TestEqual(FString::Printf(TEXT("%s: the drawn list"), Step), Join(A.Drawn), Join(B.Drawn));
+        TestEqual(FString::Printf(TEXT("%s: the left-out list"), Step), Join(A.LeftOut), Join(B.LeftOut));
+        TestEqual(FString::Printf(TEXT("%s: each component's key"), Step), Join(A.Keys), Join(B.Keys));
+        TestEqual(FString::Printf(TEXT("%s: each component's row"), Step), Join(A.Rows), Join(B.Rows));
+        TestEqual(FString::Printf(TEXT("%s: the lines"), Step), Join(A.Lines), Join(B.Lines));
+        TestEqual(FString::Printf(TEXT("%s: the member counts"), Step), Join(A.Members), Join(B.Members));
+        TestTrue(FString::Printf(TEXT("%s: the index picture"), Step), A.Index == B.Index);
+        TestEqual(FString::Printf(TEXT("%s: the world's hash"), Step), A.Hash, B.Hash);
+    };
+    // One step: the change, the capture's resolve (which must walk the changed actors alone), then a walk of every
+    // actor, and the two compared.
+    auto Step = [&](const TCHAR* Name, TFunctionRef<void()> Change)
+    {
+        Change();
+        S->NoteBranchSceneChanges(*Fx.World);
+        TestFalse(FString::Printf(TEXT("%s: not a walk of every actor"), Name), S->bBranchRowsDirty);
+        TestTrue(FString::Printf(TEXT("%s: some actor to walk"), Name), S->BranchTouchedActors.Num() > 0);
+        Picture();
+        TestTrue(FString::Printf(TEXT("%s: the world is as resolved"), Name), S->BranchRowsMatchWorld(*Fx.World));
+        TestEqual(FString::Printf(TEXT("%s: the kept hash is the world's"), Name), S->BranchSceneHash,
+                  UThermalSensor::SceneComponentsHash(*Fx.World));
+        const FSnap Partial = Take();
+        S->bBranchRowsDirty = true;
+        Picture();
+        Same(Name, Partial, Take());
+    };
+
+    AddExpectedMessagePlain(TEXT("left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 0);
+    S->bBranchRowsDirty = true;
+    Picture();
+    TestTrue(TEXT("precondition: a key for a tagged actor"), S->BranchStates.Num() > 0 && Take().Keys.ContainsByPredicate(
+        [](const FString& K) { return !K.EndsWith(TEXT("=")); }));
+    Step(TEXT("an untagged actor spawned, found by the check"), [&]()
+    {
+        AActor* A = Fx.World->SpawnActor<AActor>();
+        AddCube(A, Switched);
+        AddCube(A, Other);
+    });
+    Step(TEXT("a tagged actor spawned and rescanned"), [&]()
+    {
+        AActor* A = Fx.World->SpawnActor<AActor>();
+        A->Tags.Add(FName(TEXT("RS_Thermal=77")));
+        AddCube(A, Switched);
+        S->RescanActor(A);
+        Actors.Add(A);
+    });
+    Step(TEXT("a mesh attached to a tagged actor"), [&]() { AddCube(Actors[2], Other); });
+    Step(TEXT("a material with no switch put on a cube"), [&]()
+    {
+        TInlineComponentArray<UStaticMeshComponent*> Cubes(Actors[1]);
+        Cubes[0]->SetMaterial(0, Plain);
+    });
+    Step(TEXT("a mesh replaced"), [&]()
+    {
+        TInlineComponentArray<UStaticMeshComponent*> Cubes(Actors[3]);
+        Cubes[0]->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere")));
+    });
+    Step(TEXT("a tagged actor removed"), [&]()
+    {
+        S->OnActorRemoved(Actors[4]);
+        Actors[4]->Destroy();
+    });
+    Step(TEXT("a component destroyed"), [&]()
+    {
+        TInlineComponentArray<UStaticMeshComponent*> Cubes(Actors[5]);
+        Cubes[1]->DestroyComponent();
+    });
+    S->LeaveBranchWorld();
     return true;
 }
 

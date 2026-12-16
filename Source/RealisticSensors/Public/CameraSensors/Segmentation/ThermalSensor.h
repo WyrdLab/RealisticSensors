@@ -1907,6 +1907,8 @@ private:
     friend class FRSThermalBranchMixedComponentTest;
     friend class FRSThermalBranchLateContentTest;
     friend class FRSThermalBranchSceneChangesTest;
+    friend class FRSThermalBranchChangeCostTest;
+    friend class FRSThermalBranchChangedActorsOnlyTest;
     friend class FRSThermalBranchLeavesOutUnfedPinsTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
@@ -2210,10 +2212,14 @@ private:
 
     /** The resolve walk: what material mode's swap walk decides per slot (the same ResolvePerSlotMID and
      *  EnsureMemberMID), written ONCE as each object's row (custom primitive data) and as the index picture,
-     *  instead of as materials. Runs when bBranchRowsDirty (a rescan, an actor told of a change or removed, a new
-     *  label generation, the first capture), never per capture.
-     *  @param World  The sensor's world. */
-    void ResolveBranchRows(UWorld& World);
+     *  instead of as materials. Runs in full when bBranchRowsDirty (a rescan, a level added or removed, a new label
+     *  generation, the first capture), and for the actors told of a change alone (BranchTouchedActors: an actor
+     *  rescanned or removed, one whose components the capture's check found changed), never per capture. What it
+     *  decides per component is kept (BranchStates), so walking some actors gives what a full walk gives.
+     *  @param World       The sensor's world.
+     *  @param OnlyActors  Walk these actors alone, every other component as the last resolve left it; null (or no
+     *                     states kept yet) walks every actor. */
+    void ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AActor>>* OnlyActors = nullptr);
 
     /** Leave the world's shared rows (TWorldRows), at this sensor's teardown: the world's next branch-mode capture
      *  hands the rows out again without this sensor's keys, and this sensor's own rows and lines are forgotten. The
@@ -2353,6 +2359,50 @@ private:
     };
     /** Every component the last resolve left out, the ones the Warnings do not name included (BranchLeftOutJson). */
     TArray<FBranchLeftOutEntry> BranchLeftOutList;
+    /** One component as the last resolve left it: what the capture's lists (BranchDrawn, BranchLeftOut), this
+     *  sensor's keys and the member counts are built from, so that a resolve of a few actors keeps every other
+     *  component's decision. */
+    struct FBranchComponentState
+    {
+        TWeakObjectPtr<UPrimitiveComponent> Prim;
+        TObjectKey<AActor> Owner;
+        FString Key;                   // its cells' key (FSensorCells::KeyFor, or a hidden one's kept key); empty: none
+        FBranchLeftOutEntry LeftOut;   // when bLeftOut
+        TArray<FThermalLevelKey, TInlineAllocator<2>> Members;   // the member levels its slots resolved to
+        bool bDrawn = false;           // on the capture's show-only list
+        bool bLeftOut = false;
+        bool bLeftOutCounted = false;  // left out as a fault, drawable: in the Warning's count
+        bool bLeftOutNotDrawn = false; // left out as a fault, the capture would not draw it anyway
+        bool bCounted = false;         // a visible mesh walked to its cells
+        bool bNumbered = false;        // ... that got a key
+        bool bHidden = false;          // a hidden mesh (its key kept)
+    };
+    /** Every component of the world as the last resolve left it, by component. */
+    TMap<TObjectKey<UPrimitiveComponent>, FBranchComponentState> BranchStates;
+    /** Each actor's components in BranchStates. */
+    TMap<TObjectKey<AActor>, TArray<TObjectKey<UPrimitiveComponent>>> BranchActorStates;
+    /** Each actor's part of the world's hash as the last resolve left it (SceneActorHashes): compared at every capture
+     *  that finds the world's hash moved, to name the actors that changed. */
+    TMap<TObjectKey<AActor>, uint64> BranchActorHashes;
+    /** True once a resolve filled BranchStates for the world's rows this sensor holds; false after a reset or a leave. */
+    bool bBranchStatesValid = false;
+    /** The actors told of a change since the last resolve (NoteBranchActorChanged, FindBranchChangedActors): the next
+     *  capture walks them alone, unless bBranchRowsDirty asks for every actor. */
+    TSet<TObjectKey<AActor>> BranchTouchedActors;
+    /** An actor rescanned or removed: its components are walked again at the next capture (all of them when no
+     *  states are kept).
+     *  @param Actor  The actor; none walks every actor. */
+    void NoteBranchActorChanged(AActor* Actor);
+    /** The rows brought up to date as the capture needs them: every actor walked when bBranchRowsDirty, else the actors
+     *  told of a change alone (BranchTouchedActors), else nothing.
+     *  @param World  The sensor's world. */
+    void ResolveStaleBranchRows(UWorld& World);
+    /** When the world's components no longer hash as the last resolve left them: the actors whose components came,
+     *  went or changed their mesh or a material, added to BranchTouchedActors.
+     *  @param PerActor  Each actor's hash now (SceneActorHashes).
+     *  @return False when every actor must be walked instead (no states kept, or more than an eighth of the actors and
+     *          at least 64 changed). */
+    bool FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor);
 
 public:
     /** The world's components as an order-independent hash: each registered primitive component of each actor, by its
@@ -2361,6 +2411,19 @@ public:
      *  @param World  The world.
      *  @return The hash; 0 for a world with no primitive component. */
     static uint64 SceneComponentsHash(const UWorld& World);
+
+    /** One component's part of SceneComponentsHash: its identity, and for a mesh component its mesh and every slot's
+     *  material.
+     *  @param Prim  The component.
+     *  @return Its hash. */
+    static uint64 ComponentHash(const UPrimitiveComponent& Prim);
+
+    /** SceneComponentsHash, and each actor's part of it.
+     *  @param World        The world.
+     *  @param OutPerActor  When not null: each actor with a registered primitive component, and the sum of its
+     *                      components' hashes (ComponentHash), appended in the world's actor order.
+     *  @return The world's hash, the sum of the actors'. */
+    static uint64 SceneActorHashes(const UWorld& World, TArray<TPair<TObjectKey<AActor>, uint64>>* OutPerActor);
 
     /** What every branch-mode thermal sensor of a world left out of its thermal picture at its last resolve, as the
      *  RPC get_thermal_left_out answers it: {"sensors": [{"sensor", "resolved", "left_out": [{"object", "material",
