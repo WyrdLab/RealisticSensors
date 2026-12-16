@@ -16,6 +16,8 @@
 #include "Materials/MaterialAttributeDefinitionMap.h"   // a Set node's attribute by its id
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
 #include "LandscapeProxy.h"   // OutdatedGrassMaps
+#include "Components/ActorComponent.h"   // ComponentCreationMethod
+#include "Engine/World.h"   // IsPartitionedWorld
 
 namespace RS::Thermal::Branch
 {
@@ -381,6 +383,24 @@ TArray<FString> URsThermalBranchPinLibrary::SwitchedPinsNotFedBySwitch(UMaterial
 int32 URsThermalBranchPinLibrary::OutdatedGrassMaps(ALandscapeProxy* Landscape)
 {
     return Landscape && Landscape->GetWorld() ? Landscape->GetOutdatedGrassMapCount() : 0;
+}
+
+FString URsThermalBranchPinLibrary::ComponentCreationMethod(UActorComponent* Component)
+{
+    if (!Component) { return FString(); }
+    switch (Component->CreationMethod)
+    {
+    case EComponentCreationMethod::Native:                  return TEXT("native");
+    case EComponentCreationMethod::SimpleConstructionScript: return TEXT("blueprint");
+    case EComponentCreationMethod::UserConstructionScript:  return TEXT("construction script");
+    case EComponentCreationMethod::Instance:                return TEXT("instance");
+    }
+    return FString();
+}
+
+bool URsThermalBranchPinLibrary::IsPartitionedWorld(UWorld* World)
+{
+    return World && World->IsPartitionedWorld();
 }
 
 bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression)

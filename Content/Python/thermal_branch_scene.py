@@ -3,8 +3,18 @@ r"""thermal_branch_scene.py — the scene tool of branch mode, first form (ETher
 Branch mode swaps no material: each scene material carries a switch and a thermal side, which the thermal camera turns
 on in its own view. This tool puts them into the materials a map uses. Per map it:
 
+  0. loads every actor of a partitioned world (world partition, which opens with few of its actors loaded): every data
+     layer is set loaded in the editor and every actor the partition lists is loaded; it says how many (`partitioned`)
+     and fails, naming them, when any of them is not loaded then. Distance-view (HLOD) actors are made by the HLOD
+     builder and are not loaded with the others: counted, not walked (one the editor shows already is walked, and its
+     slots are refused at step 2);
   1. walks every mesh component of every actor (the landscape apart: step 8) and collects each slot's material and
-     the base material under it;
+     the base material under it. A component the game does not draw as placed (hidden in game, or not visible) is
+     skipped: nothing is edited or saved for it (`not_drawn`); should the game show it, the sensor leaves it out and
+     names it. A component one of whose slots draws a material the config's `not_surfaces` names (a sky dome whose
+     material does not say it is a sky) is tagged RS_ThermalNotSurface instead (Thermal/ThermalNonSurface.h: the sensor
+     keeps it out of the thermal picture, so what is behind it shows, or the sky model), each named under
+     `not_surfaces`; its materials are not edited for it;
   2. COPIES a base material that the project cannot edit (an engine or another plugin's material: its path is not
      under /Game/) into `copy_folder`, named from its full path (/Engine/BasicShapes/BasicShapeMaterial ->
      Engine_BasicShapes_BasicShapeMaterial, so two materials of one name never share a copy), and points every slot of
@@ -13,7 +23,10 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      under /Game/) refuses that material instead. A slot that draws an instance of such a material: each instance of
      its chain that the project cannot edit is copied too (named the same way, its library bindings copied), the
      copies chained onto the copy of the original, and the project's own instance nearest the original takes the top
-     copy as its parent (a slot that drew a copied instance points at its copy);
+     copy as its parent (a slot that drew a copied instance points at its copy). A slot whose change would not be kept is
+     refused, named with why (`refused_slots`): a slot of a component the actor's construction script makes, of a
+     packed level actor (packing the level makes its components anew) or of a distance-view (HLOD) actor (the HLOD
+     builder makes it anew);
   3. EDITS each base material: adds a scalar parameter ThermalColumn, MF_ThermalSide, and MF_SensorSwitch between the
      material's own BaseColor, Metallic, Specular, Roughness, Emissive and Opacity and its pins (an unconnected pin gets
      the engine's default as a constant: BaseColor 0, Metallic 0, Specular 0.5, Roughness 0.5, Emissive 0, Opacity 1).
@@ -48,7 +61,8 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      tool left it is refused: backup_and_save). It never saves a package outside /Game/ (the plugin's own functions
      included): a change that would need one refuses the material;
   7. reports, into `<out>/scene_result.json`: edited / refused and why, per material; the files backed up, saved and
-     new; per map, the materials it still draws that carry no switch (`unswitched`), and the landscapes whose outdated
+     new; per map, the materials it still draws that carry no switch (`unswitched`), the actor files it saves (or, in a
+     dry run, would save) to point slots at copies or to tag components (`actor_files`), and the landscapes whose outdated
      grass maps the save rebuilds (`grass_rebuilt_by_save`: the engine builds them at every editor save, so the grass
      every camera sees can change though the tool did not touch it);
   8. routes each landscape's material: a landscape material built on the plugin's landscape functions (MF_Thermalize,
@@ -71,7 +85,8 @@ Config: `<out>/scene_config.json`:
     {"maps": ["/Game/Stages/S00_Static/S00_Static", ...], "copy_folder": "/Game/Stages/Materials/SensorSwitch",
      "libraries": ["/Game/.../DA_Library", ...] (the thermal libraries the project's sensors use; may be empty),
      "materials": ["/Game/.../M_SetAtRunTime", ...], "folders": ["/Game/.../RunTimeMaterials", ...] (step 9; both
-     may be left out), "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
+     may be left out), "not_surfaces": ["/Game/.../M_SkyDome", ...] (step 1; may be left out),
+     "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
 Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
 the result file.
 
@@ -82,14 +97,16 @@ or light-like, an effect, the stock sky sphere, the tag RS_ThermalNotSurface: Th
 drawn in the thermal picture and is left as it is.
 
 DEBT: alpha-holdout materials, a landscape material not built on the plugin's landscape functions, instances of a material the project
-cannot edit that the project cannot save either, and packed level instances are refused or left out, not edited. The
-proper version edits each of them.
+cannot edit that the project cannot save either, and the slots of packed level actors, construction-script and
+distance-view (HLOD) components that draw such a material are refused or left out, not edited. The proper version edits
+each of them (the packed level's source, the blueprint, the HLOD builder's settings).
 """
 
 import hashlib
 import json
 import os
 import shutil
+import time
 import traceback
 
 import unreal
@@ -158,9 +175,15 @@ def is_stock_sky_sphere(actor):
     return sky is not None and unreal.MathLibrary.class_is_child_of(actor.get_class(), sky)
 
 
-def mesh_components(world):
-    """The mesh components a thermal picture may draw as surfaces: not a landscape's, not editor-only, and not marked
-    or known as not a surface (the tag RS_ThermalNotSurface on the component or its actor, the stock sky sphere)."""
+def drawn_in_game(actor, comp):
+    """Whether the game draws a component as placed: not hidden in game (its flag or its actor's) and visible."""
+    return comp.is_visible() and not comp.get_editor_property("hidden_in_game") and not actor.get_editor_property("hidden")
+
+
+def mesh_components(world, not_drawn=None):
+    """The mesh components a thermal picture may draw as surfaces: not a landscape's, not editor-only, drawn in a game
+    as placed (drawn_in_game; one that is not is added to not_drawn as actor.component, when given), and not marked or
+    known as not a surface (the tag RS_ThermalNotSurface on the component or its actor, the stock sky sphere)."""
     out = []
     for actor in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Actor):
         actor_not_surface = NOT_SURFACE_TAG in [str(t) for t in actor.tags] or is_stock_sky_sphere(actor)
@@ -172,7 +195,111 @@ def mesh_components(world):
                 continue
             if actor_not_surface or NOT_SURFACE_TAG in [str(t) for t in comp.component_tags]:
                 continue
+            if not drawn_in_game(actor, comp):
+                if not_drawn is not None:
+                    not_drawn.append("%s.%s" % (actor.get_name(), comp.get_name()))
+                continue
             out.append((actor, comp))
+    return out
+
+
+HLOD_CLASS = "/Script/Engine.WorldPartitionHLOD"
+PACKED_LEVEL_CLASS = "/Script/Engine.PackedLevelActor"
+
+
+def is_of_class(cls, path):
+    base = unreal.load_class(None, path)
+    return base is not None and unreal.MathLibrary.class_is_child_of(cls, base)
+
+
+def slot_change_lost(actor, comp):
+    """Why a slot or a tag set on this component in the level would not be kept, or None: a distance-view (HLOD)
+    actor's component (the HLOD builder makes it anew), a packed level actor's (packing the level makes its components
+    anew), one its actor's construction script makes (made anew whenever the script runs)."""
+    if is_of_class(actor.get_class(), HLOD_CLASS):
+        return "a distance-view (HLOD) actor's component: the HLOD builder makes it anew"
+    if is_of_class(actor.get_class(), PACKED_LEVEL_CLASS):
+        return "a packed level actor's component: packing the level again makes it anew"
+    if unreal.RsThermalBranchPinLibrary.component_creation_method(comp) == "construction script":
+        return "made by its actor's construction script, which makes it anew whenever it runs"
+    return None
+
+
+def actor_descs():
+    """The partition's actor descriptions of the editor's world (an empty list when it lists none)."""
+    got = unreal.WorldPartitionBlueprintLibrary.get_actor_descs()
+    if isinstance(got, tuple):   # (found, descriptions), or the descriptions alone, by how the binding returns them
+        got = got[1] if got[0] else []
+    return list(got or [])
+
+
+def load_every_actor(world, map_path, report):
+    """Step 0: in a partitioned world, set every data layer loaded in the editor and load every actor the partition
+    lists. Fills report["partitioned"][map_path]; raises, naming them, when an actor is not loaded then (but for the
+    distance-view (HLOD) actors, which are the HLOD builder's: counted). Nothing for a world that is not partitioned."""
+    if not unreal.RsThermalBranchPinLibrary.is_partitioned_world(world):
+        return
+    t0 = time.time()
+    dls = unreal.get_editor_subsystem(unreal.DataLayerEditorSubsystem)
+    layers = list(dls.get_all_data_layers() or [])
+    for layer in layers:
+        dls.set_data_layer_is_loaded_in_editor(layer, True, False)
+    descs = actor_descs()
+    unreal.WorldPartitionBlueprintLibrary.load_actors([d.get_editor_property("guid") for d in descs])
+    missing, distance = [], 0
+    for d in descs:
+        if unreal.find_object(None, str(d.get_editor_property("actor_path"))) is not None:
+            continue
+        cls = d.get_editor_property("native_class")
+        if cls is not None and is_of_class(cls, HLOD_CLASS):
+            distance += 1
+            continue
+        missing.append("%s (%s)" % (d.get_editor_property("label") or d.get_editor_property("name"),
+                                    cls.get_name() if cls is not None else "no class"))
+    entry = report["partitioned"][map_path] = {
+        "actors_listed": len(descs), "loaded": len(descs) - distance - len(missing), "data_layers_loaded": len(layers),
+        "distance_view_not_loaded": distance, "not_loaded": missing, "seconds": round(time.time() - t0, 1)}
+    log("%s is partitioned: loaded %d of its %d actors (%d data layers set loaded; %d distance-view actors are the HLOD "
+        "builder's, not loaded) in %.1f s" % (map_path, entry["loaded"], len(descs), len(layers), distance,
+                                             entry["seconds"]))
+    if missing:
+        raise RuntimeError("%s: %d of its actors could not be loaded, so the tool would miss what they draw: %s" %
+                           (map_path, len(missing), ", ".join(missing[:20])))
+
+
+def tag_not_surfaces(world, cfg, report, map_path, walked, changed):
+    """Step 1's list: every walked component one of whose slots draws a material `not_surfaces` names gets the tag
+    RS_ThermalNotSurface (not in a dry run), named under report["not_surfaces"][map_path]; one whose tag would not be
+    kept (slot_change_lost) is named with why. Returns the walked components left to edit for."""
+    names = set(p.split(".")[0] for p in (cfg.get("not_surfaces") or []))
+    if not names:
+        return walked
+    out, listed = [], report["not_surfaces"].setdefault(map_path, [])
+    for actor, comp in walked:
+        hit = None
+        for i in range(comp.get_num_materials()):
+            slot = comp.get_material(i)
+            if slot is not None and (path_of(slot) in names or path_of(slot.get_base_material()) in names):
+                hit = path_of(slot)
+                break
+        if hit is None:
+            out.append((actor, comp))
+            continue
+        item = {"component": "%s.%s" % (actor.get_name(), comp.get_name()), "material": hit}
+        lost = slot_change_lost(actor, comp)
+        if lost:
+            item["state"] = "refused: " + lost
+        elif cfg.get("dry_run"):
+            item["state"] = "would tag"
+        else:
+            actor.modify()
+            comp.modify()
+            comp.set_editor_property("component_tags", list(comp.component_tags) + [unreal.Name(NOT_SURFACE_TAG)])
+            changed.append(actor.get_package())
+            item["state"] = "tagged"
+        listed.append(item)
+        log("%s: %s draws %s, which the config names as not a surface: %s" % (map_path, item["component"], hit,
+                                                                              item["state"]))
     return out
 
 
@@ -848,10 +975,20 @@ def run_map(map_path, cfg, libs, report):
     if not les.load_level(map_path):
         raise RuntimeError("could not load " + map_path)
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    load_every_actor(world, map_path, report)
     mats = report["materials"]
     changed = []   # the packages this map's edits changed: the only ones saved
+    actor_files = set()   # the actors whose files it saves (a dry run: would save), by name
     users = {}     # base material path -> [(actor, comp, slot, slot material)]
-    for actor, comp in mesh_components(world):
+    not_drawn = report["not_drawn"].setdefault(map_path, [])
+    walked = tag_not_surfaces(world, cfg, report, map_path, mesh_components(world, not_drawn), changed)
+    if not_drawn:
+        log("%s: %d mesh component(s) the game does not draw as placed (hidden in game, or not visible) are skipped" %
+            (map_path, len(not_drawn)))
+    for item in report["not_surfaces"].get(map_path, []):
+        if item["state"] in ("would tag", "tagged"):
+            actor_files.add(item["component"].split(".")[0])
+    for actor, comp in walked:
         slots = [comp.get_material(i) for i in range(comp.get_num_materials())]
         # A component every slot of which is sky or light-like is not a surface (Thermal/ThermalNonSurface.h): the
         # thermal picture never draws it, so its materials are not edited for it. An empty slot is a surface.
@@ -882,6 +1019,20 @@ def run_map(map_path, cfg, libs, report):
         column = direct_column(libs, uses, bound_column, entry)
         target_path, copy_types, chains = base_path, [], []
         if not is_editable(base_path):
+            # A slot that must point at a copy: refused, by name, where that change would not be kept.
+            kept = []
+            for use in uses:
+                lost = slot_change_lost(use[0], use[1])
+                if lost:
+                    entry.setdefault("refused_slots", []).append("%s.%s[%d]: %s" % (use[0].get_name(), use[1].get_name(),
+                                                                                    use[2], lost))
+                else:
+                    kept.append(use)
+            uses = kept
+            if not uses:
+                entry.update(state="refused", why="every slot that draws it would have to point at a copy, and none "
+                                                  "would keep it (refused_slots)")
+                continue
             # A slot that draws an instance: its parent chain up to the original. The project's own instances in it
             # (at the slot's end) keep their place; each instance the project cannot edit (an engine's or another
             # plugin's) is copied too, the copies chained onto the copy of the original.
@@ -906,6 +1057,11 @@ def run_map(map_path, cfg, libs, report):
                                                   "copy's binding cannot be saved: %s" % unsaved)
                 continue
             target_path = cfg["copy_folder"] + "/" + copy_name(base_path)
+            if cfg.get("dry_run"):
+                # Each slot that draws the original or an instance the project cannot edit would point at a copy.
+                files = {a.get_name() for a, _, _, sl in uses if not is_editable(path_of(sl))}
+                actor_files.update(files)
+                entry["would_repoint_actors"] = len(files)
             if not EAL.does_asset_exist(target_path):
                 if cfg.get("dry_run"):
                     entry.update(state="would copy", copy=target_path, column=column)
@@ -1016,8 +1172,10 @@ def run_map(map_path, cfg, libs, report):
                 comp.modify()
                 comp.set_material(i, new_slot[(actor, comp, i)])
                 changed.append(actor.get_package())
+                actor_files.add(actor.get_name())
                 entry["repointed_slots"] = entry.get("repointed_slots", 0) + 1
     route_landscapes(world, cfg, report, map_path, changed)
+    report["actor_files"][map_path] = len(actor_files)
     if not cfg.get("dry_run"):
         grass = grass_rebuilt_by_save(world, changed)
         if grass:
@@ -1120,7 +1278,8 @@ def run_sweep(cfg, libs, report):
 
 def run(cfg):
     report = {"maps": cfg.get("maps") or [], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
-              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {}}
+              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {},
+              "partitioned": {}, "not_drawn": {}, "not_surfaces": {}, "actor_files": {}}
     if cfg.get("build"):
         report["build"] = build_mod.build()
     libs = Libraries(cfg.get("libraries"))

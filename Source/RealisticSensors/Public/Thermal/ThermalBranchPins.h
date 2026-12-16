@@ -24,6 +24,8 @@ class UMaterialParameterCollection;
 class UMaterialExpression;
 class UMaterialFunction;
 class ALandscapeProxy;
+class UActorComponent;
+class UWorld;
 
 namespace RS::Thermal::Branch
 {
@@ -192,5 +194,26 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static int32 OutdatedGrassMaps(ALandscapeProxy* Landscape);
+
+    /**
+     * How a component was made (UActorComponent::CreationMethod, which editor Python cannot read), which says whether a
+     * material slot the scene tool sets on it in a level is kept: one added to the placed actor ("instance"), made by
+     * the actor's C++ class ("native") or by its blueprint's component list ("blueprint") is saved with the actor, the
+     * slot with it; one made by the actor's construction script ("construction script") is made again whenever that
+     * script runs (the actor loaded, moved or edited), and a slot set on it is not kept for certain.
+     * @param Component  The component; none gives "".
+     * @return "instance", "native", "blueprint" or "construction script"; "" for none.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static FString ComponentCreationMethod(UActorComponent* Component);
+
+    /**
+     * Whether a world is partitioned (world partition): such a world opens in the editor with few of its actors
+     * loaded, and the scene tool loads every one before it walks them. Editor Python cannot ask it.
+     * @param World  The world; none gives false.
+     * @return True for a partitioned world.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static bool IsPartitionedWorld(UWorld* World);
 #endif
 };
