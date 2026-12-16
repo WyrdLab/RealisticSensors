@@ -7259,13 +7259,32 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                                                 ActorsWalked, WalkedNow.Num()) : TEXT(""),
         Components, Numbered, Index.NumKeys(), Hidden, LeftOutCounted, LeftOutNotDrawn,
         BranchLineMIDs.Num() - BranchFreeLines.Num(), 1000.0 * (FPlatformTime::Seconds() - ResolveStart));
-    if (LeftOutCounted > 0)
+    // The left-out Warning once per sensor; after it, a changed count in a Log line at most every 10 s (objects that
+    // arrive one after another, as cars of a traffic do, are not a Warning each), the materials not named before with it.
+    constexpr double BranchLeftOutLogSeconds = 10.0;
+    if (LeftOutCounted > 0 && bBranchLeftOutWarned && LeftOutCounted != BranchLeftOutLoggedCount
+        && FPlatformTime::Seconds() - BranchLeftOutLoggedAt >= BranchLeftOutLogSeconds)
     {
-        const FString Key = FString::Printf(TEXT("leftout:%d:%s:%s"), LeftOutCounted,
-                                            *FString::Join(UnswitchedNames, TEXT(",")), *FString::Join(LeftOutNames, TEXT(",")));
-        if (!BranchReported.Contains(Key))
+        TArray<FString> NewMaterials;
+        for (const FString& M : UnswitchedNames)
         {
-            BranchReported.Add(Key);
+            if (!BranchReported.Contains(TEXT("leftoutmat:") + M)) { NewMaterials.Add(M); }
+        }
+        for (const FString& M : NewMaterials) { BranchReported.Add(TEXT("leftoutmat:") + M); }
+        BranchLeftOutLoggedAt = FPlatformTime::Seconds();
+        BranchLeftOutLoggedCount = LeftOutCounted;
+        UE_LOG(LogRealisticSensors, Log,
+            TEXT("ThermalSensor[branch] %s: now %d component(s) left out of the thermal picture (the list: ")
+            TEXT("get_thermal_left_out)%s%s"), *GetName(), LeftOutCounted,
+            NewMaterials.Num() > 0 ? TEXT("; materials not named before: ") : TEXT(""), *FString::Join(NewMaterials, TEXT(", ")));
+    }
+    if (LeftOutCounted > 0 && !bBranchLeftOutWarned)
+    {
+        bBranchLeftOutWarned = true;
+        BranchLeftOutLoggedAt = FPlatformTime::Seconds();
+        BranchLeftOutLoggedCount = LeftOutCounted;
+        for (const FString& M : UnswitchedNames) { BranchReported.Add(TEXT("leftoutmat:") + M); }
+        {
             UE_LOG(LogRealisticSensors, Warning,
                 TEXT("ThermalSensor[branch] %s: %d component(s) left out of the thermal picture: a material they draw has ")
                 TEXT("no thermal switch (no '%s' parameter) or a switched pin that compiles its constant, or a usage flag it lacks would draw them with ")

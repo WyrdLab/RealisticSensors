@@ -2430,6 +2430,12 @@ private:
     uint64 BranchSettingsHash() const;
     /** BranchSettingsHash at the last walk of every actor. */
     uint64 BranchSettingsHashAtResolve = 0;
+    /** Branch mode's left-out Warning is given once per sensor, by the first resolve that leaves a surface out; later
+     *  arrivals are counted in a Log line at most every BranchLeftOutLogSeconds (an arriving traffic is not a Warning
+     *  per car). The time of the last such line, and the count it gave. */
+    double BranchLeftOutLoggedAt = -1.0;
+    int32 BranchLeftOutLoggedCount = 0;
+    bool bBranchLeftOutWarned = false;
 
 public:
     /** The world's components as an order-independent hash: each registered primitive component of each actor, by its

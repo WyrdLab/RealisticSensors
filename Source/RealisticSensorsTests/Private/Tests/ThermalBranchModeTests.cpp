@@ -82,6 +82,8 @@
 //   .MemberFollowsMove — a member level's probe follows its actor in branch mode (FollowBranchMembers): moved 5 m it is
 //     registered again where the actor is, moved 0.5 m it stays; 200 members moving 2 m per picture among 2,000 actors,
 //     the time per picture told.
+//   .LeftOutWarnedOnce — five left-out objects arriving one after another give one left-out Warning, and every one of
+//     them is on the left-out list.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
@@ -1883,6 +1885,38 @@ bool FRSThermalBranchMemberFollowsMoveTest::RunTest(const FString& Parameters)
                                          TEXT("median, %.3f ms max per picture (11 pictures)"), 2203, Ms[5], Ms.Last());
     UE_LOG(LogTemp, Display, TEXT("%s"), *Told);
     AddInfo(Told);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchLeftOutWarnedOnceTest,
+    "RealisticSensors.Thermal.BranchMode.LeftOutWarnedOnce",
+    TestFlags)
+bool FRSThermalBranchLeftOutWarnedOnceTest::RunTest(const FString& Parameters)
+{
+    // Objects that arrive left out one after another (cars of a traffic, each drawing a material with no switch): the
+    // left-out Warning is given once, by the first resolve that leaves one out; each later arrival is not a new
+    // Warning, only a count in a Log line at most every so often.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestArrivalPlain"), RF_Transient);
+    FWarningCounter LeftOutWarnings(TEXT("left out of the thermal picture"));
+    for (int32 k = 0; k < 5; ++k)
+    {
+        AddCube(Fx.World->SpawnActor<AActor>(), Plain);
+        Sensor->NoteBranchSceneChanges(*Fx.World);
+        Sensor->ResolveStaleBranchRows(*Fx.World);
+        const int32 Arrived = Sensor->BranchLeftOutList.FilterByPredicate([Plain](const UThermalSensor::FBranchLeftOutEntry& E)
+        {
+            return E.Material == Plain->GetPathName();
+        }).Num();
+        TestEqual(FString::Printf(TEXT("arrival %d: every arrival is on the left-out list"), k + 1), Arrived, k + 1);
+    }
+    TestEqual(TEXT("one left-out Warning for five arrivals"), LeftOutWarnings.Num(), 1);
+    Sensor->LeaveBranchWorld();
     return true;
 }
 
