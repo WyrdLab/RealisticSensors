@@ -667,6 +667,12 @@ from — so an instanced-foliage pixel can differ from an older capture's away f
 2026-11-23 material mode's second render, the `debug_material_type` picture, is a camera cut too, so both pictures of
 a frame are made under the same conditions (ADR-0023).
 
+### Troubleshooting
+
+- **Material mode stops with "Consumed 2097152 lock free links".** The engine setting
+  `s.StreamableAssets.UseSimpleStreamableAssetManager=1` together with `-NoTextureStreaming` makes material mode's
+  material swap use up the engine's lock-free handles on a large scene; set the setting to 0 for material mode.
+
 ## References
 
 - FLIR Thermal Imaging Guidebook: emissivity tables and thermal camera principles
