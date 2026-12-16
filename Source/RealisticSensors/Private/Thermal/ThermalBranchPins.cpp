@@ -18,6 +18,15 @@
 #include "LandscapeProxy.h"   // OutdatedGrassMaps
 #include "Components/ActorComponent.h"   // ComponentCreationMethod
 #include "Engine/World.h"   // IsPartitionedWorld
+#include "Components/StaticMeshComponent.h"   // DrawnSlots
+#include "Components/SkinnedMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "StaticMeshResources.h"
+#include "Engine/SkinnedAsset.h"
+#include "Engine/SkinnedAssetCommon.h"   // FSkeletalMeshLODInfo
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Materials/MaterialExpressionThinTranslucentMaterialOutput.h"   // thin glass
+#include "Materials/MaterialExpressionLinearInterpolate.h"
 
 namespace RS::Thermal::Branch
 {
@@ -412,5 +421,179 @@ bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* F
     Expression->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
     if (!Expression->IsRooted()) { Expression->MarkAsGarbage(); }
     return true;
+}
+#endif
+
+namespace RS::Thermal::Branch
+{
+    bool DrawnSlots(const UMeshComponent& Mesh, TBitArray<>& OutDrawn)
+    {
+        const int32 NumSlots = Mesh.GetNumMaterials();
+        OutDrawn.Init(false, NumSlots);
+        auto All = [&OutDrawn, NumSlots]()
+        {
+            OutDrawn.Init(true, NumSlots);
+            return false;
+        };
+        auto Mark = [&OutDrawn, NumSlots](const int32 Slot) { if (Slot >= 0 && Slot < NumSlots) { OutDrawn[Slot] = true; } };
+        int32 Sections = 0;
+        if (const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(&Mesh))
+        {
+            const UStaticMesh* Asset = Static->GetStaticMesh();
+            const FStaticMeshRenderData* Data = Asset ? Asset->GetRenderData() : nullptr;
+            if (!Data || Asset->IsCompiling()) { return All(); }
+            // Every level of detail (a Nanite mesh draws the sections of the first one: Nanite::FSceneProxy).
+            for (const FStaticMeshLODResources& LOD : Data->LODResources)
+            {
+                for (const FStaticMeshSection& Section : LOD.Sections)
+                {
+                    Mark(Section.MaterialIndex);
+                    ++Sections;
+                }
+            }
+        }
+        else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(&Mesh))
+        {
+            const USkinnedAsset* Asset = Skinned->GetSkinnedAsset();
+            const FSkeletalMeshRenderData* Data = Asset ? Asset->GetResourceForRendering() : nullptr;
+            if (!Data || Asset->IsCompiling()) { return All(); }
+            for (int32 Level = 0; Level < Data->LODRenderData.Num(); ++Level)
+            {
+                // A level's material map, where it has one, names each section's slot (USkinnedMeshComponent's own
+                // reading of it: FSkeletalMeshSceneProxy).
+                const FSkeletalMeshLODInfo* Info = Asset->GetLODInfo(Level);
+                const TArray<FSkelMeshRenderSection>& RenderSections = Data->LODRenderData[Level].RenderSections;
+                for (int32 Index = 0; Index < RenderSections.Num(); ++Index)
+                {
+                    int32 Slot = RenderSections[Index].MaterialIndex;
+                    if (Info && Info->LODMaterialMap.IsValidIndex(Index) && Info->LODMaterialMap[Index] != INDEX_NONE)
+                    {
+                        Slot = Info->LODMaterialMap[Index];
+                    }
+                    Mark(Slot);
+                    ++Sections;
+                }
+            }
+        }
+        else
+        {
+            return All();   // a kind whose sections this does not read
+        }
+        return Sections > 0 ? true : All();
+    }
+
+#if WITH_EDITORONLY_DATA
+    bool IsSideCall(const UMaterialExpression* Expression)
+    {
+        const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expression);
+        // The plugin's thermal side (Content/Python/thermal_branch_build.py, P_SIDE).
+        static const FString SidePath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide.MF_ThermalSide");
+        return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SidePath;
+    }
+
+    namespace
+    {
+        /** The thin glass output of a material's graph, or null. */
+        UMaterialExpressionThinTranslucentMaterialOutput* ThinOutputOf(const UMaterial& Material)
+        {
+            for (UMaterialExpression* E : Material.GetExpressions())
+            {
+                if (UMaterialExpressionThinTranslucentMaterialOutput* Thin = Cast<UMaterialExpressionThinTranslucentMaterialOutput>(E))
+                {
+                    return Thin;
+                }
+            }
+            return nullptr;
+        }
+
+        /** Whether an input is Lerp(own, Target, Flag of MF_ThermalSide), its B unwired at Target. */
+        bool IsRoutedInput(const FExpressionInput& In, const float Target)
+        {
+            const UMaterialExpressionLinearInterpolate* Lerp = Cast<UMaterialExpressionLinearInterpolate>(In.Expression);
+            if (!Lerp || Lerp->B.Expression || Lerp->ConstB != Target || !IsSideCall(Lerp->Alpha.Expression)) { return false; }
+            const UMaterialExpression* Side = Lerp->Alpha.Expression;
+            return Side->Outputs.IsValidIndex(Lerp->Alpha.OutputIndex)
+                && Side->Outputs[Lerp->Alpha.OutputIndex].OutputName == FName(TEXT("Flag"));
+        }
+    }
+
+    bool ThinTranslucentBypassesSwitch(const UMaterial& Material)
+    {
+        const UMaterialEditorOnlyData* Data = Material.GetEditorOnlyData();
+        if (!Data || Data->FrontMaterial.IsConnected()) { return true; }
+        const UMaterialExpressionThinTranslucentMaterialOutput* Thin = ThinOutputOf(Material);
+        return !Thin || !IsRoutedInput(Thin->TransmittanceColor, 0.0f) || !IsRoutedInput(Thin->SurfaceCoverage, 1.0f);
+    }
+#endif
+}
+
+#if WITH_EDITOR
+FString URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch(UMaterial* Material, const FString& Desc)
+{
+    using namespace RS::Thermal::Branch;
+    if (!Material) { return TEXT("no material"); }
+    UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
+    if (!Data) { return TEXT("no editor graph"); }
+    if (Data->FrontMaterial.IsConnected())
+    {
+        return TEXT("a Substrate material (its front material is wired): its transmittance is its own graph's");
+    }
+    UMaterialExpression* Side = nullptr;
+    for (UMaterialExpression* E : Material->GetExpressions())
+    {
+        if (IsSideCall(E)) { Side = E; break; }
+    }
+    if (!Side) { return TEXT("no MF_ThermalSide call (edit the material first)"); }
+    int32 FlagOut = INDEX_NONE;
+    for (int32 i = 0; i < Side->Outputs.Num(); ++i)
+    {
+        if (Side->Outputs[i].OutputName == FName(TEXT("Flag"))) { FlagOut = i; }
+    }
+    if (FlagOut == INDEX_NONE) { return TEXT("its MF_ThermalSide call has no Flag output"); }
+    Material->Modify();
+    UMaterialExpressionThinTranslucentMaterialOutput* Thin = ThinOutputOf(*Material);
+    if (!Thin)
+    {
+        Thin = NewObject<UMaterialExpressionThinTranslucentMaterialOutput>(Material);
+        Thin->Desc = Desc;
+        Thin->MaterialExpressionEditorX = Side->MaterialExpressionEditorX + 700;
+        Thin->MaterialExpressionEditorY = Side->MaterialExpressionEditorY + 600;
+        Material->GetExpressionCollection().AddExpression(Thin);
+    }
+    // Each input: Lerp(its own value, Target, Flag); an unwired input's own value is the engine's default for it
+    // (UMaterialExpressionThinTranslucentMaterialOutput::Compile: 0.5 grey, coverage 1).
+    auto Route = [Material, Side, FlagOut, Thin, &Desc](FExpressionInput& In, const float Own, const float Target, const int32 Row)
+    {
+        if (IsRoutedInput(In, Target)) { return; }
+        UMaterialExpressionLinearInterpolate* Lerp = NewObject<UMaterialExpressionLinearInterpolate>(Material);
+        Lerp->Desc = Desc;
+        Lerp->MaterialExpressionEditorX = Thin->MaterialExpressionEditorX - 300;
+        Lerp->MaterialExpressionEditorY = Thin->MaterialExpressionEditorY + 150 * Row;
+        Material->GetExpressionCollection().AddExpression(Lerp);
+        if (In.Expression) { Lerp->A = In; }
+        else { Lerp->ConstA = Own; }
+        Lerp->ConstB = Target;
+        Lerp->Alpha.Connect(FlagOut, Side);
+        In.Connect(0, Lerp);
+    };
+    Route(Thin->TransmittanceColor, 0.5f, 0.0f, 0);
+    Route(Thin->SurfaceCoverage, 1.0f, 1.0f, 1);
+    Material->UpdateCachedExpressionData();
+    return RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*Material) ? TEXT("routed, and still not read as routed") : FString();
+}
+
+bool URsThermalBranchPinLibrary::ThinTranslucentBypassesSwitch(UMaterial* Material)
+{
+    return !Material || RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*Material);
+}
+
+TArray<int32> URsThermalBranchPinLibrary::DrawnSlots(UMeshComponent* Mesh)
+{
+    TArray<int32> Out;
+    if (!Mesh) { return Out; }
+    TBitArray<> Drawn;
+    RS::Thermal::Branch::DrawnSlots(*Mesh, Drawn);
+    for (TConstSetBitIterator<> It(Drawn); It; ++It) { Out.Add(It.GetIndex()); }
+    return Out;
 }
 #endif

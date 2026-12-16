@@ -11,8 +11,10 @@
 //     Opacity 1 in the thermal view) and its mesh kept, named in a Log line, a premultiplied (alpha composite) one as a
 //     translucent one (the scene tool edits both), and while a branch-mode sensor is in the world it renders custom
 //     depth (the thermal side keeps the nearest see-through surface by it), switched off again when the last one
-//     leaves, a mesh whose flag and stencil the labels set left as it was; a coloured-transmittance one, which cannot
-//     be drawn solid, leaves its mesh out, named in a Warning; a switched additive one among surface slots keeps its
+//     leaves, a mesh whose flag and stencil the labels set left as it was; thin glass (coloured transmittance, which
+//     a thin translucent shading model gets under Substrate) is drawn solid once its transmittance colour and coverage
+//     pass the switch (WireThinTranslucentThroughSwitch: black and 1 in the thermal view), and leaves its mesh out,
+//     named for its transmittance in a Warning, when they do not; a switched additive one among surface slots keeps its
 //     mesh in, drawing nothing through its switch (.MixedComponent). That the capture draws the switched one solid needs a GPU:
 //     the stage runs show it.
 //   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
@@ -71,6 +73,9 @@
 //   .LeavesOutUnfedPins — a material with the column parameter whose switched pins are not fed by the switch's outputs
 //     of their names (no switch call; two outputs swapped) is left out and named once; one wired as the tool wires it
 //     is drawn. Editor builds (the graph is editor-only data).
+//   .DrawnSlotsOnly — only the slots some section of a built mesh draws are judged: a slot no section draws, with no
+//     switch or no material, leaves the mesh in; a drawn slot without a switch or without a material leaves it out; a
+//     mesh with no render data has every slot judged. The library's DrawnSlots (the scene tool's) says the same.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
@@ -122,6 +127,14 @@
 #include "HAL/FileManager.h"
 #include "Misc/OutputDevice.h"
 #include "Misc/OutputDeviceRedirector.h"
+#include "Materials/MaterialExpressionThinTranslucentMaterialOutput.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionLinearInterpolate.h"
+#include "StaticMeshDescription.h"
+#include "Engine/StaticMeshActor.h"
+#include "Control/ThermalWorldSubsystem.h"
+#include "Thermal/ThermalLevelRegistry.h"
+#include "Thermal/ThermalLevelKeys.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
@@ -220,6 +233,44 @@ namespace
         Mesh->RegisterComponent();
         return Mesh;
     }
+
+    /** A static mesh built here: one small cube per drawn slot, each its own section, then Slots - Drawn slots no
+     *  section draws. bNanite: a full build with Nanite on (its render data carries Nanite data); else a fast build. */
+    UStaticMesh* MakeBuiltMesh(const int32 Drawn, const int32 Slots, const bool bNanite)
+    {
+        UStaticMesh* Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+        UStaticMeshDescription* Desc = UStaticMesh::CreateStaticMeshDescription(Mesh);
+        for (int32 Slot = 0; Slot < Slots; ++Slot)
+        {
+            const FName Name(*FString::Printf(TEXT("Slot%d"), Slot));
+            Mesh->GetStaticMaterials().Add(FStaticMaterial(nullptr, Name, Name));
+            if (Slot >= Drawn) { continue; }
+            const FPolygonGroupID Group = Desc->CreatePolygonGroup();
+            Desc->SetPolygonGroupMaterialSlotName(Group, Name);
+            FPolygonID PX, MX, PY, MY, PZ, MZ;
+            Desc->CreateCube(FVector(30.0 * Slot, 0.0, 0.0), FVector(10.0), Group, PX, MX, PY, MY, PZ, MZ);
+        }
+        if (bNanite) { Mesh->GetNaniteSettings().bEnabled = true; }
+        Mesh->BuildFromStaticMeshDescriptions({ Desc }, /*bBuildSimpleCollision*/ false, /*bFastBuild*/ !bNanite);
+        return Mesh;
+    }
+
+    /** Add an MF_ThermalSide call to a test material (the scene tool's edit puts one in), and a Thin Translucent
+     *  Material Output whose TransmittanceColor is wired to a green constant: thin glass, as a game's car glass. */
+    void MakeThinGlass(UMaterial& Mat)
+    {
+        UMaterialExpressionMaterialFunctionCall* Side = NewObject<UMaterialExpressionMaterialFunctionCall>(&Mat);
+        Mat.GetExpressionCollection().AddExpression(Side);
+        Side->SetMaterialFunction(LoadObject<UMaterialFunction>(nullptr,
+            TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide.MF_ThermalSide")));
+        UMaterialExpressionThinTranslucentMaterialOutput* Thin = NewObject<UMaterialExpressionThinTranslucentMaterialOutput>(&Mat);
+        Mat.GetExpressionCollection().AddExpression(Thin);
+        UMaterialExpressionConstant3Vector* Tint = NewObject<UMaterialExpressionConstant3Vector>(&Mat);
+        Tint->Constant = FLinearColor(0.2f, 0.8f, 0.3f);
+        Mat.GetExpressionCollection().AddExpression(Tint);
+        Thin->TransmittanceColor.Connect(0, Tint);
+        Mat.UpdateCachedExpressionData();
+    }
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -309,14 +360,34 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     UMaterial* Composite = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedComposite"), BLEND_AlphaComposite);
     UMaterial* Additive = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedAdditive"), BLEND_Additive);
     UMaterial* Tinted = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedTinted"), BLEND_TranslucentColoredTransmittance);
+    MakeThinGlass(*Tinted);
+    // Thin glass as a game makes it: a thin translucent shading model on a translucent material, which the engine
+    // draws with coloured transmittance under Substrate. Routed by the scene tool's call.
+    UMaterial* Thin = MakeSwitchedMaterial(TEXT("RsBranchTestSwitchedThin"), BLEND_Translucent);
+    Thin->SetShadingModel(MSM_ThinTranslucent);
+    MakeThinGlass(*Thin);
     TestFalse(TEXT("precondition: the test glass's Opacity is not wired past a switch"),
               RS::Thermal::Branch::OpacityBypassesSwitch(*Glass));
+    TestTrue(TEXT("thin glass not routed lets the thermal view see through it"),
+             RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*Tinted));
+    TestEqual(TEXT("the scene tool's call routes thin glass's transmittance through the switch"),
+              URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch(Thin, TEXT("test")), FString());
+    TestFalse(TEXT("... and then the thermal view cannot see through it"),
+              RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*Thin));
+    TestEqual(TEXT("... and a second call adds nothing"), URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch(Thin, TEXT("test")),
+              FString());
+    int32 Lerps = 0;
+    for (UMaterialExpression* E : Thin->GetExpressions()) { Lerps += E && E->IsA<UMaterialExpressionLinearInterpolate>() ? 1 : 0; }
+    TestEqual(TEXT("... two Lerps in all"), Lerps, 2);
+    AddInfo(FString::Printf(TEXT("thin translucent material's blend mode as the walk reads it: %s"),
+                            *StaticEnum<EBlendMode>()->GetNameStringByValue(Thin->GetBlendMode())));
 
     AActor* Car = Fx.World->SpawnActor<AActor>();
     AActor* Lamp = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* CarMesh = AddTwoSlotMesh(Car, Switched, Glass);
     UStaticMeshComponent* LampMesh = AddTwoSlotMesh(Lamp, Switched, Additive);
     UStaticMeshComponent* TintedMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Tinted);
+    UStaticMeshComponent* ThinMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Thin);
     UStaticMeshComponent* PaneMesh = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Switched, Composite);
     UStaticMeshComponent* SolidMesh = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
     // A mesh whose custom depth and stencil the labels set (RS ADR-0051) before the sensor came.
@@ -339,7 +410,15 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("so does a switched premultiplied (alpha composite) one"), LeftOut(PaneMesh));
     TestFalse(TEXT("a switched additive slot keeps its mesh in: it draws nothing through its switch (.MixedComponent)"),
               LeftOut(LampMesh));
-    TestTrue(TEXT("so does a coloured-transmittance one"), LeftOut(TintedMesh));
+    TestTrue(TEXT("a coloured-transmittance (thin glass) one whose transmittance does not pass the switch is left out"),
+             LeftOut(TintedMesh));
+    const auto* TintedEntry = Sensor->BranchLeftOutList.FindByPredicate([TintedMesh](const UThermalSensor::FBranchLeftOutEntry& E)
+    {
+        return E.Object == FString::Printf(TEXT("%s.%s"), *GetNameSafe(TintedMesh->GetOwner()), *TintedMesh->GetName());
+    });
+    TestTrue(TEXT("... named for its transmittance"), TintedEntry && TintedEntry->Reason.Contains(TEXT("transmittance")));
+    TestFalse(TEXT("thin glass whose transmittance passes the switch is drawn, solid"), LeftOut(ThinMesh));
+    TestTrue(TEXT("... and renders custom depth (the nearest see-through surface)"), ThinMesh->bRenderCustomDepth);
     // The nearest see-through surface: a drawn see-through mesh renders custom depth while a branch-mode sensor is in
     // the world; one without a see-through slot (a light-like slot is none), and one left out, are untouched; one the
     // labels set keeps its values.
@@ -1476,6 +1555,77 @@ bool FRSThermalBranchLeavesOutUnfedPinsTest::RunTest(const FString& Parameters)
         return E.Material.Contains(TEXT("RsBranchTestSwapped")) && E.Reason.Contains(TEXT("not fed by the thermal switch"));
     });
     TestTrue(TEXT("listed with its material and why"), bNamed);
+    Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchDrawnSlotsOnlyTest,
+    "RealisticSensors.Thermal.BranchMode.DrawnSlotsOnly",
+    TestFlags)
+bool FRSThermalBranchDrawnSlotsOnlyTest::RunTest(const FString& Parameters)
+{
+    // Only a slot some section draws can reach the thermal picture: a slot no section draws, with no switch or no
+    // material at all, does not leave its object out. Every slot is judged when the mesh has no render data (here: a
+    // mesh never built). A slot that is drawn and has no material still leaves it out.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestDrawnSwitched"));
+    UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestDrawnPlain"), RF_Transient);
+    UStaticMesh* OneOfThree = MakeBuiltMesh(/*Drawn*/ 1, /*Slots*/ 3, /*bNanite*/ false);
+    if (!TestTrue(TEXT("precondition: the built mesh has render data, one section, three slots"),
+                  OneOfThree->GetRenderData() && OneOfThree->GetRenderData()->LODResources.Num() > 0
+                  && OneOfThree->GetRenderData()->LODResources[0].Sections.Num() == 1
+                  && OneOfThree->GetStaticMaterials().Num() == 3))
+    {
+        return false;
+    }
+    auto Place = [&Fx](UStaticMesh* Mesh, UMaterialInterface* A, UMaterialInterface* B, UMaterialInterface* C)
+    {
+        AActor* Owner = Fx.World->SpawnActor<AActor>();
+        UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(Owner);
+        Comp->SetStaticMesh(Mesh);
+        Comp->SetMaterial(0, A);
+        Comp->SetMaterial(1, B);
+        Comp->SetMaterial(2, C);
+        Owner->AddInstanceComponent(Comp);
+        Comp->RegisterComponent();
+        return Comp;
+    };
+    UStaticMeshComponent* SpareUnswitched = Place(OneOfThree, Switched, Plain, nullptr);   // slots 1, 2 drawn by nothing
+    UStaticMeshComponent* DrawnUnswitched = Place(OneOfThree, Plain, Switched, Switched);
+    // A slot drawn with no material: an override of null on a mesh whose own slot 0 has none.
+    UStaticMeshComponent* DrawnEmpty = Place(OneOfThree, nullptr, Switched, Switched);
+    UStaticMesh* Unbuilt = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+    for (int32 i = 0; i < 3; ++i) { Unbuilt->GetStaticMaterials().Add(FStaticMaterial(nullptr)); }
+    UStaticMeshComponent* NoRenderData = Place(Unbuilt, Switched, Plain, Switched);
+
+    TestEqual(TEXT("the slots a section draws, for the tool"),
+              FString::JoinBy(URsThermalBranchPinLibrary::DrawnSlots(SpareUnswitched), TEXT(","), [](int32 i) { return FString::FromInt(i); }),
+              FString(TEXT("0")));
+    TestEqual(TEXT("every slot when the mesh has no render data"),
+              FString::JoinBy(URsThermalBranchPinLibrary::DrawnSlots(NoRenderData), TEXT(","), [](int32 i) { return FString::FromInt(i); }),
+              FString(TEXT("0,1,2")));
+
+    AddExpectedMessagePlain(TEXT("3 component(s) left out of the thermal picture"), ELogVerbosity::Warning,
+                            EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+    auto LeftOut = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchLeftOut.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    auto Drawn = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchDrawn.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    TestFalse(TEXT("slots no section draws (no switch, no material) do not leave the object out"), LeftOut(SpareUnswitched));
+    TestTrue(TEXT("... it is drawn"), Drawn(SpareUnswitched));
+    TestTrue(TEXT("a drawn slot with no switch leaves it out"), LeftOut(DrawnUnswitched));
+    TestTrue(TEXT("a drawn slot with no material leaves it out"), LeftOut(DrawnEmpty));
+    TestTrue(TEXT("with no render data every slot is judged"), LeftOut(NoRenderData));
     Sensor->LeaveBranchWorld();
     return true;
 }

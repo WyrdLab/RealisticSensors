@@ -26,9 +26,22 @@ class UMaterialFunction;
 class ALandscapeProxy;
 class UActorComponent;
 class UWorld;
+class UMeshComponent;
 
 namespace RS::Thermal::Branch
 {
+    /**
+     * The material slots some section of a mesh component draws: every section of every level of detail of its mesh
+     * (a Nanite mesh draws the sections of its first level), through a skinned mesh's per-level material map
+     * (LODMaterialMap). A slot no section draws is never drawn, so its material cannot reach the thermal picture.
+     * A section hidden at run time counts as drawn: it can be shown again with nothing told.
+     * @param Mesh      The component.
+     * @param OutDrawn  Set to one bit per slot (GetNumMaterials), true for a slot some section draws.
+     * @return False when it cannot tell (no mesh, no render data yet, a mesh still compiling, a component of a kind
+     *         whose sections it does not read): then every slot counts as drawn, and OutDrawn is all true.
+     */
+    REALISTICSENSORS_API bool DrawnSlots(const UMeshComponent& Mesh, TBitArray<>& OutDrawn);
+
 #if WITH_EDITORONLY_DATA
     /** The root pins the scene tool feeds from MF_SensorSwitch.
      *  @return BaseColor, Metallic, Specular, Roughness, EmissiveColor and Opacity. */
@@ -96,6 +109,27 @@ namespace RS::Thermal::Branch
      * @return Those pins, in SwitchedPins order; empty when the switch feeds every one.
      */
     REALISTICSENSORS_API TArray<EMaterialProperty> SwitchedPinsNotFedBySwitch(const UMaterial& Material);
+
+    /**
+     * Whether an expression is a call of the plugin's MF_ThermalSide, whose Flag output is 1 in the thermal view.
+     * @param Expression  The expression; null is none.
+     * @return True for a call of the side.
+     */
+    REALISTICSENSORS_API bool IsSideCall(const UMaterialExpression* Expression);
+
+    /**
+     * Whether a coloured-transmittance material (thin glass: a thin translucent shading model, which the engine draws
+     * with the blend mode BLEND_TranslucentColoredTransmittance under Substrate) lets what is behind it through in the
+     * thermal view. Its Opacity 1 is not enough there: the background is scaled by its transmittance colour and its
+     * surface coverage. It is routed when its Thin Translucent Material Output's TransmittanceColor and SurfaceCoverage
+     * come from a Lerp whose Alpha is MF_ThermalSide's Flag and whose B is 0 (the colour) and 1 (the coverage)
+     * (URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch): in the thermal view the glass is then solid, as
+     * glass is to a thermal camera; in every other view it is as before. A material built on Substrate nodes (its
+     * front material wired) has a transmittance of its own graph's: never routed.
+     * @param Material  The base material.
+     * @return True when the material has no such output, or one not routed, or a Substrate front material.
+     */
+    REALISTICSENSORS_API bool ThinTranslucentBypassesSwitch(const UMaterial& Material);
 #endif
 }
 
@@ -215,5 +249,35 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static bool IsPartitionedWorld(UWorld* World);
+
+    /**
+     * Route a thin-glass material's transmittance through the thermal side's Flag (see
+     * RS::Thermal::Branch::ThinTranslucentBypassesSwitch): its Thin Translucent Material Output (added when it has
+     * none) takes its TransmittanceColor from Lerp(own, 0, Flag) and its SurfaceCoverage from Lerp(own, 1, Flag), an
+     * unwired input's own value its default (0.5 grey, coverage 1). Each node added carries Desc. Idempotent: a routed
+     * input is left as it is. Recompile and save the material after.
+     * @param Material  The base material; it must carry an MF_ThermalSide call (edit it first).
+     * @param Desc      The description each node added carries (how the scene tool knows its own nodes).
+     * @return Empty when routed; else why not (nothing is changed then).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static FString WireThinTranslucentThroughSwitch(UMaterial* Material, const FString& Desc);
+
+    /**
+     * Whether a material's thin-glass transmittance passes the switch (RS::Thermal::Branch::ThinTranslucentBypassesSwitch).
+     * @param Material  The base material; none gives true.
+     * @return True when the thermal view would see through it.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static bool ThinTranslucentBypassesSwitch(UMaterial* Material);
+
+    /**
+     * The material slots some section of a mesh component draws (RS::Thermal::Branch::DrawnSlots): what the scene
+     * tool judges and edits, as the sensor judges them.
+     * @param Mesh  The component; none gives none.
+     * @return The slots, ascending; every slot when it cannot tell.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static TArray<int32> DrawnSlots(UMeshComponent* Mesh);
 #endif
 };

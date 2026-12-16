@@ -61,6 +61,10 @@ public class RealisticSensorsTests : ModuleRules
                 // Api.StartRecording.PlacedBlueprintAsksForFresh reads the call node of StartRecording in the
                 // placed BP_SensorWorldSubsystem (UK2Node_CallFunction).
                 "BlueprintGraph",
+                // BranchMode.DrawnSlotsOnly and .SceneHashCost build meshes of several slots, some drawn by no section,
+                // one with Nanite data (UStaticMeshDescription, FPolygonGroupID).
+                "MeshDescription",
+                "StaticMeshDescription",
             }
         );
     }

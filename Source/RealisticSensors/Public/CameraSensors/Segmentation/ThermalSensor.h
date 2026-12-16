@@ -1910,6 +1910,11 @@ private:
     friend class FRSThermalBranchChangeCostTest;
     friend class FRSThermalBranchChangedActorsOnlyTest;
     friend class FRSThermalBranchLeavesOutUnfedPinsTest;
+    /** Branch mode: only the slots a section draws are judged (.DrawnSlotsOnly), a member's probe follows its actor
+     *  (.MemberFollowsMove), the left-out Warning is given once (.LeftOutWarnedOnce). */
+    friend class FRSThermalBranchDrawnSlotsOnlyTest;
+    friend class FRSThermalBranchMemberFollowsMoveTest;
+    friend class FRSThermalBranchLeftOutWarnedOnceTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
      *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled

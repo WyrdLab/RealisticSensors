@@ -8,8 +8,8 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      and fails, naming them, when any of them is not loaded then. Distance-view (HLOD) actors are made by the HLOD
      builder and are not loaded with the others: counted, not walked (one the editor shows already is walked, and its
      slots are refused at step 2);
-  1. walks every mesh component of every actor (the landscape apart: step 8) and collects each slot's material and
-     the base material under it. A component the game does not draw as placed (hidden in game, or not visible) is
+  1. walks every mesh component of every actor (the landscape apart: step 8) and collects the material of each slot
+     some section of its mesh draws (every slot where that cannot be told), and the base material under it. A component the game does not draw as placed (hidden in game, or not visible) is
      skipped: nothing is edited or saved for it (`not_drawn`); should the game show it, the sensor leaves it out and
      names it. A component one of whose slots draws a material the config's `not_surfaces` names (a sky dome whose
      material does not say it is a sky) is tagged RS_ThermalNotSurface instead (Thermal/ThermalNonSurface.h: the sensor
@@ -33,7 +33,10 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      The switch draws a see-through material solid in the thermal view (Opacity 1 there): glass is opaque to a thermal
      camera, and an instance that makes an opaque material see-through draws solid the same way. A see-through
      material also writes custom depth where its opacity is 1, which is the thermal view alone (its opacity mask clip
-     value set to 1), so the thermal side keeps the nearest see-through surface. A material
+     value set to 1), so the thermal side keeps the nearest see-through surface. Thin glass (coloured transmittance: a
+     thin translucent shading model under Substrate) also has its transmittance colour and coverage routed through
+     the thermal side's flag, black and 1 in the thermal view, so it draws solid there too (a Substrate front material
+     is refused). A material
      that uses material attributes from one Make Material Attributes node is edited the same way at that node's
      inputs; one whose attributes come from anything else (a function call, a blend, a layer stack) gets a Break
      Material Attributes node after that source, feeding the switch, and a Set Material Attributes node that sets the
@@ -267,6 +270,13 @@ def load_every_actor(world, map_path, report):
                            (map_path, len(missing), ", ".join(missing[:20])))
 
 
+def drawn_slots(comp):
+    """A component's slots some section of its mesh draws, as (index, material) (the sensor judges these alone:
+    RS::Thermal::Branch::DrawnSlots); every slot when that cannot be told (no render data yet, a kind of component
+    without sections)."""
+    return [(i, comp.get_material(i)) for i in unreal.RsThermalBranchPinLibrary.drawn_slots(comp)]
+
+
 def tag_not_surfaces(world, cfg, report, map_path, walked, changed):
     """Step 1's list: every walked component one of whose slots draws a material `not_surfaces` names gets the tag
     RS_ThermalNotSurface (not in a dry run), named under report["not_surfaces"][map_path]; one whose tag would not be
@@ -277,8 +287,7 @@ def tag_not_surfaces(world, cfg, report, map_path, walked, changed):
     out, listed = [], report["not_surfaces"].setdefault(map_path, [])
     for actor, comp in walked:
         hit = None
-        for i in range(comp.get_num_materials()):
-            slot = comp.get_material(i)
+        for i, slot in drawn_slots(comp):
             if slot is not None and (path_of(slot) in names or path_of(slot.get_base_material()) in names):
                 hit = path_of(slot)
                 break
@@ -336,8 +345,13 @@ MAKE_PINS = {"BaseColor": "BaseColor", "Metallic": "Metallic", "Specular": "Spec
 # draws it in the same translucent pass (MaterialShared.cpp: it reuses MATERIALBLENDING_TRANSLUCENT), blended One,
 # InverseSourceAlpha, which at Opacity 1 keeps the surface's colour alone. The sensor accepts the same two
 # (ThermalSensor.cpp, ResolveBranchRows). An additive or modulated one would still add to or scale what is behind it.
-SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
-SEE_THROUGH_BLENDS = ("BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE")
+# Thin glass (coloured transmittance: a thin translucent shading model under Substrate, or that blend mode set) also
+# scales what is behind it by its transmittance colour and coverage: the tool routes both through the thermal side's
+# flag, black and 1 in the thermal view (RsThermalBranchPinLibrary.wire_thin_translucent_through_switch), so it draws
+# solid there too; the sensor refuses thin glass whose transmittance is not routed.
+SOLID_BLENDS = ("BLEND_OPAQUE", "BLEND_MASKED", "BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE",
+                "BLEND_TRANSLUCENT_COLORED_TRANSMITTANCE")
+SEE_THROUGH_BLENDS = ("BLEND_TRANSLUCENT", "BLEND_ALPHA_COMPOSITE", "BLEND_TRANSLUCENT_COLORED_TRANSMITTANCE")
 # The light-like blends the switch can make draw nothing in the thermal view: Emissive 0 added, or a factor of 1.
 LIGHT_BLENDS = ("BLEND_ADDITIVE", "BLEND_MODULATE")
 
@@ -346,6 +360,12 @@ def is_see_through(mat):
     """Whether a material or instance draws see-through (its own blend mode, or an instance's override of it)."""
     blend = mat.get_editor_property("blend_mode") if isinstance(mat, unreal.Material) else mat.get_blend_mode()
     return blend in [getattr(unreal.BlendMode, b) for b in SEE_THROUGH_BLENDS]
+
+
+def is_thin_glass(mat):
+    """Whether a base material draws as thin glass: the blend mode the engine gives it, as the sensor reads it
+    (UMaterial::GetBlendMode turns a thin translucent shading model into coloured transmittance under Substrate)."""
+    return mat.get_blend_mode() == unreal.BlendMode.BLEND_TRANSLUCENT_COLORED_TRANSMITTANCE
 
 
 def nearest_surface_settings(mat, see_through_users):
@@ -550,6 +570,14 @@ def edit_base(target, column, entry, see_through_users, usage_flags):
             target.set_editor_property(flag, True)
             entry.setdefault("usage_set", []).append(flag)
             target_changed = True
+    if is_thin_glass(target) and unreal.RsThermalBranchPinLibrary.thin_translucent_bypasses_switch(target):
+        why = unreal.RsThermalBranchPinLibrary.wire_thin_translucent_through_switch(
+            target, MARK + " thin glass: black and fully covering in the thermal view")
+        if why:
+            raise RuntimeError("%s: thin glass whose transmittance cannot be routed through the switch: %s" %
+                               (path_of(target), why))
+        entry["thin_glass_routed"] = True
+        target_changed = True
     MEL.recompile_material(target)
     check_edit(target)
     st = MEL.get_statistics(target)
@@ -622,6 +650,9 @@ def check_edit(mat):
     unfed = [str(p) for p in unreal.RsThermalBranchPinLibrary.switched_pins_not_fed_by_switch(mat)]
     if unfed:
         raise RuntimeError("%s: pins %s are not fed by MF_SensorSwitch" % (path_of(mat), unfed))
+    if is_thin_glass(mat) and unreal.RsThermalBranchPinLibrary.thin_translucent_bypasses_switch(mat):
+        raise RuntimeError("%s: thin glass whose transmittance colour and coverage do not pass the switch: the thermal "
+                           "view would see through it, scaled by its colour" % path_of(mat))
     if is_see_through(mat) and (not mat.get_editor_property("allow_translucent_custom_depth_writes")
                                 or mat.get_editor_property("opacity_mask_clip_value") != 1.0):
         raise RuntimeError("%s: a see-through material without its custom depth set up (nearest_surface_settings): "
@@ -989,12 +1020,13 @@ def run_map(map_path, cfg, libs, report):
         if item["state"] in ("would tag", "tagged"):
             actor_files.add(item["component"].split(".")[0])
     for actor, comp in walked:
-        slots = [comp.get_material(i) for i in range(comp.get_num_materials())]
+        slots = drawn_slots(comp)
         # A component every slot of which is sky or light-like is not a surface (Thermal/ThermalNonSurface.h): the
-        # thermal picture never draws it, so its materials are not edited for it. An empty slot is a surface.
-        if slots and all(s is not None and slot_kind(s) != "surface" for s in slots):
+        # thermal picture never draws it, so its materials are not edited for it. An empty slot is a surface. A slot
+        # no section draws is not judged, by the sensor nor here.
+        if slots and all(s is not None and slot_kind(s) != "surface" for _, s in slots):
             continue
-        for i, slot in enumerate(slots):
+        for i, slot in slots:
             if slot is None:
                 continue
             base = slot.get_base_material()
@@ -1187,8 +1219,7 @@ def run_map(map_path, cfg, libs, report):
     # What the map still draws without a switch, after the edits.
     unswitched = set()
     for _, comp in mesh_components(world):
-        for i in range(comp.get_num_materials()):
-            slot = comp.get_material(i)
+        for _, slot in drawn_slots(comp):
             if slot is not None and not has_switch(slot):
                 unswitched.add(path_of(slot))
     report["unswitched"][map_path] = sorted(unswitched)

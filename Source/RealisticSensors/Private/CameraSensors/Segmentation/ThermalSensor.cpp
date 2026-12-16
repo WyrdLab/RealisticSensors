@@ -229,6 +229,36 @@ namespace
         return nullptr;
     }
 
+    /** A mesh component's slots' materials as it draws them (UMeshComponent::GetMaterial): a static mesh's Nanite
+     *  override where it draws through Nanite, decided ONCE per component. GetMaterial decides that per slot, by an
+     *  audit of every slot (UStaticMeshComponent::UseNaniteOverrideMaterials), so asking each slot grows with the slots
+     *  squared on a Nanite mesh.
+     *  @param Mesh  The component.
+     *  @param Out   Set to one material per slot (GetNumMaterials), null where a slot has none. */
+    void SlotMaterials(const UMeshComponent& Mesh, TArray<UMaterialInterface*>& Out)
+    {
+        const int32 Num = Mesh.GetNumMaterials();
+        Out.Reset(Num);
+        const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(&Mesh);
+        if (!Static)
+        {
+            for (int32 i = 0; i < Num; ++i) { Out.Add(Mesh.GetMaterial(i)); }
+            return;
+        }
+        const UStaticMesh* Asset = Static->GetStaticMesh();
+        const bool bNaniteOverride = Static->UseNaniteOverrideMaterials();
+        for (int32 i = 0; i < Num; ++i)
+        {
+            UMaterialInterface* M = Static->OverrideMaterials.IsValidIndex(i) && Static->OverrideMaterials[i]
+                ? Static->OverrideMaterials[i].Get() : (Asset ? Asset->GetMaterial(i) : nullptr);
+            if (M && bNaniteOverride)
+            {
+                if (UMaterialInterface* Nanite = M->GetNaniteOverride()) { M = Nanite; }
+            }
+            Out.Add(M);
+        }
+    }
+
     /** The landscape grass components a world holds now, as an order-independent hash of their identities: the
      *  engine builds and drops them around the cameras without an event, so branch mode compares this per capture.
      *  @param World  The world.
@@ -6798,6 +6828,15 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
                 bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
+                // A mesh's slots that some section draws (RS::Thermal::Branch::DrawnSlots): a slot no section draws never
+                // reaches the picture, so it is neither judged nor given a cell. Every slot when that cannot be told.
+                TBitArray<> DrawnSlots;
+                TArray<UMaterialInterface*> MeshMats;   // a mesh's slots' materials, as it draws them
+                if (Mesh)
+                {
+                    RS::Thermal::Branch::DrawnSlots(*Mesh, DrawnSlots);
+                    SlotMaterials(*Mesh, MeshMats);
+                }
                 {
                     TArray<UMaterialInterface*> Mats;
                     // NOTE: a component's overlay material (UMeshComponent::OverlayMaterial, and its slots') is not
@@ -6807,7 +6846,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     // captures do not draw it is not known.
                     if (Mesh)
                     {
-                        for (int32 i = 0; i < Mesh->GetNumMaterials(); ++i) { Mats.Add(Mesh->GetMaterial(i)); }
+                        Mats = MeshMats;
                     }
                     else
                     {
@@ -6824,6 +6863,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     };
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
+                        if (Mesh && !DrawnSlots[SlotIndex]) { continue; }   // drawn by no section
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
                         // A component reaches here with at least one surface slot (NonSurfaceReason). A sky slot among
                         // them has no thermal look to switch to, and an alpha holdout cuts what is behind it: either
@@ -6845,12 +6885,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         }
                         // A see-through slot (its own blend mode, or an instance's override) draws in the branch capture's
                         // translucency, solid: its switch gives Opacity 1 in the thermal view (glass is opaque to a
-                        // thermal camera), so its pixel replaces what is behind it, unmixed.
+                        // thermal camera), so its pixel replaces what is behind it, unmixed. Thin glass (coloured
+                        // transmittance: a thin translucent shading model under Substrate) also scales what is behind it
+                        // by its transmittance colour and coverage: drawn solid when the scene tool routed both through
+                        // the thermal side's flag (black and 1 in the thermal view: ThinTranslucentBypassesSwitch below).
                         const bool bSeeThrough = !bLightLike && SlotMat && IsTranslucentBlendMode(SlotMat->GetBlendMode());
+                        const bool bThinGlass = bSeeThrough && SlotMat->GetBlendMode() == BLEND_TranslucentColoredTransmittance;
                         if (bSeeThrough)
                         {
                             const EBlendMode Blend = SlotMat->GetBlendMode();
-                            if (Blend != BLEND_Translucent && Blend != BLEND_AlphaComposite)
+                            if (Blend != BLEND_Translucent && Blend != BLEND_AlphaComposite && !bThinGlass)
                             {
                                 Unswitched(SlotMat, FString::Printf(TEXT("a see-through blend that cannot be drawn solid (%s)"),
                                     *StaticEnum<EBlendMode>()->GetNameStringByValue(Blend)));
@@ -6910,12 +6954,26 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                                 }
                                 continue;
                             }
+                            if (bThinGlass && RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*BaseMat))
+                            {
+                                Unswitched(SlotMat, TEXT("thin glass whose transmittance does not pass the switch (run the scene ")
+                                                    TEXT("tool again)"));
+                                if (bDrawable && SeeThroughLeftOut.Num() < 8)
+                                {
+                                    SeeThroughLeftOut.AddUnique(FString::Printf(
+                                        TEXT("%s (thin glass: its transmittance does not pass the switch, run the scene tool again)"),
+                                        *BaseMat->GetPathName()));
+                                }
+                                continue;
+                            }
                         }
 #else
                         // NOTE: a cooked build carries no editor-only data, so this walk cannot see a switched pin that
                         // still compiles its constant (it draws 0.018 grey, read as a wrong number), nor one the switch
-                        // does not feed: it judges a material by its column parameter alone. The scene tool's check
-                        // (check_edit in Content/Python/thermal_branch_scene.py) is the gate for both.
+                        // does not feed, nor thin glass whose transmittance it does not route: it judges a material by
+                        // its column parameter alone. The scene tool's check (check_edit in
+                        // Content/Python/thermal_branch_scene.py) is the gate for all three: it puts back a material it
+                        // cannot edit whole.
 #endif
                         // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage
                         // flag the slot's own material lacks is drawn with the engine's DEFAULT material. A pure read of
@@ -6942,7 +7000,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     for (int32 SlotIndex = 0; SlotIndex < Mats.Num(); ++SlotIndex)
                     {
                         UMaterialInterface* const SlotMat = Mats[SlotIndex];
-                        if (!bDrawable || !SlotMat) { continue; }
+                        if (!bDrawable || !SlotMat || (Mesh && !DrawnSlots[SlotIndex])) { continue; }
                         if (RS::Thermal::IsLightLikeMaterial(*SlotMat))
                         {
                             if (++LightLikeSlots <= 8)
@@ -7019,10 +7077,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 TSet<FThermalLevelKey> MemberKeysThisMesh;
                 TArray<FCell> Cells;
                 bool bAnyValueSet = false;   // hide mode draws a mesh one of whose slots has a value set, as material mode
-                const int32 NumMats = Mesh->GetNumMaterials();
+                const int32 NumMats = MeshMats.Num();
                 for (int32 i = 0; i < NumMats; ++i)
                 {
-                    UMaterialInterface* SlotMat = Mesh->GetMaterial(i);
+                    if (!DrawnSlots[i]) { continue; }   // drawn by no section: no cell
+                    UMaterialInterface* SlotMat = MeshMats[i];
                     if (RS::Thermal::IsLightLikeMaterial(*SlotMat)) { continue; }   // draws nothing: no value set, no cell
                     float ColumnValue = 0.0f;
                     SlotMat->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
@@ -7058,7 +7117,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 State->Members.Append(MemberKeysThisMesh.Array());
                 if (bHide && !bAnyValueSet)
                 {
-                    LeaveOut(Mesh, bDrawable, NumMats > 0 ? Mesh->GetMaterial(0) : nullptr,
+                    LeaveOut(Mesh, bDrawable, NumMats > 0 ? MeshMats[0] : nullptr,
                              TEXT("hide mode: an untagged surface"), false);
                     HideUntagged += bDrawable ? 1 : 0;
                     continue;
