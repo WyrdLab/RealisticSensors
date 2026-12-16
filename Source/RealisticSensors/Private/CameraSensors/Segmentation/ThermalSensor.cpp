@@ -197,7 +197,15 @@ namespace
     {
         for (UMaterialInterface* M : Mats)
         {
-            if (!Texture || !M->GetReferencedTextures().Contains(Texture)) { return M; }
+            if (!Texture) { return M; }
+            // NOTE: a cooked material instance keeps no list of its own (the cook empties it: "all textures will be
+            // kept in Base materials", UMaterialInstance::Serialize), so its base material's list answers for it; an
+            // instance cannot take a texture its base samples out of its shader.
+            const UMaterial* const Base = M->GetMaterial();
+            if (!M->GetReferencedTextures().Contains(Texture) && !(Base && Base->GetReferencedTextures().Contains(Texture)))
+            {
+                return M;
+            }
         }
         return nullptr;
     }
