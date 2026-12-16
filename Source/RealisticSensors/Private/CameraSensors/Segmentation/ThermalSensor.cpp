@@ -188,6 +188,20 @@ namespace
             [&Prim](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == &Prim; });
     }
 
+    /** Whether a material instance has material layers of its own: its layers differ from its parent's (or its parent
+     *  has none). Such an instance's shader is built from its own layer functions, which its base material's texture
+     *  list does not cover.
+     *  @param Instance  The instance.
+     *  @return true when it has layers its parent does not give it. */
+    bool HasOwnLayers(const UMaterialInstance& Instance)
+    {
+        FMaterialLayersFunctions Own;
+        if (!Instance.GetMaterialLayers(Own)) { return false; }
+        FMaterialLayersFunctions Inherited;
+        if (!Instance.Parent || !Instance.Parent->GetMaterialLayers(Inherited)) { return true; }
+        return Own.GetRuntime().Layers != Inherited.GetRuntime().Layers || Own.GetRuntime().Blends != Inherited.GetRuntime().Blends;
+    }
+
     /** The first material that does not reference a texture (a texture object of its graph or of a function it calls,
      *  as its cached expression data lists them; an instance lists its parent's).
      *  @param Mats     The materials (none null).
@@ -198,11 +212,16 @@ namespace
         for (UMaterialInterface* M : Mats)
         {
             if (!Texture) { return M; }
+            if (M->GetReferencedTextures().Contains(Texture)) { continue; }
             // NOTE: a cooked material instance keeps no list of its own (the cook empties it: "all textures will be
-            // kept in Base materials", UMaterialInstance::Serialize), so its base material's list answers for it; an
-            // instance cannot take a texture its base samples out of its shader.
+            // kept in Base materials", UMaterialInstance::Serialize). So the base material's list answers for an
+            // instance only when the instance's own list is empty and it has no layers of its own (an instance's own
+            // layers are functions its base never calls, whose textures the base's list does not hold); an instance
+            // with a list of its own is judged by that list alone.
+            const UMaterialInstance* const Instance = Cast<UMaterialInstance>(M);
             const UMaterial* const Base = M->GetMaterial();
-            if (!M->GetReferencedTextures().Contains(Texture) && !(Base && Base->GetReferencedTextures().Contains(Texture)))
+            const bool bBaseAnswers = Instance && Instance->GetReferencedTextures().Num() == 0 && !HasOwnLayers(*Instance);
+            if (!(bBaseAnswers && Base && Base->GetReferencedTextures().Contains(Texture)))
             {
                 return M;
             }
