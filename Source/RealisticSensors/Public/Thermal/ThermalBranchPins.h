@@ -23,6 +23,7 @@ class UMaterialInstanceConstant;
 class UMaterialParameterCollection;
 class UMaterialExpression;
 class UMaterialFunction;
+class ALandscapeProxy;
 
 namespace RS::Thermal::Branch
 {
@@ -181,5 +182,15 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
     static TArray<FString> SwitchedPinsNotFedBySwitch(UMaterial* Material);
+
+    /**
+     * How many of a landscape's grass maps are outdated now (ALandscapeProxy::GetOutdatedGrassMapCount, which editor
+     * Python cannot reach). An editor save of the package that holds the landscape builds its outdated grass maps, so
+     * the grass every camera sees can change although nothing else did: the scene tool says so when it saves one.
+     * @param Landscape  The landscape (or one of its proxies); none gives 0.
+     * @return The outdated grass maps; 0 for a landscape without grass.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    static int32 OutdatedGrassMaps(ALandscapeProxy* Landscape);
 #endif
 };

@@ -33,19 +33,24 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      fills the sky), one that is not opaque, masked, translucent or alpha composite (additive and modulated blends
      cannot be drawn solid), that uses material attributes with nothing wired to them, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
-     1 + i = library type i): a material's from its material bindings; an instance's, as the instance's own parameter
-     value, from the mesh binding that covers its slot (which decides first, as in the sensor), else from its own
-     material binding (an instance bound by neither reads its parent's). Libraries that give one material different
-     columns refuse it; one instance in two slots of different columns keeps the first and is reported
-     (`slot_column_clashes`);
+     1 + i = library type i): a material's from its direct uses (slots that draw it, not an instance), when they all
+     agree, each use's from the mesh binding that covers its slot, else from its material bindings (direct_column);
+     an instance's, as the instance's own parameter value, from the mesh binding that covers its slot (which decides
+     first, as in the sensor), else from its own material binding (an instance bound by neither reads its parent's,
+     and carries the one it read before when its base took its direct uses' column). Libraries that give one material
+     different columns refuse it; one material or instance in two slots of different columns keeps the first and is
+     reported (`slot_column_clashes`);
   5. sets the usage flags each edited material needs for the components that draw it;
   6. saves ONLY the packages it changed itself (an edited material, a copy, an instance whose column it set, an actor
      or map whose slots it pointed at a copy, a library it added a binding to), each backed up first when it exists
-     on disk (`backup_dir`, the project-relative path kept; its manifest.json holds each original's sha256 and each
-     file the tool made, and the first backup of a file wins: backup_and_save). It never saves a package outside
-     /Game/ (the plugin's own functions included): a change that would need one refuses the material;
+     on disk (`backup_dir`, the project-relative path kept; its manifest.json holds each original's sha256, each file
+     the tool made, and the sha256 the tool left in each; the first backup of a file wins, and a file edited since the
+     tool left it is refused: backup_and_save). It never saves a package outside /Game/ (the plugin's own functions
+     included): a change that would need one refuses the material;
   7. reports, into `<out>/scene_result.json`: edited / refused and why, per material; the files backed up, saved and
-     new; and, per map, the materials it still draws that carry no switch (`unswitched`);
+     new; per map, the materials it still draws that carry no switch (`unswitched`), and the landscapes whose outdated
+     grass maps the save rebuilds (`grass_rebuilt_by_save`: the engine builds them at every editor save, so the grass
+     every camera sees can change though the tool did not touch it);
   8. routes each landscape's material: a landscape material built on the plugin's landscape functions (MF_Thermalize,
      MF_ThermalEnvT) has its thermal look already, behind the collection's ThermalPassActive; the functions read the
      scene's values through MF_ThermalScene (thermal_branch_build.py routes them), and so must the material's own
@@ -56,8 +61,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   9. edits the materials no map places, which the game puts on objects at run time: those `materials` names and every
      material under the folders `folders` names (run_sweep; reported under `swept`).
 
-The way back: thermal_branch_restore.py, with plain Python and the editor closed, puts every backed-up file back,
-deletes every file the tool made, and checks each restored file by its sha256 (the manifest's).
+The way back: thermal_branch_restore.py, with plain Python and the editor closed, checks every file first (each still
+as the tool left it, each backup whole), then puts every backed-up file back, deletes every file the tool made, checks
+each restored file by its sha256 (the manifest's), and retires the manifest.
 
 The thermal side's assets are made by thermal_branch_build.py; with "build": true the tool runs it first.
 
@@ -662,55 +668,87 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def new_file(package_name):
+    """The file a new package of the project will be saved to (an asset: .uasset)."""
+    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    return os.path.join(content, package_name[len("/Game/"):] + ".uasset")
+
+
 def backup_and_save(backup_dir, packages, report):
     """Back up, then save, exactly the packages the tool changed (each a unreal.Package under /Game/). The backup
-    folder's manifest.json records each file backed up with its sha256, and each file the tool made (no original): the
-    restore command (thermal_branch_restore.py) puts the first back and deletes the second. The first backup of a file
-    wins: a later run that changes it again neither copies it again nor records it, so the backup always holds the
-    file as it was before the tool first changed it; a file the tool made is never taken for an original."""
+    folder's manifest.json records, per file backed up, the original's sha256 and the sha256 the tool LEFT in it, and
+    per file the tool made (no original), the sha256 it left; the restore command (thermal_branch_restore.py) checks
+    them all, then puts the first back and deletes the second. Every file is recorded before the save (a made file and
+    a left sha256 as null until the save is done), so a save that dies half-way leaves them on record. The first backup
+    of a file wins: a later run that changes it again neither copies it again nor records it again, so the backup
+    always holds the file as it was before the tool first changed it; a file the tool made is never taken for an
+    original. A file on record that was edited since the tool left it is refused, nothing saved: the restore would
+    otherwise throw that edit away (restore first, or give a new backup folder). A completed restore retires the
+    manifest, so the next run into the same folder backs the files up as they are then."""
     project = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
     manifest_path = os.path.join(backup_dir, MANIFEST)
-    manifest = {"project": project, "files": {}, "new_files": []}
+    manifest = {"project": project, "files": {}, "new_files": {}}
     if os.path.isfile(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as fh:
             manifest = json.load(fh)
+        if not isinstance(manifest.get("files"), dict) or not isinstance(manifest.get("new_files"), dict) or \
+                not all(isinstance(v, dict) and "left" in v for v in manifest["files"].values()):
+            raise RuntimeError("%s is not of this tool's form: give a new backup folder" % manifest_path)
 
     def write_manifest():
         os.makedirs(backup_dir, exist_ok=True)
         with open(manifest_path, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2, sort_keys=True)
 
+    def rel_of(f):
+        return os.path.relpath(f, project).replace("\\", "/")
+
     by_name = {}
     for p in packages:
         by_name[p.get_name()] = p
-    made = []
+    files = {}   # package name -> its file, project-relative
+    edited = []
     for name in sorted(by_name):
         if not name.startswith("/Game/"):
             raise RuntimeError("refusing to save %s: the tool saves the project's own content only" % name)
         f = disk_file(name)
+        rel = files[name] = rel_of(f if f is not None else new_file(name))
         if f is None:
+            manifest["new_files"].setdefault(rel, None)
+            continue
+        if rel in manifest["new_files"]:
+            left = manifest["new_files"][rel]
+        elif rel in manifest["files"]:
+            left = manifest["files"][rel]["left"]
+        else:
+            dst = os.path.join(backup_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(f, dst)
+            if sha256_of(dst) != sha256_of(f):
+                raise RuntimeError("the backup of %s differs from the file" % rel)
+            manifest["files"][rel] = {"original": sha256_of(f), "left": None}
+            report["backed_up"].append(rel)
+            continue
+        if left is not None and sha256_of(f) != left:
+            edited.append(rel)
+    if edited:
+        raise RuntimeError("edited since this tool left them, so a restore from %s would throw those edits away: %s. "
+                           "Restore first (thermal_branch_restore.py), or give a new backup folder" %
+                           (backup_dir, edited))
+    for name in sorted(by_name):
+        if disk_file(name) is None:
             report["new_files"].append(name)
-            made.append(name)
-            continue
-        rel = os.path.relpath(f, project).replace("\\", "/")
-        if rel in manifest["files"] or rel in manifest["new_files"]:
-            continue
-        dst = os.path.join(backup_dir, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(f, dst)
-        if sha256_of(dst) != sha256_of(f):
-            raise RuntimeError("the backup of %s differs from the file" % rel)
-        manifest["files"][rel] = sha256_of(f)
-        report["backed_up"].append(rel)
-    write_manifest()   # before the save: a save that fails half-way leaves the backups recorded
+    write_manifest()   # before the save: a save that dies half-way leaves every file on record
     if by_name:
         ok = unreal.EditorLoadingAndSavingUtils.save_packages([by_name[n] for n in sorted(by_name)], False)
         report["saved"] = bool(ok) and report.get("saved", True)
-        for name in made:
-            f = disk_file(name)
-            rel = os.path.relpath(f, project).replace("\\", "/") if f else None
-            if rel and rel not in manifest["new_files"]:
-                manifest["new_files"].append(rel)
+        for name in sorted(by_name):
+            rel, f = files[name], disk_file(name)
+            sha = sha256_of(f) if f is not None else None
+            if rel in manifest["new_files"]:
+                manifest["new_files"][rel] = sha
+            else:
+                manifest["files"][rel]["left"] = sha
         write_manifest()
         if not ok:
             raise RuntimeError("saving failed: %s" % sorted(by_name))
@@ -767,6 +805,44 @@ def route_landscapes(world, cfg, report, map_path, changed):
         changed.append(base.get_package())
 
 
+def direct_column(libs, uses, bound_column, entry):
+    """The column of a base material: the one its direct uses (slots that draw the material itself, not an instance)
+    all agree on, each use's from the mesh binding that covers its slot, else the material's own (bound_column, from
+    its material bindings). Two plain materials of one mesh, each bound to its own type through the mesh, would
+    otherwise both keep column 0, and one value set would be drawn on both (the sensor keys a slot's values by its
+    column). A column decided in an earlier map of this run counts as one more use (entry["direct_column"]). Uses that
+    disagree keep the earlier decision, else bound_column, and each use that differs is reported as a clash
+    (`slot_column_clashes`, run_map); a use whose mesh bindings disagree is refused there."""
+    direct = {entry["direct_column"]} if "direct_column" in entry else set()
+    for _actor, comp, i, slot in uses:
+        if not isinstance(slot, unreal.Material):
+            continue
+        try:
+            own = slot_column_of(libs, comp, i)
+        except ValueError:
+            continue
+        direct.add(bound_column if own is None else own)
+    if len(direct) == 1:
+        entry["direct_column"] = direct.pop()
+    return entry.get("direct_column", bound_column)
+
+
+def grass_rebuilt_by_save(world, packages):
+    """The landscapes whose package is among those to be saved and that have outdated grass maps now: {name: how
+    many}. An editor save of a landscape's package builds its outdated grass maps (ALandscapeProxy::PreSave), so the
+    grass every camera sees can change though the tool changed nothing of it (an untouched map saved by the editor alone
+    gives the same new grass)."""
+    names = {p.get_name() for p in packages}
+    out = {}
+    for proxy in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.LandscapeProxy):
+        if proxy.get_package().get_name() not in names:
+            continue
+        n = unreal.RsThermalBranchPinLibrary.outdated_grass_maps(proxy)
+        if n:
+            out[proxy.get_name()] = n
+    return out
+
+
 def run_map(map_path, cfg, libs, report):
     les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not les.load_level(map_path):
@@ -799,10 +875,11 @@ def run_map(map_path, cfg, libs, report):
             entry.update(state="refused", why=why)
             continue
         try:
-            column = libs.column(base_path)
+            bound_column = libs.column(base_path)
         except ValueError as e:
             entry.update(state="refused", why=str(e))
             continue
+        column = direct_column(libs, uses, bound_column, entry)
         target_path, copy_types, chains = base_path, [], []
         if not is_editable(base_path):
             # A slot that draws an instance: its parent chain up to the original. The project's own instances in it
@@ -896,6 +973,10 @@ def run_map(map_path, cfg, libs, report):
                 own = slot_column_of(libs, comp, i)
                 if own is None and isinstance(slot, unreal.MaterialInstanceConstant) and libs.bound(sp):
                     own = libs.column(sp)
+                if own is None and isinstance(slot, unreal.MaterialInstanceConstant) and column != bound_column:
+                    own = bound_column   # its base took its direct uses' column: it keeps the one it read before
+                if own is None and isinstance(slot, unreal.Material):
+                    own = bound_column   # a direct use with no mesh binding reads the material's own type
                 if own is None:
                     continue   # no binding of its own: it reads its parent's column
             except ValueError as e:
@@ -938,6 +1019,12 @@ def run_map(map_path, cfg, libs, report):
                 entry["repointed_slots"] = entry.get("repointed_slots", 0) + 1
     route_landscapes(world, cfg, report, map_path, changed)
     if not cfg.get("dry_run"):
+        grass = grass_rebuilt_by_save(world, changed)
+        if grass:
+            report["grass_rebuilt_by_save"][map_path] = grass
+            log("%s: saving it rebuilds the outdated grass maps of %s (the engine does so at every editor save): the "
+                "landscape grass every camera sees may change, though the tool did not touch it" %
+                (map_path, ", ".join("%s (%d)" % kv for kv in sorted(grass.items()))))
         backup_and_save(cfg["backup_dir"], changed, report)
     # What the map still draws without a switch, after the edits.
     unswitched = set()
@@ -988,10 +1075,12 @@ def run_sweep(cfg, libs, report):
         if not why and not is_editable(base_path):
             why = ("not the project's own content (the game names the material by its own path, so no copy can stand "
                    "in for it)")
-        column = 0
+        column = bound_column = 0
         if not why:
             try:
-                column = libs.column(base_path)
+                bound_column = libs.column(base_path)
+                # A column its direct uses in a map gave it in this run stands (direct_column).
+                column = report["materials"].get(base_path, {}).get("direct_column", bound_column)
             except ValueError as e:
                 why = str(e)
         if why:
@@ -1007,15 +1096,17 @@ def run_sweep(cfg, libs, report):
         for m in mats:
             mp = path_of(m)
             if isinstance(m, unreal.MaterialInstanceConstant):
-                if not is_editable(mp) and (libs.bound(mp) or is_see_through(m)):
+                if not is_editable(mp) and (libs.bound(mp) or is_see_through(m) or column != bound_column):
                     swept[mp] = "refused: an instance that needs a value of its own, and not the project's own content"
                     continue
+                own = bound_column if column != bound_column else None   # it keeps the column it read before
                 if libs.bound(mp):
                     try:
                         own = libs.column(mp)
                     except ValueError as e:
                         swept[mp] = "refused: " + str(e)
                         continue
+                if own is not None:
                     entry.setdefault("instance_columns", {})[mp] = own
                     if set_column(m, own):
                         changed.append(m.get_package())
@@ -1029,7 +1120,7 @@ def run_sweep(cfg, libs, report):
 
 def run(cfg):
     report = {"maps": cfg.get("maps") or [], "materials": {}, "components": {}, "backed_up": [], "new_files": [],
-              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}}
+              "saved_packages": [], "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {}}
     if cfg.get("build"):
         report["build"] = build_mod.build()
     libs = Libraries(cfg.get("libraries"))

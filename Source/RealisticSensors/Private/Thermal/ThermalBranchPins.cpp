@@ -15,6 +15,7 @@
 #include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
 #include "Materials/MaterialAttributeDefinitionMap.h"   // a Set node's attribute by its id
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
+#include "LandscapeProxy.h"   // OutdatedGrassMaps
 
 namespace RS::Thermal::Branch
 {
@@ -375,6 +376,11 @@ TArray<FString> URsThermalBranchPinLibrary::SwitchedPinsNotFedBySwitch(UMaterial
 {
     if (!Material) { return Names(TArray<EMaterialProperty>(RS::Thermal::Branch::SwitchedPins())); }
     return Names(RS::Thermal::Branch::SwitchedPinsNotFedBySwitch(*Material));
+}
+
+int32 URsThermalBranchPinLibrary::OutdatedGrassMaps(ALandscapeProxy* Landscape)
+{
+    return Landscape && Landscape->GetWorld() ? Landscape->GetOutdatedGrassMapCount() : 0;
 }
 
 bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression)
