@@ -75,10 +75,12 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      rectangle, say): the tool routes them the same way (build_mod.route_scene_reads). The thermal view then draws the
      landscape's thermal look by the view's bit, with the table's values. An ordinary landscape material (one without
      those functions) takes the switch at steps 3 to 5 as a mesh's material does, each landscape component one slot
-     of it (plain_terrain_uses), and the sensor draws the terrain with ONE value set, taken as a mesh slot takes its
+     of it (plain_terrain_uses; every material a component may draw: its own, its per-LOD ones and its hole material),
+     and the sensor draws the terrain with one value set for each material it draws, taken as a mesh slot takes its
      type: the library's binding of the material, else the actor's, else the general values. A value set per painted
      layer is not in this version. One the project cannot edit is refused: a landscape's material is its components'
-     alone, so no copy is made for it. Reported per map under `landscapes`;
+     alone, so no copy is made for it; the terrain's other materials are then reported left out, since the sensor
+     leaves a component out when one of its materials has no switch. Reported per map under `landscapes`;
   9. edits the materials no map places, which the game puts on objects at run time: those `materials` names and every
      material under the folders `folders` names (run_sweep; reported under `swept`).
 
@@ -112,7 +114,7 @@ DEBT: alpha-holdout materials, a landscape material the project cannot edit, ins
 cannot edit that the project cannot save either, and the slots of packed level actors, construction-script and
 distance-view (HLOD) components that draw such a material are refused or left out, not edited. The proper version edits
 each of them (the packed level's source, the blueprint, the HLOD builder's settings). An ordinary terrain draws one
-value set for the whole terrain; the proper version gives each painted layer its own.
+value set for each material it draws, whatever its paint; the proper version gives each painted layer its own.
 """
 
 import hashlib
@@ -954,27 +956,46 @@ def uses_landscape_functions(mat):
     return False
 
 
+def landscape_materials(actor, comp):
+    """Every material a landscape component may draw, as the engine picks them: its own material else its landscape's
+    (ULandscapeComponent::GetMaterial), each per-LOD override (the component's; its landscape's where the component has
+    no material of its own), and the hole material (the component's own, else its landscape's), which a component with
+    holes draws instead (counted whether holes are painted or not: the paint is not read here, so a hole material the
+    terrain never draws can still keep it from being called switched). Without repeats; empty entries dropped."""
+    out = [comp.get_material(0)]
+    out += [o.get_editor_property("material") for o in comp.get_editor_property("per_lod_override_materials")]
+    if comp.get_editor_property("override_material") is None:
+        out += [o.get_editor_property("material") for o in actor.get_editor_property("per_lod_override_materials")]
+    out.append(comp.get_editor_property("override_hole_material") or actor.get_editor_property("landscape_hole_material"))
+    seen, kept = set(), []
+    for m in out:
+        if m is not None and m.get_base_material() is not None and path_of(m) not in seen:
+            seen.add(path_of(m))
+            kept.append(m)
+    return kept
+
+
 def landscape_uses(world):
-    """Every landscape component and the material it draws, as (actor, component, material): the component's own,
-    else its landscape's (ULandscapeComponent::GetMaterial)."""
+    """Every landscape component and each material it may draw (landscape_materials), as (actor, component,
+    material)."""
     out = []
     for actor in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.LandscapeProxy):
         for comp in actor.get_components_by_class(unreal.LandscapeComponent):
-            mat = comp.get_material(0)
-            if mat is not None and mat.get_base_material() is not None:
-                out.append((actor, comp, mat))
+            out += [(actor, comp, m) for m in landscape_materials(actor, comp)]
     return out
 
 
-TERRAIN_SWITCHED = "switched: one value set for the whole terrain (a value set per painted layer is not in this version)"
+TERRAIN_SWITCHED = ("switched: the terrain draws one value set for each material it draws (a value set per painted layer "
+                    "is not in this version)")
 TERRAIN_NOT_OWN = ("not the project's own content, and a landscape's material is its components' alone: the tool makes "
                    "no copy for one")
 
 
 def plain_terrain_uses(world, users):
-    """Step 8's ordinary terrain: each landscape component whose material is not built on the plugin's landscape
-    functions joins users as one slot (index 0) of its base material, edited as a mesh's is (the sensor draws it with
-    one value set for the whole terrain); one the project cannot edit is left to route_landscapes to refuse."""
+    """Step 8's ordinary terrain: each landscape component's every material not built on the plugin's landscape
+    functions joins users as one slot (index 0) of its base material, edited as a mesh's is (the sensor draws the
+    terrain with one value set for each material); one the project cannot edit is left to route_landscapes to
+    refuse."""
     prepared = {}
     for actor, comp, mat in landscape_uses(world):
         base = mat.get_base_material()
@@ -988,9 +1009,30 @@ def plain_terrain_uses(world, users):
 def route_landscapes(world, cfg, report, map_path, changed):
     """Step 8: route each landscape material's own scene reads through MF_ThermalScene, and report the terrain whose
     material took the switch (plain_terrain_uses). Fills report["landscapes"][map_path] = {material path: {"actors",
-    "state", "why" or "routed"}}."""
+    "state", "why" or "routed"}}. A material is reported switched only where every terrain that draws it took the
+    switch in every material it draws: the sensor leaves out a terrain component one of whose materials carries no
+    switch, so such a terrain is named, with the material that keeps it out."""
     out = report["landscapes"].setdefault(map_path, {})
-    for actor, _comp, mat in landscape_uses(world):
+    uses = landscape_uses(world)
+    prepared = {}
+    for _actor, _comp, mat in uses:
+        bp = path_of(mat.get_base_material())
+        if bp not in prepared:
+            prepared[bp] = uses_landscape_functions(mat.get_base_material())
+
+    def switched(bp):
+        state = report["materials"].get(bp, {}).get("state")
+        return not prepared[bp] and is_editable(bp) and state in ("edited", "edited before", "would edit")
+
+    # Each terrain (by actor) with an ordinary material: the first of its materials that is not switched, if any.
+    blocker = {}
+    for actor, _comp, mat in uses:
+        bp = path_of(mat.get_base_material())
+        name = actor.get_name()
+        if any(not prepared[path_of(m.get_base_material())] for a, _, m in uses if a.get_name() == name):
+            if not switched(bp) and name not in blocker:
+                blocker[name] = bp
+    for actor, _comp, mat in uses:
         bp = path_of(mat.get_base_material())
         if bp in out:
             if actor.get_name() not in out[bp]["actors"]:
@@ -998,17 +1040,15 @@ def route_landscapes(world, cfg, report, map_path, changed):
             continue
         entry = out[bp] = {"actors": [actor.get_name()]}
         base = mat.get_base_material()
-        if not uses_landscape_functions(base):
+        if not prepared[bp]:
             if not is_editable(bp):
                 entry.update(state="refused", why=TERRAIN_NOT_OWN)
                 continue
             edited = report["materials"].get(bp, {})
-            if edited.get("state") in ("edited", "edited before"):
-                entry.update(state=TERRAIN_SWITCHED)
-            elif edited.get("state") == "would edit":
-                entry.update(state="would be " + TERRAIN_SWITCHED)
-            else:
+            if not switched(bp):
                 entry.update(state="refused", why=edited.get("why", "not edited"))
+            else:
+                entry.update(state=("would be " if edited.get("state") == "would edit" else "") + TERRAIN_SWITCHED)
             continue
         names = {n for n, _ in build_mod.SCENE_READS}
         direct = sorted({str(e.get_editor_property("parameter_name")) for e in MEL.get_material_expressions(base)
@@ -1032,6 +1072,11 @@ def route_landscapes(world, cfg, report, map_path, changed):
         if errs:
             raise RuntimeError("%s does not compile after the routing: %s" % (bp, errs))
         changed.append(base.get_package())
+    for bp, entry in out.items():
+        held = sorted({"%s (by %s)" % (a, blocker[a]) for a in entry["actors"] if a in blocker and blocker[a] != bp})
+        if held and "switched" in entry.get("state", ""):
+            entry.update(state="left out", why="a terrain that draws it also draws a material without the switch, so "
+                                               "the sensor leaves those components out: %s" % ", ".join(held))
 
 
 def direct_column(libs, uses, bound_column, entry):
