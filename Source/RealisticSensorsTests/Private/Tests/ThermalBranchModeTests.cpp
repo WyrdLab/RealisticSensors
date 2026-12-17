@@ -84,6 +84,11 @@
 //     the time per picture told.
 //   .LeftOutWarnedOnce — five left-out objects arriving one after another give one left-out Warning, and every one of
 //     them is on the left-out list.
+//   .TerrainSharedSet — a terrain drawn with a shared value set takes a line of its own (one for every terrain on that
+//     set): it reads the set's values but for PatternMean, which is the shape factor the set's level is solved with
+//     (the sun's height, a flat sheet's); the set's own line, which a mesh on the set draws, keeps its 0.25.
+//   .TerrainProxyTag — a streaming proxy of a partitioned terrain with no value set of its own takes its main landscape
+//     actor's; one with its own keeps it.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
 //     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
@@ -143,6 +148,10 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Thermal/ThermalLevelRegistry.h"
 #include "Thermal/ThermalLevelKeys.h"
+#include "Control/ThermalObjectComponent.h"
+#include "Thermal/ThermalEquilibrium.h"
+#include "Landscape.h"
+#include "LandscapeStreamingProxy.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
@@ -2026,5 +2035,102 @@ bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameter
     TestFalse(TEXT("no decals in the pass (both modes share its show flags)"), Pass->bDecals);
     return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTerrainSetTest,
+    "RealisticSensors.Thermal.BranchMode.TerrainSharedSet",
+    TestFlags)
+bool FRSThermalBranchTerrainSetTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    // The sun 70 degrees up: a flat sheet's shape factor is sin(70) = 0.94, far from the isotropic 0.25.
+    AActor* SunActor = Fx.World->SpawnActor<AActor>();
+    UThermalObjectComponent* Sun = NewObject<UThermalObjectComponent>(SunActor);
+    Sun->Shape = EThermalSourceShape::Directional;
+    Sun->Temperature_C = 5500.0f;
+    Sun->bSkipDynamics = true;
+    SunActor->AddInstanceComponent(Sun);
+    Sun->RegisterComponent();
+    Sun->SetWorldRotation(FRotator(-70.0f, 0.0f, 0.0f));
+
+    UMaterialThermalLibrary* Lib = NewObject<UMaterialThermalLibrary>(GetTransientPackage());
+    FMaterialTypeEntry Soil;
+    Soil.TypeName = FName(TEXT("Soil"));
+    Lib->Types = { Soil };
+    Sensor->Config.MaterialLibrary = Lib;
+    Sensor->BuildMaterialTypeMIDs();
+    const TObjectPtr<UMaterialInstanceDynamic>* Found = Sensor->MaterialTypeMIDs.Find(FName(TEXT("Soil")));
+    if (!TestTrue(TEXT("precondition: the type's value set was built"), Found && *Found)) { return false; }
+    UMaterialInstanceDynamic* Set = *Found;
+    const FThermalLevelKey Key = RS::Thermal::MakeTypeKey(FName(TEXT("Soil")));
+    Set->SetScalarParameterValue(TEXT("BaseT_C"), 41.5f);
+
+    UMaterialInstanceDynamic* const Terrain = Sensor->BranchTerrainSet(*Set, Key);
+    UMaterialInstanceDynamic* const Again = Sensor->BranchTerrainSet(*Set, Key);
+    TestTrue(TEXT("a terrain on a shared set takes a line of its own"), Terrain && Terrain != Set);
+    TestTrue(TEXT("two terrains on one set share that line"), Again == Terrain);
+    if (!Terrain) { return false; }
+
+    const UThermalWorldSubsystem* Subsys = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    const float LevelM = Subsys ? Subsys->ComputeLevelSolarShapeFactor(Key) : -1.0f;
+    TestTrue(TEXT("precondition: the set's level is solved for a flat sheet in a high sun"),
+             FMath::IsNearlyEqual(LevelM, FMath::Sin(FMath::DegreesToRadians(70.0f)), 1.e-3f));
+    TestEqual(TEXT("the terrain's line subtracts the m its set's level is solved with"),
+              Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")), LevelM, 1.e-6f);
+    TestEqual(TEXT("the terrain's line reads the set's other values"), Sensor->BranchLineScalar(*Terrain, TEXT("BaseT_C")),
+              41.5f, 1.e-6f);
+    TestEqual(TEXT("the set's own line, a mesh's on that set, keeps the isotropic mean"),
+              Sensor->BranchLineScalar(*Set, TEXT("PatternMean")), RS::Thermal::IsotropicPatternMean, 1.e-6f);
+    // The sun moves: the terrain's line follows at the next table write.
+    Sun->SetWorldRotation(FRotator(-30.0f, 0.0f, 0.0f));
+    TestEqual(TEXT("the terrain's line follows the sun"), Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")),
+              FMath::Sin(FMath::DegreesToRadians(30.0f)), 1.e-3f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTerrainProxyTagTest,
+    "RealisticSensors.Thermal.BranchMode.TerrainProxyTag",
+    TestFlags)
+bool FRSThermalBranchTerrainProxyTagTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.UntaggedFallback = EUntaggedFallback::Ambient;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+
+    ALandscape* Main = Fx.World->SpawnActor<ALandscape>();
+    ALandscapeStreamingProxy* Proxy = Fx.World->SpawnActor<ALandscapeStreamingProxy>();
+    ALandscapeStreamingProxy* OwnProxy = Fx.World->SpawnActor<ALandscapeStreamingProxy>();
+    if (!TestTrue(TEXT("precondition: the landscape actors spawned"), Main && Proxy && OwnProxy)) { return false; }
+    Proxy->SetLandscapeActor(Main);
+    OwnProxy->SetLandscapeActor(Main);
+    if (!TestTrue(TEXT("precondition: the proxy names its main landscape"), Proxy->GetLandscapeActor() == Main))
+    {
+        return false;
+    }
+    UMaterialInstanceDynamic* MainSet = UMaterialInstanceDynamic::Create(Sensor->Config.ThermalPassMaterial, Sensor);
+    UMaterialInstanceDynamic* OwnSet = UMaterialInstanceDynamic::Create(Sensor->Config.ThermalPassMaterial, Sensor);
+    const TMap<FString, UMaterialInstanceDynamic*> ByName = { { Main->GetName(), MainSet }, { OwnProxy->GetName(), OwnSet } };
+
+    TOptional<FThermalLevelKey> Shared;
+    TestTrue(TEXT("a proxy with no value set of its own takes its main landscape's"),
+             Sensor->ResolveTerrainMID(Proxy, nullptr, ByName, Shared) == MainSet);
+    TestFalse(TEXT("that value set is the main landscape's own, not a shared one"), Shared.IsSet());
+    TestTrue(TEXT("a proxy with a value set of its own keeps it"), Sensor->ResolveTerrainMID(OwnProxy, nullptr, ByName, Shared) == OwnSet);
+    TestTrue(TEXT("the main landscape takes its own"), Sensor->ResolveTerrainMID(Main, nullptr, ByName, Shared) == MainSet);
+    const TMap<FString, UMaterialInstanceDynamic*> None;
+    Sensor->ResolveTerrainMID(Proxy, nullptr, None, Shared);
+    TestTrue(TEXT("with no value set anywhere, the general (shared) values"),
+             Shared.IsSet() && Shared.GetValue() == RS::Thermal::MakeAmbientKey());
+    return true;
+}
+
 
 #endif

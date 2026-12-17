@@ -1903,6 +1903,8 @@ private:
     /** Branch mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched),
      *  and the launch switch (RealisticSensors.Thermal.BranchMode.LaunchSwitch). */
     friend class FRSThermalBranchLeavesOutUnswitchedTest;
+    friend class FRSThermalBranchTerrainSetTest;
+    friend class FRSThermalBranchTerrainProxyTagTest;
     friend class FRSThermalBranchLaunchSwitchTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
     /** Branch mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
@@ -2344,6 +2346,17 @@ private:
     /** Each binding's heat sources of this capture, by its pass instance (PushPerActorHeatSourcesToMIDs): written into
      *  the instance's line. */
     TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>> BranchHeatTexels;
+    /** A terrain's line of a shared value set: its set and the set's level key (BranchTerrainSet). */
+    struct FBranchTerrainSet
+    {
+        TWeakObjectPtr<UMaterialInstanceDynamic> Set;
+        FThermalLevelKey Key;
+    };
+    /** The terrains' lines of shared value sets, by the instance that holds each line. */
+    TMap<TObjectKey<UMaterialInstanceDynamic>, FBranchTerrainSet> BranchTerrainSets;
+    /** The instances that hold them, kept alive. */
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UMaterialInstanceDynamic>> BranchTerrainSetMIDs;
     /** The index table asset (/RealisticSensors/Rendering/RT_ThermalBranchIndex), loaded by LoadBranchTables. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> BranchIndexRT;
@@ -2492,14 +2505,33 @@ private:
     /** Branch mode: the value set of a terrain whose ordinary material carries the switch, for one material it draws,
      *  taken as a mesh slot takes its type: the library's binding of the material (ResolvePerSlotMID's rung 3), else
      *  the actor's (ResolveMIDForMesh: its binding by name; in hide mode nothing more; the class of its own label tag),
-     *  else the general values. One value set for the whole terrain: a value set per painted layer is not in this
-     *  version.
+     *  else the general values. A streaming proxy of a partitioned terrain with neither a binding nor a label class of
+     *  its own takes its main landscape actor's. One value set per material the terrain draws: a value set per painted
+     *  layer is not in this version.
      *  @param Owner           The terrain's actor.
      *  @param Material        A material the terrain draws.
      *  @param ActorNameToMID  The per-actor value sets, by actor name.
+     *  @param OutSharedKey    Set to the level key of the answer when it is a shared value set (a library type, a
+     *                         label class, the ambient one); left unset for an actor's own.
      *  @return The value set; null in hide mode when neither the library nor the actor gives one. */
     UMaterialInstanceDynamic* ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
-        const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID) const;
+        const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const;
+
+    /** Branch mode: the terrain's own line for a shared value set (BranchTerrainSets), made once per set. Its values
+     *  are the set's but for PatternMean (BranchLineScalar): a terrain is the flat sheet the shared level is solved for,
+     *  while a mesh on the set keeps the set's own line.
+     *  @param Set  The shared value set.
+     *  @param Key  The set's level key.
+     *  @return The instance that holds the terrain's line of the set. */
+    UMaterialInstanceDynamic* BranchTerrainSet(UMaterialInstanceDynamic& Set, const FThermalLevelKey& Key);
+
+    /** Branch mode: one value of a value line, as the values table is written. A terrain's line of a shared set
+     *  (BranchTerrainSets) reads its set's values, but for PatternMean: the shape factor its set's level is solved with
+     *  now (UThermalWorldSubsystem::ComputeLevelSolarShapeFactor).
+     *  @param LineMID  The instance a value line holds.
+     *  @param Name     The value's parameter name.
+     *  @return The value; 0 when the instance (or its set) is gone or has no such parameter. */
+    float BranchLineScalar(const UMaterialInstanceDynamic& LineMID, FName Name) const;
 
     // Material-mode RGBA decode (M3.10), by RS::Thermal::DecodeMaterialPassPixel
     void DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA);

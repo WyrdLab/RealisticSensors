@@ -8,6 +8,7 @@
 #include "Control/LandscapeGrassControl.h"  // ADR-0036: the frame's landscape-grass record
 #include "Control/VertexMotionHoldSubsystem.h"  // ADR-0055: Config.bDisableWorldPositionOffset, the world's hold
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
+#include "Landscape.h"                       // branch mode: a streaming proxy's main landscape actor
 #include "LandscapeComponent.h"              // branch mode: a landscape component's materials, its Nanite switch
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"   // branch mode: the landscape grass components
 #include "Materials/MaterialInstanceConstant.h"
@@ -5416,19 +5417,39 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent
 }
 
 UMaterialInstanceDynamic* UThermalSensor::ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
-    const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID) const
+    const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const
 {
     // As a mesh slot: the material's binding (ResolvePerSlotMID's rung 3, through the parent chain), then the actor's
     // value set (ResolveMIDForMesh, with the class of the actor's own tag: a terrain carries no mesh tag).
+    OutSharedKey.Reset();
     if (Config.MaterialLibrary)
     {
         const FName Type = ResolveTypeForMaterial(Material, MaterialTypeReverseMap);
         if (const TObjectPtr<UMaterialInstanceDynamic>* M = Type.IsNone() ? nullptr : MaterialTypeMIDs.Find(Type))
         {
+            OutSharedKey = RS::Thermal::MakeTypeKey(Type);
             return *M;
         }
     }
-    if (UMaterialInstanceDynamic* const* Found = Owner ? ActorNameToMID.Find(Owner->GetName()) : nullptr)
+    const UWorld* World = GetWorld();
+    const USensorWorldSubsystem* Subsystem = World ? World->GetSubsystem<USensorWorldSubsystem>() : nullptr;
+    auto ClassOf = [Subsystem](const AActor* A) -> uint8
+    {
+        return (Subsystem && A) ? static_cast<uint8>(Subsystem->ResolveTagClass(A, nullptr)) : 0;
+    };
+    // A partitioned terrain is cut into streaming proxies, each an actor of its own that its author never tags: one
+    // with neither a value set nor a label class of its own takes its main landscape actor's, where the terrain's
+    // tag is put.
+    const AActor* From = Owner;
+    if (const ALandscapeProxy* Proxy = Cast<ALandscapeProxy>(Owner))
+    {
+        const AActor* Main = Proxy->GetLandscapeActor();
+        if (Main && Main != Owner && !ActorNameToMID.Contains(Owner->GetName()) && ClassOf(Owner) == 0)
+        {
+            From = Main;
+        }
+    }
+    if (UMaterialInstanceDynamic* const* Found = From ? ActorNameToMID.Find(From->GetName()) : nullptr)
     {
         return *Found;
     }
@@ -5438,15 +5459,55 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveTerrainMID(const AActor* Owner,
     }
     if (Config.UntaggedFallback == EUntaggedFallback::StencilClass)
     {
-        const UWorld* World = GetWorld();
-        const USensorWorldSubsystem* Subsystem = World ? World->GetSubsystem<USensorWorldSubsystem>() : nullptr;
-        const uint8 ClassID = Subsystem ? static_cast<uint8>(Subsystem->ResolveTagClass(Owner, nullptr)) : 0;
+        const uint8 ClassID = ClassOf(From);
         if (const TObjectPtr<UMaterialInstanceDynamic>* M = ClassID > 0 ? ClassFallbackMIDs.Find(ClassID) : nullptr)
         {
+            OutSharedKey = RS::Thermal::MakeClassKey(ClassID);
             return *M;
         }
     }
+    OutSharedKey = RS::Thermal::MakeAmbientKey();
     return AmbientFallbackMID;
+}
+
+UMaterialInstanceDynamic* UThermalSensor::BranchTerrainSet(UMaterialInstanceDynamic& Set, const FThermalLevelKey& Key)
+{
+    for (auto It = BranchTerrainSets.CreateIterator(); It; ++It)
+    {
+        if (It.Value().Set == &Set) { return It.Key().ResolveObjectPtr(); }
+        if (!It.Value().Set.IsValid())   // its set was made anew (a library or palette rebuilt): forgotten
+        {
+            BranchTerrainSetMIDs.Remove(It.Key().ResolveObjectPtr());
+            It.RemoveCurrent();
+        }
+    }
+    // Only its identity is used: its values are read from Set when the table is written (BranchLineScalar).
+    UMaterialInstanceDynamic* const Line = UMaterialInstanceDynamic::Create(Set.Parent, this);
+    BranchTerrainSetMIDs.Add(Line);
+    BranchTerrainSets.Add(Line, FBranchTerrainSet{ &Set, Key });
+    return Line;
+}
+
+float UThermalSensor::BranchLineScalar(const UMaterialInstanceDynamic& LineMID, const FName Name) const
+{
+    const FBranchTerrainSet* const Terrain = BranchTerrainSets.Find(&LineMID);
+    const UMaterialInstanceDynamic* const Source = Terrain ? Terrain->Set.Get() : &LineMID;
+    if (!Source) { return 0.0f; }
+    // NOTE: a shared value set's level is solved for a flat sheet in the sun (its shape factor `m`, the sun's height
+    // in the sky: ComputeLevelSolarShapeFactor), while its own line subtracts the isotropic mean (0.25), which the
+    // meshes drawing it keep (their numbers are left as they are). A terrain is close to that flat sheet and its
+    // switch reads the sun at each pixel: its pattern must subtract the `m` its level was solved with, or part of the
+    // sun is counted twice, about 19 C on a flat terrain at noon. So its line reads the level's `m` at every table
+    // write (the sun moves), and the meshes on the set keep their line.
+    if (Terrain && Name == FName(TEXT("PatternMean")))
+    {
+        const UWorld* World = GetWorld();
+        const UThermalWorldSubsystem* Subsys = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+        return Subsys ? Subsys->ComputeLevelSolarShapeFactor(Terrain->Key) : 0.0f;
+    }
+    float Value = 0.0f;
+    Source->GetScalarParameterValue(FHashedMaterialParameterInfo(Name), Value);
+    return Value;
 }
 
 // Resolve the slot's owning mesh ASSET from a UMeshComponent — static or skeletal.
@@ -7124,13 +7185,15 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     {
                         // A terrain draws one value set per material it draws (its paint layers alike: DEBT, a value set
                         // per painted layer is the proper version), each a cell (column, line) as a mesh slot's is. No
-                        // member level: the switch's thermal side reads the sun at each pixel.
+                        // member level: the switch's thermal side reads the sun at each pixel, about the level of the
+                        // flat sheet a shared set is solved for (BranchLineScalar).
                         TArray<FCell> Cells;
                         bool bAnyValueSet = false;
                         const UMaterialInterface* Textured = nullptr;
                         for (UMaterialInterface* const M : TerrainMats)
                         {
-                            UMaterialInstanceDynamic* const ValueSet = ResolveTerrainMID(Prim->GetOwner(), M, ActorNameToMID);
+                            TOptional<FThermalLevelKey> SharedKey;
+                            UMaterialInstanceDynamic* ValueSet = ResolveTerrainMID(Prim->GetOwner(), M, ActorNameToMID, SharedKey);
                             if (!ValueSet) { continue; }
                             bAnyValueSet = true;
                             float UsesTexture = 0.0f;
@@ -7143,6 +7206,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                                 Textured = M;
                                 break;
                             }
+                            // A shared set: the terrain's own line of it (BranchLineScalar says why it differs).
+                            if (SharedKey.IsSet()) { ValueSet = BranchTerrainSet(*ValueSet, SharedKey.GetValue()); }
                             float ColumnValue = 0.0f;
                             M->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
                             const int32 Line = LineFor(ValueSet);
@@ -7598,13 +7663,9 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     {
         UMaterialInstanceDynamic* MID = BranchLineMIDs[k - 1].Get();
         if (!MID) { continue; }   // gone since the resolve: its line reads as never written (background)
-        FLine Line = PackSurfaceLine([MID](FName Name)
-        {
-            float Value = 0.0f;
-            MID->GetScalarParameterValue(FHashedMaterialParameterInfo(Name), Value);
-            return Value;
-        });
-        if (const TArray<FLinearColor>* Heat = BranchHeatTexels.Find(MID))
+        FLine Line = PackSurfaceLine([this, MID](FName Name) { return BranchLineScalar(*MID, Name); });
+        const FBranchTerrainSet* const Terrain = BranchTerrainSets.Find(MID);
+        if (const TArray<FLinearColor>* Heat = BranchHeatTexels.Find(Terrain ? Terrain->Set.Get() : MID))
         {
             const int32 N = Heat->Num() / 2;
             PackHeatSources(Line, TConstArrayView<FLinearColor>(Heat->GetData(), N),
