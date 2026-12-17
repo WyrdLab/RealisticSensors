@@ -1379,7 +1379,8 @@ public:
     /** The class Actor's tags give Mesh with the world's asset and prefix, computed now: the actor's tag, else the
      *  mesh's own. Writes nothing and makes no record (thermal in material mode, which is no reader).
      *  @param Actor  The mesh's actor.
-     *  @param Mesh   The mesh component.
+     *  @param Mesh   The mesh component; null for a component that is no mesh (a terrain's), which takes the actor's
+     *                tag alone.
      *  @return The class; 0 when no tag gives one (or a tag resolves to no class). */
     int32 ResolveTagClass(const AActor* Actor, const UMeshComponent* Mesh) const;
 

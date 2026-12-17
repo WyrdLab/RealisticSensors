@@ -2489,6 +2489,18 @@ private:
         const FThermalPooledSlot& ActorPooled = FThermalPooledSlot(),
         FThermalPooledSlot* OutPooled = nullptr);
 
+    /** Branch mode: the value set of a terrain whose ordinary material carries the switch, for one material it draws,
+     *  taken as a mesh slot takes its type: the library's binding of the material (ResolvePerSlotMID's rung 3), else
+     *  the actor's (ResolveMIDForMesh: its binding by name; in hide mode nothing more; the class of its own label tag),
+     *  else the general values. One value set for the whole terrain: a value set per painted layer is not in this
+     *  version.
+     *  @param Owner           The terrain's actor.
+     *  @param Material        A material the terrain draws.
+     *  @param ActorNameToMID  The per-actor value sets, by actor name.
+     *  @return The value set; null in hide mode when neither the library nor the actor gives one. */
+    UMaterialInstanceDynamic* ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
+        const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID) const;
+
     // Material-mode RGBA decode (M3.10), by RS::Thermal::DecodeMaterialPassPixel
     void DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA);
 

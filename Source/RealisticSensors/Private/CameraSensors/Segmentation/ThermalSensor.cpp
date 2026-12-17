@@ -5415,6 +5415,40 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent
     return AmbientFallbackMID;
 }
 
+UMaterialInstanceDynamic* UThermalSensor::ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
+    const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID) const
+{
+    // As a mesh slot: the material's binding (ResolvePerSlotMID's rung 3, through the parent chain), then the actor's
+    // value set (ResolveMIDForMesh, with the class of the actor's own tag: a terrain carries no mesh tag).
+    if (Config.MaterialLibrary)
+    {
+        const FName Type = ResolveTypeForMaterial(Material, MaterialTypeReverseMap);
+        if (const TObjectPtr<UMaterialInstanceDynamic>* M = Type.IsNone() ? nullptr : MaterialTypeMIDs.Find(Type))
+        {
+            return *M;
+        }
+    }
+    if (UMaterialInstanceDynamic* const* Found = Owner ? ActorNameToMID.Find(Owner->GetName()) : nullptr)
+    {
+        return *Found;
+    }
+    if (Config.UntaggedFallback == EUntaggedFallback::Hide)
+    {
+        return nullptr;
+    }
+    if (Config.UntaggedFallback == EUntaggedFallback::StencilClass)
+    {
+        const UWorld* World = GetWorld();
+        const USensorWorldSubsystem* Subsystem = World ? World->GetSubsystem<USensorWorldSubsystem>() : nullptr;
+        const uint8 ClassID = Subsystem ? static_cast<uint8>(Subsystem->ResolveTagClass(Owner, nullptr)) : 0;
+        if (const TObjectPtr<UMaterialInstanceDynamic>* M = ClassID > 0 ? ClassFallbackMIDs.Find(ClassID) : nullptr)
+        {
+            return *M;
+        }
+    }
+    return AmbientFallbackMID;
+}
+
 // Resolve the slot's owning mesh ASSET from a UMeshComponent — static or skeletal.
 // Shared by every placed instance of that asset (the key that distinguishes a mesh
 // binding [rung 2] from a per-instance override [rung 1]). (ADR-0022.)
@@ -6659,6 +6693,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     TArray<FString> SeeThroughLeftOut;   // the first see-through materials that cannot be drawn solid, and why
     TArray<FString> LandscapeMaterials;  // the landscape's own thermal materials, by path
     int32 LandscapeThermal = 0;          // landscape components drawn with them
+    int32 TerrainDrawn = 0;              // components of terrains drawn through the switch of an ordinary material
     TMap<FString, int32> MissingUsage;   // "material path|usage" -> components that need it
 #if WITH_EDITORONLY_DATA
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
@@ -6716,7 +6751,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 State->Owner = ActorKey;
                 BranchActorStates.FindOrAdd(ActorKey).Add(PrimKey);
                 WalkedNow.Add(PrimKey);
-                const bool bDrawable = CouldBeDrawnBy(*Prim, *this);
+                bool bDrawable = CouldBeDrawnBy(*Prim, *this);
                 // Not a surface (an effect, a sprite, the sky, a light-like material: Thermal/ThermalNonSurface.h): kept
                 // out whatever its material carries, so what is behind it shows, or the sky model.
                 if (const TCHAR* const NotSurface = RS::Thermal::NonSurfaceReason(*Prim))
@@ -6753,9 +6788,14 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // MF_ThermalScene (the scene tool routes a landscape material's own reads there): the view's flag turns
                 // the thermal look on, and the terrain's values come from the table's scene line
                 // (ComputeLandscapePassValues), not from MPC_ThermalScene, which branch mode does not write for it.
-                // Such a material references the values table. One that does not would draw its own look, decoded as
-                // numbers: it is left out and counted with the other left-out surfaces. (A landscape's Nanite
-                // component is a mesh component; its collision draws nothing.)
+                // Such a material references the values table. A terrain whose ordinary material the scene tool gave the
+                // switch (it carries the column parameter, which none of the plugin's landscape materials does) is drawn
+                // below as any switched surface is, with a value set of its own (ResolveTerrainMID). One that is
+                // neither would draw its own look, decoded as numbers: it is left out and counted with the other
+                // left-out surfaces. (A landscape's Nanite component is drawn the same way as its landscape components;
+                // its collision draws nothing.)
+                bool bTerrain = false;               // a switched terrain: drawn below with TerrainMats
+                TArray<UMaterialInterface*> TerrainMats;
                 if (Prim->GetClass()->GetName().Contains(TEXT("Landscape")))
                 {
                     // The materials it draws with: a landscape component's are its material instances (the engine's
@@ -6776,8 +6816,17 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         LandMats.Remove(nullptr);
                     }
                     if (LandMats.Num() == 0) { continue; }
-                    UMaterialInterface* const NotThermal = FirstNotReferencing(LandMats, BranchValuesRT);
-                    if (!NotThermal)
+                    float Ignored = 0.0f;
+                    bTerrain = LandMats.ContainsByPredicate([&Ignored](const UMaterialInterface* M)
+                        { return M->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), Ignored); });
+                    UMaterialInterface* const NotThermal = bTerrain ? nullptr : FirstNotReferencing(LandMats, BranchValuesRT);
+                    if (bTerrain)
+                    {
+                        // Judged and drawn below; one of its materials without the switch leaves it out there, named.
+                        TerrainMats = MoveTemp(LandMats);
+                        bDrawable = bLandDrawable;
+                    }
+                    else if (!NotThermal)
                     {
                         // Hide: material mode's show-only list never holds the landscape (its swap walk skips it).
                         if (bHide)
@@ -6823,11 +6872,14 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         State->bDrawn = true;
                         continue;
                     }
-                    if (bLandDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(NotThermal)); }
-                    LeaveOut(Prim, bLandDrawable, NotThermal,
-                             TEXT("a landscape whose material does not read the scene's values through MF_ThermalScene ")
-                             TEXT("(run the scene tool)"), true);
-                    continue;
+                    else
+                    {
+                        if (bLandDrawable && UnswitchedNames.Num() < 8) { UnswitchedNames.AddUnique(GetPathNameSafe(NotThermal)); }
+                        LeaveOut(Prim, bLandDrawable, NotThermal,
+                                 TEXT("a landscape whose material carries no thermal switch and does not read the scene's ")
+                                 TEXT("values through MF_ThermalScene (run the scene tool)"), true);
+                        continue;
+                    }
                 }
                 // Every other component is the world's to number: one this sensor leaves out or gives no key reads
                 // row 0, unless another sensor of the world gives it one (UpdateBranchWorldRows).
@@ -6848,7 +6900,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // on a drawn component would otherwise be drawn, its own look decoded as a temperature).
                 // DEBT: a left-out surface shows what is behind it, not background; the proper version draws it as one
                 // look-up value where a labelled mesh is under it.
-                UMeshComponent* Mesh = Cast<UMeshComponent>(Prim);
+                UMeshComponent* Mesh = bTerrain ? nullptr : Cast<UMeshComponent>(Prim);
                 bool bNoMaterial = false;   // a component of another kind that names no material (a brush, a frustum)
                 // A mesh's slots that some section draws (RS::Thermal::Branch::DrawnSlots): a slot no section draws never
                 // reaches the picture, so it is neither judged nor given a cell. Every slot when that cannot be told.
@@ -6869,6 +6921,10 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     if (Mesh)
                     {
                         Mats = MeshMats;
+                    }
+                    else if (bTerrain)
+                    {
+                        Mats = TerrainMats;
                     }
                     else
                     {
@@ -7063,6 +7119,58 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     if (bNoMaterial)
                     {
                         LeaveOut(Prim, bDrawable, nullptr, TEXT("a component with no material: no surface to draw"), false);
+                    }
+                    else if (bTerrain)
+                    {
+                        // A terrain draws one value set per material it draws (its paint layers alike: DEBT, a value set
+                        // per painted layer is the proper version), each a cell (column, line) as a mesh slot's is. No
+                        // member level: the switch's thermal side reads the sun at each pixel.
+                        TArray<FCell> Cells;
+                        bool bAnyValueSet = false;
+                        const UMaterialInterface* Textured = nullptr;
+                        for (UMaterialInterface* const M : TerrainMats)
+                        {
+                            UMaterialInstanceDynamic* const ValueSet = ResolveTerrainMID(Prim->GetOwner(), M, ActorNameToMID);
+                            if (!ValueSet) { continue; }
+                            bAnyValueSet = true;
+                            float UsesTexture = 0.0f;
+                            UTexture* Texture = nullptr;
+                            if (ValueSet->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(TEXT("bUseThermalTexture"))), UsesTexture)
+                                && UsesTexture > 0.5f
+                                && ValueSet->GetTextureParameterValue(FHashedMaterialParameterInfo(BranchTextureParameter), Texture)
+                                && Texture)
+                            {
+                                Textured = M;
+                                break;
+                            }
+                            float ColumnValue = 0.0f;
+                            M->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
+                            const int32 Line = LineFor(ValueSet);
+                            if (Line == INDEX_NONE) { continue; }   // no line left: the column's default
+                            Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), Line });
+                        }
+                        if (Textured)
+                        {
+                            LeaveOut(Prim, bDrawable, Textured, TEXT("a terrain whose value set has a heat-pattern texture: ")
+                                     TEXT("the table holds numbers, and a terrain's material has no private copy"), true);
+                            continue;
+                        }
+                        if (bHide && !bAnyValueSet)
+                        {
+                            LeaveOut(Prim, bDrawable, TerrainMats[0], TEXT("hide mode: an untagged surface"), false);
+                            HideUntagged += bDrawable ? 1 : 0;
+                            continue;
+                        }
+                        State->bDrawn = true;
+                        TerrainDrawn += bDrawable ? 1 : 0;
+                        bool bConflict = false;
+                        FString Key = Index.KeyFor(Cells, bConflict);
+                        Conflicts += bConflict ? 1 : 0;
+                        if (!Key.IsEmpty())
+                        {
+                            State->bNumbered = true;
+                            State->Key = MoveTemp(Key);
+                        }
                     }
                     else if (bHide)   // row 0 is no value set in hide mode: not drawn, as material mode never swaps it
                     {
@@ -7355,6 +7463,18 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 TEXT("ThermalSensor[branch] %s: the landscape (%d component(s)) draws its thermal look through the switch ")
                 TEXT("(%s); its values come from the table's scene line, MPC_ThermalScene is not written for it."),
                 *GetName(), LandscapeThermal, *FString::Join(LandscapeMaterials, TEXT(", ")));
+        }
+    }
+    if (TerrainDrawn > 0)
+    {
+        const FString Key = FString::Printf(TEXT("terrain:%d"), TerrainDrawn);
+        if (!BranchReported.Contains(Key))
+        {
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Log,
+                TEXT("ThermalSensor[branch] %s: %d terrain component(s) draw through the switch of an ordinary material, ")
+                TEXT("with one value set per material (its library binding, else its actor's, else the general ones); ")
+                TEXT("a value set per painted layer is not in this version."), *GetName(), TerrainDrawn);
         }
     }
     if (SeeThroughSlots > 0)

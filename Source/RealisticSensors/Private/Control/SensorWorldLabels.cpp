@@ -412,7 +412,7 @@ ERsPartLeft USensorWorldSubsystem::LabelLostReason(const AActor& Actor, const UM
 
 int32 USensorWorldSubsystem::ResolveTagClass(const AActor* Actor, const UMeshComponent* Mesh) const
 {
-    if (!Actor || !Mesh)
+    if (!Actor)
     {
         return 0;
     }
@@ -421,6 +421,10 @@ int32 USensorWorldSubsystem::ResolveTagClass(const AActor* Actor, const UMeshCom
     if (bConsumed)
     {
         return FMath::Max(ActorClass, 0);
+    }
+    if (!Mesh)
+    {
+        return 0;
     }
     bool bInvalid = false;
     return FMath::Max(ResolveMeshTagClass(Mesh, bInvalid, /*bWarn*/ false), 0);
