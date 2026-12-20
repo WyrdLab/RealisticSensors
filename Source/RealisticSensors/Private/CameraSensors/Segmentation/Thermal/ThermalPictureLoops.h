@@ -1,8 +1,9 @@
 // ThermalPictureLoops.h — the whole-picture loops of a thermal capture's processor work: the material-pass and
 // id-pass decodes, the radiance balance and the heating rate.
 //
-// Each loop is a per-pixel body plus a whole-picture walk over it. UThermalSensor calls the whole-picture functions;
-// the automation tests call both, so they check the walk against the very body the sensor runs, never a copy of it.
+// Each loop is a per-pixel body plus a whole-picture walk over it, run on several cores (RS::ForEachPixelParallel).
+// UThermalSensor calls the whole-picture functions; the automation tests call both, so they check the walk against
+// the very body the sensor runs, never a copy of it.
 // Each body reads its own pixel of the input arrays and values fixed for the whole picture, and writes its own pixel
 // of the output arrays, nothing else.
 #pragma once

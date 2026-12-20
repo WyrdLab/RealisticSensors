@@ -17,7 +17,6 @@
 #include "Thermal/MaterialTypeId.h"     // debug_material_type A-channel codec (ADR-0023)
 #include "Thermal/ThermalEquilibrium.h" // RS::Thermal::IsotropicPatternMean
 #include "Thermal/ThermalLevelKeys.h"   // the level-key vocabulary (MakeClassKey … MakeLandscapeKey)
-#include "Thermal/ThermalPixelDecode.h" // the one material-pass decode rule (contract section 3)
 #include "Thermal/ThermalRenderSet.h"  // the per-capture render-set accumulator
 #include "Thermal/ThermalBranchTable.h"     // branch mode's table
 #include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit

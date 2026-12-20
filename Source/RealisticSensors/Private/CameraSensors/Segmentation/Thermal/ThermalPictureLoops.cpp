@@ -1,4 +1,5 @@
 #include "CameraSensors/Segmentation/Thermal/ThermalPictureLoops.h"
+#include "Core/PixelParallel.h"      // RS::ForEachPixelParallel
 #include "Thermal/MaterialTypeId.h"     // RS::MaterialTypeId::DecodeIdSample
 #include "Thermal/ThermalPixelDecode.h" // RS::Thermal::DecodeMaterialPassPixel
 #include <limits>
@@ -98,13 +99,17 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
     Arrays.ApparentMinusSurface[i] = Rad.ApparentTempC - T_surface;   // reflected-environment shift (debug channel)
 }
 
+// NOTE: the four whole-picture walks below run their pixels on several cores (RS::ForEachPixelParallel). That gives
+// the serial loop's bytes because each body is a pure function of its own pixel and of values fixed for the picture:
+// it writes only its own pixel of arrays sized before the walk, and keeps no sum, count, minimum or random stream
+// across pixels. A step that needs one (the picture's range, the detector's NETD stream, the MTF blur's neighbours)
+// stays outside these walks, serial. Test: RealisticSensors.Thermal.PictureLoops.*.
 void RS::Thermal::TemperatureFieldPixels(const FTemperatureFieldSetup& Setup, const FTemperatureFieldArrays& Arrays)
 {
-    const int32 PixelCount = Arrays.T_surface.Num();
-    for (int32 i = 0; i < PixelCount; i++)
+    RS::ForEachPixelParallel(Arrays.T_surface.Num(), [&Setup, &Arrays](int32 i)
     {
         TemperatureFieldPixel(i, Setup, Arrays);
-    }
+    });
 }
 
 void RS::Thermal::HeatingRatePixel(int32 Index, const TArray<float>& Temperature, const TArray<float>& Previous,
@@ -124,11 +129,10 @@ void RS::Thermal::HeatingRatePixel(int32 Index, const TArray<float>& Temperature
 void RS::Thermal::HeatingRatePixels(const TArray<float>& Temperature, const TArray<float>& Previous,
                                     bool bHavePrevious, float DtMin, TArray<float>& OutRate)
 {
-    const int32 PixelCount = Temperature.Num();
-    for (int32 i = 0; i < PixelCount; i++)
+    RS::ForEachPixelParallel(Temperature.Num(), [&Temperature, &Previous, bHavePrevious, DtMin, &OutRate](int32 i)
     {
         HeatingRatePixel(i, Temperature, Previous, bHavePrevious, DtMin, OutRate);
-    }
+    });
 }
 
 void RS::Thermal::DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TArray<float>& OutEps,
@@ -141,7 +145,7 @@ void RS::Thermal::DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TA
     OutSkyView.SetNumUninitialized(PixelCount);
     OutBackground.SetNumUninitialized(PixelCount);
 
-    for (int32 i = 0; i < PixelCount; i++)
+    RS::ForEachPixelParallel(PixelCount, [&RGBA, &OutEps, &OutT_surface, &OutSkyView, &OutBackground](int32 i)
     {
         const FDecodedPixel D = DecodeMaterialPassPixel(RGBA[i]);
         OutEps[i]        = D.Eps;
@@ -150,15 +154,15 @@ void RS::Thermal::DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TA
         // TemperatureFieldPixel turns this into the blackbody-sky apparent T; the
         // surface channels above stay at their no-surface sentinels.
         OutBackground[i] = D.bBackground;
-    }
+    });
 }
 
 void RS::Thermal::DecodeIdPassPicture(const TArray<FLinearColor>& RGBA, TArray<float>& OutMaterialType)
 {
     const int32 PixelCount = RGBA.Num();
     OutMaterialType.SetNumUninitialized(PixelCount);
-    for (int32 i = 0; i < PixelCount; i++)
+    RS::ForEachPixelParallel(PixelCount, [&RGBA, &OutMaterialType](int32 i)
     {
         OutMaterialType[i] = (float)RS::MaterialTypeId::DecodeIdSample(RGBA[i].R);
-    }
+    });
 }
