@@ -28,12 +28,19 @@ In a host project it sits at `Plugins/RealisticSensors/`, usually as a submodule
 
 **Worlds packed by FastGeo (Epic's experimental FastGeoStreaming plugin).** While the game runs, FastGeo turns a
 partitioned world's fixed meshes into a packed form that has no mesh components. The sensors find objects through
-their components, so they do not see packed objects:
+their components, so they cannot name, label or reach packed objects:
 
 - Segmentation leaves their pixels unlabelled, with no class and no instance.
-- Thermal in branch mode draws only the components it found: packed objects are not drawn at all, and their pixels
-  show what is behind them. In three views of a large packed city, under 3 % of the solid pixels were right: the
-  cars, people and lamps that stay components.
+- Thermal in branch mode draws packed objects through their material's thermal switch, by their material's kind: at
+  the level that kind shares, never at a temperature of their own or a held one. With no sun, three views of a large
+  packed city matched the same city unpacked in 99.8 to 99.97 % of the solid pixels, within 0.05 C. With a sun they do
+  not: an unpacked object has a level of its own, solved for its shape, and a packed one takes its kind's shared
+  level. There, with the sun high, packed roads read about 18 C warmer than unpacked ones, and buildings about 12 C.
+  A packed object whose material has no thermal switch is drawn in its own look, which reads as a temperature and is
+  none, and nothing at run time can tell: in that city one such wall read 1 C among walls at 20 C. The check is in the
+  editor: the scene tool's dry run (`Content/Python/thermal_branch_scene.py`) lists every material a map draws with no
+  switch, under `unswitched` in its `scene_result.json`; an empty list there means none. With untagged objects hidden
+  (`UntaggedFallback = Hide`) packed objects are not drawn.
 - Thermal in material mode cannot swap their materials and draws them in the scene's own: every such pixel holds a
   value, and the values are no temperatures.
 - Thermal in stencil mode gives their pixels no temperature (NaN): 97 % of the solid pixels of a street view there.
