@@ -7,7 +7,8 @@
 //   RealisticSensors.PackedWorld.Line.EachKindSaysItsOwn
 //       With packed levels every kind's line starts with the sensor's name and "this world is packed by FastGeo",
 //       states the count and that packed objects carry no labels; each kind adds its own and no other kind's: the
-//       label sensor names its unlabelled pixels, branch mode that it does not draw them, material mode its meaningless
+//       label sensor names its unlabelled pixels, branch mode that it draws them by their material's kind (and where
+//       an unswitched one is caught), material mode its meaningless
 //       temperatures, stencil mode the missing temperature, and a picture sensor nothing more.
 //
 //   RealisticSensors.PackedWorld.Count.LevelsWithTheContainerOnly
@@ -99,7 +100,7 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
     struct FOwn { ESensorKind Kind; const TCHAR* Words; };
     const FOwn Own[] = {
         { ESensorKind::Labels, TEXT("leaves their pixels unlabelled, with no class and no instance") },
-        { ESensorKind::ThermalBranch, TEXT("branch mode does not draw them: their pixels show what is behind them") },
+        { ESensorKind::ThermalBranch, TEXT("branch mode draws them by their material's kind") },
         { ESensorKind::ThermalMaterial, TEXT("so their temperatures mean nothing") },
         { ESensorKind::ThermalLookup, TEXT("gives their pixels no temperature (NaN)") },
     };
@@ -124,7 +125,10 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
     // The branch-mode line, whole.
     TestEqual(TEXT("branch mode, whole line"), RS::PackedWorld::WarningLine(ESensorKind::ThermalBranch, TEXT("T"), 1),
         FString(TEXT("T: this world is packed by FastGeo (1 loaded levels hold packed objects): packed objects carry "
-            "no labels, and branch mode does not draw them: their pixels show what is behind them")));
+            "no labels; branch mode draws them by their material's kind, none with a temperature of its own or a held "
+            "one; one whose material has no thermal switch is drawn in its own look, which is no temperature: check the "
+            "map's materials in the editor (the scene tool's dry run lists them as 'unswitched' in scene_result.json); "
+            "with untagged objects hidden they are not drawn")));
     return true;
 }
 
