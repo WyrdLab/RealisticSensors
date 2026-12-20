@@ -38,11 +38,15 @@ namespace RS::PackedWorld
         {
             return FString();
         }
-        // NOTE: each kind's words say what it does with an object it cannot reach through a component: segmentation
-        // labels components, so their pixels stay unlabelled; branch mode hands rows out to components, so they draw
-        // at row 0, their material's column; material mode swaps materials on components, so they keep the scene's
-        // own, whose colour the decode reads as a temperature; stencil mode writes stencils on components, and a
-        // pixel at stencil 0 is NaN (UThermalSensor's stencil decode).
+        // NOTE: each kind's words say what it does with an object it cannot reach through a component, as a packed
+        // test world showed it (three views, 1024 x 1024): segmentation labels components, so their pixels stay
+        // unlabelled; branch mode's capture draws a show-only list of the components its walk found
+        // (UThermalSensor::CaptureBranchPass), so packed objects are not drawn at all and what is behind them (the sky,
+        // or a surface farther away) takes their pixels: 63 to 83 % of the solid pixels held a value, and of the pixels
+        // drawn both packed and unpacked only 1 to 3 % were within 0.05 C; material mode swaps materials on components,
+        // so packed objects keep the scene's own, and every solid pixel held a plausible value; stencil mode writes
+        // stencils on components, and a pixel at stencil 0 is NaN (UThermalSensor's stencil decode): 97 % of the solid
+        // pixels of the street view.
         const TCHAR* What = TEXT("");
         switch (Kind)
         {
@@ -54,12 +58,12 @@ namespace RS::PackedWorld
                 "no instance");
             break;
         case ESensorKind::ThermalBranch:
-            What = TEXT("packed objects carry no labels, and thermal shows them by their material's kind only");
+            What = TEXT("packed objects carry no labels, and branch mode does not draw them: their pixels show what is "
+                "behind them");
             break;
         case ESensorKind::ThermalMaterial:
             What = TEXT("packed objects carry no labels, and material mode cannot swap their materials: it draws them "
-                "in the scene's own materials, so their temperatures mean nothing (branch mode shows them by their "
-                "material's kind)");
+                "in the scene's own materials, so their temperatures mean nothing");
             break;
         case ESensorKind::ThermalLookup:
             What = TEXT("packed objects carry no labels, so stencil mode gives their pixels no temperature (NaN)");

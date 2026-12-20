@@ -27,7 +27,8 @@ namespace RS::PackedWorld
         Picture,
         /** A label or instance sensor (segmentation): packed objects are unlabelled in its pictures. */
         Labels,
-        /** Thermal in branch mode: packed objects draw at no row of their own, with their material's kind. */
+        /** Thermal in branch mode: its capture draws only the components its walk listed, so packed objects are not
+         *  drawn and their pixels show what is behind them. */
         ThermalBranch,
         /** Thermal in material mode: their materials cannot be swapped, so they draw in the scene's own materials. */
         ThermalMaterial,

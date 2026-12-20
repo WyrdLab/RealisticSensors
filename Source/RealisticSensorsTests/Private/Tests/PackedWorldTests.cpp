@@ -7,7 +7,7 @@
 //   RealisticSensors.PackedWorld.Line.EachKindSaysItsOwn
 //       With packed levels every kind's line starts with the sensor's name and "this world is packed by FastGeo",
 //       states the count and that packed objects carry no labels; each kind adds its own and no other kind's: the
-//       label sensor names its unlabelled pixels, branch mode the material's kind, material mode its meaningless
+//       label sensor names its unlabelled pixels, branch mode that it does not draw them, material mode its meaningless
 //       temperatures, stencil mode the missing temperature, and a picture sensor nothing more.
 //
 //   RealisticSensors.PackedWorld.Count.LevelsWithTheContainerOnly
@@ -99,7 +99,7 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
     struct FOwn { ESensorKind Kind; const TCHAR* Words; };
     const FOwn Own[] = {
         { ESensorKind::Labels, TEXT("leaves their pixels unlabelled, with no class and no instance") },
-        { ESensorKind::ThermalBranch, TEXT("thermal shows them by their material's kind only") },
+        { ESensorKind::ThermalBranch, TEXT("branch mode does not draw them: their pixels show what is behind them") },
         { ESensorKind::ThermalMaterial, TEXT("so their temperatures mean nothing") },
         { ESensorKind::ThermalLookup, TEXT("gives their pixels no temperature (NaN)") },
     };
@@ -117,13 +117,14 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
         }
         if (Kind == ESensorKind::Picture)
         {
-            TestTrue(What + TEXT("a picture sensor says nothing more"), Line.EndsWith(TEXT("packed objects carry no labels")));
+            TestTrue(What + TEXT("a picture sensor says nothing more"),
+                Line.EndsWith(TEXT("packed objects carry no labels")));
         }
     }
-    // The branch-mode line in the words the sense was accepted in.
+    // The branch-mode line, whole.
     TestEqual(TEXT("branch mode, whole line"), RS::PackedWorld::WarningLine(ESensorKind::ThermalBranch, TEXT("T"), 1),
-        FString(TEXT("T: this world is packed by FastGeo (1 loaded levels hold packed objects): packed objects carry no "
-            "labels, and thermal shows them by their material's kind only")));
+        FString(TEXT("T: this world is packed by FastGeo (1 loaded levels hold packed objects): packed objects carry "
+            "no labels, and branch mode does not draw them: their pixels show what is behind them")));
     return true;
 }
 
@@ -140,7 +141,8 @@ bool FRSPackedWorldCountLevelsWithTheContainerOnlyTest::RunTest(const FString& P
     }
     FPackedWorldFixture Fixture;
     UWorld* World = Fixture.World;
-    if (!TestNotNull(TEXT("precondition: a world"), World) || !TestNotNull(TEXT("precondition: its level"), World->PersistentLevel.Get()))
+    if (!TestNotNull(TEXT("precondition: a world"), World)
+        || !TestNotNull(TEXT("precondition: its level"), World->PersistentLevel.Get()))
     {
         return false;
     }
@@ -151,7 +153,8 @@ bool FRSPackedWorldCountLevelsWithTheContainerOnlyTest::RunTest(const FString& P
     Level->AddAssetUserData(NewObject<UTestOtherLevelUserData>(Level));
     TestEqual(TEXT("another class's user data: 0"), RS::PackedWorld::CountPackedLevels(World, Container), 0);
     Level->AddAssetUserData(NewObject<UTestPackedContainer>(Level));
-    TestEqual(TEXT("the container on the persistent level: 1"), RS::PackedWorld::CountPackedLevels(World, Container), 1);
+    TestEqual(TEXT("the container on the persistent level: 1"),
+        RS::PackedWorld::CountPackedLevels(World, Container), 1);
     TestEqual(TEXT("no container class (the packing plugin not loaded): 0"),
         RS::PackedWorld::CountPackedLevels(World, nullptr), 0);
     TestEqual(TEXT("a class that is not asset user data: 0"),
