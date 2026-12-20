@@ -24,6 +24,25 @@ In a host project it sits at `Plugins/RealisticSensors/`, usually as a submodule
 
 - Unreal Engine 5.8. The `5.8` branch is built and tested on 5.8 only; there is no branch for an older engine.
 
+## Known limits
+
+**Worlds packed by FastGeo (Epic's experimental FastGeoStreaming plugin).** While the game runs, FastGeo turns a
+partitioned world's fixed meshes into a packed form that has no mesh components. The sensors find objects through
+their components, so they do not see packed objects:
+
+- Segmentation leaves their pixels unlabelled, with no class and no instance.
+- Thermal in branch mode draws only the components it found: packed objects are not drawn at all, and their pixels
+  show what is behind them. In three views of a large packed city, under 3 % of the solid pixels were right: the
+  cars, people and lamps that stay components.
+- Thermal in material mode cannot swap their materials and draws them in the scene's own: every such pixel holds a
+  value, and the values are no temperatures.
+- Thermal in stencil mode gives their pixels no temperature (NaN): 97 % of the solid pixels of a street view there.
+- The left-out report does not list packed objects, and a packed object cannot be named in a call.
+
+Colour and depth draw packed objects as the engine does. Each camera sensor logs one Warning at its start when its
+world holds packed objects, saying what its kind does with them, and the recording carries on. The way round is to
+launch the world unpacked, with `-DPCVars=FastGeo.EnableTransformer=0`: the sensors then see every object.
+
 ## Features
 
 - **Multiple Sensor Types** — RGB cameras, depth, semantic segmentation, DVS (event cameras), optical flow, IMU, LiDAR, thermal, and cubemap capture
