@@ -58,7 +58,8 @@ enum class EThermalSourceMode : uint8
      *  resolve that sees it). The per-actor and pooled value sets are material mode's, unchanged; only the way they
      *  reach the pixel differs. Several sensors of a world share its rows. A see-through slot draws solid through its
      *  switch. A component that draws a material with no switch is left out of the thermal picture (counted and named
-     *  once in the log).
+     *  once in the log). The capture draws everything but what it leaves out, so an object that has no component (a
+     *  world packed by FastGeo) is drawn, by its material's kind; with untagged objects hidden it is not.
      *  TODO(thermal-branch): a working name; the final name is chosen before this mode replaces Material. */
     Branch     UMETA(DisplayName = "Branch (scene materials switch on the thermal view; no swap)"),
 };
@@ -2228,7 +2229,9 @@ private:
 
     /** Branch mode's capture: no walk, no SetMaterial, no distance picture, no restore. Pushes the per-capture values
      *  into the pass instances as material mode does, resolves the object rows when they are stale
-     *  (ResolveBranchRows), writes the table, and renders with the view's user flag bit added.
+     *  (ResolveBranchRows), writes the table, and renders with the view's user flag bit added: everything but what the
+     *  resolve kept off its drawn list (BranchHidden), or, with untagged objects hidden or a show-only list of the
+     *  capture's own, the drawn list (RS::Thermal::Branch::BranchCaptureList).
      *  @param TimingInfo  This capture's timing; its frame names the readbacks. */
     void CaptureBranchPass(const FSensorTimingInfo& TimingInfo);
 
@@ -2237,7 +2240,9 @@ private:
      *  instead of as materials. Runs in full when bBranchRowsDirty (a rescan, a level added or removed, a new label
      *  generation, the first capture), and for the actors told of a change alone (BranchTouchedActors: an actor
      *  rescanned or removed, one whose components the capture's check found changed), never per capture. What it
-     *  decides per component is kept (BranchStates), so walking some actors gives what a full walk gives.
+     *  decides per component is kept (BranchStates), so walking some actors gives what a full walk gives. It makes the
+     *  capture's lists: BranchDrawn, and BranchHidden (every component it knows of that is not drawn, and the world's
+     *  registered components it never visits, found at a full resolve: BranchUnvisited).
      *  @param World       The sensor's world.
      *  @param OnlyActors  Walk these actors alone, every other component as the last resolve left it; null (or no
      *                     states kept yet) walks every actor. */
@@ -2377,12 +2382,23 @@ private:
     /** The components the last resolve left out of the thermal picture: a material they draw carries no switch, has
      *  a switched pin that compiles its constant or is not fed by the switch (editor builds), or lacks a usage flag
      *  their type needs
-     *  (ResolveBranchRows). Hidden from the branch capture only; one the capture would not draw anyway is listed too,
-     *  but not counted in the Warning. */
+     *  (ResolveBranchRows). Hidden from the branch capture only (on BranchHidden); one the capture would not draw anyway
+     *  is listed too, but not counted in the Warning. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchLeftOut;
-    /** The components the last resolve put on the branch capture's show-only list: the capture draws these and nothing
-     *  else (ResolveBranchRows). */
+    /** The components the last resolve drew through the switch (ResolveBranchRows): the list the branch capture draws
+     *  by when it draws a list (RS::Thermal::Branch::ECaptureList: untagged objects hidden, or a show-only list of the
+     *  capture's own). */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchDrawn;
+    /** Every other registered component the last resolve knows of: each walked one not on BranchDrawn, for whatever
+     *  reason (left out, not a surface, an effect, a sprite, the sky, no material, untagged in hide mode), and each of
+     *  BranchUnvisited. Added to the capture's own hidden list for the branch pass when it draws everything but these
+     *  (ECaptureList::HideKeptOff), so an object that has no component is drawn and nothing the resolve kept off is. */
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchHidden;
+    /** The registered primitive components of the sensor's world that the walk never visits, found at each full
+     *  resolve: those of no actor (the world's debug-line batchers, a level's brush geometry) and those of an actor the
+     *  world's actor iterator skips (a level not in the active collection). On BranchHidden; one registered after the
+     *  last full resolve is not, until the next. */
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchUnvisited;
     /** One component the last resolve left out of the thermal picture: which, the material that decided it, and why. */
     struct FBranchLeftOutEntry
     {
@@ -2392,7 +2408,7 @@ private:
     };
     /** Every component the last resolve left out, the ones the Warnings do not name included (BranchLeftOutJson). */
     TArray<FBranchLeftOutEntry> BranchLeftOutList;
-    /** One component as the last resolve left it: what the capture's lists (BranchDrawn, BranchLeftOut), this
+    /** One component as the last resolve left it: what the capture's lists (BranchDrawn, BranchHidden, BranchLeftOut), this
      *  sensor's keys and the member counts are built from, so that a resolve of a few actors keeps every other
      *  component's decision. */
     struct FBranchComponentState
@@ -2402,7 +2418,7 @@ private:
         FString Key;                   // its cells' key (FSensorCells::KeyFor, or a hidden one's kept key); empty: none
         FBranchLeftOutEntry LeftOut;   // when bLeftOut
         TArray<FThermalLevelKey, TInlineAllocator<2>> Members;   // the member levels its slots resolved to
-        bool bDrawn = false;           // on the capture's show-only list
+        bool bDrawn = false;           // drawn through the switch: on BranchDrawn, else on BranchHidden
         bool bLeftOut = false;
         bool bLeftOutCounted = false;  // left out as a fault, drawable: in the Warning's count
         bool bLeftOutNotDrawn = false; // left out as a fault, the capture would not draw it anyway

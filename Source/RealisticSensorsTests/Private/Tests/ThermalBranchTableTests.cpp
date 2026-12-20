@@ -428,4 +428,22 @@ bool FRSThermalBranchTableViewFlagsTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchTableCaptureListTest,
+    "RealisticSensors.Thermal.BranchTable.CaptureList",
+    TestFlags)
+bool FRSThermalBranchTableCaptureListTest::RunTest(const FString& Parameters)
+{
+    // The branch capture draws everything but what the resolve kept off, so an object with no component is drawn; a
+    // show-only list of the capture's own narrows the drawn list; untagged objects hidden keep the drawn list alone.
+    TestTrue(TEXT("no list of its own, untagged drawn: everything but the kept-off"),
+             BranchCaptureList(false, false) == ECaptureList::HideKeptOff);
+    TestTrue(TEXT("no list of its own, untagged hidden: the drawn list alone"),
+             BranchCaptureList(false, true) == ECaptureList::DrawnOnly);
+    TestTrue(TEXT("a show-only list of its own: narrowed"), BranchCaptureList(true, false) == ECaptureList::OwnShowOnlyNarrowed);
+    TestTrue(TEXT("a show-only list of its own, untagged hidden: narrowed"),
+             BranchCaptureList(true, true) == ECaptureList::OwnShowOnlyNarrowed);
+    return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

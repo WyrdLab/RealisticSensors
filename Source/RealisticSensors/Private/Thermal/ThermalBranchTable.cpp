@@ -106,6 +106,12 @@ namespace RS::Thermal::Branch
         return bOn ? (Base | Mask) : (Base & ~Mask);
     }
 
+    ECaptureList BranchCaptureList(bool bOwnShowOnly, bool bHideUntagged)
+    {
+        if (bOwnShowOnly) { return ECaptureList::OwnShowOnlyNarrowed; }
+        return bHideUntagged ? ECaptureList::DrawnOnly : ECaptureList::HideKeptOff;
+    }
+
     void FSensorCells::BeginResolve()
     {
         for (int32 c = 0; c < IndexColumns; ++c) { Defaults[c] = 0; }

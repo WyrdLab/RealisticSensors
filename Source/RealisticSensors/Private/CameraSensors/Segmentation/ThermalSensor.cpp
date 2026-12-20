@@ -6430,6 +6430,8 @@ void UThermalSensor::ResetBranchRows()
     BranchFreeLines.Reset();
     BranchLeftOut.Reset();
     BranchDrawn.Reset();
+    BranchHidden.Reset();
+    BranchUnvisited.Reset();
     BranchLeftOutList.Reset();
     BranchHeatTexels.Reset();
     BranchStates.Reset();
@@ -6682,8 +6684,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
 
     // Row 0, per column: what a slot resolves to with no actor-level value set: the library type's instance (rung 3),
     // else the ambient one (Ambient, and StencilClass with no class). Column 1 + i is library type i (the scene tool
-    // writes it the same way). Hide: a mesh none of whose slots has a value set is not drawn at all (it is off the
-    // capture's list, as material mode's show-only list leaves it out), so what is behind it shows; an untagged slot of a
+    // writes it the same way). Hide: a mesh none of whose slots has a value set is not drawn at all (it is off the drawn
+    // list, which the capture draws alone in hide mode, as material mode's show-only list leaves it out), so what is
+    // behind it shows; an untagged slot of a
     // mesh that is drawn reads line 0 and draws background (material mode draws such a slot with its own material).
     FSensorCells& Index = BranchCells;
     Index.BeginResolve();
@@ -6718,6 +6721,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     BranchLeftOut.Reset();
     BranchLeftOutList.Reset();
     BranchDrawn.Reset();
+    BranchHidden.Reset();
     // The components' states: a full resolve walks every actor afresh; a partial one forgets the states of the actors'
     // components it walks (a component an actor lost goes with them) and keeps every other.
     if (!bPartial)
@@ -6761,7 +6765,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     TMap<const UMaterial*, TArray<EMaterialProperty>> UnfedPins;      // switched pins the switch does not feed
     TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
 #endif
-    // A left-out component is off the capture's list (BranchDrawn) and on the left-out list with its material and why
+    // A left-out component is off the drawn list (BranchDrawn), so on the capture's hidden list (BranchHidden), and on
+    // the left-out list with its material and why
     // (BranchLeftOutList, read on request: BranchLeftOutJson). One the capture would not draw anyway
     // (CouldBeDrawnBy) is neither counted nor named in the Warning: it names real surfaces only. Nor is one kept out on
     // purpose (bFault false: not a surface, or untagged in hide mode): those are told in a Log line of their own.
@@ -6952,13 +6957,13 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // either), and a slot with no material at all. Checked whether the component is visible or not, so one
                 // shown again before the next resolve is still left out. One slot is enough: a component is drawn
                 // whole or not at all.
-                // The capture draws only what this walk put on its list (BranchDrawn, a show-only list), so a component
-                // added to the world after the resolve is not drawn until the next resolve, never drawn with its own
-                // look. A spawned actor (USensorWorldSubsystem::HandleActorSpawned, then RescanActor) and a level
-                // streamed in or out (HandleLevelAdded, HandleLevelRemoved) make the next capture resolve again; so does
-                // each capture's check of the world (NoteBranchSceneChanges): the landscape's grass, a component added
-                // to an actor already in the world, a mesh or a material replaced on one (a material with no switch put
-                // on a drawn component would otherwise be drawn, its own look decoded as a temperature).
+                // The capture draws everything but what this walk kept off its drawn list (BranchHidden; CaptureBranchPass
+                // says why), so a component must be resolved before the picture that would draw it: a spawned actor
+                // (USensorWorldSubsystem::HandleActorSpawned, then RescanActor) and a level streamed in or out
+                // (HandleLevelAdded, HandleLevelRemoved) make the next capture resolve again; so does each capture's
+                // check of the world before its picture (NoteBranchSceneChanges): the landscape's grass, a component
+                // added to an actor already in the world, a mesh or a material replaced on one (a material with no
+                // switch put on a drawn component would otherwise be drawn, its own look decoded as a temperature).
                 // DEBT: a left-out surface shows what is behind it, not background; the proper version draws it as one
                 // look-up value where a labelled mesh is under it.
                 UMeshComponent* Mesh = bTerrain ? nullptr : Cast<UMeshComponent>(Prim);
@@ -7338,6 +7343,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
             UPrimitiveComponent* const P = S.Prim.Get();
             if (!P) { return; }
             if (S.bDrawn) { BranchDrawn.Add(P); }
+            else { BranchHidden.Add(P); }
             if (S.bLeftOut)
             {
                 BranchLeftOut.Add(P);
@@ -7375,6 +7381,50 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         for (const TObjectKey<UPrimitiveComponent>& K : WalkedNow)
         {
             if (FBranchComponentState* S = BranchStates.Find(K)) { Gather(*S); }
+        }
+        // The world's registered components the walk never visits, which the capture would otherwise draw with their
+        // own look: those of no actor (the world's debug-line batchers, ULevel::ModelComponents' brush geometry) and
+        // those of an actor in a level the actor iterator skips. Found here at a full resolve, by one pass over the
+        // primitive components in memory (not at every capture: in a large world that pass costs milliseconds); kept
+        // across the partial resolves, a component walked since excepted.
+        // NOTE: one registered after the last full resolve on no actor (game code's own NewObject in the world) is not
+        // on the list until the next full resolve, and is drawn with its own look until then: no capture-time check
+        // sees it (SceneComponentsHash counts the actors' components).
+        if (!bPartial)
+        {
+            const double SweepStart = FPlatformTime::Seconds();
+            BranchUnvisited.Reset();
+            TArray<FString> UnvisitedNames;
+            ForEachObjectOfClass(UPrimitiveComponent::StaticClass(), [this, &World, &UnvisitedNames](UObject* Object)
+            {
+                UPrimitiveComponent* const Prim = static_cast<UPrimitiveComponent*>(Object);
+                if (Prim->IsRegistered() && Prim->GetWorld() == &World
+                    && !BranchStates.Contains(TObjectKey<UPrimitiveComponent>(Prim)))
+                {
+                    BranchUnvisited.Add(Prim);
+                    if (UnvisitedNames.Num() < 8)
+                    {
+                        UnvisitedNames.Add(FString::Printf(TEXT("%s (%s, in %s)"), *Prim->GetName(),
+                            *Prim->GetClass()->GetName(), *GetNameSafe(Prim->GetOuter())));
+                    }
+                }
+            }, /*bIncludeDerivedClasses=*/true, RF_ClassDefaultObject | RF_ArchetypeObject, EInternalObjectFlags::Garbage);
+            const FString Key = FString::Printf(TEXT("unvisited:%d:%s"), BranchUnvisited.Num(),
+                                                *FString::Join(UnvisitedNames, TEXT(",")));
+            if (!BranchReported.Contains(Key))
+            {
+                BranchReported.Add(Key);
+                UE_LOG(LogRealisticSensors, Log,
+                    TEXT("ThermalSensor[branch] %s: %d registered component(s) of this world belong to no walked actor and ")
+                    TEXT("are hidden from the thermal picture (found in %.2f ms). First: %s"), *GetName(),
+                    BranchUnvisited.Num(), 1000.0 * (FPlatformTime::Seconds() - SweepStart),
+                    *FString::Join(UnvisitedNames, TEXT(", ")));
+            }
+        }
+        for (const TWeakObjectPtr<UPrimitiveComponent>& W : BranchUnvisited)
+        {
+            UPrimitiveComponent* const P = W.Get();
+            if (P && !BranchStates.Contains(TObjectKey<UPrimitiveComponent>(P))) { BranchHidden.Add(P); }
         }
         SweepMemberMIDs(/*bAfterFullWalk=*/true);
         FoldRenderSetAfterWalk();
@@ -7933,6 +7983,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     const float SavedBlendWeight = PostProcessBlendWeight;
     TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedShowOnly = ShowOnlyComponents;
     TArray<TObjectPtr<AActor>> SavedShowOnlyActors = ShowOnlyActors;
+    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
 
     SetThermalPassShowFlags(ShowFlags);
     // A see-through slot draws in the translucency pass, solid: its switch gives Opacity 1 in this view, so its pixel
@@ -7943,27 +7994,49 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // slot can still shift the pixels around it.
     ShowFlags.SetTranslucency(true);
     ShowFlags.SetRefraction(false);
-    // The capture draws what the resolve put on its list, and nothing else (ResolveBranchRows): a surface with no switch,
-    // an effect, the sky, a component added since (until the next resolve) and, in hide mode, an untagged surface are
-    // not drawn. A show-only list of the capture's own narrows it (an actor of ShowOnlyActors stands for its components).
-    PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-    if (SavedShowOnly.Num() > 0 || SavedShowOnlyActors.Num() > 0)
+    // The capture draws every primitive of the world except the ones the resolve kept off its drawn list, for whatever
+    // reason (BranchHidden: a surface with no switch, not a surface, an effect, a sprite, the sky, no material, and the
+    // registered components the walk never visits), added to the capture's own hidden list for this pass. Why a
+    // hidden list and not the drawn list alone: an object that has no component, as a level packed by FastGeo makes
+    // them, cannot be listed, and only the hidden list draws it; it has no row of its own, so it draws row 0, its
+    // material's kind. The limit: such an object's material cannot be checked while the game runs, so one with no
+    // switch is drawn with its own look, read as a temperature; the scene tool's check in the editor, where the world
+    // is not packed, is the gate (its dry run's "unswitched" list). A component added since the resolve is resolved
+    // before this picture (NoteBranchSceneChanges, above).
+    // NOTE: the testbed holds no packed world, so no lane test shows a packed object drawn; the evidence is a large
+    // packed city's runs against the same city unpacked (README, "Known limits").
+    // With untagged objects hidden, an object with no component is untagged and must not be drawn: the capture then
+    // draws the drawn list alone, as does a show-only list of the capture's own, narrowed to it (an actor of
+    // ShowOnlyActors stands for its components). The capture's own hidden lists hide in every case.
+    using RS::Thermal::Branch::ECaptureList;
+    const ECaptureList List = RS::Thermal::Branch::BranchCaptureList(
+        SavedShowOnly.Num() > 0 || SavedShowOnlyActors.Num() > 0, Config.UntaggedFallback == EUntaggedFallback::Hide);
+    if (List == ECaptureList::HideKeptOff)
     {
-        ShowOnlyComponents.Reset();
-        for (const TWeakObjectPtr<UPrimitiveComponent>& W : BranchDrawn)
-        {
-            const UPrimitiveComponent* const Prim = W.Get();
-            if (Prim && (SavedShowOnly.Contains(W) || SavedShowOnlyActors.Contains(Prim->GetOwner())))
-            {
-                ShowOnlyComponents.Add(W);
-            }
-        }
+        PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
+        HiddenComponents.Append(BranchHidden);
     }
     else
     {
-        ShowOnlyComponents = BranchDrawn;
+        PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+        if (List == ECaptureList::OwnShowOnlyNarrowed)
+        {
+            ShowOnlyComponents.Reset();
+            for (const TWeakObjectPtr<UPrimitiveComponent>& W : BranchDrawn)
+            {
+                const UPrimitiveComponent* const Prim = W.Get();
+                if (Prim && (SavedShowOnly.Contains(W) || SavedShowOnlyActors.Contains(Prim->GetOwner())))
+                {
+                    ShowOnlyComponents.Add(W);
+                }
+            }
+        }
+        else
+        {
+            ShowOnlyComponents = BranchDrawn;
+        }
+        ShowOnlyActors.Reset();
     }
-    ShowOnlyActors.Reset();
     TextureTarget = ThermalDataRT;
     PostProcessSettings.WeightedBlendables.Array.Empty();
     // The switch: this view's own user flags with the thermal bit ADDED, never replaced, so a level's own bits stay as
@@ -8057,6 +8130,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     PostProcessBlendWeight = SavedBlendWeight;
     ShowOnlyComponents = MoveTemp(SavedShowOnly);
     ShowOnlyActors = MoveTemp(SavedShowOnlyActors);
+    HiddenComponents = MoveTemp(SavedHidden);
 }
 
 // ============================================================================

@@ -33,7 +33,7 @@
 //   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
 //     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
 //   .KeepsNonSurfacesOut — a particle effect, a sprite, a mesh with a sky material and a mesh with an additive material
-//     are kept off the capture's show-only list (BranchDrawn) whatever their materials carry, each on the left-out list
+//     are kept off the drawn list (BranchDrawn, so on the capture's hidden list) whatever their materials carry, each on the left-out list
 //     with its reason and none in the left-out Warning; a switched mesh is on the list. The next resolve puts a mesh
 //     added after the resolve on it, and leaves an effect attached after it off.
 //   .MixedComponent — a mesh with one switched light-like slot among surface slots is drawn and on no left-out list;
@@ -734,6 +734,17 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the smoke's reason"), Reason(Smoke).Contains(TEXT("light-like")));
     TestTrue(TEXT("the effect's reason"), Reason(Sparks).Contains(TEXT("effect")));
     TestTrue(TEXT("the sprite's reason"), Reason(Sprite).Contains(TEXT("sprite")));
+    // The capture draws everything but its hidden list (CaptureBranchPass): each one not drawn is on it, the surface not.
+    auto Hidden = [Sensor](const UPrimitiveComponent* C)
+    {
+        return Sensor->BranchHidden.ContainsByPredicate([C](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == C; });
+    };
+    TestFalse(TEXT("the surface is not hidden"), Hidden(Surface));
+    for (const UPrimitiveComponent* C : { (const UPrimitiveComponent*)Dome, (const UPrimitiveComponent*)Smoke,
+                                          (const UPrimitiveComponent*)Sparks, (const UPrimitiveComponent*)Sprite })
+    {
+        TestTrue(*FString::Printf(TEXT("%s is hidden"), *C->GetName()), Hidden(C));
+    }
 
     // A switched mesh attached after the resolve, and an effect attached to a drawn surface's actor: the next resolve
     // puts the mesh on and leaves the effect off. (What makes the next capture resolve: .LateContent.)
@@ -745,6 +756,24 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("the next resolve puts the late mesh on"), Drawn(Late));
     TestFalse(TEXT("and leaves the late effect off"), Drawn(LateSparks));
     TestTrue(TEXT("the late effect's reason"), Reason(LateSparks).Contains(TEXT("effect")));
+    TestTrue(TEXT("and hides it"), Hidden(LateSparks));
+
+    // A registered component of no actor, which the walk never visits (as the world's debug-line batchers): a full
+    // resolve finds it and hides it, a partial one keeps it hidden.
+    UStaticMeshComponent* NoActor = NewObject<UStaticMeshComponent>(Fx.World);
+    NoActor->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    NoActor->SetMaterial(0, Switched);
+    NoActor->RegisterComponentWithWorld(Fx.World);
+    TestNull(TEXT("it has no actor"), NoActor->GetOwner());
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("a component of no actor is not drawn"), Drawn(NoActor));
+    TestTrue(TEXT("and is hidden"), Hidden(NoActor));
+    TSet<TObjectKey<AActor>> OnlySurface;
+    OnlySurface.Add(TObjectKey<AActor>(Surface->GetOwner()));
+    Sensor->ResolveBranchRows(*Fx.World, &OnlySurface);
+    TestTrue(TEXT("a partial resolve keeps it hidden"), Hidden(NoActor));
+    TestFalse(TEXT("and keeps the surface off the hidden list"), Hidden(Surface));
+    NoActor->UnregisterComponent();
     Sensor->LeaveBranchWorld();
     return true;
 }

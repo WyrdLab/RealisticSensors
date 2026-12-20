@@ -152,6 +152,29 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API int32 BranchViewUserFlags(int32 VolumeFlags, bool bCaptureOverrides, int32 CaptureFlags,
                                                    float CaptureWeight, int32 Bit, bool bOn);
 
+    /** Which list the branch capture draws by. Its own hidden lists (HiddenComponents, HiddenActors) hide in each. */
+    enum class ECaptureList : uint8
+    {
+        /** Every primitive of the scene except the ones the resolve kept off its drawn list (PRM_LegacySceneCapture, the
+         *  resolve's hidden list added to the capture's own): an object that has no component, as a world packed by
+         *  FastGeo makes them, is drawn. */
+        HideKeptOff,
+        /** The resolve's drawn list alone (PRM_UseShowOnlyList): with untagged objects hidden, an object that has no
+         *  component is untagged and must not be drawn, and only a list keeps it out. */
+        DrawnOnly,
+        /** The capture's own show-only list narrowed to the resolve's drawn list (PRM_UseShowOnlyList). */
+        OwnShowOnlyNarrowed,
+    };
+
+    /**
+     * The list the branch capture draws by, from the capture's own lists and the untagged fallback.
+     * @param bOwnShowOnly   The capture has a show-only list of its own (ShowOnlyComponents or ShowOnlyActors).
+     * @param bHideUntagged  The sensor hides untagged objects (EUntaggedFallback::Hide).
+     * @return OwnShowOnlyNarrowed with a show-only list of its own, else DrawnOnly when hiding untagged objects, else
+     *         HideKeptOff.
+     */
+    REALISTICSENSORS_API ECaptureList BranchCaptureList(bool bOwnShowOnly, bool bHideUntagged);
+
     /** A column of an object row: the column and the line it reads. */
     struct FCell
     {
