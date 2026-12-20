@@ -31,11 +31,15 @@ partitioned world's fixed meshes into a packed form that has no mesh components.
 their components, so they cannot name, label or reach packed objects:
 
 - Segmentation leaves their pixels unlabelled, with no class and no instance.
-- Thermal in branch mode draws packed objects through their material's thermal switch, by their material's kind: at
-  the level that kind shares, never at a temperature of their own or a held one. With no sun, three views of a large
-  packed city matched the same city unpacked in 99.8 to 99.97 % of the solid pixels, within 0.05 C. With a sun they do
-  not: an unpacked object has a level of its own, solved for its shape, and a packed one takes its kind's shared
-  level. There, with the sun high, packed roads read about 18 C warmer than unpacked ones, and buildings about 12 C.
+- Thermal in branch mode draws packed objects through their material's thermal switch, by their material's kind:
+  with the values that kind shares, never at a temperature of their own or a held one. With no sun, three views of a
+  large packed city matched the same city unpacked within 0.05 C in 99.8 to 99.97 % of the solid pixels where both
+  runs saw the same surface (the traffic stood elsewhere). With a sun a packed object reads too warm by one amount
+  per kind of material, sunlit or shaded: the kind's solar gain times (the sine of the sun's elevation less 0.25).
+  The kind's shared level is solved for a flat sheet facing up, and the sun pattern drawn on top of it is centred for
+  a sphere, so part of the sun is counted twice; an unpacked mesh whose shape cannot be measured has the same
+  excess, one whose shape is measured has none. In that city, with the sun 60 degrees up, packed roads read 19 C too
+  warm, walls 13 C and glass 2 C; with the sun 13 degrees up, roads 0.6 C too cool.
   A packed object whose material has no thermal switch is drawn in its own look, which reads as a temperature and is
   none, and nothing at run time can tell: in that city one such wall read 1 C among walls at 20 C. The check is in the
   editor: the scene tool's dry run (`Content/Python/thermal_branch_scene.py`) lists every material a map draws with no
