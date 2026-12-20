@@ -2,8 +2,9 @@
 // id-pass decodes, the radiance balance and the heating rate.
 //
 // Each loop is a per-pixel body plus a whole-picture walk over it, run on several cores (RS::ForEachPixelParallel).
-// UThermalSensor calls the whole-picture functions; the automation tests call both, so they check the walk against
-// the very body the sensor runs, never a copy of it.
+// UThermalSensor calls the whole-picture functions; the automation tests call both. For the radiance balance and the
+// heating rate they check the walk against the very body the sensor runs. A decode walk's body is one call of the
+// pixel decode and its assignments, and there the tests repeat the assignments.
 // Each body reads its own pixel of the input arrays and values fixed for the whole picture, and writes its own pixel
 // of the output arrays, nothing else.
 #pragma once
