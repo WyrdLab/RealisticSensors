@@ -5,6 +5,7 @@
 #include "Core/SensorMetadata.h"
 #include "Core/LogCategories.h"
 #include "Core/MainViewportSwitch.h"
+#include "Core/PackedWorld.h"
 #include "Core/ScreenGamma.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -118,6 +119,9 @@ void USceneCaptureCubeSensor::InitializeSensor()
     UE_LOG(LogRealisticSensors, Log,
         TEXT("SceneCaptureCubeSensor: Initialized '%s' (%dx%d per face, 6 faces)"),
         *GetSensorName(), FaceResolution, FaceResolution);
+
+    // An image sensor outside the camera base: the same one Warning in a packed world (Core/PackedWorld.h).
+    RS::PackedWorld::WarnIfPacked(GetWorld(), RS::PackedWorld::ESensorKind::Picture, GetSensorName());
 }
 
 void USceneCaptureCubeSensor::TeardownSensor()

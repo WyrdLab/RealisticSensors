@@ -12,6 +12,7 @@
 #include "Core/SensorOutput.h"
 #include "Core/SensorInterfaceUtils.h"
 #include "Core/SensorFrameWorker.h"
+#include "Core/PackedWorld.h"
 #include "CameraSensors/CameraSensorTypes.h"
 #include "CameraSensors/FirstFrameShaders.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -661,6 +662,11 @@ protected:
      *         that never cuts.
      */
     virtual bool CutsCameraOnEveryRender() const { return false; }
+
+    /** What this sensor does with the objects of a world packed by FastGeo, for the one Warning it gives when it starts
+     *  in such a world (Core/PackedWorld.h). Read at InitializeSensor.
+     *  @return The base: Picture (draws them, labels nothing itself). Segmentation and thermal say their own. */
+    virtual RS::PackedWorld::ESensorKind GetPackedWorldKind() const { return RS::PackedWorld::ESensorKind::Picture; }
 
 #if WITH_EDITOR
     /**

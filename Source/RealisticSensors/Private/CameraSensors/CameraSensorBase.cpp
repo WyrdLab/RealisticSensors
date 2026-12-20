@@ -268,6 +268,10 @@ void UCameraSensorBase::InitializeSensor()
         bIsHDR ? TEXT("HDR") : TEXT("LDR"),
         static_cast<int32>(CaptureSource));
 
+    // One Warning when the world holds packed objects, which no sensor of this plugin can label (Core/PackedWorld.h).
+    // A thermal sensor's mode is settled before it calls this init (UThermalSensor::ApplyBranchLaunchSwitch).
+    RS::PackedWorld::WarnIfPacked(GetWorld(), GetPackedWorldKind(), GetSensorName());
+
 #if WITH_EDITOR
     // THE EARLY ASK (RS ADR-0053, decision 1): a sensor that cuts the camera on every render asks the engine to build
     // every missing shader of every material in the world, in the background, and does not wait, so a recording that

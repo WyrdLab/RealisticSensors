@@ -8103,6 +8103,16 @@ bool UThermalSensor::CutsCameraOnEveryRender() const
     return true;
 }
 
+RS::PackedWorld::ESensorKind UThermalSensor::GetPackedWorldKind() const
+{
+    switch (Config.SourceMode)
+    {
+    case EThermalSourceMode::Branch:   return RS::PackedWorld::ESensorKind::ThermalBranch;
+    case EThermalSourceMode::Material: return RS::PackedWorld::ESensorKind::ThermalMaterial;
+    default:                           return RS::PackedWorld::ESensorKind::ThermalLookup;
+    }
+}
+
 #if WITH_EDITOR
 bool UThermalSensor::MakesFirstFrameShaderRoundsItself() const
 {

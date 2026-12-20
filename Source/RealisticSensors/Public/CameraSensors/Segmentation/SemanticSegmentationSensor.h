@@ -616,6 +616,8 @@ protected:
     /** True: the class image is a per-pixel function of what is drawn (the definition says why,
      *  and what the cut means for a second draw). */
     virtual bool CutsCameraOnEveryRender() const override;
+    /** Labels: its label and instance pictures leave packed objects unlabelled. */
+    virtual RS::PackedWorld::ESensorKind GetPackedWorldKind() const override { return RS::PackedWorld::ESensorKind::Labels; }
     virtual void FlushDeferredMetadata() override;
 
 private:

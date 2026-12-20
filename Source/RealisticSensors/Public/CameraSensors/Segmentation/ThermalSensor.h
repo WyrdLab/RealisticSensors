@@ -968,6 +968,8 @@ protected:
     /** True in both modes: neither image carries anything from an earlier frame (the definition
      *  says what each mode's renders are). */
     virtual bool CutsCameraOnEveryRender() const override;
+    /** By the source mode (the launch switch already applied): ThermalBranch, ThermalMaterial or ThermalLookup. */
+    virtual RS::PackedWorld::ESensorKind GetPackedWorldKind() const override;
 #if WITH_EDITOR
     /** Material mode: true. Its pass draws the materials its swap puts on the meshes just before the render, so it
      *  makes the first-frame shader rounds itself, after that swap (CaptureThermalPass; RS ADR-0053, decision 10).
@@ -1906,6 +1908,8 @@ private:
     friend class FRSThermalBranchTerrainSetTest;
     friend class FRSThermalBranchTerrainProxyTagTest;
     friend class FRSThermalBranchLaunchSwitchTest;
+    /** Reads the packed-world kind per source mode (RealisticSensors.PackedWorld.Kind.ThermalFollowsTheMode). */
+    friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
     /** Branch mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
      *  material carries the switch (.SeeThroughSolid), a heat-pattern texture's private copy is made once
