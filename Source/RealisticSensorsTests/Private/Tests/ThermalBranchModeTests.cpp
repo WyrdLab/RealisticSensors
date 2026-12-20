@@ -773,6 +773,23 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     Sensor->ResolveBranchRows(*Fx.World, &OnlySurface);
     TestTrue(TEXT("a partial resolve keeps it hidden"), Hidden(NoActor));
     TestFalse(TEXT("and keeps the surface off the hidden list"), Hidden(Surface));
+
+    // A level the engine is still adding or removing: the actor iterator skips its actors, so the walk above cannot
+    // have seen them, and the capture hides them itself until the level is walked (AppendActorsOfUnwalkedLevels).
+    ULevel* const OnlyLevel = Fx.World->PersistentLevel;
+    TArray<TObjectPtr<AActor>> OfUnwalked;
+    UThermalSensor::AppendActorsOfUnwalkedLevels(*Fx.World, OfUnwalked);
+    TestEqual(TEXT("a visible level's actors are not hidden by the capture"), OfUnwalked.Num(), 0);
+    OnlyLevel->bIsBeingRemoved = true;
+    UThermalSensor::AppendActorsOfUnwalkedLevels(*Fx.World, OfUnwalked);
+    OnlyLevel->bIsBeingRemoved = false;
+    TestTrue(TEXT("a level being removed: its actors are"), OfUnwalked.Contains(SpriteActor) && OfUnwalked.Contains(Surface->GetOwner()));
+    OfUnwalked.Reset();
+    const bool bWasVisible = OnlyLevel->bIsVisible;
+    OnlyLevel->bIsVisible = false;
+    UThermalSensor::AppendActorsOfUnwalkedLevels(*Fx.World, OfUnwalked);
+    OnlyLevel->bIsVisible = bWasVisible;
+    TestTrue(TEXT("a level not visible yet: its actors are"), OfUnwalked.Contains(SpriteActor) && OfUnwalked.Contains(Surface->GetOwner()));
     NoActor->UnregisterComponent();
     Sensor->LeaveBranchWorld();
     return true;

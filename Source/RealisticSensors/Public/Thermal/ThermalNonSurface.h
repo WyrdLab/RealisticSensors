@@ -5,7 +5,7 @@
 //
 // Both modes keep such a component out of the thermal picture, so what is behind it shows (a surface, or the sky model
 // where there is none): material mode hides it for the pass (UThermalSensor::CaptureThermalPass), branch mode leaves
-// it off the capture's show-only list (UThermalSensor::ResolveBranchRows). The thermal pictures' show flags also
+// it off the capture's drawn list and puts it on its hidden list (UThermalSensor::ResolveBranchRows). The thermal pictures' show flags also
 // switch particles and clouds off (SetThermalPassShowFlags), so an effect the walk never saw (one attached after it)
 // draws nothing either.
 //

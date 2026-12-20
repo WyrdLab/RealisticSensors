@@ -2399,6 +2399,12 @@ private:
      *  world's actor iterator skips (a level not in the active collection). On BranchHidden; one registered after the
      *  last full resolve is not, until the next. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchUnvisited;
+    /** Appends the actors of the levels the world's actor iterator skips now: a level the engine is adding or removing
+     *  over several frames, whose components are registered while the resolve cannot see its actors. The branch pass
+     *  hides them when it draws everything but its hidden list (CaptureBranchPass), until the level is walked.
+     *  @param World The sensor's world.
+     *  @param Out The actors are appended to this list. */
+    static void AppendActorsOfUnwalkedLevels(const UWorld& World, TArray<TObjectPtr<AActor>>& Out);
     /** One component the last resolve left out of the thermal picture: which, the material that decided it, and why. */
     struct FBranchLeftOutEntry
     {

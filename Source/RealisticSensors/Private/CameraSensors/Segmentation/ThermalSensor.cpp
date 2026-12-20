@@ -7389,7 +7389,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         // across the partial resolves, a component walked since excepted.
         // NOTE: one registered after the last full resolve on no actor (game code's own NewObject in the world) is not
         // on the list until the next full resolve, and is drawn with its own look until then: no capture-time check
-        // sees it (SceneComponentsHash counts the actors' components).
+        // sees it (SceneComponentsHash counts the actors' components). The actors of a level added or removed since
+        // are hidden by the capture itself (AppendActorsOfUnwalkedLevels).
         if (!bPartial)
         {
             const double SweepStart = FPlatformTime::Seconds();
@@ -7797,6 +7798,26 @@ uint64 UThermalSensor::ComponentHash(const UPrimitiveComponent& Prim)
     return H;
 }
 
+void UThermalSensor::AppendActorsOfUnwalkedLevels(const UWorld& World, TArray<TObjectPtr<AActor>>& Out)
+{
+    // The engine adds and removes a streamed level over several frames (UWorld::AddToWorld, RemoveFromWorld). Through
+    // those frames the level's components are registered, so a capture that draws everything but a hidden list draws
+    // them, while the actor iterator skips the level's actors (it walks a level that is visible and not being removed;
+    // the engine's own flag for "being added" is set only inside its add call). So neither the resolve nor the hash of
+    // the world's components (SceneActorHashes) has seen them, and one with no thermal switch, or an effect, would be
+    // drawn with its own look. Each such level's actors are hidden for the pass instead, as the drawn list alone kept
+    // them out; once the level is visible the hash changes and the resolve runs before the next picture. An object
+    // of such a level that has no component (a level packed by FastGeo) is drawn from its first frame, as it is later.
+    for (ULevel* const Level : World.GetLevels())
+    {
+        if (!Level || (Level->bIsVisible && !Level->bIsBeingRemoved)) { continue; }
+        for (AActor* const Actor : Level->Actors)
+        {
+            if (Actor) { Out.Add(Actor); }
+        }
+    }
+}
+
 uint64 UThermalSensor::SceneComponentsHash(const UWorld& World)
 {
     return SceneActorHashes(World, nullptr);
@@ -7984,6 +8005,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedShowOnly = ShowOnlyComponents;
     TArray<TObjectPtr<AActor>> SavedShowOnlyActors = ShowOnlyActors;
     TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
+    TArray<TObjectPtr<AActor>> SavedHiddenActors = HiddenActors;
 
     SetThermalPassShowFlags(ShowFlags);
     // A see-through slot draws in the translucency pass, solid: its switch gives Opacity 1 in this view, so its pixel
@@ -8002,7 +8024,8 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // material's kind. The limit: such an object's material cannot be checked while the game runs, so one with no
     // switch is drawn with its own look, read as a temperature; the scene tool's check in the editor, where the world
     // is not packed, is the gate (its dry run's "unswitched" list). A component added since the resolve is resolved
-    // before this picture (NoteBranchSceneChanges, above).
+    // before this picture (NoteBranchSceneChanges, above), with one exception, hidden here: the actors of a level
+    // the engine is still adding or removing, which the walk cannot see yet (AppendActorsOfUnwalkedLevels).
     // NOTE: the testbed holds no packed world, so no lane test shows a packed object drawn; the evidence is a large
     // packed city's runs against the same city unpacked (README, "Known limits").
     // With untagged objects hidden, an object with no component is untagged and must not be drawn: the capture then
@@ -8015,6 +8038,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     {
         PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
         HiddenComponents.Append(BranchHidden);
+        AppendActorsOfUnwalkedLevels(*World, HiddenActors);
     }
     else
     {
@@ -8131,6 +8155,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     ShowOnlyComponents = MoveTemp(SavedShowOnly);
     ShowOnlyActors = MoveTemp(SavedShowOnlyActors);
     HiddenComponents = MoveTemp(SavedHidden);
+    HiddenActors = MoveTemp(SavedHiddenActors);
 }
 
 // ============================================================================
