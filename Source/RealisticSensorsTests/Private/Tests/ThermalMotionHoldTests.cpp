@@ -1,40 +1,32 @@
-// ThermalMotionHoldTests.cpp — vertex movement (World Position Offset) held still for the true-depth check (RS ADR-0055).
+// ThermalMotionHoldTests.cpp — vertex movement (World Position Offset) held off on every mesh of a world while a
+// thermal sensor asks for it (RS ADR-0055).
 //
 // PURPOSE
-// The thermal pass draws a mesh at rest; the distance picture draws it with its own material, wind included, so a leaf
-// the wind moved is at two distances and the check drops it. Two holds, both decided by the owner:
-//   (A) automatic, for the distance picture only: every moving Nanite and skeletal mesh's proxy gets a disable
-//       distance that stills it, and its own value back after that render (RS::Thermal::FScopedMotionHold);
-//   (B) a thermal sensor setting, Config.bDisableWorldPositionOffset: from the start of a sensor started with it on to
-//       its shutdown, vertex movement is off on every static and skinned mesh of the world, in every sensor
-//       (UVertexMotionHoldSubsystem; game and play-in-editor worlds only).
+// A thermal sensor setting, Config.bDisableWorldPositionOffset: from the start of a sensor started with it on to its
+// shutdown, vertex movement is off on every static and skinned mesh of the world, in every sensor
+// (UVertexMotionHoldSubsystem; game and play-in-editor worlds only), so leaves and grass stand still in every camera.
 //
 // WHAT IS DRIVEN (all under -nullrhi)
-//   .MotionHold.CountsAndRestore — (A) with a test's own hooks: the Nanite and skeletal meshes are held at the hold
-//     distance and counted, a moving mesh that cannot be held is counted and left alone, a still one is not touched;
-//     at the hold's end each held mesh gets its own value back (0, the default, included), and one destroyed during
-//     the hold is skipped.
-//   .VertexMotionHold.TwoHoldersLastRestores — (B): the first holder turns every mesh's movement off; the hold lives
+//   .VertexMotionHold.TwoHoldersLastRestores: the first holder turns every mesh's movement off; the hold lives
 //     until the LAST holder leaves; then each mesh it turned off gets its movement back, and one that was off before
 //     stays off.
-//   .VertexMotionHold.LaterComponentsAreHeld — (B): a mesh made while held is turned off by the end-of-frame updates
+//   .VertexMotionHold.LaterComponentsAreHeld: a mesh made while held is turned off by the end-of-frame updates
 //     the engine sends before every render (a scene capture and every frame), and gets its movement back at the end.
-//   .VertexMotionHold.AcquireAfterADeadHolderBindsOnce — (B): a holder that comes while the only holder before it was
+//   .VertexMotionHold.AcquireAfterADeadHolderBindsOnce: a holder that comes while the only holder before it was
 //     destroyed without a Release takes the hold over, and no pre-render binding outlives the hold's end.
-//   .VertexMotionHold.GameWorldsOnly — (B) exists in game and play-in-editor worlds, not in editor worlds (a level saved
+//   .VertexMotionHold.GameWorldsOnly: it exists in game and play-in-editor worlds, not in editor worlds (a level saved
 //     there would keep a switch the hold turned off).
-//   .VertexMotionHold.ThermalSensorSetting — (B) through the sensor: the setting as it stands at the sensor's start
+//   .VertexMotionHold.ThermalSensorSetting: through the sensor, the setting as it stands at the sensor's start
 //     holds until its shutdown (the hold taken or not, and sensor_config.json saying which); a change on the started
 //     sensor has no effect and gives one Warning; a start after it takes the new value; a sensor destroyed while
 //     holding stops holding at the next sweep.
 //
 // WHAT THIS IS NOT
-// The picture: that the held meshes are drawn still in the distance picture and in no other sensor's picture, and
-// that with (B) every sensor sees the meshes at rest. The testbed's true-depth stage shows it on a real GPU.
+// The picture: that with the setting every sensor sees the meshes at rest. That needs a real GPU.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
-//     -ExecCmds="Automation RunTests RealisticSensors.Thermal.MotionHold+RealisticSensors.VertexMotionHold; Quit"
+//     -ExecCmds="Automation RunTests RealisticSensors.VertexMotionHold; Quit"
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
@@ -50,7 +42,6 @@
 #include "Misc/OutputDeviceRedirector.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
-#include "Thermal/ThermalMotionHold.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -58,8 +49,6 @@ namespace
 {
     constexpr EAutomationTestFlags TestFlags =
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
-
-    using RS::Thermal::EMotionHoldKind;
 
     /** A Movable engine cube in World (its component's movement switch on, the engine's default). */
     UStaticMeshComponent* SpawnCube(UWorld* World)
@@ -144,57 +133,6 @@ namespace
             return Lines.Num();
         }
     };
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMotionHoldCountsAndRestoreTest,
-    "RealisticSensors.Thermal.MotionHold.CountsAndRestore", TestFlags)
-
-bool FRSThermalMotionHoldCountsAndRestoreTest::RunTest(const FString& Parameters)
-{
-    RealisticSensorsTests::FControllerFixture Fx;
-    // Five meshes; the hooks below give each its kind and its own value, and note what the hold sets.
-    TArray<UStaticMeshComponent*> M;
-    for (int32 i = 0; i < 5; ++i)
-    {
-        M.Add(SpawnCube(Fx.World));
-        if (!TestNotNull(TEXT("precondition: a cube"), M.Last()))
-        {
-            return false;
-        }
-    }
-    TMap<const UMeshComponent*, EMotionHoldKind> Kind = {
-        { M[0], EMotionHoldKind::Still }, { M[1], EMotionHoldKind::Nanite }, { M[2], EMotionHoldKind::Skeletal },
-        { M[3], EMotionHoldKind::NotHeld }, { M[4], EMotionHoldKind::Nanite } };
-    TMap<const UMeshComponent*, int32> Own = { { M[0], 7 }, { M[1], 0 }, { M[2], 5000 }, { M[3], 9 }, { M[4], 300 } };
-    TMap<const UMeshComponent*, TArray<int32>> Set;
-    RS::Thermal::FMotionHoldHooks Hooks;
-    Hooks.Classify = [&Kind](const UMeshComponent& C) { return Kind.FindChecked(&C); };
-    Hooks.SetProxyDisableDistance = [&Set](UMeshComponent& C, int32 V) { Set.FindOrAdd(&C).Add(V); };
-    Hooks.OwnDisableDistance = [&Own](const UMeshComponent& C) { return Own.FindChecked(&C); };
-
-    TArray<UMeshComponent*> Meshes(M);
-    Meshes.Add(nullptr);   // skipped
-    {
-        RS::Thermal::FScopedMotionHold Hold(Meshes, Hooks);
-        TestEqual(TEXT("Nanite meshes held"), Hold.Counts().Nanite, 2);
-        TestEqual(TEXT("skeletal meshes held"), Hold.Counts().Skeletal, 1);
-        TestEqual(TEXT("moving meshes not held"), Hold.Counts().NotHeld, 1);
-        for (int32 i : { 1, 2, 4 })
-        {
-            const TArray<int32>* V = Set.Find(M[i]);
-            TestTrue(FString::Printf(TEXT("mesh %d is held at the hold distance"), i),
-                V && *V == TArray<int32>{ RS::Thermal::MotionHoldDistanceCm });
-        }
-        TestFalse(TEXT("a still mesh is not touched"), Set.Contains(M[0]));
-        TestFalse(TEXT("a mesh that cannot be held is not touched"), Set.Contains(M[3]));
-        // A held mesh destroyed during the hold: nothing is set on it at the end.
-        M[4]->GetOwner()->Destroy();
-    }
-    TestTrue(TEXT("own value 0 (the default) comes back"), Set.FindRef(M[1]) == (TArray<int32>{ 1, 0 }));
-    TestTrue(TEXT("own value 5000 comes back"), Set.FindRef(M[2]) == (TArray<int32>{ 1, 5000 }));
-    TestTrue(TEXT("a mesh destroyed during the hold gets nothing at its end"), Set.FindRef(M[4]) == (TArray<int32>{ 1 }));
-    TestFalse(TEXT("still nothing on the still mesh"), Set.Contains(M[0]));
-    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSVertexMotionHoldTwoHoldersTest,

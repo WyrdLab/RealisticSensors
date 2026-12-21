@@ -480,10 +480,8 @@ struct REALISTICSENSORS_API FThermalConfig
     /** On when this sensor is initialized: from then until it shuts down, vertex movement (World Position Offset: wind
      *  on leaves and grass) is off on every static and skinned mesh of the world, in EVERY sensor's picture, including
      *  meshes made later (landscape grass); each mesh gets its own setting back when the last such sensor shuts down
-     *  (UVertexMotionHoldSubsystem, RS ADR-0055). For exact thermal pictures of moving vegetation: the thermal pass
-     *  draws a mesh at its rest pose, so with movement on the other sensors show leaves where thermal does not, and
-     *  the true-depth check drops what moved on a mesh it cannot hold still for its distance picture (not Nanite, not
-     *  skeletal). Default false: the world keeps its movement. It holds for the whole recording: a change on a started
+     *  (UVertexMotionHoldSubsystem, RS ADR-0055). For pictures in which leaves and grass stand still in every camera.
+     *  Default false: the world keeps its movement. It holds for the whole recording: a change on a started
      *  sensor has no effect until the sensor is initialized again, and logs a Warning that says so. The value in force
      *  is written to sensor_config.json as `thermal_config.world_position_offset_disabled`. Game and play-in-editor
      *  worlds only. */

@@ -1,10 +1,8 @@
 // VertexMotionHoldSubsystem.h — vertex movement held off on every mesh of a world while a sensor asks for it.
 //
-// A thermal sensor with Config.bDisableWorldPositionOffset (RS ADR-0055) asks for it: the thermal pass draws a mesh at
-// its rest pose (its material has no World Position Offset), so with wind on, every other sensor shows leaves where
-// thermal does not, and the true-depth check drops what moved on a mesh it cannot hold still for its own distance
-// picture. While the hold lives, every static and skinned mesh component of the world draws without its vertex
-// movement, in every view.
+// A thermal sensor with Config.bDisableWorldPositionOffset (RS ADR-0055) asks for it, for pictures in which leaves and
+// grass stand still in every camera. While the hold lives, every static and skinned mesh component of the world draws
+// without its vertex movement, in every view.
 #pragma once
 
 #include "CoreMinimal.h"
