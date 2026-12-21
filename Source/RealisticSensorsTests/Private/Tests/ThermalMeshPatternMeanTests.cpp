@@ -62,6 +62,9 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Thermal/ThermalEquilibrium.h"   // RS::Thermal::IsotropicPatternMean
+#include "Thermal/MeshSunTable.h"          // ResetResolveCache — the signature parts test below
+#include "StaticMeshCompiler.h"            // FStaticMeshCompilingManager — its private mesh copy
+#include "UObject/StrongObjectPtr.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -404,6 +407,175 @@ bool FRSThermalMeshPatternMeanTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("null actor: bMeasured is FALSE"), bNullMeasured);
     TestNearlyEqual(TEXT("null actor: the isotropic 0.25 is returned"),
                     NullMean, RS::Thermal::IsotropicPatternMean, 1.e-6f);
+
+    return true;
+}
+
+// The signature's kept parts (FMeshSigPart, FInstanceSigPart): an actor that did not change makes no part again and
+// rebuilds nothing, and each thing the signature reads still rebuilds the table when it changes and only then. The
+// count of parts made again (FPatternMeanCost::SigPartsMade) is the fence on the speed; the rebuild count and the
+// mean, bit for bit, are the fence on the output. Named apart from MeshPatternMean: a test whose name is another's
+// group path is dropped silently.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalPatternMeanSignaturePartsTest,
+    "RealisticSensors.Thermal.PatternMeanSignatureParts",
+    TestFlags)
+bool FRSThermalPatternMeanSignaturePartsTest::RunTest(const FString& Parameters)
+{
+    namespace MeshSun = RS::Thermal::MeshSun;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!Subsys || !Cube)
+    {
+        AddError(TEXT("no thermal subsystem or no engine cube: nothing below can run."));
+        return false;
+    }
+    const double Theta = FMath::DegreesToRadians(30.0);
+    const FVector SunDirToward(FMath::Cos(Theta), 0.0, FMath::Sin(Theta));
+
+    // A private copy of the cube, so that it can be renamed; built as the sun table tests build theirs.
+    UStaticMesh* Dup = DuplicateObject<UStaticMesh>(Cube, GetTransientPackage(),
+        MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("RsSigPartsCube")));
+    TStrongObjectPtr<UStaticMesh> KeepDup(Dup);
+    Dup->Build(/*bInSilent*/ true);
+    FStaticMeshCompilingManager::Get().FinishCompilation({ Dup });
+
+    // One actor: a static component on the copy, and an instanced component of the engine cube with two instances.
+    AActor* Host = Fx.World->SpawnActor<AActor>();
+    if (!Host) { AddError(TEXT("could not spawn the host.")); return false; }
+    UStaticMeshComponent* Body = NewObject<UStaticMeshComponent>(Host, TEXT("Body"));
+    Host->SetRootComponent(Body);
+    Body->SetMobility(EComponentMobility::Movable);
+    Body->RegisterComponent();
+    Body->SetStaticMesh(Dup);
+    UInstancedStaticMeshComponent* Ism = NewObject<UInstancedStaticMeshComponent>(Host, TEXT("Cubes"));
+    Ism->SetMobility(EComponentMobility::Movable);
+    Ism->SetupAttachment(Body);
+    Host->AddInstanceComponent(Ism);
+    Ism->RegisterComponent();
+    Ism->SetStaticMesh(Cube);
+    Ism->AddInstance(FTransform(FRotator::ZeroRotator, FVector::ZeroVector, FVector(1.0)));
+    Ism->AddInstance(FTransform(FRotator(0.0, 45.0, 0.0), FVector(500.0, 0.0, 0.0), FVector(1.0)));
+    if (Body->GetStaticMesh() != Dup || Ism->GetInstanceCount() != 2)
+    {
+        AddError(TEXT("the host's components did not take their meshes or instances."));
+        return false;
+    }
+
+    auto Measure = [this, Subsys, Host, &SunDirToward](const TCHAR* Label) -> float
+    {
+        bool bMeasured = false;
+        const float Mean = Subsys->ComputeActorSunPatternMean(Host, SunDirToward, &bMeasured);
+        if (!bMeasured) { AddError(FString::Printf(TEXT("[%s] not measured."), Label)); }
+        return Mean;
+    };
+
+    Subsys->ConsumePatternMeanCost();
+    const float First = Measure(TEXT("first"));
+    UThermalWorldSubsystem::FPatternMeanCost Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("first call: the table is built"), Cost.Rebuilds, 1);
+    TestEqual(TEXT("first call: three parts made (two meshes, one instance set)"), Cost.SigPartsMade, 3);
+
+    const float Again = Measure(TEXT("again"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("unchanged: no rebuild"), Cost.Rebuilds, 0);
+    TestEqual(TEXT("unchanged: no part made again"), Cost.SigPartsMade, 0);
+    TestTrue(TEXT("unchanged: the mean is bit-identical"), Again == First);
+
+    // An instance MOVED (translation only): its bytes changed, so its part is made again, but the quantised poses
+    // did not, so the table is not rebuilt (as before the parts: translation is not in the signature).
+    Ism->UpdateInstanceTransform(1, FTransform(FRotator(0.0, 45.0, 0.0), FVector(900.0, 0.0, 0.0), FVector(1.0)),
+                                 /*bWorldSpace*/ false, /*bMarkRenderStateDirty*/ true, /*bTeleport*/ true);
+    const float Moved = Measure(TEXT("moved"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("instance moved: its part is made again"), Cost.SigPartsMade, 1);
+    TestEqual(TEXT("instance moved: no rebuild"), Cost.Rebuilds, 0);
+    TestTrue(TEXT("instance moved: the mean is bit-identical"), Moved == First);
+
+    // An instance ROTATED: the table is rebuilt and the mean moves (yaw 45 -> yaw 0: two axis-aligned cubes).
+    Ism->UpdateInstanceTransform(1, FTransform(FRotator::ZeroRotator, FVector(900.0, 0.0, 0.0), FVector(1.0)),
+                                 /*bWorldSpace*/ false, /*bMarkRenderStateDirty*/ true, /*bTeleport*/ true);
+    const float Rotated = Measure(TEXT("rotated"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("instance rotated: its part is made again"), Cost.SigPartsMade, 1);
+    TestEqual(TEXT("instance rotated: the table is rebuilt"), Cost.Rebuilds, 1);
+    TestTrue(TEXT("instance rotated: the mean moves"), FMath::Abs(Rotated - First) > 1.e-3f);
+
+    // An instance's SCALE changed: rebuilt.
+    Ism->UpdateInstanceTransform(1, FTransform(FRotator::ZeroRotator, FVector(900.0, 0.0, 0.0), FVector(2.0, 1.0, 1.0)),
+                                 /*bWorldSpace*/ false, /*bMarkRenderStateDirty*/ true, /*bTeleport*/ true);
+    Measure(TEXT("scaled"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("instance scaled: the table is rebuilt"), Cost.Rebuilds, 1);
+
+    // The mesh RENAMED: its path is in the signature, so its part is made again and the table is rebuilt; the
+    // geometry is the same, so the mean is too.
+    const float BeforeRename = Measure(TEXT("before rename"));
+    Subsys->ConsumePatternMeanCost();
+    Dup->Rename(*MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("RsSigPartsRenamed")).ToString(),
+                nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
+    const float Renamed = Measure(TEXT("renamed"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("mesh renamed: its part is made again"), Cost.SigPartsMade, 1);
+    TestEqual(TEXT("mesh renamed: the table is rebuilt"), Cost.Rebuilds, 1);
+    TestTrue(TEXT("mesh renamed: the mean is bit-identical"), Renamed == BeforeRename);
+
+    // The resolver's cache RESET (as after a bake): both mesh parts are asked again; nothing they hold changed, so
+    // nothing is rebuilt.
+    MeshSun::ResetResolveCache();
+    const float AfterReset = Measure(TEXT("after reset"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("resolver reset: both mesh parts made again"), Cost.SigPartsMade, 2);
+    TestEqual(TEXT("resolver reset: no rebuild"), Cost.Rebuilds, 0);
+    TestTrue(TEXT("resolver reset: the mean is bit-identical"), AfterReset == BeforeRename);
+
+    // The body HIDDEN: it leaves the signature; rebuilt, as before.
+    Body->SetVisibility(false, /*bPropagateToChildren*/ false);
+    Measure(TEXT("body hidden"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("component hidden: the table is rebuilt"), Cost.Rebuilds, 1);
+    TestEqual(TEXT("component hidden: no part made"), Cost.SigPartsMade, 0);
+
+    // The copy's render data REBUILT with new geometry (an editor rebake): its part is made again and the table
+    // is rebuilt.
+    Body->SetVisibility(true, /*bPropagateToChildren*/ false);
+    Measure(TEXT("body shown"));
+    Subsys->ConsumePatternMeanCost();
+    Dup->GetSourceModel(0).BuildSettings.BuildScale3D = FVector(2.0, 1.0, 1.0);
+    Dup->Build(/*bInSilent*/ true);
+    FStaticMeshCompilingManager::Get().FinishCompilation({ Dup });
+    Measure(TEXT("rebuilt mesh"));
+    Cost = Subsys->ConsumePatternMeanCost();
+    TestEqual(TEXT("mesh render data rebuilt: its part is made again"), Cost.SigPartsMade, 1);
+    TestEqual(TEXT("mesh render data rebuilt: the table is rebuilt"), Cost.Rebuilds, 1);
+
+    // A BATCH (one capture's push): the signature the parallel pass made is the one the call would have made.
+    const float Outside = Measure(TEXT("before batch"));
+    Subsys->ConsumePatternMeanCost();
+    const AActor* BatchActors[] = { Host };
+    {
+        const UThermalWorldSubsystem::FPatternMeanBatch Batch(Subsys);
+        Subsys->PrepareActorSignatures(BatchActors);
+        const float InBatch = Measure(TEXT("batch"));
+        Cost = Subsys->ConsumePatternMeanCost();
+        TestEqual(TEXT("batch, unchanged: no rebuild"), Cost.Rebuilds, 0);
+        TestEqual(TEXT("batch, unchanged: no part made"), Cost.SigPartsMade, 0);
+        TestTrue(TEXT("batch, unchanged: the mean is bit-identical"), InBatch == Outside);
+    }
+    // Changed between two batches: the parallel pass leaves the actor to its call, which makes the part and
+    // rebuilds, as outside a batch.
+    Ism->UpdateInstanceTransform(1, FTransform(FRotator(0.0, 45.0, 0.0), FVector(900.0, 0.0, 0.0), FVector(1.0)),
+                                 /*bWorldSpace*/ false, /*bMarkRenderStateDirty*/ true, /*bTeleport*/ true);
+    {
+        const UThermalWorldSubsystem::FPatternMeanBatch Batch(Subsys);
+        Subsys->PrepareActorSignatures(BatchActors);
+        const float Changed = Measure(TEXT("batch after a change"));
+        Cost = Subsys->ConsumePatternMeanCost();
+        TestEqual(TEXT("batch, instance rotated: its part is made"), Cost.SigPartsMade, 1);
+        TestEqual(TEXT("batch, instance rotated: the table is rebuilt"), Cost.Rebuilds, 1);
+        TestTrue(TEXT("batch, instance rotated: the mean moves"), FMath::Abs(Changed - Outside) > 1.e-3f);
+    }
 
     return true;
 }

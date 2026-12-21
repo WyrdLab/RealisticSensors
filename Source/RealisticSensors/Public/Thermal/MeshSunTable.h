@@ -240,6 +240,14 @@ namespace RS::Thermal::MeshSun
      *  saves, and each test hook below calls it). */
     REALISTICSENSORS_API void ResetResolveCache();
 
+    /** A number moved by every ResetResolveCache (the bake after it saves, the test hooks). Between two resets Resolve
+     *  answers a mesh from its cache entry, which is written again only when the mesh's render data key moved, so
+     *  while this number, the mesh's outer chain and (in an editor build) its render data key hold, Resolve gives the
+     *  answer it gave. A caller that keeps a copy of an answer (UThermalWorldSubsystem::ComputeActorSunPatternMean)
+     *  keeps it only that long.
+     *  @return The resolver's generation; it starts at 1 and wraps. */
+    REALISTICSENSORS_API uint32 GetResolveGeneration();
+
     /** Editor on-demand bakes since process start (a test fence).
      *  @return How many in-memory builds succeeded (BakedInMemory results); ResetResolveCache does
      *          not reset it. Always 0 in a packaged build. */

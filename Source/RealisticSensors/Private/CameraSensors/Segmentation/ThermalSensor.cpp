@@ -2382,6 +2382,18 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
     // (every instance, at stride) just to find its cached table — ~6 ms for M1's foliage actor,
     // which has a member key per foliage type. Test: RealisticSensors.Thermal.SolarShape.MemberPushMeasuresOnce.
     TMap<const AActor*, float> PatternMeanMemo;
+    // For the same reason the loop is one batch of the subsystem's: each mesh's kept signature part is checked once
+    // in it, not once per actor, and the actors' table signatures are made first, on several threads.
+    const UThermalWorldSubsystem::FPatternMeanBatch PatternMeanBatch(ThermalSubsys);
+    if (ThermalSubsys && bHaveSun)
+    {
+        TSet<const AActor*> SignatureActors;
+        for (const TPair<FThermalLevelKey, FThermalMemberMID>& P : MemberMIDs)
+        {
+            if (P.Value.MID && P.Value.Actor.IsValid()) { SignatureActors.Add(P.Value.Actor.Get()); }
+        }
+        ThermalSubsys->PrepareActorSignatures(SignatureActors.Array());
+    }
     for (const TPair<FThermalLevelKey, FThermalMemberMID>& P : MemberMIDs)
     {
         if (!P.Value.MID || !P.Value.Actor.IsValid()) { continue; }

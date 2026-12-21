@@ -13,6 +13,8 @@ struct FEngineShowFlags;
 
 class UThermalObjectComponent;
 class UActorComponent;
+class UStaticMesh;
+class UInstancedStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class UTextureRenderTarget2D;
 class AActor;
@@ -1424,7 +1426,44 @@ public:
     /** NOTE: what `ComputeActorSunPatternMean` has cost since the last call to
      *  this — wall ms, calls, and table (re)builds — then zeroed. The thermal stage report reads it
      *  once per capture; the MeshPatternMean / SolarShape automation tests read it as their fence. */
-    struct FPatternMeanCost { double WallMs = 0.0; int32 Calls = 0; int32 Rebuilds = 0; };
+    struct FPatternMeanCost
+    {
+        double WallMs = 0.0;
+        int32  Calls = 0;
+        int32  Rebuilds = 0;
+        /** Signature parts made again the slow way: a mesh's path and resolve, or an instanced component's sampled
+         *  poses (FMeshSigPart, FInstanceSigPart). 0 for an actor that did not change. */
+        int32  SigPartsMade = 0;
+    };
+    /** A stretch of `ComputeActorSunPatternMean` calls in which no static mesh is renamed, moved to another outer or
+     *  rebuilt, such as one capture's push of per-actor scalars: inside it each mesh's kept signature part
+     *  (`FMeshSigPart`) is checked once, not once per call. What it leaves out is only that check; everything else a
+     *  signature reads (the component set, visibility, poses, instances) is read at every call, as outside. */
+    struct FPatternMeanBatch
+    {
+        /** Open a batch on the subsystem.
+         *  @param InSubsys  The subsystem whose calls it covers (null: the scope does nothing). */
+        explicit FPatternMeanBatch(const UThermalWorldSubsystem* InSubsys) : Subsys(InSubsys)
+        {
+            if (Subsys) { ++Subsys->PatternMeanEpoch; ++Subsys->PatternMeanBatchDepth; }
+        }
+        ~FPatternMeanBatch()
+        {
+            if (Subsys && --Subsys->PatternMeanBatchDepth == 0) { Subsys->BatchActorSignatures.Reset(); }
+        }
+        FPatternMeanBatch(const FPatternMeanBatch&) = delete;
+        FPatternMeanBatch& operator=(const FPatternMeanBatch&) = delete;
+    private:
+        const UThermalWorldSubsystem* Subsys;
+    };
+
+    /** Inside a `FPatternMeanBatch`: make the actors' table signatures at once, on several threads, for the
+     *  `ComputeActorSunPatternMean` calls of the batch to take instead of making each its own. An actor whose
+     *  signature needs a kept part made first (a mesh or instance set met for the first time, or changed) is left to
+     *  its call, which makes it as before. Outside a batch it does nothing. Its time counts in the calls' wall ms.
+     *  @param Actors  The actors the batch will measure (null entries are skipped). */
+    void PrepareActorSignatures(TConstArrayView<const AActor*> Actors) const;
+
     /** Read the cost the NOTE above describes and zero it.
      *  @return Wall ms, calls and table (re)builds since the last call. */
     FPatternMeanCost ConsumePatternMeanCost() const
@@ -2208,7 +2247,79 @@ protected:
      *  one place the measured mean is a sample of the geometry rather than all of it. */
     mutable TSet<FName> LoggedInstanceStrideComponents;
 
-    /** Call counter driving the cadence sweep of the two weak-keyed caches above. */
+    /** One static mesh's part of an actor table's signature (`ComputeActorSunPatternMean`): its path hash and what
+     *  `RS::Thermal::MeshSun::Resolve` answered for it, kept so that an unchanged actor costs no path string and no
+     *  resolve per component per call. Valid only while everything those two answers depend on is as it was: the
+     *  mesh object itself, its outer chain (names and classes: they make its path and its generated-sub-object
+     *  test), in an editor build its render data's derived-data key (the resolver's geometry key is a hash of it),
+     *  and the resolver's generation (`GetResolveGeneration`). Any of them moved: both are asked again, the old way.
+     *  Checked once per mesh per call, or once per mesh inside a `FPatternMeanBatch`. */
+    struct FMeshSigPart
+    {
+        /** The mesh the part was made for: a new mesh at the same address is not it. */
+        TWeakObjectPtr<const UStaticMesh> Mesh;
+        /** The `PatternMeanEpoch` the part was last checked in. */
+        uint32 CheckedEpoch = 0u;
+        /** The mesh, then each outer: its name and class (the path is made of these alone). */
+        TArray<TPair<FName, const UClass*>, TInlineAllocator<4>> Chain;
+#if WITH_EDITOR
+        /** The render data's derived-data key as the part was made; empty without render data. */
+        FString DerivedDataKey;
+#endif
+        uint32 ResolveGeneration = 0u;
+        uint32 PathHash  = 0u;   // GetTypeHash of the mesh's path name
+        uint64 TableKey  = 0u;   // the resolved table's geometry key, 0 without a table
+        int32  TableBins = 0;    // its bin count (the instance stride reads it)
+        uint8  Source    = 0u;   // the resolve's ESource
+        bool   bHasTable = false;
+    };
+
+    /** The mesh parts above, per mesh address (a lookup by address costs no object-array read; the part's own weak
+     *  pointer says whether it is still that mesh). Swept with `ActorNormalTables`, by that weak pointer. */
+    mutable TMap<const UStaticMesh*, FMeshSigPart> MeshSigParts;
+
+    /** One instanced component's sampled instance poses, folded into a signature part (`InstSig`, quantised exactly as
+     *  before), kept with a 64-bit hash of the raw bytes of those same sampled instances: while the count, the stride
+     *  and the raw hash are as they were, the poses are, and the quantised walk is not repeated. A changed byte (a
+     *  moved instance too, whose translation the signature leaves out) makes the part again the old way. */
+    struct FInstanceSigPart
+    {
+        /** For the sweep only: the part is checked by content, so whose it is does not matter. */
+        TWeakObjectPtr<const UInstancedStaticMeshComponent> Component;
+        int32  NumInst = 0;
+        int32  Stride  = 0;
+        uint64 RawHash = 0u;
+        uint32 InstSig = 0u;
+    };
+
+    /** The instance parts above, per component address. Swept with `ActorNormalTables`, by the part's weak pointer. */
+    mutable TMap<const UInstancedStaticMeshComponent*, FInstanceSigPart> InstanceSigParts;
+
+    /** Moved at each `ComputeActorSunPatternMean` call outside a batch and at each batch's start: a mesh part checked
+     *  in the current epoch is not checked again (`FMeshSigPart::CheckedEpoch`). */
+    mutable uint32 PatternMeanEpoch = 0u;
+    /** How many `FPatternMeanBatch` scopes are open. */
+    mutable int32 PatternMeanBatchDepth = 0;
+
+    /** What `ComputeActorSunPatternMean` keys an actor's table on, and the two facts of the same walk. */
+    struct FActorSignature
+    {
+        uint32 Sig = 0u;
+        bool   bAnyStaticMesh = false;
+        bool   bAnySkeletal   = false;
+    };
+    /** The signatures `PrepareActorSignatures` made for the open batch; emptied when the last batch closes. */
+    mutable TMap<const AActor*, FActorSignature> BatchActorSignatures;
+
+    /** Walk an actor's components into its table signature.
+     *  @param Actor      The actor (not null).
+     *  @param bReadOnly  True: change nothing (no part made or marked checked, no log, no cost), safe on several
+     *                    threads at once while the game thread waits; give up where a part would have to be made.
+     *  @param Out        Set to the signature and the walk's two facts.
+     *  @return False only in read-only mode, when a part would have to be made; Out is then not to be used. */
+    bool MakeActorSignature(const AActor* Actor, bool bReadOnly, FActorSignature& Out) const;
+
+    /** Call counter driving the cadence sweep of the weak-keyed caches above. */
     mutable uint32 ActorNormalSweepCounter = 0u;   // unsigned: wraps instead of UB after 2^31 calls
 
     /** What ComputeActorSunPatternMean has cost since the last ConsumePatternMeanCost. */

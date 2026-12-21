@@ -41,6 +41,9 @@
 #include "Engine/StaticMesh.h"
 #include "Thermal/MeshSunTable.h"                // ...their baked LOCAL tables (ADR-0038)
 #include "Control/ThermalActorPatternMeanBudget.h" // ...under their instance budgets
+#include "Hash/xxhash.h"                          // ...and the raw hash of their sampled instances
+#include "Async/ParallelFor.h"                    // ...their signatures made in parallel in a batch
+#include "StaticMeshResources.h"                  // FStaticMeshRenderData: the derived-data key a mesh's part keeps
 
 DEFINE_LOG_CATEGORY(LogThermalWorld);
 
@@ -5628,54 +5631,64 @@ namespace
      *  every N calls, i.e. every N per-actor pushes. Fixed cadence rather than on-insert, so a
      *  world that stops spawning still gets its corpses collected. */
     constexpr int32 ActorNormalSweepCadence = 256;
-}
 
-float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
-                                                         const FVector& SunDirToward,
-                                                         bool* bOutMeasured,
-                                                         float* OutTotalArea_cm2) const
-{
-    namespace MeshSun = RS::Thermal::MeshSun;
-
-    // NOTE: cost accounting (ConsumePatternMeanCost) — wall time of every call, however it returns.
-    TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_ActorSunPatternMean);
-    struct FCostScope
+    /** The path determinants of a mesh: its name and class, then each outer's. GetPathName is made of these alone, and
+     *  so is MeshSun::IsGeneratedSubObjectMesh's answer, so two equal chains give the same path hash and the same
+     *  generated test.
+     *  @param Mesh  The mesh.
+     *  @param Out   Set to the chain, the mesh first. */
+    void RsMeshPathChain(const UStaticMesh& Mesh, TArray<TPair<FName, const UClass*>, TInlineAllocator<4>>& Out)
     {
-        FPatternMeanCost& Cost; const double Start = FPlatformTime::Seconds();
-        explicit FCostScope(FPatternMeanCost& In) : Cost(In) { ++Cost.Calls; }
-        ~FCostScope() { Cost.WallMs += (FPlatformTime::Seconds() - Start) * 1000.0; }
-    } CostScope(PatternMeanCost);
-
-    // The area is 0 on EVERY fallback, so a caller that weights by it (the shared-key mean,
-    // ADR-0027) drops an unmeasurable member out of the average rather than averaging the
-    // isotropic 0.25 in at some arbitrary weight.
-    if (OutTotalArea_cm2) { *OutTotalArea_cm2 = 0.0f; }
-    auto Fallback = [bOutMeasured]() -> float
-    {
-        if (bOutMeasured) { *bOutMeasured = false; }
-        return RS::Thermal::IsotropicPatternMean;
-    };
-
-    // Sweep both weak-keyed caches on a FIXED CADENCE — every ActorNormalSweepCadence calls, i.e.
-    // roughly every 256 per-actor pushes, ~8 captures of a 32-binding sensor. Cadence rather than
-    // "when a new actor is added": a level that spawns its actors once and then destroys them
-    // never inserts again, so an add-triggered sweep would hold every corpse's table AND its
-    // skeletal log latch for the world's lifetime. Both maps key on the same weak pointer, so one
-    // pass prunes both.
-    if ((++ActorNormalSweepCounter % static_cast<uint32>(ActorNormalSweepCadence)) == 0u)
-    {
-        for (auto It = ActorNormalTables.CreateIterator(); It; ++It)
+        Out.Reset();
+        for (const UObject* O = &Mesh; O; O = O->GetOuter())
         {
-            if (!It.Key().IsValid()) { It.RemoveCurrent(); }
-        }
-        for (auto It = LoggedSkeletalActors.CreateIterator(); It; ++It)
-        {
-            if (!It->IsValid()) { It.RemoveCurrent(); }
+            Out.Emplace(O->GetFName(), O->GetClass());
         }
     }
 
-    if (!Actor) { return Fallback(); }
+    /** Whether the mesh's chain is still the one kept, compared in place (no copy).
+     *  @param Mesh  The mesh.
+     *  @param Kept  The chain kept with its signature part.
+     *  @return True when every name and class is as kept and the chain has the same length. */
+    bool RsMeshPathChainIs(const UStaticMesh& Mesh, const TArray<TPair<FName, const UClass*>, TInlineAllocator<4>>& Kept)
+    {
+        int32 i = 0;
+        for (const UObject* O = &Mesh; O; O = O->GetOuter(), ++i)
+        {
+            if (i >= Kept.Num() || Kept[i].Key != O->GetFName() || Kept[i].Value != O->GetClass()) { return false; }
+        }
+        return i == Kept.Num();
+    }
 
+    /** A 64-bit hash of the raw bytes of an instanced component's instances at 0, Stride, 2*Stride, ...: the same
+     *  instances the signature's quantised walk reads, in the same order.
+     *  @param ISMC    The component.
+     *  @param Stride  The walk's stride (>= 1).
+     *  @return The hash. */
+    uint64 RsSampledInstanceRawHash(const UInstancedStaticMeshComponent& ISMC, int32 Stride)
+    {
+        static_assert(sizeof(FInstancedStaticMeshInstanceData) == sizeof(FMatrix),
+                      "an instance's bytes are its transform alone; the raw hash would read padding otherwise");
+        const TArray<FInstancedStaticMeshInstanceData>& Data = ISMC.PerInstanceSMData;
+        if (Stride <= 1)
+        {
+            return FXxHash64::HashBuffer(Data.GetData(), (uint64)Data.Num() * sizeof(FInstancedStaticMeshInstanceData)).Hash;
+        }
+        FXxHash64Builder B;
+        for (int32 i = 0; i < Data.Num(); i += Stride)
+        {
+            B.Update(&Data[i], sizeof(FInstancedStaticMeshInstanceData));
+        }
+        return B.Finalize().Hash;
+    }
+}
+
+// The signature half of ComputeActorSunPatternMean: the component set and each component's world ROTATION and SCALE.
+// bReadOnly: changes nothing (no part made or marked, no log, no cost counted), so that it can run for many actors at
+// once (PrepareActorSignatures), and gives up (false) where a part would have to be made.
+bool UThermalWorldSubsystem::MakeActorSignature(const AActor* Actor, bool bReadOnly, FActorSignature& Out) const
+{
+    namespace MeshSun = RS::Thermal::MeshSun;
     // ---- Cache signature: the component set + each component's world ROTATION and SCALE --------
     // Translation is absent on purpose (see FActorNormalTable): a mesh that drives across the map
     // has the same normal distribution the whole way, and keying on position would rebuild every
@@ -5683,6 +5696,7 @@ float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
     uint32 Sig = 0u;
     bool bAnyStaticMesh = false;
     bool bAnySkeletal   = false;
+    ON_SCOPE_EXIT { Out.Sig = Sig; Out.bAnyStaticMesh = bAnyStaticMesh; Out.bAnySkeletal = bAnySkeletal; };
     for (const UActorComponent* AC : Actor->GetComponents())
     {
         if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(AC))
@@ -5729,32 +5743,76 @@ float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
         // The mesh's baked LOCAL table (ADR-0038) — resolved (and cached process-wide) here too,
         // because its bin count sets the ISM stride and its identity belongs in the key: an editor
         // rebake of an edited mesh carries a new GeometryKey, so the actor rebuilds with it.
-        const MeshSun::FResolved Resolved = MeshSun::Resolve(SMC->GetStaticMesh());
-        if (Resolved.Source == MeshSun::ESource::ExcludedByDesign)
+        //
+        // The path hash and the resolve's answer are kept per mesh (FMeshSigPart) and asked again only when
+        // something they depend on moved: the mesh's outer chain (a renamed or moved mesh), its render data's
+        // derived-data key (an editor rebake: the resolver's geometry key is a hash of it) or the resolver's
+        // generation (a reset of its cache). The same numbers enter the signature either way, so the table
+        // is rebuilt exactly when it was; what an unchanged actor no longer pays is a path string and a resolve per
+        // component per call, which were most of the cost of this call in a large world. The check itself is made
+        // once per mesh per call, or per batch (FPatternMeanBatch): a mesh is shared by many components.
+        const UStaticMesh* Mesh = SMC->GetStaticMesh();
+        const uint32 ResolveGeneration = MeshSun::GetResolveGeneration();
+        FMeshSigPart* Part = MeshSigParts.Find(Mesh);
+        bool bPartHolds = Part && Part->ResolveGeneration == ResolveGeneration;
+        if (bPartHolds && Part->CheckedEpoch != PatternMeanEpoch)
         {
-            // ADR-0038 (review A5): a GENERATED sub-object mesh (a landscape's Nanite mesh, an HLOD
-            // instancing mesh) is not part of the measured surface in ANY build — skipped here AND in
-            // the build pass, exactly like a hidden component. Said once per mesh per world, at Log:
-            // it is by design, so it is neither an Error nor counted as unmeasured.
-            const FName MeshKey(*SMC->GetStaticMesh()->GetPathName());
-            if (!LoggedGeneratedMeshes.Contains(MeshKey))
-            {
-                LoggedGeneratedMeshes.Add(MeshKey);
-                UE_LOG(LogThermalWorld, Log, TEXT("[ActorPatternMean] %s: %s — its surface is not in %s's mean."),
-                       *SMC->GetStaticMesh()->GetPathName(), *Resolved.Detail, *Actor->GetName());
-            }
-            continue;
+#if WITH_EDITOR
+            const FStaticMeshRenderData* RenderData = Mesh->GetRenderData();
+            const FString& LiveDdcKey = RenderData ? RenderData->DerivedDataKey : FString();   // ComputeGeometryKey's input
+#endif
+            bPartHolds = Part->Mesh.Get() == Mesh && RsMeshPathChainIs(*Mesh, Part->Chain)
+#if WITH_EDITOR
+                && Part->DerivedDataKey.Equals(LiveDdcKey, ESearchCase::CaseSensitive)
+#endif
+                ;
+            if (bPartHolds && !bReadOnly) { Part->CheckedEpoch = PatternMeanEpoch; }
         }
-        const uint64 TableKey = Resolved.Table.IsValid() ? Resolved.Table->GeometryKey : 0u;
+        if (!bPartHolds)
+        {
+            if (bReadOnly) { return false; }   // a part to make: the serial call makes it
+            const MeshSun::FResolved Resolved = MeshSun::Resolve(Mesh);
+            if (Resolved.Source == MeshSun::ESource::ExcludedByDesign)
+            {
+                // ADR-0038 (review A5): a GENERATED sub-object mesh (a landscape's Nanite mesh, an HLOD
+                // instancing mesh) is not part of the measured surface in ANY build — skipped here AND in
+                // the build pass, exactly like a hidden component. Said once per mesh per world, at Log:
+                // it is by design, so it is neither an Error nor counted as unmeasured. Said when the part
+                // is made, which is the first time the mesh is met.
+                const FName MeshKey(*Mesh->GetPathName());
+                if (!LoggedGeneratedMeshes.Contains(MeshKey))
+                {
+                    LoggedGeneratedMeshes.Add(MeshKey);
+                    UE_LOG(LogThermalWorld, Log, TEXT("[ActorPatternMean] %s: %s — its surface is not in %s's mean."),
+                           *Mesh->GetPathName(), *Resolved.Detail, *Actor->GetName());
+                }
+            }
+            ++PatternMeanCost.SigPartsMade;
+            Part = &MeshSigParts.FindOrAdd(Mesh);
+            Part->Mesh = Mesh;
+            Part->CheckedEpoch = PatternMeanEpoch;
+            RsMeshPathChain(*Mesh, Part->Chain);
+#if WITH_EDITOR
+            const FStaticMeshRenderData* RenderData = Mesh->GetRenderData();
+            Part->DerivedDataKey = RenderData ? RenderData->DerivedDataKey : FString();
+#endif
+            Part->ResolveGeneration = ResolveGeneration;
+            // Mesh identity by PATH, not the short FName: two different assets both called `Cube`
+            // hash identically as FNames, and two actors carrying them would share one cached table.
+            Part->PathHash  = GetTypeHash(Mesh->GetPathName());
+            Part->bHasTable = Resolved.Table.IsValid();
+            Part->TableKey  = Part->bHasTable ? Resolved.Table->GeometryKey : 0u;
+            Part->TableBins = Part->bHasTable ? Resolved.Table->BinNormals.Num() : 0;
+            Part->Source    = (uint8)Resolved.Source;
+        }
+        if (Part->Source == (uint8)MeshSun::ESource::ExcludedByDesign) { continue; }
 
         const FTransform Xf = SMC->GetComponentTransform();
         const FQuat   Q = Xf.GetRotation();
         const FVector S = Xf.GetScale3D();
-        // Mesh identity by PATH, not the short FName: two different assets both called `Cube`
-        // hash identically as FNames, and two actors carrying them would share one cached table.
-        Sig = HashCombine(Sig, GetTypeHash(SMC->GetStaticMesh()->GetPathName()));
-        Sig = HashCombine(Sig, GetTypeHash(TableKey));
-        Sig = HashCombine(Sig, (uint32)Resolved.Source);
+        Sig = HashCombine(Sig, Part->PathHash);
+        Sig = HashCombine(Sig, GetTypeHash(Part->TableKey));
+        Sig = HashCombine(Sig, (uint32)Part->Source);
         Sig = RsHashQuantised(Sig, Q.X); Sig = RsHashQuantised(Sig, Q.Y);
         Sig = RsHashQuantised(Sig, Q.Z); Sig = RsHashQuantised(Sig, Q.W);
         Sig = RsHashQuantised(Sig, S.X); Sig = RsHashQuantised(Sig, S.Y);
@@ -5772,7 +5830,7 @@ float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
             Sig = HashCombine(Sig, (uint32)NumInst);
             // No table -> the build folds nothing for this component, so its poses cannot move
             // the table: skip the walk rather than hash 50k poses of an unmeasured field.
-            if (Resolved.Table.IsValid())
+            if (Part->bHasTable)
             {
                 // The TRANSFORMS are hashed at the SAME stride the build folds them at
                 // (RsInstanceStride) — hashing all 50k poses of a field the build measures
@@ -5780,21 +5838,44 @@ float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
                 // every capture. See RsInstanceStride for what that does not detect.
                 int64 SigTotalFolds = 0;
                 const int32 SigStride = RsSignatureStride(NumInst, RsInstanceStride(
-                    NumInst, Resolved.Table->BinNormals.Num(), SigTotalFolds));
-                for (int32 i = 0; i < NumInst; i += SigStride)
+                    NumInst, Part->TableBins, SigTotalFolds));
+                // The sampled poses fold into a part of their own (from seed 0), kept per component with a hash of
+                // the raw bytes of those same instances (FInstanceSigPart): bytes as they were, poses as they were,
+                // and the quantised walk below, the cost of this call in a world of instanced meshes, is not
+                // repeated. The part enters the signature where the walk's values did; the table is rebuilt when
+                // a quantised pose moves, as before.
+                const uint64 RawHash = RsSampledInstanceRawHash(*ISMC, SigStride);
+                const FInstanceSigPart* Kept = InstanceSigParts.Find(ISMC);
+                const bool bInstHolds = Kept && Kept->NumInst == NumInst && Kept->Stride == SigStride && Kept->RawHash == RawHash;
+                if (!bInstHolds && bReadOnly) { return false; }   // a part to make: the serial call makes it
+                const FInstanceSigPart* InstUsed = Kept;
+                if (!bInstHolds)
                 {
-                    FTransform IT;
-                    // LOCAL space is enough for the signature: the component's own rotation/scale is
-                    // hashed separately above, and world space would cost an FTransform multiply per
-                    // instance per capture for no extra change signal.
-                    if (!ISMC->GetInstanceTransform(i, IT, /*bWorldSpace*/ false)) { continue; }
-                    const FQuat   IQ = IT.GetRotation();
-                    const FVector IS = IT.GetScale3D();
-                    Sig = RsHashQuantised(Sig, IQ.X); Sig = RsHashQuantised(Sig, IQ.Y);
-                    Sig = RsHashQuantised(Sig, IQ.Z); Sig = RsHashQuantised(Sig, IQ.W);
-                    Sig = RsHashQuantised(Sig, IS.X); Sig = RsHashQuantised(Sig, IS.Y);
-                    Sig = RsHashQuantised(Sig, IS.Z);
+                    FInstanceSigPart& Inst = InstanceSigParts.FindOrAdd(ISMC);
+                    ++PatternMeanCost.SigPartsMade;
+                    uint32 InstSig = 0u;
+                    for (int32 i = 0; i < NumInst; i += SigStride)
+                    {
+                        FTransform IT;
+                        // LOCAL space is enough for the signature: the component's own rotation/scale is
+                        // hashed separately above, and world space would cost an FTransform multiply per
+                        // instance per capture for no extra change signal.
+                        if (!ISMC->GetInstanceTransform(i, IT, /*bWorldSpace*/ false)) { continue; }
+                        const FQuat   IQ = IT.GetRotation();
+                        const FVector IS = IT.GetScale3D();
+                        InstSig = RsHashQuantised(InstSig, IQ.X); InstSig = RsHashQuantised(InstSig, IQ.Y);
+                        InstSig = RsHashQuantised(InstSig, IQ.Z); InstSig = RsHashQuantised(InstSig, IQ.W);
+                        InstSig = RsHashQuantised(InstSig, IS.X); InstSig = RsHashQuantised(InstSig, IS.Y);
+                        InstSig = RsHashQuantised(InstSig, IS.Z);
+                    }
+                    Inst.Component = ISMC;
+                    Inst.NumInst = NumInst;
+                    Inst.Stride  = SigStride;
+                    Inst.RawHash = RawHash;
+                    Inst.InstSig = InstSig;
+                    InstUsed = &Inst;
                 }
+                Sig = HashCombine(Sig, InstUsed->InstSig);
             }
             // Zero instances render nothing at all — not a measurable surface.
             bAnyStaticMesh |= (NumInst > 0);
@@ -5804,6 +5885,101 @@ float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
             bAnyStaticMesh = true;
         }
     }
+    return true;
+}
+
+void UThermalWorldSubsystem::PrepareActorSignatures(TConstArrayView<const AActor*> Actors) const
+{
+    if (PatternMeanBatchDepth == 0) { return; }   // the results live for a batch only
+    TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_PrepareActorSignatures);
+    const double Start = FPlatformTime::Seconds();
+    TArray<FActorSignature> Made;
+    Made.SetNum(Actors.Num());
+    TArray<uint8> bMade;
+    bMade.SetNumZeroed(Actors.Num());
+    // NOTE: read-only on every thread: nothing in a batch changes a component, an instance or a mesh, the game
+    // thread waits here, and MakeActorSignature(bReadOnly) writes nothing but its own result.
+    ParallelFor(Actors.Num(), [this, Actors, &Made, &bMade](int32 i)
+    {
+        if (Actors[i]) { bMade[i] = MakeActorSignature(Actors[i], /*bReadOnly*/ true, Made[i]) ? 1 : 0; }
+    });
+    for (int32 i = 0; i < Actors.Num(); ++i)
+    {
+        if (bMade[i]) { BatchActorSignatures.Add(Actors[i], Made[i]); }
+    }
+    // Counted with the calls it serves: pm_ms is what the sun share costs, wherever it is spent.
+    PatternMeanCost.WallMs += (FPlatformTime::Seconds() - Start) * 1000.0;
+}
+
+float UThermalWorldSubsystem::ComputeActorSunPatternMean(const AActor* Actor,
+                                                         const FVector& SunDirToward,
+                                                         bool* bOutMeasured,
+                                                         float* OutTotalArea_cm2) const
+{
+    namespace MeshSun = RS::Thermal::MeshSun;
+
+    // NOTE: cost accounting (ConsumePatternMeanCost) — wall time of every call, however it returns.
+    TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_ActorSunPatternMean);
+    struct FCostScope
+    {
+        FPatternMeanCost& Cost; const double Start = FPlatformTime::Seconds();
+        explicit FCostScope(FPatternMeanCost& In) : Cost(In) { ++Cost.Calls; }
+        ~FCostScope() { Cost.WallMs += (FPlatformTime::Seconds() - Start) * 1000.0; }
+    } CostScope(PatternMeanCost);
+
+    // The area is 0 on EVERY fallback, so a caller that weights by it (the shared-key mean,
+    // ADR-0027) drops an unmeasurable member out of the average rather than averaging the
+    // isotropic 0.25 in at some arbitrary weight.
+    if (OutTotalArea_cm2) { *OutTotalArea_cm2 = 0.0f; }
+    auto Fallback = [bOutMeasured]() -> float
+    {
+        if (bOutMeasured) { *bOutMeasured = false; }
+        return RS::Thermal::IsotropicPatternMean;
+    };
+
+    // Sweep both weak-keyed caches on a FIXED CADENCE — every ActorNormalSweepCadence calls, i.e.
+    // roughly every 256 per-actor pushes, ~8 captures of a 32-binding sensor. Cadence rather than
+    // "when a new actor is added": a level that spawns its actors once and then destroys them
+    // never inserts again, so an add-triggered sweep would hold every corpse's table AND its
+    // skeletal log latch for the world's lifetime. Both maps key on the same weak pointer, so one
+    // pass prunes both.
+    if ((++ActorNormalSweepCounter % static_cast<uint32>(ActorNormalSweepCadence)) == 0u)
+    {
+        for (auto It = ActorNormalTables.CreateIterator(); It; ++It)
+        {
+            if (!It.Key().IsValid()) { It.RemoveCurrent(); }
+        }
+        for (auto It = LoggedSkeletalActors.CreateIterator(); It; ++It)
+        {
+            if (!It->IsValid()) { It.RemoveCurrent(); }
+        }
+        for (auto It = MeshSigParts.CreateIterator(); It; ++It)
+        {
+            if (!It.Value().Mesh.IsValid()) { It.RemoveCurrent(); }
+        }
+        for (auto It = InstanceSigParts.CreateIterator(); It; ++It)
+        {
+            if (!It.Value().Component.IsValid()) { It.RemoveCurrent(); }
+        }
+    }
+
+    if (!Actor) { return Fallback(); }
+    if (PatternMeanBatchDepth == 0) { ++PatternMeanEpoch; }   // outside a batch every call checks every mesh part
+
+    // The signature: made here, or taken from the batch's parallel pass (PrepareActorSignatures), which made it
+    // from the same inputs by the same code.
+    FActorSignature Signature;
+    if (const FActorSignature* Prepared = (PatternMeanBatchDepth > 0) ? BatchActorSignatures.Find(Actor) : nullptr)
+    {
+        Signature = *Prepared;
+    }
+    else
+    {
+        MakeActorSignature(Actor, /*bReadOnly*/ false, Signature);
+    }
+    const uint32 Sig = Signature.Sig;
+    const bool bAnyStaticMesh = Signature.bAnyStaticMesh;
+    const bool bAnySkeletal   = Signature.bAnySkeletal;
 
     // A skeletal component is never measured. Say so ONCE per actor, at Log — in BOTH shapes,
     // because the mixed case (static geometry present, skeletal geometry dropped) returns

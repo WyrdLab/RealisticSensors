@@ -125,6 +125,7 @@ namespace RS::Thermal::MeshSun
             int32 InMemoryBakes = 0;
             uint32 InsertsSinceSweep = 0;
             bool bLoggedMissingLibrary = false;
+            uint32 Generation = 1;   // GetResolveGeneration: moved at every reset
         };
 
         FResolverState& State()
@@ -288,7 +289,10 @@ namespace RS::Thermal::MeshSun
         S.LibraryTables.Reset();
         S.bLibraryLoaded = false;
         S.bLoggedMissingLibrary = false;
+        ++S.Generation;
     }
+
+    uint32 GetResolveGeneration() { return State().Generation; }
 
     int32 GetInMemoryBakeCount() { return State().InMemoryBakes; }
 
