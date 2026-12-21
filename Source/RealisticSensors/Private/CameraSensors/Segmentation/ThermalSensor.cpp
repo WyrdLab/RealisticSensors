@@ -90,23 +90,6 @@ namespace
         TEXT("numbers are not representative)."),
         ECVF_Default);
 
-    TAutoConsoleVariable<int32> CVarThermalBranchSwitch(
-        TEXT("rs.Thermal.Branch.Switch"),
-        1,
-        TEXT("Branch mode: 1 = the thermal capture adds its bit to its view's user flags, which turns the scene ")
-        TEXT("materials' thermal side on (the default); 0 = it does not, so the picture is the materials' own unlit look. ")
-        TEXT("0 is a negative control for tests: such a picture holds no thermal value."),
-        ECVF_Default);
-    // TODO(thermal-branch): a test switch; delete it when branch mode replaces material mode.
-    TAutoConsoleVariable<int32> CVarThermalBranchReplacesMaterial(
-        TEXT("rs.Thermal.Branch.ReplacesMaterialMode"),
-        0,
-        TEXT("A test switch for branch mode: 1 = every thermal sensor that asks for material mode runs in branch mode ")
-        TEXT("instead, at its start and whenever its source mode is set to material later, with one line in the log each ")
-        TEXT("time; 0 = off (the default). For running scenes saved in material mode in branch mode from the engine's start: ")
-        TEXT("-ini:Engine:[ConsoleVariables]:rs.Thermal.Branch.ReplacesMaterialMode=1 on the launch line."),
-        ECVF_Default);
-
     /** Whether a scene capture could draw this component at all as things stand: registered, rendered in a game world
      *  (visible, not hidden in game, its actor not hidden: USceneComponent::ShouldRender), not editor-only, not hidden
      *  from scene captures, and not on the capture's own hidden lists. A sensor's proxy mesh, a volume's brush and an
@@ -350,8 +333,6 @@ void UThermalSensor::ApplyRecommendedDefaults()
 
 void UThermalSensor::InitializeSensor()
 {
-    ApplyBranchLaunchSwitch();   // before anything reads the mode, sensor_config.json included
-
     // NOTE: FIRST, before the base writes sensor_config.json and before any stencil is written, so a refused start has
     // nothing to undo (RS ADR-0051).
     if (!bIsInitialized && !JoinWorldLabels())
@@ -393,19 +374,6 @@ void UThermalSensor::InitializeSensor()
             Rescan();
         }
     }   // <- the one cold start happens here, against the final membership
-
-#if WITH_EDITOR
-    // Material mode: the pass material is on no mesh until the first capture's swap, so the early ask (the base's, in
-    // Super::InitializeSensor) never reaches it. Ask for its map now, in the background, no wait: with the wait off
-    // the first recording's frame 0 would otherwise always be drawn with the fallback, however long the level ran
-    // first (RS ADR-0053, decision 11). The landscape's thermal material needs no request here: it is the landscape's
-    // own material (M_ThermalLandscape, PushLandscapePassScalarsToMPC), so the early ask's walk takes it.
-    // Test: RealisticSensors.Thermal.FirstFrameShaders.MaterialModeAsksForThePassMaterialAtStart.
-    if (Config.SourceMode == EThermalSourceMode::Material && Config.ThermalPassMaterial)
-    {
-        GetFirstFrameShaderCalls().AskFor(Config.ThermalPassMaterial);
-    }
-#endif
 
     if (Config.bAutoLabelOnInit)
     {
@@ -4652,7 +4620,6 @@ void UThermalSensor::WarnOnLiveVertexMotionChange()
 
 bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
 {
-    ApplyBranchLaunchSwitch();   // a source mode set to material on a started sensor (configure_sensor)
     WarnOnLiveVertexMotionChange();
     StageClock.Reset();
     const UWorld* World = GetWorld();
@@ -4693,8 +4660,7 @@ bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
             TEXT("ThermalStageTiming: sensor=%s frame=%lld mode=%s total=%.3f other=%.3f exported=%d walked=%d ")
             TEXT("swapped=%d setmat=%d members=%d member_actors=%d pm_ms=%.3f pm_calls=%d pm_rebuilds=%d%s"),
             *GetSensorName(), TimingInfo.FrameNumber,
-            Config.SourceMode == EThermalSourceMode::Material ? TEXT("material")
-                : Config.SourceMode == EThermalSourceMode::Branch ? TEXT("branch") : TEXT("stencil"),
+            Config.SourceMode == EThermalSourceMode::Material ? TEXT("material") : TEXT("stencil"),
             TotalMs, TotalMs - Claimed, StageClock.ExportedFrames, StageClock.WalkedMeshes,
             StageClock.SwappedMeshes, StageClock.SetMaterials, MemberMIDs.Num(), MemberActors.Num(),
             StageClock.PatternMeanMs, StageClock.PatternMeanCalls, StageClock.PatternMeanRebuilds, *Stages);
@@ -4947,10 +4913,6 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
     // runs once the base's initialization / render-target checks have passed.
     // CaptureTimingInfo.CaptureTransform is already set by the base.
     if (Config.SourceMode == EThermalSourceMode::Material)
-    {
-        CaptureThermalPass(CaptureTimingInfo);
-    }
-    else if (Config.SourceMode == EThermalSourceMode::Branch)
     {
         CaptureBranchPass(CaptureTimingInfo);
     }
@@ -5895,7 +5857,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
 }
 
 // ============================================================================
-// Branch mode (EThermalSourceMode::Branch)
+// Material mode's capture: the scene's own materials draw (RS ADR-0057)
 // ============================================================================
 
 namespace
@@ -5985,7 +5947,7 @@ TSharedRef<FJsonObject> UThermalSensor::BranchLeftOutJson(const UWorld& World)
     {
         const UThermalSensor* Sensor = *It;
         if (Sensor->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || !Sensor->IsRegistered()
-            || Sensor->GetWorld() != &World || Sensor->Config.SourceMode != EThermalSourceMode::Branch)
+            || Sensor->GetWorld() != &World || Sensor->Config.SourceMode != EThermalSourceMode::Material)
         {
             continue;
         }
@@ -6006,19 +5968,6 @@ TSharedRef<FJsonObject> UThermalSensor::BranchLeftOutJson(const UWorld& World)
     }
     Root->SetArrayField(TEXT("sensors"), Sensors);
     return Root;
-}
-
-bool UThermalSensor::ApplyBranchLaunchSwitch()
-{
-    if (Config.SourceMode != EThermalSourceMode::Material || CVarThermalBranchReplacesMaterial.GetValueOnGameThread() == 0)
-    {
-        return false;
-    }
-    Config.SourceMode = EThermalSourceMode::Branch;
-    UE_LOG(LogRealisticSensors, Warning,
-        TEXT("ThermalSensor[branch] %s: asked for material mode; rs.Thermal.Branch.ReplacesMaterialMode=1 runs it in ")
-        TEXT("branch mode instead (a test switch)."), *GetName());
-    return true;
 }
 
 void UThermalSensor::ResetBranchRows()
@@ -7698,26 +7647,9 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     // they are. The capture's own setting wins over the volumes' when it has one at a weight above 0, as in the
     // engine's blend.
     const int32 Bit = GetDefault<URsThermalBranchSettings>()->ViewUserFlagBit;
-    const bool bSwitchOn = CVarThermalBranchSwitch.GetValueOnGameThread() != 0;
-    if (bSwitchOn == bBranchSwitchOffLogged)   // the switch changed since the last line
-    {
-        bBranchSwitchOffLogged = !bSwitchOn;
-        if (bSwitchOn)
-        {
-            UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: rs.Thermal.Branch.Switch is 1 again: the thermal side is drawn."), *GetName());
-        }
-        else
-        {
-            UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: rs.Thermal.Branch.Switch is 0: the capture leaves its thermal bit off, so ")
-                TEXT("its pictures are the scene materials' own unlit look and hold no thermal value (a negative ")
-                TEXT("control)."), *GetName());
-        }
-    }
     PostProcessSettings.UserFlags = RS::Thermal::Branch::BranchViewUserFlags(
         VolumeUserFlagsAt(*World, GetComponentLocation()), SavedOverrideUserFlags != 0, SavedUserFlags,
-        SavedBlendWeight, Bit, bSwitchOn);
+        SavedBlendWeight, Bit);
     PostProcessSettings.bOverride_UserFlags = true;
     // NOTE: the engine drops a capture's own post-process settings at a blend weight of 0, the thermal bit with them
     // (SceneCaptureRendering.cpp: OverridePostProcessSettings(..., PostProcessBlendWeight), which returns at 0). At 0
@@ -7835,23 +7767,9 @@ bool UThermalSensor::CutsCameraOnEveryRender() const
 
 RS::PackedWorld::ESensorKind UThermalSensor::GetPackedWorldKind() const
 {
-    switch (Config.SourceMode)
-    {
-    case EThermalSourceMode::Branch:   return RS::PackedWorld::ESensorKind::ThermalBranch;
-    case EThermalSourceMode::Material: return RS::PackedWorld::ESensorKind::ThermalMaterial;
-    default:                           return RS::PackedWorld::ESensorKind::ThermalLookup;
-    }
+    return Config.SourceMode == EThermalSourceMode::Material ? RS::PackedWorld::ESensorKind::ThermalBranch
+        : RS::PackedWorld::ESensorKind::ThermalLookup;
 }
-
-#if WITH_EDITOR
-bool UThermalSensor::MakesFirstFrameShaderRoundsItself() const
-{
-    // Material mode: after the swap, in CaptureThermalPass (the NOTE there). Stencil mode draws the
-    // scene's own materials and its post-process material: the base's rounds, before the passes.
-    // Test: RealisticSensors.Thermal.FirstFrameShaders.*.
-    return Config.SourceMode == EThermalSourceMode::Material;
-}
-#endif
 
 bool UThermalSensor::EnqueuesBaseReadback() const
 {

@@ -416,15 +416,14 @@ bool FRSThermalBranchTableViewFlagsTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("bound, no blend radius, outside"), VolumeWeightAt(true, false, 1.0f, 0.0f, 10.0f), 0.0f);
     TestEqual(TEXT("bound, cannot tell"), VolumeWeightAt(true, false, 1.0f, 100.0f, -1.0f), 0.0f);
 
-    // The branch view's flags: the bit is added to, or taken out of, what the view would have; other bits stay.
-    TestEqual(TEXT("no volume, no own flags: the bit alone"), BranchViewUserFlags(0, false, 0, 1.0f, 7, true), 128);
-    TestEqual(TEXT("a volume's bit 3 stays"), BranchViewUserFlags(8, false, 0, 1.0f, 7, true), 8 | 128);
-    TestEqual(TEXT("the capture's own flags win over the volume's"), BranchViewUserFlags(8, true, 2, 1.0f, 7, true),
+    // The thermal view's flags: the bit is added to what the view would have; other bits stay.
+    TestEqual(TEXT("no volume, no own flags: the bit alone"), BranchViewUserFlags(0, false, 0, 1.0f, 7), 128);
+    TestEqual(TEXT("a volume's bit 3 stays"), BranchViewUserFlags(8, false, 0, 1.0f, 7), 8 | 128);
+    TestEqual(TEXT("the capture's own flags win over the volume's"), BranchViewUserFlags(8, true, 2, 1.0f, 7),
               2 | 128);
-    TestEqual(TEXT("own flags at weight 0 are dropped: the volume's"), BranchViewUserFlags(8, true, 2, 0.0f, 7, true),
+    TestEqual(TEXT("own flags at weight 0 are dropped: the volume's"), BranchViewUserFlags(8, true, 2, 0.0f, 7),
               8 | 128);
-    TestEqual(TEXT("off takes only the bit out"), BranchViewUserFlags(8 | 128, false, 0, 1.0f, 7, false), 8);
-    TestEqual(TEXT("off with own flags holding the bit"), BranchViewUserFlags(0, true, 128 | 1, 1.0f, 7, false), 1);
+    TestEqual(TEXT("a bit the volume already set stays set"), BranchViewUserFlags(8 | 128, false, 0, 1.0f, 7), 8 | 128);
     return true;
 }
 

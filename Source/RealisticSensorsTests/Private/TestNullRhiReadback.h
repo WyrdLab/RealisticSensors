@@ -46,4 +46,19 @@ namespace RealisticSensorsTests
         }
         ExpectReadbackRefusals(Test, LostDataLines);
     }
+
+    /** Under NullRHI only: material-mode thermal's capture refuses to draw, its tables having no render resource
+     *  (UThermalSensor::LoadBranchTables: one Error per sensor, the first capture it is asked for; RS ADR-0057), and
+     *  makes no render and no walk. With a GPU that Error is a real fault.
+     *  @param Test     The test that captures a material-mode sensor.
+     *  @param Sensors  How many material-mode sensors capture: the Error's exact count (0: one or more). */
+    inline void ExpectNullRhiThermalTableRefusal(FAutomationTestBase& Test, int32 Sensors)
+    {
+        if (FApp::CanEverRender())
+        {
+            return;
+        }
+        Test.AddExpectedMessagePlain(TEXT("a table has no render resource. This sensor draws NO thermal picture"),
+            ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, Sensors);
+    }
 }

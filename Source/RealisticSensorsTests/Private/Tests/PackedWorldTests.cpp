@@ -7,9 +7,8 @@
 //   RealisticSensors.PackedWorld.Line.EachKindSaysItsOwn
 //       With packed levels every kind's line starts with the sensor's name and "this world is packed by FastGeo",
 //       states the count and that packed objects carry no labels; each kind adds its own and no other kind's: the
-//       label sensor names its unlabelled pixels, branch mode that it draws them by their material's kind (and where
-//       an unswitched one is caught), material mode its meaningless
-//       temperatures, stencil mode the missing temperature, and a picture sensor nothing more.
+//       label sensor names its unlabelled pixels, material mode that it draws them by their material's kind (and where
+//       an unswitched one is caught), stencil mode the missing temperature, and a picture sensor nothing more.
 //
 //   RealisticSensors.PackedWorld.Count.LevelsWithTheContainerOnly
 //       CountPackedLevels on an editor world: 0 with no container class (the packing plugin not loaded) whatever the
@@ -17,7 +16,7 @@
 //       container (a stand-in class here); 0 for no world; a class that is not asset user data counts 0.
 //
 //   RealisticSensors.PackedWorld.Kind.ThermalFollowsTheMode
-//       A thermal sensor's kind follows its source mode: Branch, Material and Stencil each give their own.
+//       A thermal sensor's kind follows its source mode: Material and Stencil each give their own.
 //
 // The line in a real packed world (present per sensor, absent when the packing is off) is proven by engine logs, not
 // here: the real container class exists only where the packing plugin is loaded.
@@ -41,7 +40,7 @@ namespace
     using RS::PackedWorld::ESensorKind;
 
     const ESensorKind AllKinds[] = { ESensorKind::Picture, ESensorKind::Labels, ESensorKind::ThermalBranch,
-        ESensorKind::ThermalMaterial, ESensorKind::ThermalLookup };
+        ESensorKind::ThermalLookup };
 
     /** An editor world (no play), torn down at the end of the scope. */
     struct FPackedWorldFixture
@@ -100,8 +99,7 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
     struct FOwn { ESensorKind Kind; const TCHAR* Words; };
     const FOwn Own[] = {
         { ESensorKind::Labels, TEXT("leaves their pixels unlabelled, with no class and no instance") },
-        { ESensorKind::ThermalBranch, TEXT("branch mode draws them by their material's kind") },
-        { ESensorKind::ThermalMaterial, TEXT("so their temperatures mean nothing") },
+        { ESensorKind::ThermalBranch, TEXT("material mode draws them by their material's kind") },
         { ESensorKind::ThermalLookup, TEXT("gives their pixels no temperature (NaN)") },
     };
     for (ESensorKind Kind : AllKinds)
@@ -122,10 +120,10 @@ bool FRSPackedWorldLineEachKindSaysItsOwnTest::RunTest(const FString& Parameters
                 Line.EndsWith(TEXT("packed objects carry no labels")));
         }
     }
-    // The branch-mode line, whole.
-    TestEqual(TEXT("branch mode, whole line"), RS::PackedWorld::WarningLine(ESensorKind::ThermalBranch, TEXT("T"), 1),
+    // The material-mode line, whole.
+    TestEqual(TEXT("material mode, whole line"), RS::PackedWorld::WarningLine(ESensorKind::ThermalBranch, TEXT("T"), 1),
         FString(TEXT("T: this world is packed by FastGeo (1 loaded levels hold packed objects): packed objects carry "
-            "no labels; branch mode draws them by their material's kind, none with a temperature of its own or a held "
+            "no labels; material mode draws them by their material's kind, none with a temperature of its own or a held "
             "one; one whose material has no thermal switch is drawn in its own look, which is no temperature: check the "
             "map's materials in the editor (the scene tool's dry run lists them as 'unswitched' in scene_result.json); "
             "with untagged objects hidden they are not drawn")));
@@ -176,8 +174,7 @@ bool FRSPackedWorldKindThermalFollowsTheModeTest::RunTest(const FString& Paramet
 {
     UThermalSensor* Sensor = NewObject<UThermalSensor>(GetTransientPackage(), NAME_None, RF_Transient);
     const struct { EThermalSourceMode Mode; ESensorKind Kind; } Cases[] = {
-        { EThermalSourceMode::Branch, ESensorKind::ThermalBranch },
-        { EThermalSourceMode::Material, ESensorKind::ThermalMaterial },
+        { EThermalSourceMode::Material, ESensorKind::ThermalBranch },
         { EThermalSourceMode::Stencil, ESensorKind::ThermalLookup },
     };
     for (const auto& C : Cases)

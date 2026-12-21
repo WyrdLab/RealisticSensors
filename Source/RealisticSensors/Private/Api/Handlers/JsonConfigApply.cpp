@@ -90,12 +90,13 @@ namespace
     /** Resolve a UEnum value from a string in any accepted form, or INDEX_NONE:
      *    1. as-is — UE's fully-qualified "EThermalSourceMode::Material"
      *    2. strip a "Foo." or "Foo::" prefix, re-qualify with this enum's name —
-     *       handles "ThermalSourceMode.Material" (Python setup_stage.py style) and bare "Material". */
+     *       handles "ThermalSourceMode.Material" (Python setup_stage.py style) and bare "Material".
+     *  NOTE: only a value's CURRENT name is accepted. The engine's name lookup also follows the enum value redirects
+     *  of Config/DefaultRealisticSensors.ini, which exist so an old saved ASSET loads; a caller that sends a deleted
+     *  name is refused instead (RS ADR-0039, ADR-0057). Test: RealisticSensors.Thermal.SourceMode.RpcRefusesOldName. */
     int64 ResolveEnumValueByString(UEnum* En, const FString& S)
     {
         if (!En) { return INDEX_NONE; }
-        int64 V = En->GetValueByNameString(S);
-        if (V != INDEX_NONE) { return V; }
         FString Member = S;
         int32 DotIdx = INDEX_NONE;
         if (Member.FindLastChar(TEXT('.'), DotIdx))
@@ -107,7 +108,16 @@ namespace
             const int32 ColonColonIdx = Member.Find(TEXT("::"));
             if (ColonColonIdx != INDEX_NONE) { Member = Member.Mid(ColonColonIdx + 2); }
         }
-        return En->GetValueByNameString(FString::Printf(TEXT("%s::%s"), *En->GetName(), *Member));
+        int64 V = En->GetValueByNameString(S);
+        if (V == INDEX_NONE)
+        {
+            V = En->GetValueByNameString(FString::Printf(TEXT("%s::%s"), *En->GetName(), *Member));
+        }
+        if (V != INDEX_NONE && !En->GetNameStringByValue(V).Equals(Member, ESearchCase::IgnoreCase))
+        {
+            return INDEX_NONE;   // reached through a redirect only: a deleted name
+        }
+        return V;
     }
 
     bool ApplyJsonValueToProperty(FProperty* Prop, void* Addr, const TSharedPtr<FJsonValue>& Val);

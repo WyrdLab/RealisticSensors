@@ -99,11 +99,10 @@ namespace RS::Thermal::Branch
     }
 
     int32 BranchViewUserFlags(int32 VolumeFlags, bool bCaptureOverrides, int32 CaptureFlags, float CaptureWeight,
-                              int32 Bit, bool bOn)
+                              int32 Bit)
     {
         const int32 Base = (bCaptureOverrides && CaptureWeight > 0.0f) ? CaptureFlags : VolumeFlags;
-        const int32 Mask = 1 << FMath::Clamp(Bit, 0, 30);
-        return bOn ? (Base | Mask) : (Base & ~Mask);
+        return Base | (1 << FMath::Clamp(Bit, 0, 30));
     }
 
     ECaptureList BranchCaptureList(bool bOwnShowOnly, bool bHideUntagged)

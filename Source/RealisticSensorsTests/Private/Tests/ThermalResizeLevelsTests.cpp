@@ -19,6 +19,8 @@
 // Also here: two material-mode sensors in one world, each minting a level during its own capture
 // walk, end where one sensor does (RealisticSensors.Thermal.ColdStartScope.TwoSensorsOneWorld,
 // testbed 2.1f B) — the same world-state-across-sensors question, with this file's level compare.
+// The walk is the capture's resolve (ResolveBranchRows, RS ADR-0057); under NullRHI, where the capture
+// draws nothing, the test calls it as the capture does.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi -NoTextureStreaming \
@@ -27,6 +29,7 @@
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
 #include "../TestNullRhiReadback.h"
+#include "../TestSwitchedMaterial.h"
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Components/StaticMeshComponent.h"
@@ -374,6 +377,8 @@ namespace
         UThermalWorldSubsystem* Subsys = nullptr;
         uint8 ClassId = 0;
         FThermalLevelKey PooledKey;
+        /** The spheres' material, made once per world. */
+        UMaterial* Switched = nullptr;
 
         /** The sun, the clock at 10:00, and the first sphere. False (with an error) when the world
          *  cannot hold the rig. */
@@ -427,7 +432,8 @@ namespace
         }
 
         /** An engine sphere, named (so both worlds key it the same), tagged with ClassId (RS_Seg=; the world labels
-         *  it while a stencil-mode thermal sensor reads labels, RS ADR-0051). */
+         *  it while a stencil-mode thermal sensor reads labels, RS ADR-0051), drawn with a material that carries the
+         *  thermal switch (material mode leaves an unswitched one out, and mints no level for it: RS ADR-0057). */
         AActor* SpawnSphere(FAutomationTestBase& Test, const TCHAR* Name, const FVector& Location)
         {
             UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
@@ -438,6 +444,14 @@ namespace
             UStaticMeshComponent* SMC = A->GetStaticMeshComponent();
             SMC->SetMobility(EComponentMobility::Movable);   // before SetStaticMesh: a Static component refuses it
             SMC->SetStaticMesh(Mesh);
+#if WITH_EDITOR
+            if (!Switched)
+            {
+                static int32 Made = 0;
+                Switched = RealisticSensorsTests::MakeSwitchedMaterial(*FString::Printf(TEXT("RsColdStartSwitched%d"), Made++));
+            }
+            SMC->SetMaterial(0, Switched);
+#endif
             A->Tags.Add(FName(*FString::Printf(TEXT("RS_Seg=%d"), ClassId)));
             return A;
         }
@@ -472,9 +486,20 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalColdStartTwoSensorsOneWorldTest,
 
 bool FRSThermalColdStartTwoSensorsOneWorldTest::RunTest(const FString& Parameters)
 {
-    // What this test judges (levels) needs no GPU; under NullRHI every readback is refused.
-    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
+    // What this test judges (levels) needs no GPU. Under NullRHI the capture draws nothing (its tables have no render
+    // resource), so its walk, the resolve, is called directly.
     const FString OutDir = FSensorInterfaceUtils::ResolveOutputPath(TwoSensorOutputRoot);
+    auto Walk = [this](UThermalSensor* S, int64 Frame, int64& PreviousNs)
+    {
+        if (FApp::CanEverRender())
+        {
+            FTwoSensorWorld::Capture(*this, S, Frame, PreviousNs);
+        }
+        else
+        {
+            S->ResolveBranchRows(*S->GetWorld());
+        }
+    };
 
     // The answer of ONE sensor: it captures, a second sphere appears, it captures again.
     TMap<FThermalLevelKey, FThermalLevel> OneSensor;
@@ -487,11 +512,11 @@ bool FRSThermalColdStartTwoSensorsOneWorldTest::RunTest(const FString& Parameter
         if (!A) { return false; }
         const double Clock = W.Subsys->GetThermalSeconds();
         int64 PrevNs = INDEX_NONE;
-        FTwoSensorWorld::Capture(*this, S, 0, PrevNs);
+        Walk(S, 0, PrevNs);
         ExpectSeededMember(*this, TEXT("one sensor, first capture"), W, A);
         AActor* B = W.SpawnSphere(*this, TEXT("ColdStartSphereB"), FVector(1000.0, 500.0, 0.0));
         if (!B) { return false; }
-        FTwoSensorWorld::Capture(*this, S, 1, PrevNs);
+        Walk(S, 1, PrevNs);
         ExpectSeededMember(*this, TEXT("one sensor, second capture"), W, B);
         TestEqual(TEXT("one sensor: the clock stayed frozen"), W.Subsys->GetThermalSeconds(), Clock);
         OneSensor = Snapshot(*W.Subsys);
@@ -508,13 +533,13 @@ bool FRSThermalColdStartTwoSensorsOneWorldTest::RunTest(const FString& Parameter
         if (!A) { return false; }
         const double Clock = W.Subsys->GetThermalSeconds();
         int64 PrevNs1 = INDEX_NONE, PrevNs2 = INDEX_NONE;
-        FTwoSensorWorld::Capture(*this, S1, 0, PrevNs1);
+        Walk(S1, 0, PrevNs1);
         ExpectSeededMember(*this, TEXT("two sensors, the first one's walk"), W, A);
         AActor* B = W.SpawnSphere(*this, TEXT("ColdStartSphereB"), FVector(1000.0, 500.0, 0.0));
         if (!B) { return false; }
         TestNull(TEXT("precondition: B has no level before the second sensor's walk"),
                  W.Subsys->GetLevel(RS::Thermal::MakeMemberKey(W.PooledKey, B)));
-        FTwoSensorWorld::Capture(*this, S2, 0, PrevNs2);
+        Walk(S2, 0, PrevNs2);
         ExpectSeededMember(*this, TEXT("two sensors, the second one's walk"), W, B);
         TestEqual(TEXT("two sensors: the clock stayed frozen"), W.Subsys->GetThermalSeconds(), Clock);
 

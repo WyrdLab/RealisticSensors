@@ -18,7 +18,8 @@
 //
 // WHAT IS DRIVEN
 // Real captures (PerformCapture) of the real sensors, three in a row, under -nullrhi — the scene
-// renders nothing there, but every pass still goes through RenderCapturePass. After EACH capture:
+// renders nothing there, but every pass still goes through RenderCapturePass (material-mode thermal excepted: under
+// -nullrhi its capture makes no render, so its cases run with a renderer only). After EACH capture:
 //   - the sensor's count of renders SENT AS A CUT advanced by exactly its number of renders (not
 //     zero: the cut was asked for before the render went out; and again on the second and third
 //     capture, not only on the sensor's first): material-mode thermal with the material-id pass
@@ -124,6 +125,13 @@ bool FRSCameraSensorFirstRenderCutThermalTest::RunTest(const FString& Parameters
     AddExpectedError(TEXT("\\[NoSun\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     // The material-id render is a camera cut too, so both pictures of a frame are made under the same conditions (RS
     // ADR-0023, 2026-11-23): material mode with that output sends two.
+    // NOTE: material mode needs a renderer: under NullRHI its tables have no render resource and its capture makes no
+    // render (RS ADR-0057), so its two cases run in the suite's real-GPU run only.
+    if (!FApp::CanEverRender())
+    {
+        AddInfo(TEXT("material mode: NOT RUN under NullRHI (its capture draws nothing there)"));
+    }
+    else
     {
         RealisticSensorsTests::FControllerFixture Fx;
         UThermalSensor* Material = AddSensor<UThermalSensor>(Fx, TEXT("CutMaterial"), [](UThermalSensor& S)
@@ -133,6 +141,7 @@ bool FRSCameraSensorFirstRenderCutThermalTest::RunTest(const FString& Parameters
         });
         CaptureThrice(*this, Material, TEXT("thermal, material mode, material-id pass"), /*Renders*/ 2, /*Cuts*/ 2);
     }
+    if (FApp::CanEverRender())
     {
         RealisticSensorsTests::FControllerFixture Fx;
         UThermalSensor* MaterialNoId = AddSensor<UThermalSensor>(Fx, TEXT("CutMaterialNoId"), [](UThermalSensor& S)

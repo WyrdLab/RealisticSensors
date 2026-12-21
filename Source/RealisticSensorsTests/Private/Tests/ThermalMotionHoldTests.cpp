@@ -30,6 +30,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
+#include "../TestNullRhiReadback.h"
 #include "../TestRenderNotingThermalSensor.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Components/StaticMeshComponent.h"
@@ -267,6 +268,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSVertexMotionHoldThermalSettingTest,
 
 bool FRSVertexMotionHoldThermalSettingTest::RunTest(const FString& Parameters)
 {
+    // What this test judges (the hold, the config, the Warning) needs no GPU; under NullRHI the capture draws nothing.
+    RealisticSensorsTests::ExpectNullRhiThermalTableRefusal(*this, /*Sensors*/ 0);
     RealisticSensorsTests::FControllerFixture Fx;
     UVertexMotionHoldSubsystem* Hold = Fx.World->GetSubsystem<UVertexMotionHoldSubsystem>();
     UStaticMeshComponent* Cube = SpawnCube(Fx.World);

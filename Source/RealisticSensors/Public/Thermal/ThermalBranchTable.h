@@ -138,19 +138,18 @@ namespace RS::Thermal::Branch
                                               float DistanceToPoint);
 
     /**
-     * The user flags the branch capture's view carries: the flags the view would have without it (the capture's own,
+     * The user flags the thermal capture's view carries: the flags the view would have without it (the capture's own,
      * which the engine applies after the volumes, when it overrides them at a weight above 0; else the volumes'), with
-     * the thermal bit added or taken out. The other bits are never changed: a level's own use of them stays.
+     * the thermal bit added. The other bits are never changed: a level's own use of them stays.
      * @param VolumeFlags     The flags the volumes give the view (0 with none).
      * @param bCaptureOverrides  The capture's own settings override the user flags.
      * @param CaptureFlags    The capture's own user flags.
      * @param CaptureWeight   The capture's post-process blend weight.
      * @param Bit             The thermal bit, [0, 30].
-     * @param bOn             True adds the bit, false takes it out.
      * @return The flags to set on the capture for its thermal pass.
      */
     REALISTICSENSORS_API int32 BranchViewUserFlags(int32 VolumeFlags, bool bCaptureOverrides, int32 CaptureFlags,
-                                                   float CaptureWeight, int32 Bit, bool bOn);
+                                                   float CaptureWeight, int32 Bit);
 
     /** Which list the branch capture draws by. Its own hidden lists (HiddenComponents, HiddenActors) hide in each. */
     enum class ECaptureList : uint8

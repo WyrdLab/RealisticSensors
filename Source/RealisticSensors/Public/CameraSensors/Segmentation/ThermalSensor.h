@@ -32,11 +32,8 @@ class UThermalObjectComponent;
  * Selects how the per-pixel (ε, α_s, T) fields are sourced for the thermal
  * compute. Stencil mode (default, existing behavior) reads stencil byte from
  * a post-process material and looks up class properties in a 256-entry LUT.
- * Material mode adds a dual-pass render with material override: every visible
- * actor's material is swapped to a shared M_ThermalPass parent during a
- * second CaptureScene call; per-actor MIDs deliver per-pixel thermal data
- * (single-channel temperature texture for sub-mesh variation, scalar params
- * for actor-level constants).
+ * Material mode draws the scene's own materials, which carry a thermal side
+ * (RS ADR-0057).
  *
  * Stefan-Boltzmann compute, NETD noise, and all output formats are identical
  * between modes — only the data acquisition differs.
@@ -47,31 +44,28 @@ enum class EThermalSourceMode : uint8
     /** Stencil-class lookup (default; existing behavior). */
     Stencil    UMETA(DisplayName = "Stencil (per-class LUT, existing)"),
 
-    /** Material-driven dual-pass with per-actor MIDs (M3.10). */
-    Material   UMETA(DisplayName = "Material (per-actor MIDs, M3.10)"),
-
-    /** No swap: the scene's own materials carry a switch and a thermal side (the scene tool,
-     *  Content/Python/thermal_branch_scene.py, adds them), which this sensor's own view turns on with a post-process
-     *  user flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h), heat sources included,
-     *  except an object's heat-pattern texture, which a private copy of its material carries (made once, at the first
-     *  resolve that sees it). The per-actor and pooled value sets are material mode's, unchanged; only the way they
-     *  reach the pixel differs. Several sensors of a world share its rows. A see-through slot draws solid through its
-     *  switch. A component that draws a material with no switch is left out of the thermal picture (counted and named
-     *  once in the log). The capture draws everything but what it leaves out, so an object that has no component (a
-     *  world packed by FastGeo) is drawn, by its material's kind; with untagged objects hidden it is not.
-     *  TODO(thermal-branch): a working name; the final name is chosen before this mode replaces Material. */
-    Branch     UMETA(DisplayName = "Branch (scene materials switch on the thermal view; no swap)"),
+    /** The scene's own materials draw the thermal picture (RS ADR-0057): each carries a switch and a thermal side
+     *  (the scene tool adds them once per project), which this sensor's own view turns on with a post-process user
+     *  flag; every value comes from the plugin's table (Thermal/ThermalBranchTable.h), heat sources included, except
+     *  an object's heat-pattern texture, which a private copy of its material carries (made once, at the first resolve
+     *  that sees it). The values come from per-object and pooled value sets. Several sensors of a world share its
+     *  rows. A see-through slot draws solid through its switch. A component that draws a material with no switch is
+     *  left out of the thermal picture (counted and named once in the log). The capture draws everything but what it
+     *  leaves out, so an object that has no component (a world packed by FastGeo) is drawn, by its material's kind;
+     *  with untagged objects hidden it is not. NOTE: a saved asset that stored the working name of this way, before it
+     *  became material mode, loads as Material (an enum value redirect in Config/DefaultRealisticSensors.ini). */
+    Material   UMETA(DisplayName = "Material (the scene's own materials draw the thermal picture)"),
 };
 
 namespace RS::Thermal
 {
-    /** Whether a source mode keeps material mode's pass instances (MIDs, bindings, member levels): Material draws
-     *  through them, Branch reads their values into its table.
+    /** Whether a source mode keeps the pass instances (MIDs, bindings, member levels): material mode reads their
+     *  values into its table.
      *  @param Mode  The sensor's source mode.
-     *  @return True for Material and Branch, false for Stencil. */
+     *  @return True for Material, false for Stencil. */
     inline bool UsesPassInstances(EThermalSourceMode Mode)
     {
-        return Mode == EThermalSourceMode::Material || Mode == EThermalSourceMode::Branch;
+        return Mode == EThermalSourceMode::Material;
     }
 }
 
@@ -398,10 +392,8 @@ struct REALISTICSENSORS_API FThermalConfig
     // Source Mode (M3.10)
     // ========================================================================
 
-    /** Stencil (per-class LUT, existing) or Material (per-actor MIDs, M3.10).
-     *  Material mode adds a dual-pass render with material override; every
-     *  visible actor's material is swapped to ThermalPassMaterial during a
-     *  second CaptureScene. Per-actor MIDs deliver per-pixel thermal data. */
+    /** Stencil (per-class LUT, existing) or Material: the scene's own materials, prepared once with the scene tool,
+     *  draw the thermal picture (RS ADR-0057). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Source")
     EThermalSourceMode SourceMode = EThermalSourceMode::Stencil;
 
@@ -966,14 +958,8 @@ protected:
     /** True in both modes: neither image carries anything from an earlier frame (the definition
      *  says what each mode's renders are). */
     virtual bool CutsCameraOnEveryRender() const override;
-    /** By the source mode (the launch switch already applied): ThermalBranch, ThermalMaterial or ThermalLookup. */
+    /** By the source mode: ThermalBranch (material mode) or ThermalLookup (stencil mode). */
     virtual RS::PackedWorld::ESensorKind GetPackedWorldKind() const override;
-#if WITH_EDITOR
-    /** Material mode: true. Its pass draws the materials its swap puts on the meshes just before the render, so it
-     *  makes the first-frame shader rounds itself, after that swap (CaptureThermalPass; RS ADR-0053, decision 10).
-     *  Stencil mode: false, the base's rounds. */
-    virtual bool MakesFirstFrameShaderRoundsItself() const override;
-#endif
 
     /** Material mode: frame 0 is declared warm-up (1 frame; the NOTE at the definition says what
      *  was measured, and what the shader-map fallback had to do with it). Stencil mode: 0, measured. */
@@ -1799,12 +1785,12 @@ private:
     /** Drives BuildMaterialTypeMIDs, RefreshMaterialTypeReverseMap and ResolvePerSlotMID
      *  without an initialized sensor (the -nullrhi world has no render target). */
     friend class FRSMatLibLateMaterialResolvesTest;
-    /** Branch mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched),
-     *  and the launch switch (RealisticSensors.Thermal.BranchMode.LaunchSwitch). */
+    /** Material mode: drives ResolveBranchRows and reads BranchLeftOut (RealisticSensors.Thermal.BranchMode.LeavesOutUnswitched). */
     friend class FRSThermalBranchLeavesOutUnswitchedTest;
+    /** Drives ResolveBranchRows under NullRHI, where the capture draws nothing (RealisticSensors.Thermal.ColdStartScope.*). */
+    friend class FRSThermalColdStartTwoSensorsOneWorldTest;
     friend class FRSThermalBranchTerrainSetTest;
     friend class FRSThermalBranchTerrainProxyTagTest;
-    friend class FRSThermalBranchLaunchSwitchTest;
     /** Reads the packed-world kind per source mode (RealisticSensors.PackedWorld.Kind.ThermalFollowsTheMode). */
     friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
@@ -2116,10 +2102,10 @@ private:
     // Material-mode capture pass (M3.10): swap materials, CaptureScene, readback
     void CaptureThermalPass(const FSensorTimingInfo& TimingInfo);
 
-    // ---- Branch mode (EThermalSourceMode::Branch) -----------------------------------------------------------
+    // ---- Material mode's capture (RS ADR-0057) ---------------------------------------------------------------
 
-    /** Branch mode's capture: no walk, no SetMaterial, no distance picture, no restore. Pushes the per-capture values
-     *  into the pass instances as material mode does, resolves the object rows when they are stale
+    /** Material mode's capture: the scene's own materials draw. Pushes the per-capture values into the pass
+     *  instances, resolves the object rows when they are stale
      *  (ResolveBranchRows), writes the table, and renders with the view's user flag bit added: everything but what the
      *  resolve kept off its drawn list (BranchHidden), or, with untagged objects hidden or a show-only list of the
      *  capture's own, the drawn list (RS::Thermal::Branch::BranchCaptureList).
@@ -2153,13 +2139,6 @@ private:
      *  when the rows moved since this sensor's index picture was built, it is built again.
      *  @param World  The sensor's world. */
     void UpdateBranchWorldRows(UWorld& World);
-
-    /** The test switch rs.Thermal.Branch.ReplacesMaterialMode: while it is 1, a sensor whose source mode is Material is
-     *  set to Branch, with one Warning each time. Called at the start (before anything reads the mode) and at every
-     *  capture (a mode written on a started sensor). TODO(thermal-branch): deleted when branch mode replaces material
-     *  mode.
-     *  @return True when it changed the mode. */
-    bool ApplyBranchLaunchSwitch();
 
     /** An object's private copy of a slot's material, for a heat-pattern texture the table cannot carry: made once, the
      *  first time a resolve finds the slot reading a value set with a texture, and set on the slot; a later resolve finds
@@ -2270,8 +2249,6 @@ private:
     TObjectPtr<UTextureRenderTarget2D> BranchValuesRT;
     /** 1 = usable, 0 = not loaded yet, -1 = refused (logged once). */
     int32 BranchTablesState = 0;
-    /** True while rs.Thermal.Branch.Switch is 0 and its one line has been given (a line again when it goes back to 1). */
-    bool bBranchSwitchOffLogged = false;
     /** One-line reports already given (unswitched materials, usage flags, textures and heat sources per object, Hide,
      *  library columns, a refusal). */
     TSet<FString> BranchReported;

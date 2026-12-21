@@ -1,4 +1,4 @@
-// ThermalBranchModeTests.cpp — branch mode's walk and its test switch (UThermalSensor, EThermalSourceMode::Branch).
+// ThermalBranchModeTests.cpp — material mode's walk (UThermalSensor, EThermalSourceMode::Material; RS ADR-0057).
 //
 //   .LeavesOutUnswitched — the resolve walk (ResolveBranchRows) leaves out of the thermal picture every component
 //     that draws a material with no switch, a mesh and a component of another kind alike, and keeps a component whose
@@ -30,8 +30,6 @@
 //     (the "use constant" flag beside a wire, Thermal/ThermalBranchPins.h) is left out and named once, and is drawn
 //     after ClearConstantOnSwitchedPins; that call clears the flag on wired switched pins only. Editor builds (the flag
 //     is editor-only data).
-//   .LaunchSwitch — rs.Thermal.Branch.ReplacesMaterialMode: at 1 a sensor that asks for material mode is set to branch
-//     mode, and one that asks for stencil mode is left alone; at 0 nothing changes.
 //   .KeepsNonSurfacesOut — a particle effect, a sprite, a mesh with a sky material and a mesh with an additive material
 //     are kept off the drawn list (BranchDrawn, so on the capture's hidden list) whatever their materials carry, each on the left-out list
 //     with its reason and none in the left-out Warning; a switched mesh is on the list. The next resolve puts a mesh
@@ -89,11 +87,6 @@
 //     once the capture's push has run, and both follow the sun.
 //   .TerrainProxyTag — a streaming proxy of a partitioned terrain with no value set of its own takes its main landscape
 //     actor's; one with its own keeps it.
-//   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
-//     sky mesh and an additive one hidden for the pass and never swapped, a sprite hidden, no particles, no clouds.
-//   RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole — material mode swaps a mesh with one additive slot
-//     among surface slots whole, as it always did; it hides a mesh marked not a surface and one drawn with the stock
-//     sky material, never swapped; the pass draws no decal (branch mode shares its show flags).
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -109,7 +102,6 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/StaticMesh.h"
-#include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
@@ -127,6 +119,7 @@
 #include "Engine/Texture.h"
 #include "UObject/Package.h"
 #include "../TestRenderNotingThermalSensor.h"
+#include "../TestSwitchedMaterial.h"
 #include "../TestNullRhiReadback.h"
 #include "Thermal/ThermalNonSurface.h"
 #include "Components/MaterialBillboardComponent.h"
@@ -160,45 +153,8 @@ namespace
     constexpr EAutomationTestFlags TestFlags =
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 
-    /** The output of an expression by its name; 0 when it has none of that name. */
-    int32 OutputIndexNamed(const UMaterialExpression& Expression, const TCHAR* Name)
-    {
-        for (int32 i = 0; i < Expression.Outputs.Num(); ++i)
-        {
-            if (Expression.Outputs[i].OutputName.ToString() == Name) { return i; }
-        }
-        return 0;
-    }
-
-    /** A material that carries the column parameter the scene tool adds and, unless bFeedPins is false, an
-     *  MF_SensorSwitch call whose outputs feed the six switched pins, each from its output of the pin's name, as the
-     *  scene tool wires them. Without the call it is a material the walk judges by its column alone in a cooked build. */
-    UMaterial* MakeSwitchedMaterial(const TCHAR* Name, EBlendMode Blend = BLEND_Opaque, const bool bFeedPins = true)
-    {
-        UMaterial* Mat = NewObject<UMaterial>(GetTransientPackage(), Name, RF_Transient);
-        Mat->BlendMode = Blend;
-        UMaterialExpressionScalarParameter* Column = NewObject<UMaterialExpressionScalarParameter>(Mat);
-        Column->ParameterName = RS::Thermal::Branch::ColumnParameterName();
-        Column->DefaultValue = 0.0f;
-        Mat->GetExpressionCollection().AddExpression(Column);
-        UMaterialFunction* SwitchFn = bFeedPins ? LoadObject<UMaterialFunction>(nullptr,
-            TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch")) : nullptr;
-        if (SwitchFn)
-        {
-            UMaterialExpressionMaterialFunctionCall* Call = NewObject<UMaterialExpressionMaterialFunctionCall>(Mat);
-            Mat->GetExpressionCollection().AddExpression(Call);
-            Call->SetMaterialFunction(SwitchFn);
-            UMaterialEditorOnlyData* Data = Mat->GetEditorOnlyData();
-            Data->BaseColor.Connect(OutputIndexNamed(*Call, TEXT("BaseColor")), Call);
-            Data->Metallic.Connect(OutputIndexNamed(*Call, TEXT("Metallic")), Call);
-            Data->Specular.Connect(OutputIndexNamed(*Call, TEXT("Specular")), Call);
-            Data->Roughness.Connect(OutputIndexNamed(*Call, TEXT("Roughness")), Call);
-            Data->EmissiveColor.Connect(OutputIndexNamed(*Call, TEXT("Emissive")), Call);
-            Data->Opacity.Connect(OutputIndexNamed(*Call, TEXT("Opacity")), Call);
-        }
-        Mat->UpdateCachedExpressionData();
-        return Mat;
-    }
+    using RealisticSensorsTests::MakeSwitchedMaterial;
+    using RealisticSensorsTests::OutputIndexNamed;
 
     /** The switch call of a material MakeSwitchedMaterial made, or null. */
     UMaterialExpressionMaterialFunctionCall* SwitchCallOf(UMaterial& Mat)
@@ -298,7 +254,7 @@ bool FRSThermalBranchLeavesOutUnswitchedTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -368,7 +324,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -465,7 +421,7 @@ bool FRSThermalBranchSeveralSensorsTest::RunTest(const FString& Parameters)
     auto AddSensor = [&Fx]()
     {
         UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-        Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+        Sensor->Config.SourceMode = EThermalSourceMode::Material;
         Fx.HostActor->AddInstanceComponent(Sensor);
         Sensor->RegisterComponent();
         return Sensor;
@@ -513,7 +469,7 @@ bool FRSThermalBranchPrivateCopyOnceTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -551,7 +507,7 @@ bool FRSThermalBranchGameInstanceKeptTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -596,7 +552,7 @@ bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameter
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -643,38 +599,6 @@ bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameter
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-    FRSThermalBranchLaunchSwitchTest,
-    "RealisticSensors.Thermal.BranchMode.LaunchSwitch",
-    TestFlags)
-bool FRSThermalBranchLaunchSwitchTest::RunTest(const FString& Parameters)
-{
-    IConsoleVariable* Switch = IConsoleManager::Get().FindConsoleVariable(TEXT("rs.Thermal.Branch.ReplacesMaterialMode"));
-    if (!TestNotNull(TEXT("the switch exists"), Switch)) { return false; }
-    const int32 Before = Switch->GetInt();
-    UThermalSensor* Sensor = NewObject<UThermalSensor>(GetTransientPackage());
-
-    Switch->Set(0, ECVF_SetByCode);
-    Sensor->Config.SourceMode = EThermalSourceMode::Material;
-    TestFalse(TEXT("off: material mode is left alone"), Sensor->ApplyBranchLaunchSwitch());
-    TestTrue(TEXT("off: still material mode"), Sensor->Config.SourceMode == EThermalSourceMode::Material);
-
-    Switch->Set(1, ECVF_SetByCode);
-    AddExpectedMessagePlain(TEXT("rs.Thermal.Branch.ReplacesMaterialMode=1 runs it in branch mode"), ELogVerbosity::Warning,
-                            EAutomationExpectedMessageFlags::Contains, 2);
-    TestTrue(TEXT("on: material mode is replaced"), Sensor->ApplyBranchLaunchSwitch());
-    TestTrue(TEXT("on: now branch mode"), Sensor->Config.SourceMode == EThermalSourceMode::Branch);
-    TestFalse(TEXT("on: branch mode stays, no second line"), Sensor->ApplyBranchLaunchSwitch());
-    Sensor->Config.SourceMode = EThermalSourceMode::Material;   // set again later, as configure_sensor would
-    TestTrue(TEXT("on: a mode set to material again is replaced again"), Sensor->ApplyBranchLaunchSwitch());
-    Sensor->Config.SourceMode = EThermalSourceMode::Stencil;
-    TestFalse(TEXT("on: stencil mode is left alone"), Sensor->ApplyBranchLaunchSwitch());
-    TestTrue(TEXT("on: still stencil mode"), Sensor->Config.SourceMode == EThermalSourceMode::Stencil);
-
-    Switch->Set(Before, ECVF_SetByCode);
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalBranchKeepsNonSurfacesOutTest,
     "RealisticSensors.Thermal.BranchMode.KeepsNonSurfacesOut",
     TestFlags)
@@ -682,7 +606,7 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -803,7 +727,7 @@ bool FRSThermalBranchMixedComponentTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -910,7 +834,7 @@ bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
     // changing (GrassComponentsHash, compared per capture: not driven here). A level of another world does not.
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchLateSurface"));
@@ -1026,7 +950,7 @@ bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
     S->GetCommonSettings().bExportFrameMetadata = false;
     S->ImageWidth = 16;
     S->ImageHeight = 16;
-    S->Config.SourceMode = EThermalSourceMode::Branch;
+    S->Config.SourceMode = EThermalSourceMode::Material;
     S->Config.UntaggedFallback = EUntaggedFallback::Hide;
     Fx.HostActor->AddInstanceComponent(S);
     S->RegisterComponent();
@@ -1174,7 +1098,7 @@ bool FRSThermalBranchSceneChangesTest::RunTest(const FString& Parameters)
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestSceneSwitched"));
     UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestScenePlain"), RF_Transient);
     UThermalSensor* S = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchScene"));
-    S->Config.SourceMode = EThermalSourceMode::Branch;
+    S->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(S);
     S->RegisterComponent();
     AActor* Live = Fx.World->SpawnActor<AActor>();
@@ -1347,7 +1271,7 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
         RealisticSensorsTests::FControllerFixture Fx;
         UMaterial* Switched = MakeSwitchedMaterial(*FString::Printf(TEXT("RsBranchTestChangeCost%d"), N));
         UThermalSensor* S = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchChangeCost"));
-        S->Config.SourceMode = EThermalSourceMode::Branch;
+        S->Config.SourceMode = EThermalSourceMode::Material;
         Fx.HostActor->AddInstanceComponent(S);
         S->RegisterComponent();
         for (int32 a = 0; a < N / 100; ++a)
@@ -1455,7 +1379,7 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
     S->GetCommonSettings().bExportFrameMetadata = false;
     S->ImageWidth = 16;
     S->ImageHeight = 16;
-    S->Config.SourceMode = EThermalSourceMode::Branch;
+    S->Config.SourceMode = EThermalSourceMode::Material;
     S->Config.MaterialLibrary = Lib;
     Fx.HostActor->AddInstanceComponent(S);
     S->RegisterComponent();
@@ -1658,7 +1582,7 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
     S2->GetCommonSettings().bExportFrameMetadata = false;
     S2->ImageWidth = 16;
     S2->ImageHeight = 16;
-    S2->Config.SourceMode = EThermalSourceMode::Branch;
+    S2->Config.SourceMode = EThermalSourceMode::Material;
     S2->Config.MaterialLibrary = Lib;
     Fx.HostActor->AddInstanceComponent(S2);
     S2->RegisterComponent();
@@ -1686,11 +1610,11 @@ bool FRSThermalBranchLeftOutListTest::RunTest(const FString& Parameters)
     USensorApiSubsystem* Api = Fx.World->GetSubsystem<USensorApiSubsystem>();
     if (!TestNotNull(TEXT("precondition: the world's API subsystem"), Api)) { return false; }
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor, TEXT("BranchListed"));
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
-    UThermalSensor* Other = NewObject<UThermalSensor>(Fx.HostActor, TEXT("MaterialModeNotListed"));
-    Other->Config.SourceMode = EThermalSourceMode::Material;
+    UThermalSensor* Other = NewObject<UThermalSensor>(Fx.HostActor, TEXT("StencilModeNotListed"));
+    Other->Config.SourceMode = EThermalSourceMode::Stencil;
     Fx.HostActor->AddInstanceComponent(Other);
     Other->RegisterComponent();
     UStaticMeshComponent* Plain = AddCube(Fx.World->SpawnActor<AActor>(), nullptr);   // no switch
@@ -1716,8 +1640,8 @@ bool FRSThermalBranchLeftOutListTest::RunTest(const FString& Parameters)
         if (Name == Me) { Mine = &V->AsObject(); }
         bOtherListed |= Name == NotMe;
     }
-    TestFalse(TEXT("a sensor in material mode is not listed"), bOtherListed);
-    if (!TestNotNull(TEXT("the branch-mode sensor is listed"), Mine)) { return false; }
+    TestFalse(TEXT("a sensor in stencil mode is not listed"), bOtherListed);
+    if (!TestNotNull(TEXT("the material-mode sensor is listed"), Mine)) { return false; }
     TestTrue(TEXT("its rows are resolved"), (*Mine)->GetBoolField(TEXT("resolved")));
     // "resolved" is asked when the list is: a material replaced since the resolve, before any capture, says false.
     {
@@ -1762,7 +1686,7 @@ bool FRSThermalBranchLeavesOutUnfedPinsTest::RunTest(const FString& Parameters)
     // out and each named once (two resolves); one wired as the scene tool wires it is drawn.
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
 
@@ -1817,7 +1741,7 @@ bool FRSThermalBranchDrawnSlotsOnlyTest::RunTest(const FString& Parameters)
     // mesh never built). A slot that is drawn and has no material still leaves it out.
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestDrawnSwitched"));
@@ -1893,7 +1817,7 @@ bool FRSThermalBranchMemberFollowsMoveTest::RunTest(const FString& Parameters)
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     if (!TestNotNull(TEXT("precondition: a pass material to mint from"), Sensor->Config.ThermalPassMaterial.Get())) { return false; }
     FMaterialThermal Mat;
     Mat.Emissivity = 0.9f;
@@ -1965,7 +1889,7 @@ bool FRSThermalBranchLeftOutWarnedOnceTest::RunTest(const FString& Parameters)
     // Warning, only a count in a Log line at most every so often.
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
     UMaterial* Plain = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestArrivalPlain"), RF_Transient);
@@ -1987,112 +1911,6 @@ bool FRSThermalBranchLeftOutWarnedOnceTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-    FRSThermalNonSurfaceMaterialModeTest,
-    "RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem",
-    TestFlags)
-bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
-{
-    // Material mode keeps the same things out of its pass as branch mode (Thermal/ThermalNonSurface.h): a mesh with a
-    // sky material and one with an additive material are hidden for the pass and never swapped, a sprite is hidden,
-    // and the pass draws no particles and no clouds; an ordinary mesh is swapped and drawn.
-    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
-    RealisticSensorsTests::FControllerFixture Fx;
-    UMaterial* Sky = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeTestSky"), RF_Transient);
-    Sky->bIsSky = true;
-    UMaterial* Additive = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeTestSmoke"), RF_Transient);
-    Additive->BlendMode = BLEND_Additive;
-    UStaticMeshComponent* Surface = AddCube(Fx.World->SpawnActor<AActor>(), nullptr);
-    UStaticMeshComponent* Dome = AddCube(Fx.World->SpawnActor<AActor>(), Sky);
-    UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(), Additive);
-    AActor* SpriteActor = Fx.World->SpawnActor<AActor>();
-    UMaterialBillboardComponent* Sprite = NewObject<UMaterialBillboardComponent>(SpriteActor);
-    SpriteActor->AddInstanceComponent(Sprite);
-    Sprite->RegisterComponent();
-
-    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("MatModeNonSurface"));
-    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
-    S->GetCommonSettings().bExportConfigMetadata = false;
-    S->GetCommonSettings().bExportFrameMetadata = false;
-    S->ImageWidth = 16;
-    S->ImageHeight = 16;
-    S->Config.SourceMode = EThermalSourceMode::Material;
-    S->WatchedMeshes = { Surface, Dome, Smoke };
-    Fx.HostActor->AddInstanceComponent(S);
-    S->RegisterComponent();
-    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
-    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
-    const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
-    TestTrue(TEXT("capture 0 ran"), S->PerformCapture(Timing));
-    // The thermal pass is the render whose watched surface carries the pass material.
-    const FThermalRenderSeen* Pass = S->Renders.FindByPredicate([Surface](const FThermalRenderSeen& R)
-    {
-        return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Surface->GetMaterial(0);
-    });
-    if (!TestNotNull(TEXT("the thermal pass rendered with the surface swapped"), Pass)) { return false; }
-    TestTrue(TEXT("the sky mesh is hidden for the pass"), Pass->Hidden.Contains(Dome));
-    TestTrue(TEXT("so is the additive one"), Pass->Hidden.Contains(Smoke));
-    TestTrue(TEXT("and the sprite"), Pass->Hidden.Contains(Sprite));
-    TestFalse(TEXT("the surface is not"), Pass->Hidden.Contains(Surface));
-    TestTrue(TEXT("the sky mesh keeps its own material (never swapped)"), Pass->WatchedMaterials[1] == Sky);
-    TestTrue(TEXT("so does the additive one"), Pass->WatchedMaterials[2] == Additive);
-    TestFalse(TEXT("no particles in the pass"), Pass->bParticles);
-    TestFalse(TEXT("no clouds"), Pass->bCloud);
-    TestFalse(TEXT("the capture's own hidden list is back after the capture"),
-              S->HiddenComponents.ContainsByPredicate([Dome](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == Dome; }));
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-    FRSThermalNonSurfaceMaterialModeMixedTest,
-    "RealisticSensors.Thermal.NonSurface.MaterialModeDrawsMixedWhole",
-    TestFlags)
-bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameters)
-{
-    // Material mode: a mesh with one light-like slot among surface slots is a surface, swapped whole and drawn as it
-    // always was; one marked not a surface (the tag RS_ThermalNotSurface) and one drawn with the engine's stock sky
-    // material are hidden for the pass and never swapped.
-    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
-    RealisticSensorsTests::FControllerFixture Fx;
-    UMaterial* Opaque = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeMixSurface"), RF_Transient);
-    UMaterial* Additive = NewObject<UMaterial>(GetTransientPackage(), TEXT("RsMatModeMixGlow"), RF_Transient);
-    Additive->BlendMode = BLEND_Additive;
-    UMaterialInterface* StockSky = LoadObject<UMaterialInterface>(nullptr,
-        TEXT("/Engine/EngineSky/M_Sky_Panning_Clouds2.M_Sky_Panning_Clouds2"));
-    if (!TestNotNull(TEXT("precondition: the engine's stock sky material"), StockSky)) { return false; }
-    UStaticMeshComponent* Mixed = AddTwoSlotMesh(Fx.World->SpawnActor<AActor>(), Opaque, Additive);
-    AActor* MarkedActor = Fx.World->SpawnActor<AActor>();
-    MarkedActor->Tags.Add(RS::Thermal::NotSurfaceTag);
-    UStaticMeshComponent* Marked = AddCube(MarkedActor, Opaque);
-    UStaticMeshComponent* SkyCube = AddCube(Fx.World->SpawnActor<AActor>(), StockSky);
-
-    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("MatModeMixed"));
-    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
-    S->GetCommonSettings().bExportConfigMetadata = false;
-    S->GetCommonSettings().bExportFrameMetadata = false;
-    S->ImageWidth = 16;
-    S->ImageHeight = 16;
-    S->Config.SourceMode = EThermalSourceMode::Material;
-    S->WatchedMeshes = { Mixed, Marked, SkyCube };
-    Fx.HostActor->AddInstanceComponent(S);
-    S->RegisterComponent();
-    static_cast<UCameraSensorBase*>(S)->InitializeSensor();
-    if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
-    TestTrue(TEXT("capture 0 ran"), S->PerformCapture(FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE)));
-    const FThermalRenderSeen* Pass = S->Renders.FindByPredicate([Opaque](const FThermalRenderSeen& R)
-    {
-        return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Opaque;
-    });
-    if (!TestNotNull(TEXT("the thermal pass rendered with the mixed mesh swapped"), Pass)) { return false; }
-    TestFalse(TEXT("the mixed mesh is not hidden"), Pass->Hidden.Contains(Mixed));
-    TestTrue(TEXT("the marked mesh is hidden for the pass"), Pass->Hidden.Contains(Marked));
-    TestTrue(TEXT("so is the stock sky material's"), Pass->Hidden.Contains(SkyCube));
-    TestTrue(TEXT("the marked mesh keeps its own material (never swapped)"), Pass->WatchedMaterials[1] == Opaque);
-    TestTrue(TEXT("so does the stock sky material's"), Pass->WatchedMaterials[2] == StockSky);
-    TestFalse(TEXT("no decals in the pass (both modes share its show flags)"), Pass->bDecals);
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalBranchTerrainSetTest,
     "RealisticSensors.Thermal.BranchMode.TerrainSharedSet",
     TestFlags)
@@ -2100,7 +1918,7 @@ bool FRSThermalBranchTerrainSetTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
     // The sun 70 degrees up: a flat sheet's shape factor is sin(70) = 0.94, far from the isotropic 0.25.
@@ -2160,7 +1978,7 @@ bool FRSThermalBranchTerrainProxyTagTest::RunTest(const FString& Parameters)
 {
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    Sensor->Config.SourceMode = EThermalSourceMode::Branch;
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
     Sensor->Config.UntaggedFallback = EUntaggedFallback::Ambient;
     Fx.HostActor->AddInstanceComponent(Sensor);
     Sensor->RegisterComponent();
