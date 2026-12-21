@@ -1120,11 +1120,10 @@ protected:
     void WarnOnLiveVertexMotionChange();
 
     /** ADR-0014: render the sun-POV depth shadow map for this sensor's view (the world's thermal subsystem does it).
-     *  @param ThermalSubsys        The world's thermal subsystem.
-     *  @param bDepthOnlyShowFlags  Render it with the thermal pass's show flags and no translucency (material mode:
-     *                              its depth needs none of the lighting, post-processing or see-through work the
-     *                              scene's own materials would bring); false keeps the capture's own (material mode). */
-    void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
+     *  It is rendered with the thermal pass's show flags and no translucency: its depth needs none of the lighting,
+     *  post-processing or see-through work the scene's own materials would bring.
+     *  @param ThermalSubsys  The world's thermal subsystem. */
+    void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys);
 
     /** The render set accumulated by the CURRENT capture's swap walk
      *  (`PushPerActorEnvironmentToMIDs`), before `CapturePasses` stamps it into that frame's

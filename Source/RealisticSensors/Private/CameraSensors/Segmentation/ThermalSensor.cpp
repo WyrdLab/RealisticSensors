@@ -4644,13 +4644,8 @@ void UThermalSensor::DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndO
     StageClock.Add(Stage, (FPlatformTime::Seconds() - Start) * 1000.0);
 }
 
-void UThermalSensor::RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys, const bool bDepthOnlyShowFlags)
+void UThermalSensor::RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys)
 {
-    if (!bDepthOnlyShowFlags)
-    {
-        ThermalSubsys.RenderSunShadowDepthForView(this, Config.ThermalSceneMPC);
-        return;
-    }
     ThermalSubsys.RenderSunShadowDepthForView(this, Config.ThermalSceneMPC, [](FEngineShowFlags& Flags)
     {
         SetThermalPassShowFlags(Flags);
@@ -7041,7 +7036,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
                 RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
                 // The scene's own materials cast the shadows here, so the capture runs their full base pass: what its
                 // depth does not need (lighting, post-processing, see-through work) is switched off for it.
-                RenderSunShadowDepthMap(*ThermalSubsys, /*bDepthOnlyShowFlags=*/true);
+                RenderSunShadowDepthMap(*ThermalSubsys);
             }
             DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
         }
