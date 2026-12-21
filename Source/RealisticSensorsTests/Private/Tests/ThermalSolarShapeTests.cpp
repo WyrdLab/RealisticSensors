@@ -86,8 +86,6 @@
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Thermal/ThermalLevelKeys.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "Materials/MaterialParameterCollection.h"          // the landscape MPC push read-back
-#include "Materials/MaterialParameterCollectionInstance.h"
 
 #include <limits>
 
@@ -1377,14 +1375,10 @@ bool FRSThermalSolarShapePatternGainTest::RunTest(const FString& Parameters)
                   LandLevel->LastSolvedSolarDilution, LandDetail.SolarDilution, 1.e-4f);
 
         Sensor->LandscapeLevelKey = LandKey;
-        Sensor->PushLandscapePassScalarsToMPC(/*bActive=*/ true);
-
-        UMaterialParameterCollectionInstance* MPCI =
-            Fx.World->GetParameterCollectionInstance(Sensor->Config.ThermalSceneMPC);
-        if (!MPCI) { AddError(TEXT("no MPC instance -- the landscape push cannot be read back")); return false; }
-
-        float PushedLandGain = 0.0f;
-        MPCI->GetScalarParameterValue(TEXT("Land_SolarGain_C"), PushedLandGain);
+        // The terrain's values as the table's scene line carries them (MF_ThermalScene reads them there).
+        RS::Thermal::Branch::FSceneValues Land;
+        Sensor->ComputeLandscapePassValues(Land);
+        const float PushedLandGain = Land.LandSolarGain_C;
         const float WantLand = Env.SolarSurfaceGain_C * LandMat.SolarAbsorptivity * Atm
                              * LandLevel->LastSolvedSolarDilution;
         const float WantUndiluted = Env.SolarSurfaceGain_C * LandMat.SolarAbsorptivity * Atm;
@@ -1395,11 +1389,10 @@ bool FRSThermalSolarShapePatternGainTest::RunTest(const FString& Parameters)
 
         // No landscape, no env-field bake: this world has none, so with a field texture wired the push
         // must still leave the weather term off (the bake cost a consumer ~35 ms a capture; NOTE at
-        // UThermalSensor::PushLandscapePassScalarsToMPC).
+        // UThermalSensor::ComputeLandscapePassValues).
         TestNotNull(TEXT("the sensor has a field texture wired (else the check below proves nothing)"),
                     Sensor->Config.EnvFieldRT.Get());
-        float PushedEnvActive = -1.0f;
-        MPCI->GetScalarParameterValue(TEXT("Land_EnvFieldActive"), PushedEnvActive);
+        const float PushedEnvActive = Land.LandEnvFieldActive;
         TestEqual(TEXT("Land_EnvFieldActive = 0 in a world with no landscape (no bake)"), PushedEnvActive, 0.0f);
     }
 

@@ -1937,15 +1937,6 @@ private:
      *  scalars in PushPerActorEnvironmentToMIDs, not the MPC. */
     void PushSceneScalarsToMPC() const;
 
-    /** #96: drive a landscape's permanent M_ThermalLandscape during the thermal pass.
-     *  A landscape (legacy OR Nanite) renders its OWN material and ignores a runtime
-     *  per-component material swap, so M_ThermalLandscape instead gates its output on
-     *  the MPC scalar ThermalPassActive and reads the terrain's flat thermal state
-     *  (Land_BaseT_C / Land_SolarGain_C / Land_SkyView — mirroring the ambient
-     *  fallback MID at the sensor location) from the MPC. Set active(+scalars) before
-     *  CaptureScene, inactive after, so the landscape renders normally otherwise. */
-    void PushLandscapePassScalarsToMPC(bool bActive) const;
-
     /** The terrain's values of this capture: its level, its sun gain, sky view and pattern mean, and the weather
      *  picture's rectangle (the picture is baked here, onto Config.EnvFieldRT, when the world has a landscape). They are
      *  written into the table's scene line, where a landscape material reads them through MF_ThermalScene.

@@ -1411,52 +1411,6 @@ void UThermalSensor::PushSceneScalarsToMPC() const
     }
 }
 
-void UThermalSensor::PushLandscapePassScalarsToMPC(bool bActive) const
-{
-    // #96: a landscape renders its own material rather than a per-component swap.
-    //
-    // CORRECTED 2026-08-13. This comment used to claim the swap "cannot
-    // reach a landscape" for BOTH paths: legacy gated by FLandscapeVertexFactory on
-    // bIsUsedWithLandscape, and Nanite baking its material instance at build time. The
-    // Nanite half is FALSE on UE 5.8 — ULandscapeNaniteComponent derives from
-    // UStaticMeshComponent, so the swap loop finds it and SetMaterial sticks (measured:
-    // 'LandscapeNaniteComponent_0, slots=64' in the swap list, terrain rendering its SEMANTIC
-    // class ε instead of this material's output — S07's landscape carries RS_Seg=Road, and Road
-    // maps to the Asphalt preset at ε 0.93). The swap loop now skips components
-    // whose class name contains "Landscape"; that skip is what makes this design work,
-    // NOT the engine's indifference. The legacy claim is untested here — do not rely on
-    // it either.
-    //
-    // The landscape carries a PERMANENT M_ThermalLandscape. Instead the
-    // landscape carries a PERMANENT M_ThermalLandscape that gates its output on the MPC
-    // scalar ThermalPassActive: 0 → its normal visible look; 1 → thermal-encoded
-    // emissive (the layout of Thermal/ThermalPixelDecode.h, through MF_ThermalEncode),
-    // sourcing the flat terrain state from the MPC scalars set here. See ADR-0010
-    // (2026-05-21 landscape addendum) and task #96.
-    UWorld* World = GetWorld();
-    if (!World || !Config.ThermalSceneMPC) { return; }
-    UMaterialParameterCollectionInstance* MPCI = World->GetParameterCollectionInstance(Config.ThermalSceneMPC);
-    if (!MPCI) { return; }
-
-    MPCI->SetScalarParameterValue(TEXT("ThermalPassActive"), bActive ? 1.0f : 0.0f);
-    if (!bActive) { return; }
-
-    RS::Thermal::Branch::FSceneValues Land;
-    ComputeLandscapePassValues(Land);
-    MPCI->SetScalarParameterValue(TEXT("Land_BaseT_C"),     Land.LandBaseT_C);
-    MPCI->SetScalarParameterValue(TEXT("Land_SolarGain_C"), Land.LandSolarGain_C);
-    MPCI->SetScalarParameterValue(TEXT("Land_SkyView"),     Land.LandSkyView);
-    MPCI->SetScalarParameterValue(TEXT("Land_PatternMean"), Land.LandPatternMean);
-    if (Land.LandEnvFieldActive > 0.5f)
-    {
-        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldMin"),
-                                      FLinearColor(Land.LandEnvFieldMin.X, Land.LandEnvFieldMin.Y, 0.f, 0.f));
-        MPCI->SetVectorParameterValue(TEXT("Land_EnvFieldSize"),
-                                      FLinearColor(Land.LandEnvFieldSize.X, Land.LandEnvFieldSize.Y, 0.f, 0.f));
-    }
-    MPCI->SetScalarParameterValue(TEXT("Land_EnvFieldActive"), Land.LandEnvFieldActive);
-}
-
 void UThermalSensor::ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValues& Out) const
 {
     UWorld* World = GetWorld();

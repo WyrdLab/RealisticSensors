@@ -1221,9 +1221,7 @@ public:
      * once and does not wait, and logs one Warning when that ask found a material shader map being built or jobs
      * remain to be built after it. Either way, maps nothing is building (a material that does not compile) are not
      * waited for and are named in a Warning of their own (RS ADR-0053, decision 11). Read at each such
-     * sensor's first capture of a recording. Material-mode thermal makes this step after its material swap, in place
-     * of the shader step it had of its own, so the switch governs that too: off, its pass is no longer waited for
-     * (RS ADR-0053, decision 10). Editor builds only: a packaged game builds no shader at run time and never
+     * sensor's first capture of a recording. Editor builds only: a packaged game builds no shader at run time and never
      * reads it. `Config`, like LabelPalette (bWaitForShadersAtRecordingStart=False under the same section). No RPC sets
      * it, and no output file records it.
      */
