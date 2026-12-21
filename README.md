@@ -31,7 +31,7 @@ partitioned world's fixed meshes into a packed form that has no mesh components.
 their components, so they cannot name, label or reach packed objects:
 
 - Segmentation leaves their pixels unlabelled, with no class and no instance.
-- Thermal in branch mode draws packed objects through their material's thermal switch, by their material's kind:
+- Thermal in material mode draws packed objects through their material's thermal switch, by their material's kind:
   with the values that kind shares, never at a temperature of their own or a held one. With no sun, three views of a
   large packed city matched the same city unpacked within 0.05 C in 99.8 to 99.97 % of the solid pixels where both
   runs saw the same surface (the traffic stood elsewhere).
@@ -44,11 +44,9 @@ their components, so they cannot name, label or reach packed objects:
   such as a skeletal one, does the same; one whose shape is measured does not).
   A packed object whose material has no thermal switch is drawn in its own look, which reads as a temperature and is
   none, and nothing at run time can tell: in that city one such wall read 1 C among walls at 20 C. The check is in the
-  editor: the scene tool's dry run (`Content/Python/thermal_branch_scene.py`) lists every material a map draws with no
+  editor: the scene tool's dry run (`Content/Python/thermal_scene_prepare.py`) lists every material a map draws with no
   switch, under `unswitched` in its `scene_result.json`; an empty list there means none. With untagged objects hidden
   (`UntaggedFallback = Hide`) packed objects are not drawn.
-- Thermal in material mode cannot swap their materials and draws them in the scene's own: every such pixel holds a
-  value, and the values are no temperatures.
 - Thermal in stencil mode gives their pixels no temperature (NaN): 97 % of the solid pixels of a street view there.
 - The left-out report does not list packed objects, and a packed object cannot be named in a call.
 
@@ -89,7 +87,7 @@ Sensor data analysis & fusion — moved to the standalone **RealisticSensorsForg
 | `UOpticalFlowSensor` | Flow vectors | Per-pixel scene velocity |
 | `UIMUSensor` | Motion data | Inertial Measurement Unit |
 | `ULiDARSensor` | Point clouds | Configurable laser scanner |
-| `UThermalSensor` | Temperature maps | Per-pixel apparent temperature in °C; `raw/` is clean, detector noise goes to `debug_measured_temp` only ([README_Thermal](ExternalAssets/docs/README_Thermal.md#clean-and-measured-channels)) |
+| `UThermalSensor` | Temperature maps | Per-pixel apparent temperature in °C; `raw/` is clean, detector noise goes to `debug_measured_temp` only ([README_Thermal](ExternalAssets/docs/README_Thermal.md#clean-and-measured-channels)). Material mode draws through the scene's own materials once the project is prepared with the scene tool ([README_Thermal](ExternalAssets/docs/README_Thermal.md#prepare-a-project-once)) |
 
 **A black RGB or depth-colour picture with `bUsingLumen` off.** The switch is misnamed: off does not turn
 Lumen off (the project's lighting method stays), it makes the camera keep no view state between frames, which

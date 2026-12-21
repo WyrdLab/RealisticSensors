@@ -1,6 +1,6 @@
 # 0055 — Thermal material mode: each pixel is checked against a distance picture taken with the scene's own materials
 
-> **Status: Accepted 2026-12-08 — the owner's decisions in the testbed's design for the thermal camera's drawing,
+> **Status: Replaced by ADR-0057 on 2026-12-21. Accepted 2026-12-08 — the owner's decisions in the testbed's design for the thermal camera's drawing,
 > part 1 ("the thermal camera takes the shape of things from the scene itself"), accepted on 2026-12-08 with two of
 > them restated, and the last two settled after the measuring, on 2026-12-09 (UTC).** The wording below is the
 > building session's; where a choice was the building session's and not the owner's it says so. Built on branch

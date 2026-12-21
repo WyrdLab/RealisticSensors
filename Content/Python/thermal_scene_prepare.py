@@ -19,7 +19,7 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      under /Game/) into `copy_folder`, named from its full path (/Engine/BasicShapes/BasicShapeMaterial ->
      Engine_BasicShapes_BasicShapeMaterial, so two materials of one name never share a copy), and points every slot of
      this map that used it at the copy. Each library that binds the original to a type gets the same binding for the
-     copy, so material mode and this mode read the copy as the original's type; a library the tool cannot save (not
+     copy, so the sensor reads the copy as the original's type; a library the tool cannot save (not
      under /Game/) refuses that material instead. A slot that draws an instance of such a material: each instance of
      its chain that the project cannot edit is copied too (named the same way, its library bindings copied), the
      copies chained onto the copy of the original, and the project's own instance nearest the original takes the top

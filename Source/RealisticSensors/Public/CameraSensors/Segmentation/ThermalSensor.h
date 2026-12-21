@@ -472,7 +472,7 @@ struct REALISTICSENSORS_API FThermalConfig
     /** On when this sensor is initialized: from then until it shuts down, vertex movement (World Position Offset: wind
      *  on leaves and grass) is off on every static and skinned mesh of the world, in EVERY sensor's picture, including
      *  meshes made later (landscape grass); each mesh gets its own setting back when the last such sensor shuts down
-     *  (UVertexMotionHoldSubsystem, RS ADR-0055). For pictures in which leaves and grass stand still in every camera.
+     *  (UVertexMotionHoldSubsystem, RS ADR-0057). For pictures in which leaves and grass stand still in every camera.
      *  Default false: the world keeps its movement. It holds for the whole recording: a change on a started
      *  sensor has no effect until the sensor is initialized again, and logs a Warning that says so. The value in force
      *  is written to sensor_config.json as `thermal_config.world_position_offset_disabled`. Game and play-in-editor
@@ -1104,17 +1104,17 @@ protected:
      *  wait to `Stage` — the render-thread + GPU cost of the pass just submitted. No-op otherwise. */
     void DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndOfFrameUpdatesFirst = false);
 
-    /** ADR-0055, at initialization: Config.bDisableWorldPositionOffset as it stands now is in force until the sensor
+    /** ADR-0057, at initialization: Config.bDisableWorldPositionOffset as it stands now is in force until the sensor
      *  shuts down (bVertexMotionHeld): on, the world's vertex movement is held off for this sensor
      *  (UVertexMotionHoldSubsystem::Acquire); off, this sensor holds nothing. A world with no hold (not a game or
      *  play-in-editor world) holds nothing, with a Warning when the setting is on. */
     void TakeVertexMotionSetting();
 
-    /** ADR-0055, at shutdown: this sensor's hold of the world's vertex movement given up (the last holder gives every
+    /** ADR-0057, at shutdown: this sensor's hold of the world's vertex movement given up (the last holder gives every
      *  mesh its own setting back). */
     void GiveUpVertexMotionSetting();
 
-    /** ADR-0055, at each capture: a Warning when Config.bDisableWorldPositionOffset was changed since the sensor started
+    /** ADR-0057, at each capture: a Warning when Config.bDisableWorldPositionOffset was changed since the sensor started
      *  and differs from the value in force (it acts from the next initialization), once per change; a Log line when it
      *  is back to the value in force. */
     void WarnOnLiveVertexMotionChange();
@@ -1285,7 +1285,7 @@ protected:
     /** Async readback for ThermalIdRT. */
     TUniquePtr<FSensorAsyncReadback> ThermalIdAsyncReadback;
 
-    /** ADR-0055: Config.bDisableWorldPositionOffset as taken at this sensor's initialization, in force until it shuts
+    /** ADR-0057: Config.bDisableWorldPositionOffset as taken at this sensor's initialization, in force until it shuts
      *  down (false while not initialized, and in a world with no hold). What sensor_config.json states. */
     bool bVertexMotionHeld = false;
 

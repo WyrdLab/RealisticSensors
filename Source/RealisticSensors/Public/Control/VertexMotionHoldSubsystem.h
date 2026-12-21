@@ -1,6 +1,6 @@
 // VertexMotionHoldSubsystem.h — vertex movement held off on every mesh of a world while a sensor asks for it.
 //
-// A thermal sensor with Config.bDisableWorldPositionOffset (RS ADR-0055) asks for it, for pictures in which leaves and
+// A thermal sensor with Config.bDisableWorldPositionOffset (RS ADR-0057) asks for it, for pictures in which leaves and
 // grass stand still in every camera. While the hold lives, every static and skinned mesh component of the world draws
 // without its vertex movement, in every view.
 #pragma once
@@ -14,7 +14,7 @@ class UMeshComponent;
 
 /** Holds vertex movement (World Position Offset) off on every static and skinned mesh component of its world while
  *  at least one holder asks for it, and gives each component it turned off its own setting back when the last holder
- *  leaves (RS ADR-0055).
+ *  leaves (RS ADR-0057).
  *
  *  It turns a component off through the component's own setter (SetEvaluateWorldPositionOffset), so the engine draws
  *  the mesh without its movement in every view: every sensor, the main view, shadows. A component that was already

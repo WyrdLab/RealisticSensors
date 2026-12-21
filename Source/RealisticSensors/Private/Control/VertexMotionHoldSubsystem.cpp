@@ -66,7 +66,7 @@ void UVertexMotionHoldSubsystem::Acquire(const UObject* Holder)
         const int32 Turned = Sweep();
         UE_LOG(LogRealisticSensors, Log,
             TEXT("VertexMotionHold: the hold on %s is taken over by %s (its holders before were gone): %d components "
-                 "turned off (RS ADR-0055)"),
+                 "turned off (RS ADR-0057)"),
             *GetNameSafe(GetWorld()), *GetPathNameSafe(Holder), Turned);
         return;
     }
@@ -81,7 +81,7 @@ void UVertexMotionHoldSubsystem::Acquire(const UObject* Holder)
     const int32 Turned = Sweep();
     UE_LOG(LogRealisticSensors, Log,
         TEXT("VertexMotionHold: vertex movement held off on every static and skinned mesh of %s, for %s: %d "
-             "components turned off; meshes made later are turned off before every render (RS ADR-0055)"),
+             "components turned off; meshes made later are turned off before every render (RS ADR-0057)"),
         *GetNameSafe(GetWorld()), *GetPathNameSafe(Holder), Turned);
 }
 
@@ -157,7 +157,7 @@ void UVertexMotionHoldSubsystem::HandlePreSendAllEndOfFrameUpdates(UWorld* InWor
     {
         const int32 Turned = Sweep();
         UE_CLOG(Turned > 0, LogRealisticSensors, Verbose,
-            TEXT("VertexMotionHold: %d components made since the last render turned off (RS ADR-0055)"), Turned);
+            TEXT("VertexMotionHold: %d components made since the last render turned off (RS ADR-0057)"), Turned);
     }
 }
 
@@ -183,7 +183,7 @@ void UVertexMotionHoldSubsystem::EndHold()
     {
         UE_LOG(LogRealisticSensors, Log,
             TEXT("VertexMotionHold: the hold on %s ended: %d components have their vertex movement back (%d were "
-                 "turned off, the rest are gone or were turned on again by others) (RS ADR-0055)"),
+                 "turned off, the rest are gone or were turned on again by others) (RS ADR-0057)"),
             *GetNameSafe(GetWorld()), GivenBack, HeldComponents.Num());
     }
     HeldComponents.Empty();

@@ -1,5 +1,5 @@
 // ThermalMotionHoldTests.cpp — vertex movement (World Position Offset) held off on every mesh of a world while a
-// thermal sensor asks for it (RS ADR-0055).
+// thermal sensor asks for it (RS ADR-0057).
 //
 // PURPOSE
 // A thermal sensor setting, Config.bDisableWorldPositionOffset: from the start of a sensor started with it on to its

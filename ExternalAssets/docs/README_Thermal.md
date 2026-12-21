@@ -4,7 +4,7 @@
 
 Camera sensor that outputs synthetic LWIR (8–14μm) thermal infrared imagery. Maps semantic class stencil values to physically-motivated apparent temperatures using Stefan-Boltzmann radiance calculations with per-class emissivity, solar loading, and environment reflection.
 
-Reuses the same stencil pipeline as the Semantic Segmentation sensor — if segmentation is already configured, the thermal sensor works with zero additional scene preparation.
+In its default stencil mode it reuses the same stencil pipeline as the Semantic Segmentation sensor — if segmentation is already configured, the thermal sensor works with zero additional scene preparation. Material mode draws per-pixel thermal values through the scene's own materials, once a project has been prepared with the scene tool ("Material Mode" below).
 
 ## Post Data Analysis
 **As a first step to analyzing the sensor data, use the specific sensor python workflow → See the RealisticSensorsForge repo (rsforge CLI)**
@@ -326,11 +326,73 @@ This sensor is designed to produce *physically plausible* LWIR imagery for ML tr
 | **255 stencil ID limit** | Shared with segmentation; auto-allocation uses IDs from 255 downward | Sufficient for most scenes; logs error if pool exhausted |
 | **Solar reflection invisible to LWIR** | Sun heats surfaces (modeled) but reflected sunlight is shortwave, not LWIR | Physically correct — LWIR cameras do not see solar specular |
 
-## Material Mode (M3.10) — Sub-mesh thermal variation
+## Material Mode — per-pixel thermal from the scene's own materials
 
-By default the thermal sensor runs in **stencil mode** (described above): one stencil byte per pixel → 256-entry LUT lookup → Stefan-Boltzmann. Same ε / α_s / IsFixed values for every pixel of a given class.
+By default the thermal sensor runs in **stencil mode** (described above): one stencil byte per pixel → 256-entry LUT lookup → Stefan-Boltzmann. Same ε / α_s / IsFixed values for every pixel of a given class. Stencil mode needs no preparation.
 
-**Material mode** swaps each visible mesh's materials for a thermal material during the capture, which delivers PER-PIXEL thermal data, including textures for sub-mesh variation. Closes the only credible gap gz-sim's `thermal_camera` had on this sensor.
+**Material mode** draws the thermal picture with the scene's own materials (RS ADR-0057). Each material carries a
+**switch** and a **thermal side**, put there once by the scene tool. In the thermal camera's own view the switch draws
+the thermal side, which writes per-pixel thermal values; every other camera and the main view draw the material as
+before. No material is swapped. So a surface keeps its own shape in thermal: a leaf card's cut-out holes, a
+two-sided or one-sided surface, a material that moves its vertices in the wind or pushes its depth are drawn in
+thermal where the colour and label cameras draw them. Per-pixel thermal values include textures for sub-mesh
+variation.
+
+### Prepare a project once
+
+Material mode draws only materials that carry the switch. Run the scene tool on every map a material-mode thermal
+camera records, before the first recording, and again after adding content:
+
+```
+UnrealEditor.exe <uproject> -stdout -unattended -nosplash -RenderOffscreen -NoLiveCoding \
+    '-ExecCmds=py <plugin>/Content/Python/thermal_scene_prepare.py'
+```
+
+It reads `<out>/scene_config.json` (`<out>`: `$RS_THERMAL_SCENE_OUT`, else the project's `Saved/thermal_scene`):
+
+```json
+{"maps": ["/Game/Maps/MyMap"], "copy_folder": "/Game/ThermalCopies",
+ "libraries": ["/Game/Thermal/DA_MyLibrary"], "materials": [], "folders": [], "not_surfaces": [],
+ "backup_dir": "C:/backups/thermal", "build": true, "dry_run": false}
+```
+
+and writes `<out>/scene_result.json`: every material it edited or refused (with the reason), every file it backed up
+and saved, and per map the materials it still draws that carry no switch (`unswitched`). The editor exits 0 whatever
+happens: read the result file. In short, the tool:
+
+- edits each base material the maps draw: a `ThermalColumn` parameter (the material's thermal type from the
+  libraries), the thermal side, and the switch between the material's own colour, metal, specular, roughness,
+  emissive and opacity and its pins. Everything else of the material (normal, cut-out, vertex and depth offsets) stays
+  as it is;
+- copies into `copy_folder` a base material the project cannot edit (the engine's, another plugin's) and points the
+  maps' slots at the copy;
+- sets the usage flags each edited material needs, so a packaged game has the shaders it draws;
+- edits a landscape's material (below), and, with `materials` and `folders`, materials no map places that the game
+  sets at run time;
+- tags a component RS_ThermalNotSurface when one of its materials is named in `not_surfaces` (a sky dome whose
+  material does not say it is a sky);
+- backs up every file it changes before it saves it, into `backup_dir`, and saves nothing outside `/Game/`.
+
+With `"dry_run": true` it changes nothing and reports what it would do; its `unswitched` list is every material a map
+draws with no switch. `"build": true` first builds the plugin's own assets of the thermal side
+(`Content/Python/thermal_scene_build.py`). The way back is `Content/Python/thermal_scene_restore.py <backup_dir>`, plain
+Python with the editor closed: it checks every file first and changes nothing unless every check passes. A small
+project takes minutes; a large city scene took about 45 minutes.
+
+The tool refuses, and names with the reason: a material that is not a surface material, a sky material, a material
+whose edit fails to compile or passes the engine's
+limit of 64 textures, an alpha-holdout material, a slot of a component the actor's construction script makes, of a
+packed level actor or of a distance-view (HLOD) actor (the change would not be kept there).
+
+**What a sensor does with a material that was not prepared.** It leaves every component that draws it out of the
+thermal picture (what is behind shows), never draws it in its own look, and says so: a Warning at the first
+capture that leaves a surface out, `ThermalSensor[material] <sensor>: <n> component(s) left out of the thermal
+picture: a material they draw has no thermal switch ... Run the scene tool ...`, naming the first components and
+materials, and a log line `... now <n> component(s) left out` when the count changes. The RPC `get_thermal_left_out`
+lists every left-out component of the world's material-mode sensors with the material and the reason. A material that
+lacks a usage flag a component needs is left out the same way (the engine would draw it with its default material).
+In editor runs the sensor also leaves out a material whose switched pin still compiles its old constant, or whose
+pins the switch does not feed, and names the scene tool as the fix.
 
 ### Enable
 
@@ -341,30 +403,37 @@ rs.attach_sensor(actor, "ThermalSensor", config={
 })
 ```
 
-Or in the editor: `Config → Source → SourceMode = Material`.
+Or in the editor: `Config → Source → SourceMode = Material`. A material-mode sensor's `sensor_config.json` says
+`"thermal_draw": "scene_materials"`.
+
+Project settings (Realistic Sensors: Thermal Material Mode, saved in `DefaultGame.ini`): the custom primitive data
+slot that carries an object's row (`RowSlot`, 35) and the bit of the view's post-process user flags that turns the
+thermal side on (`ViewUserFlagBit`, 7). A project whose own materials read that slot, or whose post-process volumes
+set that bit, must move it; both are built into the plugin's functions, so a change needs `thermal_scene_build.py`
+and a recompile of every edited material.
 
 ### How it works
 
-1. **One render of the temperature picture per capture.** The stencil image of stencil mode is neither drawn nor read
-   back. Before it, by default, a distance picture with the scene's own materials (the true-depth check, below).
-   Two renders are optional: a depth picture taken from the sun just before the temperature picture
-   (`bThermalUsesSunShadowDepthMap`, RS ADR-0014), and the material-type picture just after it
-   (`debug_material_type`, RS ADR-0023).
-2. **The swap.** For that render, every visible mesh's material slots get a `UMaterialInstanceDynamic` (MID: a copy
-   of a material with its own parameter values) of `M_ThermalPass`; the original materials are put back right
-   after. The landscape is not swapped: a landscape set up for thermal has `M_ThermalLandscape` as its own material
-   (the scene's author assigns it), which draws thermal values only while the scene collection's
-   `ThermalPassActive` is 1, during this render.
-3. **What each MID holds.** Set when the MID is made: `Emissivity`, `SolarAbsorptivity`, `IsFixed` and
-   `FixedTemperature_C` (an actor's own MID gets its emissivity and absorptivity again before each capture).
-   Pushed before each capture: `BaseT_C`, the surface's bulk temperature (its level, see "Levels" below);
-   `SolarGain_C`, the environment's solar surface gain times the sun's atmospheric factor (0 at night) and a
-   dilution factor that comes back with the surface's level; `SkyOpenness`, the environment's sky openness (an
-   actor's thermal component can lower it with `svf=`); and `PatternMean`, the `m` its level is solved with. An
-   actor's own MID reads the environment at the actor, a shared MID (one per class, type or the ambient pool) at the
-   sensor. Optional: a texture, `ThermalDataTex`, for sub-mesh
-   variation.
-4. **The material computes the surface temperature per pixel.** A fixed surface reads `FixedTemperature_C`; a
+1. **One render of the temperature picture per capture**, in which the view's flag bit turns every switch to the
+   thermal side. The stencil image of stencil mode is neither drawn nor read back. Two renders are optional: a depth
+   picture taken from the sun just before the temperature picture (`bThermalUsesSunShadowDepthMap`, RS ADR-0014), and
+   the material-type picture just after it (`debug_material_type`, RS ADR-0023).
+2. **Rows, columns and the table.** Every drawn component carries a row number in its custom primitive data
+   (`RowSlot`); every material carries a column (`ThermalColumn`: 0 = no type, 1 + i = the library's type i). Two
+   tables, written whole before each capture, give a pixel its values: the index (row, column) → a value line, and the
+   values, one line per value set plus line 0, the scene line (the sun, its shadow, the terrain). The rows belong to
+   the world and are shared by every material-mode sensor of it. They are worked out again only when the world
+   changes (an actor, a component, a visibility, a label): the log line `ThermalSensor[material] <sensor>: rows
+   resolved ...` says what and why.
+3. **What a value set holds.** `Emissivity`, `SolarAbsorptivity`, `IsFixed` and `FixedTemperature_C`; pushed before
+   each capture: `BaseT_C`, the surface's bulk temperature (its level, see "Levels" below); `SolarGain_C`, the
+   environment's solar surface gain times the sun's atmospheric factor (0 at night) and a dilution factor that comes
+   back with the surface's level; `SkyOpenness`, the environment's sky openness (an actor's thermal component can lower
+   it with `svf=`); `PatternMean`, the `m` its level is solved with; and the nearby heat sources of an actor's own set.
+   An actor's own set reads the environment at the actor, a shared set (one per class, type or the ambient pool) at
+   the sensor. Each set is held in a dynamic instance of `M_ThermalPass`, which is never drawn: its values are copied
+   into the set's line. Optional: a texture, `ThermalDataTex`, for sub-mesh variation.
+4. **The thermal side computes the surface temperature per pixel.** A fixed surface reads `FixedTemperature_C`; a
    textured one reads its texture (below). Otherwise:
 
    ```
@@ -373,127 +442,51 @@ Or in the editor: `Config → Source → SourceMode = Material`.
 
    `saturate(N·Sun)` is how squarely the pixel faces the sun. `ShadowVis` is 1 in the open and lower in a cast
    shadow when the sensor renders the depth picture from the sun. `PatternMean` is the mean of that sun term over the
-   object's own shape. Where it is measured (an actor's own MID, the landscape) the pattern averages to zero and
-   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared MID's level is solved for a flat
-   surface facing up, and the MID subtracts that same value, `sin(elevation)` (with no directional source, 0.25,
+   object's own shape. Where it is measured (an actor's own set, the landscape) the pattern averages to zero and
+   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared set's level is solved for a flat
+   surface facing up, and the set subtracts that same value, `sin(elevation)` (with no directional source, 0.25,
    which then renders nothing: the term is multiplied by a sun visibility of 0). Once the level has settled under
-   that sun, every pixel reads what it would on a measured MID; a flat mesh facing up and unshadowed averages to
+   that sun, every pixel reads what it would on a measured set; a flat mesh facing up and unshadowed averages to
    its level, a mesh of another shape averages below it. While the level holds another hour's share (the hour
    changed under a frozen clock with no solve, or a pinned level), a mesh that is not flat reads too cold
    (RS ADR-0027, the amendment of 2026-12-21). Small details are added on top:
-   creases and noise on every path, and the pattern of nearby heat sources on an actor's own MID.
+   creases and noise on every path, and the pattern of nearby heat sources on an actor's own set.
 5. **Output**, RGBA on a 16-bit float render target: **R = ε, G = T_surface (°C), B = the pixel's sky-view factor,
    A = validity**. B is `min(SkyOpenness, saturate((1 + N·up) / 2))`: how much sky a surface tilted like this pixel
    sees, capped by the environment's openness (RS ADR-0032). The engine cuts a material's emissive colour at 0, so
    the sign of a temperature below 0 °C is carried in B (the exact layout: `Thermal/ThermalPixelDecode.h`).
-   `MF_ThermalEncode` writes it, for both plugin materials; a material of your own that fills the channels without
-   that function reads 0 °C for every surface below 0 °C. The landscape's material writes into the same
-   channels from the collection's `Land_*` values; its B is one value for the whole landscape (`Land_SkyView`, the
-   environment's sky openness), not a per-pixel tilt.
 6. **On the CPU**, each pixel is decoded (`Thermal/ThermalPixelDecode.h`) and its apparent temperature computed: its
    own emission plus the reflected sky (8–14 µm, at the tilt read from B) and ground ("Thermal Model" above); the
    detector stages then make the measured copy. A pixel where nothing was drawn reads the 8–14 µm sky temperature.
 
-The scene collection `MPC_ThermalScene` carries only what is the same for the whole scene: the sun
-(`Sun_Direction_Toward`, `Sun_Temperature_K`, `Sun_Visibility`), the depth picture's values when it is used, the
-true-depth check's switch and tolerances (`TrueDepth_Params`, written by each sensor before its renders), and the
-landscape's (`ThermalPassActive`, `Land_*`). Air temperature, solar gain and sky openness vary from place to place,
-so they go into each MID instead.
+**What the picture draws, and what it keeps out.**
 
-### The true-depth check: leaf cards, back faces, see-through surfaces
+- Every surface whose materials carry the switch, as its own material shapes it: holes, back faces, vertex movement
+  and depth offsets as in the other cameras.
+- See-through surfaces (glass, water) are drawn solid: long-wave infrared does not see through them. The nearest
+  see-through surface is the one drawn.
+- Not surfaces, kept out so that what is behind shows (or the sky model): effects, sprites, clouds, sky spheres and
+  sky materials, decals, and meshes made only of light-like (additive or modulated) materials. A light-like slot of a
+  surface adds nothing. The log lines `... component(s) are not surfaces and are kept out ...` name them.
+- A landscape built on the plugin's landscape functions (`MF_Thermalize`, `MF_ThermalEnvT`) draws its thermal look
+  from the table's scene line. An ordinary landscape material gets the switch from the scene tool, as a mesh's
+  material does, and the terrain draws one value set for each material it draws (its type from the library, else its
+  actor's, else the general one).
+- Under `UntaggedFallback = Hide` an untagged mesh is not drawn unless the material library gives one of its slots a
+  type.
 
-The swap gives every mesh the one pass material, which knows nothing of the mesh's own material: a leaf card's holes
-come from its own material, and a surface has a back only where its own material is two-sided. So, by default, each
-material-mode thermal sensor first renders a **distance picture** from its own view while every mesh still wears its
-own material (its own picture, sized like the sensor; same pose, field of view, hidden and show-only lists). The pass
-material is two-sided, and a thermal pixel is kept only where its distance matches that picture (RS ADR-0055):
-
-- a leaf card's holes show what is behind them, or sky;
-- the back of a surface is drawn where the scene's own material is two-sided, and not where it is one-sided;
-- a slot whose own material is see-through (neither opaque nor masked: glass, water) is not in the distance picture,
-  so it skips the check and is drawn as a surface, as before (long-wave infrared does not see through glass or water);
-- the material-type picture (`debug_material_type`) gets the same check.
-
-**Switches** (console variables, read at every capture):
-
-| Console variable | Default | In the picture |
-|---|---|---|
-| `rs.Thermal.TrueDepth` | 1 | 0: no distance picture and no check. Leaf cards are drawn whole, both sides of every surface are drawn |
-| `rs.Thermal.TrueDepth.AbsTolCm` | 0.5 | the absolute tolerance, cm: a pixel is dropped where its distance differs from the picture's by more than `max(AbsTolCm, RelTol × its distance)` |
-| `rs.Thermal.TrueDepth.RelTol` | 0.0005 | the relative tolerance, a share of the pixel's distance (5 mm at 10 m) |
-| `rs.Thermal.TrueDepth.HoldMovingMeshes` | 1 | 0: moving meshes are not held still for the distance picture, and a Nanite tree in wind loses the leaf pixels the wind moved |
-| `rs.Thermal.TrueDepth.DepthShiftAllowanceCm` | 0 | the depth-shift allowance, cm, for a slot whose own material shifts its depth (below). 0: no allowance |
-
-**Leaves in the wind.** The pass material draws every mesh at rest; a scene's leaf material moves its vertices with
-the wind (World Position Offset). A moved leaf then stands at two distances, and the check would drop it. Two holds:
-
-- **Automatic, for the distance picture only** (`HoldMovingMeshes`): every moving Nanite and skeletal mesh is drawn at
-  rest in the distance picture, and no other sensor sees a change (run on a GPU for a Nanite mesh; a skeletal mesh is
-  built the same way and has not been run). A moving mesh of any other kind (an ordinary static
-  mesh, grass) cannot be held this way: without the setting below it loses, in thermal, every pixel the wind moved
-  further than the tolerance, so a non-Nanite tree in wind is patchy.
-- **The setting `Config.bDisableWorldPositionOffset`** (off by default): vertex movement is off on every static and
-  skinned mesh of the world, in EVERY sensor and the main view, from the thermal sensor's initialization to its
-  shutdown, meshes made later (landscape grass) included. Then no static or skinned mesh sways (a mesh of another kind, or a
-  material set to always evaluate its offset, still moves), and thermal keeps every leaf and agrees with the other
-  sensors leaf for leaf. It holds for the whole recording: set it before the sensor starts; a
-  change on a started sensor has no effect until the sensor is initialized again (a session change does that when its
-  size was set between the sessions) and logs a Warning. The thermal sensor's own `sensor_config.json` states the value it was
-  initialized with, `thermal_config.world_position_offset_disabled`; the files of the other sensors, which are drawn
-  held too, do not record it. Game and play-in-editor worlds only.
-
-Without the setting, leaves are drawn in thermal at rest while the colour and label cameras draw them swaying, as
-before this check.
-
-**Materials that shift their own depth.** A material can push its surface away
-from the camera as it draws (a Pixel
-Depth Offset), as some leaf materials do. The distance picture then holds the pushed depth, the pass material draws
-the surface where it really is, nearer, and the check drops it: such a leaf card is missing from thermal, and its
-pixels read as background. The allowance (`DepthShiftAllowanceCm`, off by default) lets such a slot through while the
-distance picture is farther than its pixel by up to the tolerance plus the allowance; on the near side, and for every
-other slot, the tolerance stays as it is. A slot counts as depth-shifting when its own material has a Pixel Depth
-Offset connected; the engine reads that from the material's graph, not its value, so a material whose offset is
-connected but 0 counts too, which costs nothing at allowance 0. What it costs above 0: a hole of such a slot
-(a card's cut-out) has no card in the distance picture, so there the picture holds whatever is behind. Where that
-lies within the allowance behind the card, the card's pixel passes and hides it. In the testbed's stage, with a plane
-10 cm behind a card: at allowance 0 and 5 cm every hole pixel shows the plane, at 25 and 100 cm every hole pixel
-shows the card. Something farther behind than the allowance still shows through the holes. The same rule reaches the
-card's solid pixels: where the scene shows an object in front of the card's pushed depth (a card pushed 20 cm, an
-object 10 cm behind it), the other cameras show the object and thermal draws the card over it when the allowance
-covers the gap. That follows from the rule and has not been run in a stage. A shift larger than the
-allowance still loses the pixels (a 50 cm shift at 25 cm lost every leaf pixel there).
-
-**Log lines to read** (each once per sensor and again at every change; `<owner>.<component>` names the sensor):
-
-- `ThermalSensor[<owner>.<component>]: true-depth check on (abs 0.5 cm, rel 0.000500000024, depth-shift allowance 0 cm)
-  (ADR-0055)`, or `... check off
-  (rs.Thermal.TrueDepth 0)`. A Warning `... asked for but OFF for this sensor` says the check cannot act (no distance
-  picture, or a scene collection without `TrueDepth_Params`): the picture is then drawn unchecked.
-- `ThermalSensor[<owner>.<component>]: moving meshes held still for the distance picture: <n> Nanite, <n> skeletal; <n>
-  moving meshes NOT held (...)`. A NOT-held count above 0 counts meshes with vertex movement that could not be held: where the wind
-  really moves them they lose their moved parts in thermal (one whose material moves nothing loses nothing).
-- `ThermalSensor[<owner>.<component>]: <n> depth-shifting slot(s): their own material has a Pixel Depth Offset; the
-  check gives them rs.Thermal.TrueDepth.DepthShiftAllowanceCm (ADR-0055)`: how many slots the swap found with such a
-  material, the world over (meshes out of the camera's view included).
-- `VertexMotionHold: vertex movement held off on every static and skinned mesh of <world>, ...` when the setting takes
-  hold, and `the hold on <world> ended ...` when the last such sensor shuts down.
-
-**Cost.** One more render per thermal frame (timing stage `true_depth` with `rs.Thermal.StageTiming 1`, the world's
-end-of-frame updates sent before the hold included); the automatic hold alone is the stage `true_depth_hold`.
-
-**Limits.**
-
-- A scene material that shifts its own depth (Pixel Depth Offset) by more than the tolerance plus the allowance loses
-  those pixels: a leaf card with such a material is missing from the thermal picture, and its pixels read as
-  background (what is behind does not show: the distance picture holds the card there). At
-  the default allowance, 0, that is every such shift above the tolerance (above).
-- Only the slot's own material's Pixel Depth Offset is seen. A surface moved away by other means (vertex movement,
-  displacement) gets no allowance.
-- The landscape keeps its own thermal material and is not checked.
-- Things that are not meshes (particles, splats) have no thermal value.
-- The sun's shadow map (`bThermalUsesSunShadowDepthMap`) is drawn with the pass material, so a leaf card casts a solid
-  shadow there.
-- A material set to always evaluate its World Position Offset is held by neither hold.
+**Leaves in the wind.** A leaf drawn by its own material sways in thermal as it does in every other camera. The setting
+**`Config.bDisableWorldPositionOffset`** (off by default) holds the world still for pictures in which leaves and
+grass must not move: vertex movement is off on every static and skinned mesh of the world, in EVERY sensor and the
+main view, from the thermal sensor's initialization to its shutdown, meshes made later (landscape grass) included.
+A mesh of another kind, or a material set to always evaluate its offset, still moves. It holds for the whole
+recording: set it before the sensor starts; a change on a started sensor has no effect until the sensor is
+initialized again (a session change does that when its size was set between the sessions) and logs a Warning. The
+thermal sensor's own `sensor_config.json` states the value it was initialized with,
+`thermal_config.world_position_offset_disabled`; the files of the other sensors, which are drawn held too, do not
+record it. Game and play-in-editor worlds only. Log lines: `VertexMotionHold: vertex movement held off on every
+static and skinned mesh of <world>, ...` when the setting takes hold, and `the hold on <world> ended ...` when the last
+such sensor shuts down.
 
 ### Levels
 
@@ -515,7 +508,7 @@ go. Stencil mode reads no level.
 | A slot with an inline per-slot override | one per distinct set of values, shared | the sensor |
 | An untagged mesh with no class from its tags (every untagged mesh under `UntaggedFallback = Ambient`) | one ambient level, shared | the sensor |
 | The landscape | one for the whole landscape; its material values are the sensor's `Config.LandscapeThermal` | the centre of the landscape's bounds |
-| Branch mode: a landscape whose ordinary material (not built on the plugin's landscape functions) the scene tool gave the switch | taken as a mesh slot's: its material's library type (shared), else its actor's `RS_Thermal=` value set (its own), else its actor's label class (shared), else the ambient one; never a level of the actor's measured shape. One for each material the landscape draws (its own, a per-LOD one, its hole material), whatever its paint: a value set per painted layer is not in this version. A streaming proxy of a partitioned landscape with no value set or label class of its own takes its main landscape actor's. On a shared set the landscape draws a line of its own that subtracts the level's own shape factor (the sun's height: the flat sheet the level is solved for), the same value the set's meshes subtract while a sun is up | as that level's |
+| A landscape whose ordinary material (not built on the plugin's landscape functions) the scene tool gave the switch | taken as a mesh slot's: its material's library type (shared), else its actor's `RS_Thermal=` value set (its own), else its actor's label class (shared), else the ambient one; never a level of the actor's measured shape. One for each material the landscape draws (its own, a per-LOD one, its hole material), whatever its paint: a value set per painted layer is not in this version. A streaming proxy of a partitioned landscape with no value set or label class of its own takes its main landscape actor's. On a shared set the landscape draws a line of its own that subtracts the level's own shape factor (the sun's height: the flat sheet the level is solved for), the same value the set's meshes subtract while a sun is up | as that level's |
 
 Not on a level: an actor whose thermal component owns its temperature (the component steps its own), and an actor
 with a texture and no thermal component (its `BaseT_C` is the air temperature at the actor). A surface with a fixed
@@ -553,7 +546,7 @@ equilibrium.
 RS_ThermalTex=/Game/Thermal/T_HotPipe.T_HotPipe
 ```
 
-Set this tag on an actor and the sensor's `RescanActor` builds a per-actor MID with `bUseThermalTexture=1` and the texture bound. The texture is a 16f single-channel — author it with raw °C values (37 for skin, 80 for engine bay, etc. — **NOT** Kelvin).
+Set this tag on an actor and the sensor's `RescanActor` builds a per-actor value set with `bUseThermalTexture=1` and the texture bound. The texture is a 16f single-channel — author it with raw °C values (37 for skin, 80 for engine bay, etc. — **NOT** Kelvin).
 
 `RS_Thermal=` (numeric or preset) continues to set scalar params. Combine both tags on the same actor: `RS_Thermal=` controls ε / α_s, `RS_ThermalTex=` overrides T_surface from texture instead of from the scalar formula.
 
@@ -561,8 +554,8 @@ Set this tag on an actor and the sensor's `RescanActor` builds a per-actor MID w
 
 | `UntaggedFallback`     | Effect                                                              |
 |------------------------|---------------------------------------------------------------------|
-| `StencilClass` (def.)  | Per-class MIDs built from the world's data asset; a mesh's class comes from its tags through the world (its actor's tag, else its own), never from a stencil |
-| `Ambient`              | One shared MID at default scalars (ε=0.95, α_s=0.5)                 |
+| `StencilClass` (def.)  | Per-class value sets built from the world's data asset; a mesh's class comes from its tags through the world (its actor's tag, else its own), never from a stencil |
+| `Ambient`              | One shared value set at default scalars (ε=0.95, α_s=0.5)           |
 | `Hide`                 | Untagged actors are not drawn (their pixels read as empty sky), unless the material library gives one of their slots a type |
 
 ### Per-slot thermal types: the material library
@@ -611,8 +604,16 @@ modelled yet.
 
 ### Plugin assets
 
-- **`M_ThermalPass`** at `/RealisticSensors/Materials/M_ThermalPass` — Unlit, opaque, two-sided, mesh-domain. Output emissive RGBA = (Emissivity, T_surface, sky-view factor, 1); a pixel that fails the true-depth check is pushed away and writes the background value.
-- **`MPC_ThermalScene`** at `/RealisticSensors/Materials/MPC_ThermalScene` — the scene values the sensor pushes before each capture: the sun (`Sun_Direction_Toward`, `Sun_Temperature_K`, `Sun_Visibility`), the true-depth check's `TrueDepth_Params` and the landscape's terms (`Land_*`).
+- **`MF_SensorSwitch`**, **`MF_ThermalSide`**, **`MF_ThermalScene`** at `/RealisticSensors/Materials/MaterialFunctions/`:
+  the switch, the thermal side and the scene values a landscape's thermal look reads. Built by
+  `Content/Python/thermal_scene_build.py`; do not edit by hand.
+- **`RT_ThermalBranchIndex`** and **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the two tables (the
+  layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load them, or finds them the wrong size, logs an Error
+  and draws no thermal picture.
+- **`M_ThermalPass`** at `/RealisticSensors/Materials/M_ThermalPass`: the parent of the instances that hold the value
+  sets. It is not drawn.
+- **`MPC_ThermalScene`** at `/RealisticSensors/Materials/MPC_ThermalScene`: the sun (`Sun_Direction_Toward`,
+  `Sun_Temperature_K`, `Sun_Visibility`) and the values of the sun's depth picture.
 
 ### Texture import settings
 
@@ -630,35 +631,52 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
 ### When to use which mode
 
 - **Stencil mode** (default): zero scene prep beyond existing seg setup; class-level granularity is sufficient; you want maximum performance (one capture pass).
-- **Material mode**: sub-mesh thermal variation needed (engine bays, gradient-temperature surfaces, painted thermal patterns); you have or will author thermal textures; willing to pay for swapping every visible mesh's materials at each capture and putting them back.
+- **Material mode**: per-pixel thermal (each pixel's sun, shade and sky view, levels that keep their heat, per-slot types, textures); every surface drawn with its own shape; worth preparing the project once with the scene tool.
 
 ### Limitations vs stencil mode
 
 | Limitation | Material mode | Stencil mode |
 |---|---|---|
+| Preparation | the scene tool, once per project and after new content | none beyond the labels |
 | Texture-driven sub-mesh variation | ✅ via `RS_ThermalTex=` | ❌ class-level only |
 | Per-class baseline | ✅ via StencilClass fallback | ✅ default |
-| 256-class limit | N/A (per-actor MIDs unbounded) | yes |
+| 256-class limit | N/A | yes |
 | Stencil pool exhaustion (>240 RS_Thermal overrides) | N/A | yes |
-| Capture passes per frame | 2 (the distance picture and the temperature picture; 1 with `rs.Thermal.TrueDepth 0`); one more for the material-type picture, one more for the sun's depth picture | 1 |
+| Capture passes per frame | 1; one more for the material-type picture, one more for the sun's depth picture | 1 |
 | Custom Depth-Stencil pass required | optional (StencilClass fallback uses it) | required |
-| A colour camera recording in the same world | ⚠ loses Lumen's bounce light while the thermal sensor captures (known fault, below) | no material swap, so the cause is absent (not measured) |
 
-**Known fault: a colour camera in the same world loses Lumen's bounce light.** Material mode sets every visible
-mesh's material before each capture and restores it after. Each `SetMaterial` re-creates the mesh's render state,
-and Lumen then discards the lighting it had cached for that mesh, so its indirect lighting never builds up while
-the thermal sensor captures. Measured on 2026-12-13 on a small test scene (UE 5.8, 1024 x 1024): the colour
-picture's mean fell by 5 to 7 levels of 255 and the meshes in view by 28 to 39; it recovered within two captures
-of detaching the thermal sensor; with `r.Lumen.DiffuseIndirect.Allow 0` there was no difference at all. A large
-outdoor scene showed no change, and why is not known. The thermal picture itself is not affected. Until the
-swap is replaced (planned), the ways around it are stencil mode, or recording colour in a session of its own.
+### Known limits
+
+- **Worlds packed by FastGeo.** A packed object has no component, so it carries no row: it is drawn by its material's
+  thermal type at a shared level, or in its own look when its material has no switch. The plugin's README, "Known
+  limits", says what each sensor does with packed objects and how to launch a world unpacked.
+- **A shared level held from another hour, or pinned.** A shared set draws the sun pattern of the present hour
+  about a level that holds another hour's share of the sun: a mesh that is not flat reads too cold until the level
+  has settled ("How it works", step 4).
+- **A pause at every recording start and stop in a very large world.** Each start and stop of a recording hands out
+  or takes back the world's instance numbers, and the thermal rows are then worked out again in full. In a large
+  unpacked city of about 37,000 components that takes about one second, each time; in a small scene it is not felt.
+- **A cost with no thermal camera.** Every prepared material carries the switch in its shader, so the passes that
+  shade materials do a little more work in every camera and the main view. In a large prepared city scene the
+  graphics card took about 0.25 ms more per frame with no thermal camera at all, in the passes that shade materials.
+- **Glass casts no shadow** in the sun's depth picture: that picture is drawn without see-through surfaces.
+- **A one-sided glass sheet seen from behind** is not drawn.
+- **Glass hotter than about 64 °C** can read up to about 0.06 °C high.
+- **A mesh part with no material at all** is left out of the thermal picture and listed (`get_thermal_left_out`).
+- **A few single pixels** in two of the plugin's test scenes differ from the picture of earlier versions by more than
+  0.05 °C; why is not known.
+- **One value set per landscape material**, whatever its paint: a value set per painted layer is not in this version.
+- **Not meshes** (particles, splats) have no thermal value.
+- **Refused by the scene tool** (above) means left out by the sensor: the slots of packed level actors,
+  construction-script and distance-view (HLOD) components that draw a material the project cannot edit, and
+  alpha-holdout materials.
 
 **Shaders before the first frame (editor runs).** In an editor run a thermal sensor, like a segmentation sensor, waits
 before a recording's first frame until the engine has built the shaders of every material it will draw, so frame 0 is
-not drawn with the engine's default material. In material mode it waits after it has put its own materials on the
-meshes. The wait, the switch that turns it off (`bWaitForShadersAtRecordingStart`) and what it does not cover are in
-README_Segmentation.md, "Shaders before the first frame (editor runs)", and RS ADR-0053. Material mode still declares
-frame 0 a warm-up frame (`warmup_frames` in `sensor_config.json`), a thermal transient this does not change.
+not drawn with the engine's default material. The wait, the switch that turns it off (`bWaitForShadersAtRecordingStart`)
+and what it does not cover are in README_Segmentation.md, "Shaders before the first frame (editor runs)", and RS
+ADR-0053. Material mode still declares frame 0 a warm-up frame (`warmup_frames` in `sensor_config.json`), a thermal
+transient this does not change.
 
 **The first frame after a camera move.** The first render of every thermal capture, in both modes, goes to
 the engine as a camera cut, so it is not culled by the occlusion results of the previous capture: the first frame
@@ -673,12 +691,6 @@ the camera — primitives fading in or out across a cull distance, and the pose 
 from — so an instanced-foliage pixel can differ from an older capture's away from any occlusion edge. Since
 2026-11-23 material mode's second render, the `debug_material_type` picture, is a camera cut too, so both pictures of
 a frame are made under the same conditions (ADR-0023).
-
-### Troubleshooting
-
-- **Material mode stops with "Consumed 2097152 lock free links".** The engine setting
-  `s.StreamableAssets.UseSimpleStreamableAssetManager=1` together with `-NoTextureStreaming` makes material mode's
-  material swap use up the engine's lock-free handles on a large scene; set the setting to 0 for material mode.
 
 ## References
 

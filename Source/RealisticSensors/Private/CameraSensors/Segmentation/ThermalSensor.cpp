@@ -7,7 +7,7 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Control/SensorWorldSubsystem.h"   // the world hands out the private numbers and holds the labels (RS ADR-0051)
 #include "Control/LandscapeGrassControl.h"  // ADR-0036: the frame's landscape-grass record
-#include "Control/VertexMotionHoldSubsystem.h"  // ADR-0055: Config.bDisableWorldPositionOffset, the world's hold
+#include "Control/VertexMotionHoldSubsystem.h"  // ADR-0057: Config.bDisableWorldPositionOffset, the world's hold
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
 #include "Landscape.h"                       // material mode: a streaming proxy's main landscape actor
 #include "LandscapeComponent.h"              // material mode: a landscape component's materials, its Nanite switch
@@ -341,7 +341,7 @@ void UThermalSensor::InitializeSensor()
         return;
     }
 
-    // ADR-0055: Config.bDisableWorldPositionOffset as it stands now, in force until the sensor shuts down; taken
+    // ADR-0057: Config.bDisableWorldPositionOffset as it stands now, in force until the sensor shuts down; taken
     // before the base writes sensor_config.json, which states it.
     if (!bIsInitialized)
     {
@@ -523,7 +523,7 @@ void UThermalSensor::TeardownSensor()
         Subsystem->RemoveLabelReader(this);
         Subsystem->RemoveLabelDefinitionUser(this);
     }
-    // ADR-0055: the setting held until the sensor shuts down; the last holder gives every mesh its movement back.
+    // ADR-0057: the setting held until the sensor shuts down; the last holder gives every mesh its movement back.
     GiveUpVertexMotionSetting();
 }
 
@@ -4522,7 +4522,7 @@ void UThermalSensor::TakeVertexMotionSetting()
     {
         UE_LOG(LogRealisticSensors, Warning,
             TEXT("ThermalSensor[%s.%s]: Config.bDisableWorldPositionOffset is on, but %s holds no vertex movement (only "
-                 "a game or play-in-editor world does): the world keeps its movement (ADR-0055)"),
+                 "a game or play-in-editor world does): the world keeps its movement (ADR-0057)"),
             *GetNameSafe(GetOwner()), *GetName(), *GetNameSafe(World));
     }
     if (!Hold)
@@ -4561,14 +4561,14 @@ void UThermalSensor::WarnOnLiveVertexMotionChange()
         UE_LOG(LogRealisticSensors, Warning,
             TEXT("ThermalSensor[%s.%s]: Config.bDisableWorldPositionOffset changed to %s on a started sensor: no effect "
                  "until the sensor is initialized again (it holds for the whole recording); the world's vertex movement "
-                 "stays %s for this sensor, and its sensor_config.json says so (ADR-0055)"),
+                 "stays %s for this sensor, and its sensor_config.json says so (ADR-0057)"),
             *GetNameSafe(GetOwner()), *GetName(), Config.bDisableWorldPositionOffset ? TEXT("true") : TEXT("false"),
             bVertexMotionHeld ? TEXT("held off") : TEXT("on"));
     }
     else
     {
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[%s.%s]: Config.bDisableWorldPositionOffset is back to %s, the value in force (ADR-0055)"),
+            TEXT("ThermalSensor[%s.%s]: Config.bDisableWorldPositionOffset is back to %s, the value in force (ADR-0057)"),
             *GetNameSafe(GetOwner()), *GetName(), Config.bDisableWorldPositionOffset ? TEXT("true") : TEXT("false"));
     }
 }
@@ -8052,7 +8052,7 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
     // skipping if this says anything else.
     ThermalObj->SetStringField(TEXT("spectral_mode"),
         StaticEnum<EThermalSpectralMode>()->GetNameStringByValue((int64)Config.SpectralMode));
-    // ADR-0055: this sensor holds the world's vertex movement off (every sensor's picture shows the meshes at rest).
+    // ADR-0057: this sensor holds the world's vertex movement off (every sensor's picture shows the meshes at rest).
     // The value IN FORCE, taken at the sensor's initialization, not the live Config field: a change on a started sensor
     // acts from its next initialization. Written always, on or off (false while not initialized).
     ThermalObj->SetBoolField(TEXT("world_position_offset_disabled"), bVertexMotionHeld);
