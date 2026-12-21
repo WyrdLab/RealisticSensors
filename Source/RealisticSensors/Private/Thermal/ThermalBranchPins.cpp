@@ -95,7 +95,7 @@ namespace RS::Thermal::Branch
     bool IsSwitchCall(const UMaterialExpression* Expression)
     {
         const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expression);
-        // The plugin's switch, named by its asset (Content/Python/thermal_branch_build.py, P_SWITCH).
+        // The plugin's switch, named by its asset (Content/Python/thermal_scene_build.py, P_SWITCH).
         static const FString SwitchPath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_SensorSwitch.MF_SensorSwitch");
         return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SwitchPath;
     }
@@ -194,7 +194,7 @@ namespace RS::Thermal::Branch
     FString DirectCollectionRead(const UMaterial& Material, const UMaterialParameterCollection* Collection)
     {
         if (!Collection) { return FString(); }
-        // The plugin's scene function, named by its asset (Content/Python/thermal_branch_build.py, P_SCENE).
+        // The plugin's scene function, named by its asset (Content/Python/thermal_scene_build.py, P_SCENE).
         static const FString ScenePath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalScene.MF_ThermalScene");
         TSet<const UMaterialFunctionInterface*> Seen;
         TFunction<FString(TConstArrayView<TObjectPtr<UMaterialExpression>>)> Walk =
@@ -486,7 +486,7 @@ namespace RS::Thermal::Branch
     bool IsSideCall(const UMaterialExpression* Expression)
     {
         const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expression);
-        // The plugin's thermal side (Content/Python/thermal_branch_build.py, P_SIDE).
+        // The plugin's thermal side (Content/Python/thermal_scene_build.py, P_SIDE).
         static const FString SidePath = TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide.MF_ThermalSide");
         return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SidePath;
     }

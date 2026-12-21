@@ -7,7 +7,7 @@
 #include "Control/ThermalEnvironment.h"   // FThermalEnvironment (resolved per-capture from the world)
 #include "Control/ThermalWorldSubsystem.h" // EThermalOwnerPhysicsClock (snapshotted per capture)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
-#include "Thermal/ThermalBranchTable.h"       // branch mode's index rows (FIndexBuilder)
+#include "Thermal/ThermalBranchTable.h"       // material mode's index rows (FIndexBuilder)
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
 #include "Thermal/ThermalSky.h"               // ADR-0032: FSkyTiltTable, the per-capture eps_w(β) table
 #include "Thermal/ThermalStageTiming.h"       // per-capture stage clock
@@ -1121,7 +1121,7 @@ protected:
 
     /** ADR-0014: render the sun-POV depth shadow map for this sensor's view (the world's thermal subsystem does it).
      *  @param ThermalSubsys        The world's thermal subsystem.
-     *  @param bDepthOnlyShowFlags  Render it with the thermal pass's show flags and no translucency (branch mode:
+     *  @param bDepthOnlyShowFlags  Render it with the thermal pass's show flags and no translucency (material mode:
      *                              its depth needs none of the lighting, post-processing or see-through work the
      *                              scene's own materials would bring); false keeps the capture's own (material mode). */
     void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
@@ -1645,7 +1645,7 @@ protected:
      * clock rate 0.
      */
     /** A member's level registered again at its actor, when it is gone, has no probe, or its probe is more than 1 m
-     *  from the actor, and cold-started when that register armed it (EnsureMemberMID's hit, shared with branch mode's
+     *  from the actor, and cold-started when that register armed it (EnsureMemberMID's hit, shared with
      *  FollowBranchMembers).
      *  @param MemberKey  The member's level key.
      *  @param Entry      Its entry (its Mat is registered).
@@ -1794,7 +1794,7 @@ private:
     /** Reads the packed-world kind per source mode (RealisticSensors.PackedWorld.Kind.ThermalFollowsTheMode). */
     friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
-    /** Branch mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
+    /** Material mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
      *  material carries the switch (.SeeThroughSolid), a heat-pattern texture's private copy is made once
      *  (.PrivateCopyOnce). */
     friend class FRSThermalBranchSeveralSensorsTest;
@@ -1810,7 +1810,7 @@ private:
     friend class FRSThermalBranchChangeCostTest;
     friend class FRSThermalBranchChangedActorsOnlyTest;
     friend class FRSThermalBranchLeavesOutUnfedPinsTest;
-    /** Branch mode: only the slots a section draws are judged (.DrawnSlotsOnly), a member's probe follows its actor
+    /** Material mode: only the slots a section draws are judged (.DrawnSlotsOnly), a member's probe follows its actor
      *  (.MemberFollowsMove), the left-out Warning is given once (.LeftOutWarnedOnce). */
     friend class FRSThermalBranchDrawnSlotsOnlyTest;
     friend class FRSThermalBranchMemberFollowsMoveTest;
@@ -1948,9 +1948,8 @@ private:
     void PushLandscapePassScalarsToMPC(bool bActive) const;
 
     /** The terrain's values of this capture: its level, its sun gain, sky view and pattern mean, and the weather
-     *  picture's rectangle (the picture is baked here, onto Config.EnvFieldRT, when the world has a landscape). Material
-     *  mode pushes them to MPC_ThermalScene (PushLandscapePassScalarsToMPC); branch mode writes them into the table's
-     *  scene line, where a landscape material reads them through MF_ThermalScene.
+     *  picture's rectangle (the picture is baked here, onto Config.EnvFieldRT, when the world has a landscape). They are
+     *  written into the table's scene line, where a landscape material reads them through MF_ThermalScene.
      *  @param Out  Its Land* fields are set; the others are left as they are. */
     void ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValues& Out) const;
 
@@ -2120,9 +2119,9 @@ private:
      *                     states kept yet) walks every actor. */
     void ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AActor>>* OnlyActors = nullptr);
 
-    /** Leave the world's shared rows (TWorldRows), at this sensor's teardown: the world's next branch-mode capture
+    /** Leave the world's shared rows (TWorldRows), at this sensor's teardown: the world's next material-mode capture
      *  hands the rows out again without this sensor's keys, and this sensor's own rows and lines are forgotten. The
-     *  last one to leave switches off the custom depth branch mode switched on and puts back the slots' own materials
+     *  last one to leave switches off the custom depth material mode switched on and puts back the slots' own materials
      *  in place of their private copies. */
     void LeaveBranchWorld();
 
@@ -2138,7 +2137,7 @@ private:
     /** An object's private copy of a slot's material, for a heat-pattern texture the table cannot carry: made once, the
      *  first time a resolve finds the slot reading a value set with a texture, and set on the slot; a later resolve finds
      *  it there and only points it at the texture when that changed. The slot gets its own material back when the
-     *  world's last branch-mode sensor leaves (LeaveBranchWorld). The copy is an instance of the slot's own material,
+     *  world's last material-mode sensor leaves (LeaveBranchWorld). The copy is an instance of the slot's own material,
      *  so every other view draws it as before; only the thermal side reads the texture. A slot that already holds a
      *  dynamic instance (one the game made) gets no copy: the texture is set on that instance, its own parameters kept
      *  (the engine takes no dynamic instance as a parent).
@@ -2172,11 +2171,11 @@ private:
      *  @param Reason  A short plain reason (a string literal: it is kept as a pointer). */
     void MarkBranchRowsDirty(const TCHAR* Reason);
     /** The landscape grass components the rows were resolved with (GrassComponentsHash): the engine builds and drops
-     *  them itself, telling no one, so a branch-mode capture compares them with the world's. */
+     *  them itself, telling no one, so a material-mode capture compares them with the world's. */
     uint64 BranchGrassHash = 0;
     /** The world's components as the last resolve left them (SceneComponentsHash), compared at every capture. */
     uint64 BranchSceneHash = 0;
-    /** Branch mode's check before each capture that the world is as the rows were resolved: sets bBranchRowsDirty
+    /** Material mode's check before each capture that the world is as the rows were resolved: sets bBranchRowsDirty
      *  when the label generation, the landscape's grass components or the world's components (SceneComponentsHash: a
      *  component added to or taken from any actor, a mesh or a material replaced on one) changed since. The engine
      *  tells no one of a component registered on an actor already in the world, nor of SetMaterial or SetStaticMesh,
@@ -2326,9 +2325,9 @@ private:
      *  @return False when every actor must be walked instead (no states kept, or more than an eighth of the actors and
      *          at least 64 changed). */
     bool FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor);
-    /** A member level's probe follows its actor in branch mode as material mode's swap walk makes it (EnsureMemberMID
-     *  at every capture): each member whose actor moved more than 1 m from its probe is registered again there
-     *  (RestampMemberIfMoved). Branch mode walks only on a change, and a move changes no row. Called per capture.
+    /** A member level's probe follows its actor: each member whose actor moved more than 1 m from its probe is
+     *  registered again there (RestampMemberIfMoved). The resolve walk runs only on a change, and a move changes no
+     *  row, so this runs per capture.
      *  Cost: one level look-up per member, and for each moved member a registration (the DEBT at EnsureMemberMID). */
     void FollowBranchMembers();
     /** The sensor's settings and its library's and palette's contents as a hash (their bytes, object references by
@@ -2337,7 +2336,7 @@ private:
     uint64 BranchSettingsHash() const;
     /** BranchSettingsHash at the last walk of every actor. */
     uint64 BranchSettingsHashAtResolve = 0;
-    /** Branch mode's left-out Warning is given once per sensor, by the first resolve that leaves a surface out; later
+    /** Material mode's left-out Warning is given once per sensor, by the first resolve that leaves a surface out; later
      *  arrivals are counted in a Log line at most every BranchLeftOutLogSeconds (an arriving traffic is not a Warning
      *  per car). The time of the last such line, and the count it gave. */
     double BranchLeftOutLoggedAt = -1.0;
@@ -2365,7 +2364,7 @@ public:
      *  @return The world's hash, the sum of the actors'. */
     static uint64 SceneActorHashes(const UWorld& World, TArray<TPair<TObjectKey<AActor>, uint64>>* OutPerActor);
 
-    /** What every branch-mode thermal sensor of a world left out of its thermal picture at its last resolve, as the
+    /** What every material-mode thermal sensor of a world left out of its thermal picture at its last resolve, as the
      *  RPC get_thermal_left_out answers it: {"sensors": [{"sensor", "resolved", "left_out": [{"object", "material",
      *  "reason"}]}]}. Built only on request; no part of a recording.
      *  @param World  The world whose sensors are listed.
@@ -2396,7 +2395,7 @@ private:
         const FThermalPooledSlot& ActorPooled = FThermalPooledSlot(),
         FThermalPooledSlot* OutPooled = nullptr);
 
-    /** Branch mode: the value set of a terrain whose ordinary material carries the switch, for one material it draws,
+    /** Material mode: the value set of a terrain whose ordinary material carries the switch, for one material it draws,
      *  taken as a mesh slot takes its type: the library's binding of the material (ResolvePerSlotMID's rung 3), else
      *  the actor's (ResolveMIDForMesh: its binding by name; in hide mode nothing more; the class of its own label tag),
      *  else the general values. A streaming proxy of a partitioned terrain with neither a binding nor a label class of
@@ -2411,7 +2410,7 @@ private:
     UMaterialInstanceDynamic* ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
         const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const;
 
-    /** Branch mode: the terrain's own line for a shared value set (BranchTerrainSets), made once per set. Its values
+    /** Material mode: the terrain's own line for a shared value set (BranchTerrainSets), made once per set. Its values
      *  are the set's but for PatternMean, read from the set's level key at every table write (BranchLineScalar): with
      *  a sun the same `m` the set itself holds, with no directional source the solve's 0 where the set keeps 0.25.
      *  @param Set  The shared value set.
@@ -2419,7 +2418,7 @@ private:
      *  @return The instance that holds the terrain's line of the set. */
     UMaterialInstanceDynamic* BranchTerrainSet(UMaterialInstanceDynamic& Set, const FThermalLevelKey& Key);
 
-    /** Branch mode: one value of a value line, as the values table is written. A terrain's line of a shared set
+    /** Material mode: one value of a value line, as the values table is written. A terrain's line of a shared set
      *  (BranchTerrainSets) reads its set's values, but for PatternMean: the shape factor its set's level is solved with
      *  now (UThermalWorldSubsystem::ComputeLevelSolarShapeFactor).
      *  @param LineMID  The instance a value line holds.

@@ -1,4 +1,4 @@
-r"""thermal_branch_restore.py — the way back from the scene tool of branch mode (thermal_branch_scene.py).
+r"""thermal_scene_restore.py — the way back from the thermal scene tool (thermal_scene_prepare.py).
 
 The scene tool backs up every file it changes into its backup folder before it saves, and records in that folder's
 manifest.json, per file it backed up, the sha256 of the original and the sha256 the tool LEFT in it, and per file it
@@ -21,7 +21,7 @@ starts a new manifest (and backs up the files as they are then).
 Plain Python, no editor. Close the editor first: it holds the files it loaded, and would save its own copies over the
 restored ones.
 
-    python thermal_branch_restore.py <backup_dir> [--project <project dir>] [--force]
+    python thermal_scene_restore.py <backup_dir> [--project <project dir>] [--force]
 
 `--project` defaults to the project the manifest names (as the editor wrote it: on WSL, give the project's path
 there). Writes <backup_dir>/restore_result.json and prints it; exits 0 when every file was restored and checked, 1 when

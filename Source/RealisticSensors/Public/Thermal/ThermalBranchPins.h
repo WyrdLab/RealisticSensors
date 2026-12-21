@@ -82,7 +82,7 @@ namespace RS::Thermal::Branch
 
     /**
      * The first value of a collection that a material's graph reads directly, not through MF_ThermalScene: its own
-     * graph and every function it calls, at any depth (MF_ThermalScene itself excepted). Branch mode accepts a
+     * graph and every function it calls, at any depth (MF_ThermalScene itself excepted). Material mode accepts a
      * landscape only when its thermal look reads every value of MPC_ThermalScene through MF_ThermalScene (the table's
      * scene line): the collection is not written for one capture's view, so a direct read would draw another view's
      * values.
@@ -133,7 +133,7 @@ namespace RS::Thermal::Branch
 #endif
 }
 
-/** The scene tool's door to what editor Python cannot reach (Content/Python/thermal_branch_scene.py): the switched
+/** The scene tool's door to what editor Python cannot reach (Content/Python/thermal_scene_prepare.py): the switched
  *  pins' "use constant" flag, a material's compile errors once its shaders have finished compiling, and an
  *  instance's opacity mask clip value override. */
 UCLASS()
@@ -148,7 +148,7 @@ public:
      * @param Material  The base material; none gives none.
      * @return Their names ("Specular", "EmissiveColor"); empty when the switch reaches every pin.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<FString> SwitchedPinsDrawingTheirConstant(UMaterial* Material);
 
     /**
@@ -156,7 +156,7 @@ public:
      * @param Material  The base material; none clears nothing.
      * @return The names of the pins cleared.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<FString> ClearConstantOnSwitchedPins(UMaterial* Material);
 
     /**
@@ -167,7 +167,7 @@ public:
      * @param Material  The base material; none gives one error.
      * @return The errors; empty when it compiled.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<FString> CompileErrorsWhenCompiled(UMaterial* Material);
 
     /**
@@ -177,7 +177,7 @@ public:
      * @param Value     The clip value.
      * @return True when it changed; false when it carried that override already.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static bool SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, float Value);
 
     /**
@@ -190,7 +190,7 @@ public:
      * @param Expression  An expression of its graph; another changes nothing.
      * @return True when it was taken out.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static bool DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression);
 
     /**
@@ -206,7 +206,7 @@ public:
      * @param Set       A Set Material Attributes node of its graph, unwired.
      * @return Empty when wired; else why not (nothing is changed then, but for wires made before the failure).
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static FString WireSwitchAroundAttributes(UMaterial* Material, UMaterialExpression* Break, UMaterialExpression* Switch,
                                               UMaterialExpression* Set);
 
@@ -216,7 +216,7 @@ public:
      * @param Material  The base material; none gives every pin.
      * @return Their names ("BaseColor", "EmissiveColor"); empty when the switch feeds every one.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<FString> SwitchedPinsNotFedBySwitch(UMaterial* Material);
 
     /**
@@ -226,7 +226,7 @@ public:
      * @param Landscape  The landscape (or one of its proxies); none gives 0.
      * @return The outdated grass maps; 0 for a landscape without grass.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static int32 OutdatedGrassMaps(ALandscapeProxy* Landscape);
 
     /**
@@ -238,7 +238,7 @@ public:
      * @param Component  The component; none gives "".
      * @return "instance", "native", "blueprint" or "construction script"; "" for none.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static FString ComponentCreationMethod(UActorComponent* Component);
 
     /**
@@ -247,7 +247,7 @@ public:
      * @param World  The world; none gives false.
      * @return True for a partitioned world.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static bool IsPartitionedWorld(UWorld* World);
 
     /**
@@ -260,7 +260,7 @@ public:
      * @param Desc      The description each node added carries (how the scene tool knows its own nodes).
      * @return Empty when routed; else why not (nothing is changed then).
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static FString WireThinTranslucentThroughSwitch(UMaterial* Material, const FString& Desc);
 
     /**
@@ -268,7 +268,7 @@ public:
      * @param Material  The base material; none gives true.
      * @return True when the thermal view would see through it.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static bool ThinTranslucentBypassesSwitch(UMaterial* Material);
 
     /**
@@ -277,7 +277,7 @@ public:
      * @param Mesh  The component; none gives none.
      * @return The slots, ascending; every slot when it cannot tell.
      */
-    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Branch")
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<int32> DrawnSlots(UMeshComponent* Mesh);
 #endif
 };

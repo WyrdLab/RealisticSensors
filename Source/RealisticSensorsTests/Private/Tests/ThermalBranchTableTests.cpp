@@ -1,4 +1,4 @@
-// ThermalBranchTableTests.cpp — branch mode's table packing (RS::Thermal::Branch, Thermal/ThermalBranchTable.h).
+// ThermalBranchTableTests.cpp — material mode's table packing (RS::Thermal::Branch, Thermal/ThermalBranchTable.h).
 //
 // The sensor packs the table with these functions and ThermalSide.ush reads it at fixed positions, so the positions
 // are what these tests pin: a scalar moved in the C++ without the shader (or the reverse) draws a wrong value with no

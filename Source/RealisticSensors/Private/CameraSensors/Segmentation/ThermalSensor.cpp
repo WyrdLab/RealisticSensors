@@ -9,20 +9,20 @@
 #include "Control/LandscapeGrassControl.h"  // ADR-0036: the frame's landscape-grass record
 #include "Control/VertexMotionHoldSubsystem.h"  // ADR-0055: Config.bDisableWorldPositionOffset, the world's hold
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
-#include "Landscape.h"                       // branch mode: a streaming proxy's main landscape actor
-#include "LandscapeComponent.h"              // branch mode: a landscape component's materials, its Nanite switch
-#include "Components/HierarchicalInstancedStaticMeshComponent.h"   // branch mode: the landscape grass components
+#include "Landscape.h"                       // material mode: a streaming proxy's main landscape actor
+#include "LandscapeComponent.h"              // material mode: a landscape component's materials, its Nanite switch
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"   // material mode: the landscape grass components
 #include "Materials/MaterialInstanceConstant.h"
 #include "Thermal/SlotKeyResolve.h"     // ResolveOverrideSlotIndices — per-slot override keying (ADR-0022)
 #include "Thermal/MaterialTypeId.h"     // debug_material_type A-channel codec (ADR-0023)
 #include "Thermal/ThermalEquilibrium.h" // RS::Thermal::IsotropicPatternMean
 #include "Thermal/ThermalLevelKeys.h"   // the level-key vocabulary (MakeClassKey … MakeLandscapeKey)
 #include "Thermal/ThermalRenderSet.h"  // the per-capture render-set accumulator
-#include "Thermal/ThermalBranchTable.h"     // branch mode's table
-#include "Thermal/ThermalBranchSettings.h"  // branch mode's row slot and view bit
-#include "Thermal/ThermalBranchPins.h"     // branch mode: a switched pin that still compiles its constant
+#include "Thermal/ThermalBranchTable.h"     // material mode's table
+#include "Thermal/ThermalBranchSettings.h"  // material mode's row slot and view bit
+#include "Thermal/ThermalBranchPins.h"     // material mode: a switched pin that still compiles its constant
 #include "Thermal/ThermalNonSurface.h"     // effects, sprites, the sky: never drawn as a surface
-#include "Interfaces/Interface_PostProcessVolume.h"   // branch mode: the view's user flags from the volumes
+#include "Interfaces/Interface_PostProcessVolume.h"   // material mode: the view's user flags from the volumes
 #include "Core/RsNameRegistry.h"
 #include "Core/SensorExportUtils.h"
 #include "Core/SensorMetadata.h"
@@ -31,7 +31,7 @@
 #include "UObject/ConstructorHelpers.h"
 #include "EngineUtils.h"
 #include "Dom/JsonObject.h"
-#include "Serialization/JsonSerializer.h"   // branch mode: the left-out list
+#include "Serialization/JsonSerializer.h"   // material mode: the left-out list
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "UObject/UObjectIterator.h"
@@ -47,7 +47,7 @@
 #include "Materials/MaterialInterface.h"             // usage-flag guard
 #include "Materials/Material.h"                      // GetUsageByFlag — pure read, no auto-fixup
 #include "Materials/MaterialInstanceDynamic.h"
-#include "MaterialShared.h"                          // branch mode: IsTranslucentBlendMode
+#include "MaterialShared.h"                          // material mode: IsTranslucentBlendMode
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "HAL/IConsoleManager.h"
@@ -93,7 +93,7 @@ namespace
     /** Whether a scene capture could draw this component at all as things stand: registered, rendered in a game world
      *  (visible, not hidden in game, its actor not hidden: USceneComponent::ShouldRender), not editor-only, not hidden
      *  from scene captures, and not on the capture's own hidden lists. A sensor's proxy mesh, a volume's brush and an
-     *  editor-only component are not. Branch mode counts and names only these when it leaves surfaces out.
+     *  editor-only component are not. Material mode counts and names only these when it leaves surfaces out.
      *  @param Prim     The component.
      *  @param Capture  The capture that would draw it.
      *  @return true when the capture could draw it. */
@@ -184,7 +184,7 @@ namespace
     }
 
     /** The landscape grass components a world holds now, as an order-independent hash of their identities: the
-     *  engine builds and drops them around the cameras without an event, so branch mode compares this per capture.
+     *  engine builds and drops them around the cameras without an event, so material mode compares this per capture.
      *  @param World  The world.
      *  @return The hash; 0 with no grass component. */
     uint64 GrassComponentsHash(const UWorld& World)
@@ -202,7 +202,7 @@ namespace
 
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
      *  thermal side), so lighting, shadows, anti-aliasing, post-processing and every lighting feature are off. One
-     *  list for material mode and branch mode.
+     *  list for the thermal picture, the id picture and the sun's depth.
      *  @param Flags  The capture's show flags, changed in place. */
     void SetThermalPassShowFlags(FEngineShowFlags& Flags)
     {
@@ -509,7 +509,7 @@ void UThermalSensor::TeardownSensor()
     StencilTable.Reset();
     CapturedStencilTable.Reset();
     ForgetMaterialClasses(nullptr);
-    // Branch mode: the world's rows no longer count this sensor's keys (its next branch-mode capture hands them out
+    // Material mode: the world's rows no longer count this sensor's keys (its next material-mode capture hands them out
     // again), and its own lines and index picture are forgotten.
     LeaveBranchWorld();
     ResetBranchRows();
@@ -4365,7 +4365,7 @@ void UThermalSensor::Rescan()
 
     const bool bMaterial = RS::Thermal::UsesPassInstances(Config.SourceMode);
     ForgetMaterialClasses(nullptr);   // a rescan reads every class again
-    MarkBranchRowsDirty(TEXT("a rescan"));   // branch mode: the rows are resolved again at the next capture
+    MarkBranchRowsDirty(TEXT("a rescan"));   // material mode: the rows are resolved again at the next capture
 
     // H9b — the bindings the per-actor loop below can never reach. A binding is released
     // by RescanActor (a retag) or by OnActorRemoved (an explicit Destroy, dispatched off
@@ -4462,7 +4462,7 @@ void UThermalSensor::RescanActor(AActor* Actor)
 
     if (RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
-        NoteBranchActorChanged(Actor);   // branch mode: the actor's rows are resolved again at the next capture
+        NoteBranchActorChanged(Actor);   // material mode: the actor's rows are resolved again at the next capture
         // A tag edit reaches the kept classes here (and through the world's generation for a sensor not told).
         RefreshMaterialClasses();
         ForgetMaterialClasses(Actor);
@@ -4487,7 +4487,7 @@ void UThermalSensor::OnActorRemoved(AActor* Actor)
     // the other two are ApplyMaterialModeBindingToActor's !bOwnsLevel branch (the
     // ownership FLIP) and ReconcileActorMIDBinding's released-and-not-replaced pair (H8e). A rescan's
     // release on its own does NOT come here; see ReleaseActorMIDBinding.
-    NoteBranchActorChanged(Actor);   // branch mode: its rows are resolved again at the next capture
+    NoteBranchActorChanged(Actor);   // material mode: its rows are resolved again at the next capture
     if (Actor)
     {
         ForgetMaterialClasses(Actor);   // its meshes' kept classes go with it
@@ -5233,17 +5233,17 @@ bool UThermalSensor::WantsMaterialIdPass() const
 
 namespace
 {
-    /** One world's branch mode: the rows every branch-mode sensor of it shares (an object carries one number for the
+    /** One world's material mode: the rows every material-mode sensor of it shares (an object carries one number for the
      *  world), and every component a sensor's resolve walked, so a number that is not the world's is put right. */
     struct FBranchWorld
     {
         RS::Thermal::Branch::TWorldRows<TObjectKey<UPrimitiveComponent>, TObjectKey<UThermalSensor>> Rows;
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> Components;
-        /** The components with a see-through slot whose custom depth branch mode switched on (it was off), so the
-         *  world's last branch-mode sensor to leave switches each off again. */
+        /** The components with a see-through slot whose custom depth material mode switched on (it was off), so the
+         *  world's last material-mode sensor to leave switches each off again. */
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> CustomDepthOn;
-        /** The private copies branch mode set on slots (EnsureBranchPrivateCopy), with the material each replaced, so
-         *  the world's last branch-mode sensor to leave puts each slot's own material back and lets the copy go. */
+        /** The private copies material mode set on slots (EnsureBranchPrivateCopy), with the material each replaced, so
+         *  the world's last material-mode sensor to leave puts each slot's own material back and lets the copy go. */
         struct FPrivateCopy
         {
             TWeakObjectPtr<UMeshComponent> Mesh;
@@ -5272,7 +5272,7 @@ namespace
     static_assert(RS::Thermal::Branch::HeatSourceSlots == UThermalWorldSubsystem::MaxHeatSourceSlots,
                   "a line holds as many heat sources as material mode's heat-source texture");
 
-    /** Every private copy branch mode made (EnsureBranchPrivateCopy), so its log line tells its own copy from a dynamic
+    /** Every private copy material mode made (EnsureBranchPrivateCopy), so its log line tells its own copy from a dynamic
      *  instance the game put on the slot. */
     TSet<TObjectKey<UMaterialInstanceDynamic>> GBranchPrivateCopies;
 
@@ -5380,7 +5380,7 @@ void UThermalSensor::LeaveBranchWorld()
     // one it walks right (every component of the world), and its index picture reads the defaults on every row it
     // gives no key. The custom depth it switched on goes off again, and each slot it gave a private copy gets its own
     // material back (the copy, which no one holds then, goes with the next garbage collection), so a world with no
-    // branch-mode sensor draws as it did before one came. A slot that holds another material by then (the game set
+    // material-mode sensor draws as it did before one came. A slot that holds another material by then (the game set
     // one) is left as it is.
     if (Shared->Rows.IsEmpty())
     {
@@ -5403,7 +5403,7 @@ void UThermalSensor::LeaveBranchWorld()
         if (Shared->PrivateCopies.Num() > 0)
         {
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: the world's last branch-mode sensor left: %d of %d private copies let go, ")
+                TEXT("ThermalSensor[material] %s: the world's last material-mode sensor left: %d of %d private copies let go, ")
                 TEXT("their slots' own materials back."), *GetName(), Restored, Shared->PrivateCopies.Num());
         }
         GBranchWorlds.Remove(World);
@@ -5441,12 +5441,12 @@ void UThermalSensor::UpdateBranchWorldRows(UWorld& World)
             }
         }
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[branch] %s: the world's rows handed out: %d rows, %d component(s) rewritten (row slot %d)."),
+            TEXT("ThermalSensor[material] %s: the world's rows handed out: %d rows, %d component(s) rewritten (row slot %d)."),
             *GetName(), Shared.Rows.NumRows() - 1, Rewritten, RowSlot);
         if (Full > 0)
         {
             UE_LOG(LogRealisticSensors, Error,
-                TEXT("ThermalSensor[branch] %s: the table has no row left (%d rows) for %d component(s); they draw their ")
+                TEXT("ThermalSensor[material] %s: the table has no row left (%d rows) for %d component(s); they draw their ")
                 TEXT("kind's values."), *GetName(), TableRows, Full);
         }
     }
@@ -5482,8 +5482,8 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureBranchPrivateCopy(UMeshComponent
             BranchWorldOf(*World).PrivateCopies.Add({ &Mesh, Slot, Current, Copy });
         }
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[branch] %s: made a private copy of '%s' for %s.%s[%d], for its heat-pattern texture '%s' ")
-            TEXT("(once: the copy stays on the slot while a branch-mode sensor is in the world)."), *GetName(),
+            TEXT("ThermalSensor[material] %s: made a private copy of '%s' for %s.%s[%d], for its heat-pattern texture '%s' ")
+            TEXT("(once: the copy stays on the slot while a material-mode sensor is in the world)."), *GetName(),
             *Current->GetPathName(),
             *GetNameSafe(Mesh.GetOwner()), *Mesh.GetName(), Slot, *Texture.GetName());
     }
@@ -5494,7 +5494,7 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureBranchPrivateCopy(UMeshComponent
         if (!GBranchPrivateCopies.Contains(Copy))
         {
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: set the heat-pattern texture '%s' on the dynamic instance %s.%s[%d] already ")
+                TEXT("ThermalSensor[material] %s: set the heat-pattern texture '%s' on the dynamic instance %s.%s[%d] already ")
                 TEXT("holds ('%s'), its parameters kept."), *GetName(), *Texture.GetName(), *GetNameSafe(Mesh.GetOwner()),
                 *Mesh.GetName(), Slot, *GetPathNameSafe(Copy->Parent));
         }
@@ -5514,7 +5514,7 @@ bool UThermalSensor::LoadBranchTables()
     FString Why;
     if (!BranchIndexRT || !BranchValuesRT)
     {
-        Why = TEXT("a table asset is missing (run Content/Python/thermal_branch_build.py)");
+        Why = TEXT("a table asset is missing (run Content/Python/thermal_scene_build.py)");
     }
     else if (BranchIndexRT->SizeX != IndexColumns || BranchIndexRT->SizeY != TableRows
              || BranchIndexRT->GetFormat() != PF_R32_FLOAT)
@@ -5536,7 +5536,7 @@ bool UThermalSensor::LoadBranchTables()
     if (!Why.IsEmpty())
     {
         UE_LOG(LogRealisticSensors, Error,
-            TEXT("ThermalSensor[branch] %s: %s. This sensor draws NO thermal picture until it is fixed: a table it cannot ")
+            TEXT("ThermalSensor[material] %s: %s. This sensor draws NO thermal picture until it is fixed: a table it cannot ")
             TEXT("write reads 0 everywhere, which decodes as 0 C and emissivity 0."), *GetName(), *Why);
         BranchTablesState = -1;
         return false;
@@ -5632,7 +5632,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(TEXT("columns"));
             UE_LOG(LogRealisticSensors, Error,
-                TEXT("ThermalSensor[branch] %s: the library has %d types, the table %d columns: a material of type %d or ")
+                TEXT("ThermalSensor[material] %s: the library has %d types, the table %d columns: a material of type %d or ")
                 TEXT("later draws as background."), *GetName(), ColumnTypes.Num() - 1, IndexColumns, IndexColumns - 1);
         }
     }
@@ -5776,7 +5776,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // landscape functions (MF_Thermalize, MF_ThermalEnvT) and reads every value of the scene through
                 // MF_ThermalScene (the scene tool routes a landscape material's own reads there): the view's flag turns
                 // the thermal look on, and the terrain's values come from the table's scene line
-                // (ComputeLandscapePassValues), not from MPC_ThermalScene, which branch mode does not write for it.
+                // (ComputeLandscapePassValues), not from MPC_ThermalScene, which material mode does not write for it.
                 // Such a material references the values table. A terrain whose ordinary material the scene tool gave the
                 // switch (it carries the column parameter, which none of the plugin's landscape materials does) is drawn
                 // below as any switched surface is, with a value set of its own (ResolveTerrainMID). One that is
@@ -5854,7 +5854,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
 #else
                         // NOTE: a cooked build carries no material graph, so this walk cannot see a landscape material
                         // that reads MPC_ThermalScene directly; the scene tool's routing (route_landscapes in
-                        // Content/Python/thermal_branch_scene.py) is the gate for that.
+                        // Content/Python/thermal_scene_prepare.py) is the gate for that.
 #endif
                         LandscapeThermal += bLandDrawable ? 1 : 0;
                         LandscapeMaterials.AddUnique(GetPathNameSafe(LandMats[0]->GetMaterial()));
@@ -6039,7 +6039,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         // still compiles its constant (it draws 0.018 grey, read as a wrong number), nor one the switch
                         // does not feed, nor thin glass whose transmittance it does not route: it judges a material by
                         // its column parameter alone. The scene tool's check (check_edit in
-                        // Content/Python/thermal_branch_scene.py) is the gate for all three: it puts back a material it
+                        // Content/Python/thermal_scene_prepare.py) is the gate for all three: it puts back a material it
                         // cannot edit whole.
 #endif
                         // As material mode warns for M_ThermalPass (the NOTE at its walk): a component type whose usage
@@ -6091,7 +6091,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     // where its opacity is 1, which is the thermal view alone: the scene tool sets that up). The
                     // component must render custom depth for it: switched on here where it was off (a mesh the labels
                     // already switched on keeps its flag and stencil as they are), and off again when the world's last
-                    // branch-mode sensor leaves (LeaveBranchWorld).
+                    // material-mode sensor leaves (LeaveBranchWorld).
                     // DEBT: a label written after this (the world's resting labels, ADR-0051) may switch it off until
                     // the next resolve, or take it as the mesh's own, and the last sensor's leave then switches off a
                     // flag a label wants; the proper version has the world own the flag for both.
@@ -6339,7 +6339,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
             {
                 BranchReported.Add(Key);
                 UE_LOG(LogRealisticSensors, Log,
-                    TEXT("ThermalSensor[branch] %s: %d registered component(s) of this world belong to no walked actor and ")
+                    TEXT("ThermalSensor[material] %s: %d registered component(s) of this world belong to no walked actor and ")
                     TEXT("are hidden from the thermal picture (found in %.2f ms). First: %s"), *GetName(),
                     BranchUnvisited.Num(), 1000.0 * (FPlatformTime::Seconds() - SweepStart),
                     *FString::Join(UnvisitedNames, TEXT(", ")));
@@ -6417,7 +6417,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     BranchTouchedActors.Reset();
 
     UE_LOG(LogRealisticSensors, Log,
-        TEXT("ThermalSensor[branch] %s: rows resolved %s: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
+        TEXT("ThermalSensor[material] %s: rows resolved %s: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
         TEXT("%d left out (and %d more the capture would not draw anyway), %d lines, in %.2f ms."),
         *GetName(), *ResolvedHow,
         Components, Numbered, Index.NumKeys(), Hidden, LeftOutCounted, LeftOutNotDrawn,
@@ -6437,7 +6437,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         BranchLeftOutLoggedAt = FPlatformTime::Seconds();
         BranchLeftOutLoggedCount = LeftOutCounted;
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[branch] %s: now %d component(s) left out of the thermal picture (the list: ")
+            TEXT("ThermalSensor[material] %s: now %d component(s) left out of the thermal picture (the list: ")
             TEXT("get_thermal_left_out)%s%s"), *GetName(), LeftOutCounted,
             NewMaterials.Num() > 0 ? TEXT("; materials not named before: ") : TEXT(""), *FString::Join(NewMaterials, TEXT(", ")));
     }
@@ -6449,10 +6449,10 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         for (const FString& M : UnswitchedNames) { BranchReported.Add(TEXT("leftoutmat:") + M); }
         {
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: %d component(s) left out of the thermal picture: a material they draw has ")
+                TEXT("ThermalSensor[material] %s: %d component(s) left out of the thermal picture: a material they draw has ")
                 TEXT("no thermal switch (no '%s' parameter) or a switched pin that compiles its constant, or a usage flag it lacks would draw them with ")
                 TEXT("the engine's default material. They are not drawn (what is behind them shows), never decoded as numbers. Run the ")
-                TEXT("scene tool (Content/Python/thermal_branch_scene.py) on them. First components: %s. First ")
+                TEXT("scene tool (Content/Python/thermal_scene_prepare.py) on them. First components: %s. First ")
                 TEXT("materials: %s"),
                 *GetName(), LeftOutCounted, *ColumnParameterName().ToString(),
                 *FString::Join(LeftOutNames, TEXT(", ")), *FString::Join(UnswitchedNames, TEXT(", ")));
@@ -6465,7 +6465,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: %d component(s) are not surfaces and are kept out of the thermal picture ")
+                TEXT("ThermalSensor[material] %s: %d component(s) are not surfaces and are kept out of the thermal picture ")
                 TEXT("(what is behind them shows, or the sky model). First: %s"),
                 *GetName(), NonSurfaces, *FString::Join(NonSurfaceNames, TEXT(", ")));
         }
@@ -6478,7 +6478,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: %d component(s) of tagged or labelled actors are not surfaces and are ")
+                TEXT("ThermalSensor[material] %s: %d component(s) of tagged or labelled actors are not surfaces and are ")
                 TEXT("kept out of the thermal picture (what is behind them shows, or the sky model): a tag does not make ")
                 TEXT("one a surface. First: %s"),
                 *GetName(), TaggedNonSurfaces, *FString::Join(TaggedNonSurfaceNames, TEXT(", ")));
@@ -6491,7 +6491,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: %d light-like slot(s) of surfaces draw nothing through their switch; the ")
+                TEXT("ThermalSensor[material] %s: %d light-like slot(s) of surfaces draw nothing through their switch; the ")
                 TEXT("surface slots are drawn. First slots: %s"),
                 *GetName(), LightLikeSlots, *FString::Join(LightLikeNames, TEXT(", ")));
         }
@@ -6503,7 +6503,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: UntaggedFallback=Hide: %d component(s) with no value set of their own are not ")
+                TEXT("ThermalSensor[material] %s: UntaggedFallback=Hide: %d component(s) with no value set of their own are not ")
                 TEXT("drawn (what is behind them shows)."), *GetName(), HideUntagged);
         }
     }
@@ -6515,7 +6515,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: the landscape (%d component(s)) draws its thermal look through the switch ")
+                TEXT("ThermalSensor[material] %s: the landscape (%d component(s)) draws its thermal look through the switch ")
                 TEXT("(%s); its values come from the table's scene line, MPC_ThermalScene is not written for it."),
                 *GetName(), LandscapeThermal, *FString::Join(LandscapeMaterials, TEXT(", ")));
         }
@@ -6527,7 +6527,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: %d terrain component(s) draw through the switch of an ordinary material, ")
+                TEXT("ThermalSensor[material] %s: %d terrain component(s) draw through the switch of an ordinary material, ")
                 TEXT("with one value set per material (its library binding, else its actor's, else the general ones); ")
                 TEXT("a value set per painted layer is not in this version."), *GetName(), TerrainDrawn);
         }
@@ -6539,7 +6539,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Log,
-                TEXT("ThermalSensor[branch] %s: %d see-through slot(s) are drawn solid through their switch, as glass is ")
+                TEXT("ThermalSensor[material] %s: %d see-through slot(s) are drawn solid through their switch, as glass is ")
                 TEXT("to a thermal camera. First slots: %s"),
                 *GetName(), SeeThroughSlots, *FString::Join(SeeThroughNames, TEXT(", ")));
         }
@@ -6551,7 +6551,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(Key);
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: see-through materials that cannot be drawn solid leave their components ")
+                TEXT("ThermalSensor[material] %s: see-through materials that cannot be drawn solid leave their components ")
                 TEXT("out of the thermal picture (what is behind them shows): %s"),
                 *GetName(), *FString::Join(SeeThroughLeftOut, TEXT(", ")));
         }
@@ -6567,9 +6567,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(TEXT("unfedpins:") + Pair.Key->GetPathName() + Joined);
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: '%s' carries the thermal switch, but its %s are not fed by the switch's ")
+                TEXT("ThermalSensor[material] %s: '%s' carries the thermal switch, but its %s are not fed by the switch's ")
                 TEXT("outputs of their names, so the thermal view would draw its own value there. Its components are ")
-                TEXT("left out. Run the scene tool (Content/Python/thermal_branch_scene.py) on it."),
+                TEXT("left out. Run the scene tool (Content/Python/thermal_scene_prepare.py) on it."),
                 *GetName(), *Pair.Key->GetPathName(), *Joined);
         }
     }
@@ -6583,9 +6583,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             BranchReported.Add(TEXT("constpins:") + Pair.Key->GetPathName() + Joined);
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[branch] %s: '%s' feeds %s from its thermal switch, but those pins keep their \"use ")
+                TEXT("ThermalSensor[material] %s: '%s' feeds %s from its thermal switch, but those pins keep their \"use ")
                 TEXT("constant\" flag, so they compile their old constants and the thermal view would draw a wrong number. ")
-                TEXT("Its components are left out. Run the scene tool (Content/Python/thermal_branch_scene.py) again: it ")
+                TEXT("Its components are left out. Run the scene tool (Content/Python/thermal_scene_prepare.py) again: it ")
                 TEXT("clears the flag."), *GetName(), *Pair.Key->GetPathName(), *Joined);
         }
     }
@@ -6595,7 +6595,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         // DEBT: a per-slot override (ADR-0022 rungs 1 and 2) between two slots whose materials name the same
         // column cannot be told apart by one row: the first slot's value set is drawn on both.
         UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[branch] %s: %d component(s) give two slots of one column different value sets; the ")
+            TEXT("ThermalSensor[material] %s: %d component(s) give two slots of one column different value sets; the ")
             TEXT("first slot's is drawn on both."), *GetName(), Conflicts);
     }
     for (const TPair<FString, int32>& Pair : MissingUsage)
@@ -6605,16 +6605,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         FString MaterialPath, UsageName;
         Pair.Key.Split(TEXT("|"), &MaterialPath, &UsageName);
         UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[branch] %s: %d component(s) need material usage '%s', which '%s' does not ")
+            TEXT("ThermalSensor[material] %s: %d component(s) need material usage '%s', which '%s' does not ")
             TEXT("declare. UE draws those with the DEFAULT material, which carries no thermal switch, so they are left out ")
             TEXT("of the thermal picture. Enable that usage on the material and save it (the scene tool, ")
-            TEXT("Content/Python/thermal_branch_scene.py, sets the flags a map needs); the permutation is cook-time, so ")
+            TEXT("Content/Python/thermal_scene_prepare.py, sets the flags a map needs); the permutation is cook-time, so ")
             TEXT("a runtime fix is not possible."), *GetName(), Pair.Value, *UsageName, *MaterialPath);
     }
     if (LinesLost > 0)
     {
         UE_LOG(LogRealisticSensors, Error,
-            TEXT("ThermalSensor[branch] %s: the table has %d value lines and %d value set(s) found none left; the ")
+            TEXT("ThermalSensor[material] %s: the table has %d value lines and %d value set(s) found none left; the ")
             TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), TableRows - 1,
             LinesLost);
     }
@@ -6898,7 +6898,7 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     // fires for a component with physics only), nor for SetMaterial, SetStaticMesh or SetVisibility as such. Its cost
     // is one pass over the actors' components that reads, per component, its visibility, its mesh, its own materials
     // and its Nanite switches (ComponentHash; no GetMaterial, which audits every slot of a Nanite mesh per call): the
-    // branch_scene stage of rs.Thermal.StageTiming. When it moved, the actors whose components changed are found from
+    // scene_check stage of rs.Thermal.StageTiming. When it moved, the actors whose components changed are found from
     // the same pass (FindBranchChangedActors), and the next resolve walks those alone; with no states to compare, or
     // many actors changed, every actor.
     TArray<TPair<TObjectKey<AActor>, uint64>> PerActor;
@@ -6943,7 +6943,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchRows);
         RefreshMaterialClasses();
         ResolveStaleBranchRows(*World);
-        UpdateBranchWorldRows(*World);   // the world's rows, shared with its other branch-mode sensors
+        UpdateBranchWorldRows(*World);   // the world's rows, shared with its other material-mode sensors
     }
 
     const FEngineShowFlags SavedShowFlags = ShowFlags;

@@ -480,7 +480,7 @@ class ThermalOps:
         return int(self._c._call("thermal_cold_start_levels", {})["levels_reseeded"])
 
     def left_out(self) -> list[dict]:
-        """List what each branch-mode thermal sensor left out of its thermal picture at its last resolve.
+        """List what each material-mode thermal sensor left out of its thermal picture at its last resolve.
 
         Every component left out, with the material that decided it and why: no thermal switch (run the
         scene tool), a light-like or sky material, an effect, a sprite, a switched pin that compiles its
@@ -492,7 +492,7 @@ class ThermalOps:
         Returns
         -------
         list[dict]
-            One per branch-mode thermal sensor of the world: ``{"sensor": str, "resolved": bool,
+            One per material-mode thermal sensor of the world: ``{"sensor": str, "resolved": bool,
             "left_out": [{"object": str, "material": str, "reason": str}, ...]}``. ``sensor`` and
             ``object`` are ``"<actor>.<component>"`` by internal names; ``material`` is empty when none
             decided it; ``resolved`` is False when the world changed since the sensor's last resolve

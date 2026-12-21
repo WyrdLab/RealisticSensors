@@ -1,4 +1,4 @@
-// ThermalSide.ush — the thermal side of a scene material in branch mode (EThermalSourceMode::Branch).
+// ThermalSide.ush — the thermal side of a scene material in material mode (EThermalSourceMode::Material).
 //
 // M_ThermalPass's thermal pixel, with every per-surface value read from the plugin's table instead of a material
 // instance, and every scene-wide value from the table's scene line instead of MPC_ThermalScene (a material may hold

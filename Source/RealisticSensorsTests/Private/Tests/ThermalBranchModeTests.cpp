@@ -9,7 +9,7 @@
 //     that the capture would not draw anyway (here one made invisible) is kept out too but neither counted nor named.
 //   .SeeThroughSolid — a see-through slot whose material carries the switch is drawn (solid: the switch gives it
 //     Opacity 1 in the thermal view) and its mesh kept, named in a Log line, a premultiplied (alpha composite) one as a
-//     translucent one (the scene tool edits both), and while a branch-mode sensor is in the world it renders custom
+//     translucent one (the scene tool edits both), and while a material-mode sensor is in the world it renders custom
 //     depth (the thermal side keeps the nearest see-through surface by it), switched off again when the last one
 //     leaves, a mesh whose flag and stencil the labels set left as it was; thin glass (coloured transmittance, which
 //     a thin translucent shading model gets under Substrate) is drawn solid once its transmittance colour and coverage
@@ -17,12 +17,12 @@
 //     named for its transmittance in a Warning, when they do not; a switched additive one among surface slots keeps its
 //     mesh in, drawing nothing through its switch (.MixedComponent). That the capture draws the switched one solid needs a GPU:
 //     the stage runs show it.
-//   .SeveralSensors — two branch-mode sensors of one world: neither is refused, both hand their view to the world's
+//   .SeveralSensors — two material-mode sensors of one world: neither is refused, both hand their view to the world's
 //     rows, each builds its index picture from the same rows (the later resolve makes the earlier sensor build its
 //     picture again), and leaving takes the rows away.
 //   .PrivateCopyOnce — the private copy of a slot's material that carries an object's heat-pattern texture is made at
 //     the first call and found on the slot at every later one: a new texture points the same copy at it. When the
-//     world's last branch-mode sensor leaves, the slot gets its own material back.
+//     world's last material-mode sensor leaves, the slot gets its own material back.
 //   .GameInstanceKept — a slot that already holds a dynamic instance of the game's own takes the heat-pattern texture on
 //     that instance: no copy is made (the engine takes no dynamic instance as a parent, so a copy would have none and
 //     draw the default material in every view), and the instance keeps its parent and its own parameter values.
@@ -67,7 +67,7 @@
 //     alone, after a move none, after a setting changed, a level streamed in or out or more than the limit of actors
 //     changed at once every actor; and what that leaves equals what a walk of every actor leaves: the capture's lists,
 //     each component's key and row, the index picture, the lines, the member counts and the world's hash.
-//   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's branch-mode sensor,
+//   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's material-mode sensor,
 //     with its material and reason; a sensor in material mode is not listed; "resolved" is asked when the list is (a
 //     material replaced since the resolve says false before any capture).
 //   .LeavesOutUnfedPins — a material with the column parameter whose switched pins are not fed by the switch's outputs
@@ -76,7 +76,7 @@
 //   .DrawnSlotsOnly — only the slots some section of a built mesh draws are judged: a slot no section draws, with no
 //     switch or no material, leaves the mesh in; a drawn slot without a switch or without a material leaves it out; a
 //     mesh with no render data has every slot judged. The library's DrawnSlots (the scene tool's) says the same.
-//   .MemberFollowsMove — a member level's probe follows its actor in branch mode (FollowBranchMembers): moved 5 m it is
+//   .MemberFollowsMove — a member level's probe follows its actor in material mode (FollowBranchMembers): moved 5 m it is
 //     registered again where the actor is, moved 0.5 m it stays; 200 members moving 2 m per picture among 2,000 actors,
 //     the time per picture told.
 //   .LeftOutWarnedOnce — five left-out objects arriving one after another give one left-out Warning, and every one of
@@ -392,7 +392,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("... named for its transmittance"), TintedEntry && TintedEntry->Reason.Contains(TEXT("transmittance")));
     TestFalse(TEXT("thin glass whose transmittance passes the switch is drawn, solid"), LeftOut(ThinMesh));
     TestTrue(TEXT("... and renders custom depth (the nearest see-through surface)"), ThinMesh->bRenderCustomDepth);
-    // The nearest see-through surface: a drawn see-through mesh renders custom depth while a branch-mode sensor is in
+    // The nearest see-through surface: a drawn see-through mesh renders custom depth while a material-mode sensor is in
     // the world; one without a see-through slot (a light-like slot is none), and one left out, are untouched; one the
     // labels set keeps its values.
     TestTrue(TEXT("a drawn see-through mesh renders custom depth"),
@@ -403,7 +403,7 @@ bool FRSThermalBranchSeeThroughSolidTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a labelled mesh keeps its custom depth"), LabelledMesh->bRenderCustomDepth);
     TestEqual(TEXT("and its stencil"), LabelledMesh->CustomDepthStencilValue, 5);
     Sensor->LeaveBranchWorld();
-    TestFalse(TEXT("the last branch-mode sensor out switches it off again"),
+    TestFalse(TEXT("the last material-mode sensor out switches it off again"),
               CarMesh->bRenderCustomDepth || PaneMesh->bRenderCustomDepth);
     TestTrue(TEXT("but not on the labelled mesh"), LabelledMesh->bRenderCustomDepth);
     TestEqual(TEXT("whose stencil is unchanged"), LabelledMesh->CustomDepthStencilValue, 5);
@@ -493,7 +493,7 @@ bool FRSThermalBranchPrivateCopyOnceTest::RunTest(const FString& Parameters)
     Copy->GetTextureParameterValue(FHashedMaterialParameterInfo(FName(TEXT("ThermalDataTex"))), Has);
     TestTrue(TEXT("and points it at the new texture"), Has == Second);
     TestTrue(TEXT("still one copy on the slot"), Cube->GetMaterial(0) == Copy);
-    // The world's last branch-mode sensor leaves: the slot's own material is back, the copy let go.
+    // The world's last material-mode sensor leaves: the slot's own material is back, the copy let go.
     Sensor->LeaveBranchWorld();
     TestTrue(TEXT("the last sensor out puts the slot's own material back"), Cube->GetMaterial(0) == Switched);
     return true;
@@ -1807,8 +1807,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchMemberFollowsMoveTest::RunTest(const FString& Parameters)
 {
-    // A member level's probe follows its actor in branch mode as it does in material mode (EnsureMemberMID at every
-    // capture there): each branch capture's FollowBranchMembers re-registers a member whose actor moved more than 1 m
+    // A member level's probe follows its actor: each capture's FollowBranchMembers re-registers a member whose actor moved more than 1 m
     // since its probe was stamped, and leaves one that did not. Then the cost per picture of a street of driving cars
     // (members that all move every picture), told, not judged.
     RealisticSensorsTests::FControllerFixture Fx;

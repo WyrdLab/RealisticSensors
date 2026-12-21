@@ -1,5 +1,5 @@
-"""The scene tool's way back, without an editor: the tool's own backup_and_save (Content/Python/thermal_branch_scene.py,
-with a stand-in for the editor's module) and the restore (Content/Python/thermal_branch_restore.py) on throw-away files.
+"""The scene tool's way back, without an editor: the tool's own backup_and_save (Content/Python/thermal_scene_prepare.py,
+with a stand-in for the editor's module) and the restore (Content/Python/thermal_scene_restore.py) on throw-away files.
 
 A restore puts the originals back, deletes what the tool made, checks each file by its sha256 and retires its manifest.
 It refuses, naming the file and touching nothing, when: a file was edited after the tool; a file the tool made was
@@ -26,7 +26,7 @@ def _load(name):
     return mod
 
 
-restore_mod = _load("thermal_branch_restore")
+restore_mod = _load("thermal_scene_restore")
 
 
 def _sha(data):
@@ -58,11 +58,11 @@ def env(tmp_path, monkeypatch):
         return True
 
     unreal.EditorLoadingAndSavingUtils.save_packages.side_effect = save
-    build = types.ModuleType("thermal_branch_build")
+    build = types.ModuleType("thermal_scene_build")
     build.OUT_DIR, build.LOG = str(tmp_path / "out"), []
     monkeypatch.setitem(sys.modules, "unreal", unreal)
-    monkeypatch.setitem(sys.modules, "thermal_branch_build", build)
-    scene = _load("thermal_branch_scene")
+    monkeypatch.setitem(sys.modules, "thermal_scene_build", build)
+    scene = _load("thermal_scene_prepare")
     backup = tmp_path / "backup"
     asset = project / "Content" / "M.uasset"
     asset.write_bytes(b"v1")

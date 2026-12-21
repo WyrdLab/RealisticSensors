@@ -1,8 +1,8 @@
-r"""thermal_branch_build.py — builds branch mode's plugin assets (EThermalSourceMode::Branch).
+r"""thermal_scene_build.py — builds the plugin assets of the thermal camera's material mode (EThermalSourceMode::Material).
 
-Branch mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
+Material mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
 switch on for its own view with one bit of the view's post-process user flags. This script makes the five plugin assets
-that needs (the scene tool, thermal_branch_scene.py, puts them into a project's materials):
+that needs (the scene tool, thermal_scene_prepare.py, puts them into a project's materials):
 
   /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
   /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 136 x 4096: line 0 = the scene line, then value sets
@@ -43,13 +43,13 @@ that needs (the scene tool, thermal_branch_scene.py, puts them into a project's 
 IDEMPOTENCE: each asset is made when missing and rebuilt in place when present (its nodes cleared and made again), so
 the materials that call the functions keep their references. Proof: run twice and compare `<out>/*.nodes.txt`.
 
-Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. Read `<out>/build_result.json`: the editor
+Output directory: $RS_THERMAL_SCENE_OUT, else the project's Saved/thermal_scene. Read `<out>/build_result.json`: the editor
 exits 0 whatever happens. Run headless (one UE at a time):
 
-    UnrealEditor.exe <uproject> -stdout -unattended -nosplash -RenderOffscreen -NoLiveCoding -log=Branch.log \
-        '-ExecCmds=py D:\...\Content\Python\thermal_branch_build.py'
+    UnrealEditor.exe <uproject> -stdout -unattended -nosplash -RenderOffscreen -NoLiveCoding -log=ThermalSceneBuild.log \
+        '-ExecCmds=py D:\...\Content\Python\thermal_scene_build.py'
 
-or import it and call build() from another editor script (thermal_branch_scene.py does, with "build": true).
+or import it and call build() from another editor script (thermal_scene_prepare.py does, with "build": true).
 """
 
 import json
@@ -58,7 +58,7 @@ import traceback
 
 import unreal
 
-OUT_DIR = os.environ.get("RS_BRANCH_OUT") or os.path.join(unreal.Paths.project_saved_dir(), "thermal_branch")
+OUT_DIR = os.environ.get("RS_THERMAL_SCENE_OUT") or os.path.join(unreal.Paths.project_saved_dir(), "thermal_scene")
 
 P_RENDER = "/RealisticSensors/Rendering"
 P_FUNCS = "/RealisticSensors/Materials/MaterialFunctions"
@@ -158,11 +158,11 @@ LOG = []
 
 def log(msg):
     LOG.append(str(msg))
-    unreal.log("[BRANCH] " + str(msg))
+    unreal.log("[THERMAL-BUILD] " + str(msg))
 
 
 def settings():
-    """The project's branch settings (URsThermalBranchSettings), read from its config."""
+    """The project's thermal switch settings (URsThermalBranchSettings), read from its config."""
     cdo = unreal.get_default_object(unreal.RsThermalBranchSettings)
     return int(cdo.get_editor_property("row_slot")), int(cdo.get_editor_property("view_user_flag_bit"))
 
@@ -313,8 +313,8 @@ def dump_nodes(fn, label):
 
 
 def build_thermal_side(index_rt, values_rt, row_slot, bit):
-    fn = fresh_function(P_SIDE, "Branch mode: the thermal side of a scene material. Built by "
-                                "Content/Python/thermal_branch_build.py; do not edit by hand.")
+    fn = fresh_function(P_SIDE, "Material mode: the thermal side of a scene material. Built by "
+                                "Content/Python/thermal_scene_build.py; do not edit by hand.")
     shadow = EAL.load_asset(P_SHADOW)
     if shadow is None:
         raise RuntimeError("missing " + P_SHADOW)
@@ -392,7 +392,7 @@ SWITCHED = (
 
 def build_sensor_switch():
     fn = fresh_function(P_SWITCH, "A material's own surface where Flag is 0, untouched; a sensor's emissive-only "
-                                  "look where it is 1. Built by Content/Python/thermal_branch_build.py.")
+                                  "look where it is 1. Built by Content/Python/thermal_scene_build.py.")
     scalar = unreal.FunctionInputType.FUNCTION_INPUT_SCALAR
     vec3 = unreal.FunctionInputType.FUNCTION_INPUT_VECTOR3
     flag = fn_input(fn, "Flag", scalar, 0, 0)
@@ -423,9 +423,9 @@ def build_sensor_switch():
 
 
 def build_thermal_scene(values_rt, bit):
-    fn = fresh_function(P_SCENE, "Branch mode: the scene values a landscape's thermal look reads, from the table in "
+    fn = fresh_function(P_SCENE, "Material mode: the scene values a landscape's thermal look reads, from the table in "
                                  "the thermal view and from MPC_ThermalScene elsewhere. Built by "
-                                 "Content/Python/thermal_branch_build.py; do not edit by hand.")
+                                 "Content/Python/thermal_scene_build.py; do not edit by hand.")
     mpc = EAL.load_asset(P_MPC)
     if mpc is None:
         raise RuntimeError("missing " + P_MPC)
@@ -567,12 +567,12 @@ def main():
         result["status"] = "ok"
     except Exception:  # noqa: BLE001 - reported in the result file
         result.update(status="error", traceback=traceback.format_exc())
-        unreal.log_error("[BRANCH] FAILED:\n" + result["traceback"])
+        unreal.log_error("[THERMAL-BUILD] FAILED:\n" + result["traceback"])
     result["log"] = LOG
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "build_result.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2, default=str)
-    unreal.log("[BRANCH] DONE status=%s" % result["status"])
+    unreal.log("[THERMAL-BUILD] DONE status=%s" % result["status"])
     unreal.SystemLibrary.quit_editor()
 
 

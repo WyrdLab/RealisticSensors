@@ -1888,7 +1888,7 @@ bool FRSThermalSolarShapeSharedSetPatternMeanTest::RunTest(const FString& Parame
 // With NO directional source a shared set keeps the isotropic 0.25, the number it held before the
 // amendment: the shader multiplies the pattern by a sun visibility of 0 there, and an unchanged scalar
 // keeps every byte of a sunless world as it was. The solve's own answer there is 0; a terrain's line of
-// a shared set in branch mode keeps reading that 0, as it always has.
+// a shared set in material mode keeps reading that 0, as it always has.
 // ---------------------------------------------------------------------------------------------
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalSolarShapeSharedSetNoSunTest,
@@ -1931,7 +1931,7 @@ bool FRSThermalSolarShapeSharedSetNoSunTest::RunTest(const FString& Parameters)
              UThermalSensor::SharedSetPatternMean(nullptr, Shared.Sets[0].Value, true)
                  == RS::Thermal::IsotropicPatternMean);
 
-    // Branch mode's terrain line of a shared set reads the solve's 0 without a sun, the number it read before.
+    // Material mode's terrain line of a shared set reads the solve's 0 without a sun, the number it read before.
     UMaterialInstanceDynamic* const Terrain = Sensor->BranchTerrainSet(*Shared.Sets[0].Key, Shared.Sets[0].Value);
     if (!TestNotNull(TEXT("a terrain line of the type set"), Terrain)) { return false; }
     TestTrue(TEXT("no sun: the terrain's line of a shared set reads the solve's 0"),

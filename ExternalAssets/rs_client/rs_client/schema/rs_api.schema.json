@@ -1718,7 +1718,7 @@
       "errors": [-32603]
     },
     "get_thermal_left_out": {
-      "description": "What each branch-mode thermal sensor of the world left out of its thermal picture at its last resolve: every component, with the material that decided it and why (no thermal switch, a light-like or sky material, an effect, a sprite, a switched pin that compiles its constant, a missing usage flag, and so on); one the capture would not draw anyway is listed too. A sensor in another source mode is not listed. Read on request; no part of a recording. Zero params. Since schema 2026-12-15.1 (it replaces the console command 'rs.Thermal.Branch.WriteLeftOut' and its file).",
+      "description": "What each material-mode thermal sensor of the world left out of its thermal picture at its last resolve: every component, with the material that decided it and why (no thermal switch, a light-like or sky material, an effect, a sprite, a switched pin that compiles its constant, a missing usage flag, and so on); one the capture would not draw anyway is listed too. A sensor in another source mode is not listed. Read on request; no part of a recording. Zero params. Since schema 2026-12-15.1 (it replaces the console command 'rs.Thermal.Branch.WriteLeftOut' and its file).",
       "params": {"type": "object", "properties": {}, "additionalProperties": false},
       "returns": {
         "type": "object",
@@ -1726,7 +1726,7 @@
         "properties": {
           "sensors": {
             "type": "array",
-            "description": "One entry per branch-mode thermal sensor of the world.",
+            "description": "One entry per material-mode thermal sensor of the world.",
             "items": {
               "type": "object",
               "required": ["sensor", "resolved", "left_out"],

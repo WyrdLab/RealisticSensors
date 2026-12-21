@@ -1,6 +1,6 @@
-r"""thermal_branch_scene.py — the scene tool of branch mode, first form (EThermalSourceMode::Branch).
+r"""thermal_scene_prepare.py — the scene tool of the thermal camera's material mode (EThermalSourceMode::Material).
 
-Branch mode swaps no material: each scene material carries a switch and a thermal side, which the thermal camera turns
+Material mode swaps no material: each scene material carries a switch and a thermal side, which the thermal camera turns
 on in its own view. This tool puts them into the materials a map uses. Per map it:
 
   0. loads every actor of a partitioned world (world partition, which opens with few of its actors loaded): every data
@@ -71,7 +71,7 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   8. routes each landscape's material (each landscape component's own, else its landscape's): a landscape material
      built on the plugin's landscape functions (MF_Thermalize, MF_ThermalEnvT) has its thermal look already, behind the
      collection's ThermalPassActive; the functions read the scene's values through MF_ThermalScene
-     (thermal_branch_build.py routes them), and so must the material's own reads of those values (a weather picture's
+     (thermal_scene_build.py routes them), and so must the material's own reads of those values (a weather picture's
      rectangle, say): the tool routes them the same way (build_mod.route_scene_reads). The thermal view then draws the
      landscape's thermal look by the view's bit, with the table's values. An ordinary landscape material (one without
      those functions) takes the switch at steps 3 to 5 as a mesh's material does, each landscape component one slot
@@ -89,11 +89,11 @@ not feed) is put back (read again from its file, or a copy this run made deleted
 and the run goes on (put_back_failed_edit). Garbage is collected between materials. The report is written whatever
 happens, with what the run did up to an exception.
 
-The way back: thermal_branch_restore.py, with plain Python and the editor closed, checks every file first (each still
+The way back: thermal_scene_restore.py, with plain Python and the editor closed, checks every file first (each still
 as the tool left it, each backup whole), then puts every backed-up file back, deletes every file the tool made, checks
 each restored file by its sha256 (the manifest's), and retires the manifest.
 
-The thermal side's assets are made by thermal_branch_build.py; with "build": true the tool runs it first.
+The thermal side's assets are made by thermal_scene_build.py; with "build": true the tool runs it first.
 
 Config: `<out>/scene_config.json`:
     {"maps": ["/Game/Stages/S00_Static/S00_Static", ...], "copy_folder": "/Game/Stages/Materials/SensorSwitch",
@@ -101,7 +101,7 @@ Config: `<out>/scene_config.json`:
      "materials": ["/Game/.../M_SetAtRunTime", ...], "folders": ["/Game/.../RunTimeMaterials", ...] (step 9; both
      may be left out), "not_surfaces": ["/Game/.../M_SkyDome", ...] (step 1; may be left out),
      "backup_dir": "D:/.../backup", "build": true, "dry_run": false}
-Output directory: $RS_BRANCH_OUT, else the project's Saved/thermal_branch. The editor exits 0 whatever happens: read
+Output directory: $RS_THERMAL_SCENE_OUT, else the project's Saved/thermal_scene. The editor exits 0 whatever happens: read
 the result file.
 
 A light-like material (an additive or modulated blend) is edited only where it is one slot of a mesh that has a
@@ -126,7 +126,7 @@ import traceback
 
 import unreal
 
-import thermal_branch_build as build_mod
+import thermal_scene_build as build_mod
 
 OUT_DIR = build_mod.OUT_DIR
 COLUMN_PARAM = "ThermalColumn"   # Thermal/ThermalBranchTable.h, ColumnParameterName
@@ -151,7 +151,7 @@ LOG = []
 
 def log(msg):
     LOG.append(str(msg))
-    unreal.log("[BRANCH-SCENE] " + str(msg))
+    unreal.log("[THERMAL-SCENE] " + str(msg))
 
 
 def path_of(obj):
@@ -383,7 +383,7 @@ def is_thin_glass(mat):
 def nearest_surface_settings(mat, see_through_users):
     """A see-through surface writes custom depth where its opacity is 1, which is the thermal view alone (the switch
     gives Opacity 1 there; its own opacity, below 1, writes none elsewhere): the thermal side keeps the nearest
-    see-through surface by it (thermal_branch_build.py, SIDE_CODE). On the base material: custom depth writes allowed
+    see-through surface by it (thermal_scene_build.py, SIDE_CODE). On the base material: custom depth writes allowed
     when it or an instance of it in the map draws see-through (the flag acts on see-through draws only), and its opacity
     mask clip value 1 when it is see-through itself (an opaque or masked base keeps its own: an instance that makes it
     see-through carries 1 as an override, instance_nearest_surface). Returns the settings changed, by name."""
@@ -868,7 +868,7 @@ def new_file(package_name):
 def backup_and_save(backup_dir, packages, report):
     """Back up, then save, exactly the packages the tool changed (each a unreal.Package under /Game/). The backup
     folder's manifest.json records, per file backed up, the original's sha256 and the sha256 the tool LEFT in it, and
-    per file the tool made (no original), the sha256 it left; the restore command (thermal_branch_restore.py) checks
+    per file the tool made (no original), the sha256 it left; the restore command (thermal_scene_restore.py) checks
     them all, then puts the first back and deletes the second. Every file is recorded before the save (a made file and
     a left sha256 as null until the save is done), so a save that dies half-way leaves them on record. The first backup
     of a file wins: a later run that changes it again neither copies it again nor records it again, so the backup
@@ -924,7 +924,7 @@ def backup_and_save(backup_dir, packages, report):
             edited.append(rel)
     if edited:
         raise RuntimeError("edited since this tool left them, so a restore from %s would throw those edits away: %s. "
-                           "Restore first (thermal_branch_restore.py), or give a new backup folder" %
+                           "Restore first (thermal_scene_restore.py), or give a new backup folder" %
                            (backup_dir, edited))
     for name in sorted(by_name):
         if disk_file(name) is None:
@@ -1478,12 +1478,12 @@ def main():
         result["status"] = "ok"
     except Exception:  # noqa: BLE001 - reported in the result file
         result.update(status="error", traceback=traceback.format_exc())
-        unreal.log_error("[BRANCH-SCENE] FAILED:\n" + result["traceback"])
+        unreal.log_error("[THERMAL-SCENE] FAILED:\n" + result["traceback"])
     try:
         result["log"] = LOG + build_mod.LOG
         with open(os.path.join(OUT_DIR, "scene_result.json"), "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2, default=str)
-        unreal.log("[BRANCH-SCENE] DONE status=%s" % result["status"])
+        unreal.log("[THERMAL-SCENE] DONE status=%s" % result["status"])
     finally:
         unreal.SystemLibrary.quit_editor()
 

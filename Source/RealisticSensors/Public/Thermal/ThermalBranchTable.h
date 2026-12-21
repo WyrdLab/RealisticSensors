@@ -1,6 +1,6 @@
-// ThermalBranchTable.h — the table that branch mode's thermal side reads, as pure functions.
+// ThermalBranchTable.h — the table that material mode's thermal side reads, as pure functions.
 //
-// Branch mode swaps no material: the scene's own materials carry a switch (MF_SensorSwitch) and a thermal side
+// Material mode swaps no material: the scene's own materials carry a switch (MF_SensorSwitch) and a thermal side
 // (MF_ThermalSide, Shaders/Private/ThermalSide.ush), which the thermal capture turns on with a bit of its own view's
 // post-process user flags. The thermal side reads every per-surface value from two render target assets of the plugin,
 // written by the sensor:
@@ -15,7 +15,7 @@
 //                      mode holds, at the positions SurfaceScalarNames gives, then the value set's heat sources
 //                      (texels ScalarTexels and up: what material mode puts into the set's own heat-source texture).
 //
-// The ROW an object carries belongs to its world, not to one sensor (TWorldRows): every branch-mode sensor of a world
+// The ROW an object carries belongs to its world, not to one sensor (TWorldRows): every material-mode sensor of a world
 // draws through the same numbers, and each writes its own index and values pictures before its own capture, its own
 // value sets in its own lines (FSensorCells: which line each of an object's columns reads, for that sensor).
 //
@@ -114,7 +114,7 @@ namespace RS::Thermal::Branch
      * Pack the scene line (line 0). Layout, texel by texel: 0 = (SunDirectionToward.xyz, SunVisibility);
      * 1 = (SunShadowEnabled, EmitMaterialId, 0, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias;
      * 8 = (LandBaseT_C, LandSolarGain_C, LandSkyView, LandPatternMean); 9 = (LandEnvFieldMin.xy, LandEnvFieldSize.xy);
-     * 10 = (LandEnvFieldActive, 0, 0, 0). MF_ThermalScene (Content/Python/thermal_branch_build.py) reads these
+     * 10 = (LandEnvFieldActive, 0, 0, 0). MF_ThermalScene (Content/Python/thermal_scene_build.py) reads these
      * positions.
      * @param Scene  The scene-wide values of this capture.
      * @return The scene line.
@@ -253,7 +253,7 @@ namespace RS::Thermal::Branch
     };
 
     /**
-     * The object rows of one world, shared by every branch-mode sensor of it. An object carries ONE number for the whole
+     * The object rows of one world, shared by every material-mode sensor of it. An object carries ONE number for the whole
      * world (custom primitive data), so a row stands for the object's key in every sensor at once: objects that every
      * sensor gives equal cells share a row; an object one sensor tells apart from another gets its own. A row stays with
      * its set of keys while an object holds it and is handed out again only after; new rows take the lowest free number,

@@ -1100,7 +1100,7 @@ namespace
     }
 
     // ---- get_thermal_left_out ----
-    // What each branch-mode thermal sensor of the world left out of its thermal picture at its last resolve, with the
+    // What each material-mode thermal sensor of the world left out of its thermal picture at its last resolve, with the
     // material that decided it and why (UThermalSensor::BranchLeftOutJson).
     // Test: RealisticSensors.Thermal.BranchMode.LeftOutList.
     USensorApiSubsystem::FRpcHandler MakeGetThermalLeftOut(USensorApiSubsystem* Sub)

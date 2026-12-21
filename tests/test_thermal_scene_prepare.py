@@ -1,4 +1,4 @@
-"""The scene tool of branch mode (Content/Python/thermal_branch_scene.py) never stops half-way, with a stand-in for the
+"""The thermal scene tool (Content/Python/thermal_scene_prepare.py) never stops half-way, with a stand-in for the
 editor's module: a material whose edit fails its check (a failed compile, past the 64-texture limit) is put back (read
 again from its file, or a copy the run made deleted), refused by name with the reason, and the run goes on with the
 next material, collecting garbage between materials; only the materials it edited are saved. The report is written
@@ -40,11 +40,11 @@ def tool(tmp_path, monkeypatch):
     unreal = mock.MagicMock()
     unreal.Material, unreal.MaterialInstanceConstant = _Material, _Instance
     unreal.EditorLoadingAndSavingUtils.reload_packages.return_value = (True, "")
-    build = types.ModuleType("thermal_branch_build")
+    build = types.ModuleType("thermal_scene_build")
     build.OUT_DIR, build.LOG = str(tmp_path / "out"), []
     monkeypatch.setitem(sys.modules, "unreal", unreal)
-    monkeypatch.setitem(sys.modules, "thermal_branch_build", build)
-    spec = importlib.util.spec_from_file_location("thermal_branch_scene", _PY / "thermal_branch_scene.py")
+    monkeypatch.setitem(sys.modules, "thermal_scene_build", build)
+    spec = importlib.util.spec_from_file_location("thermal_scene_prepare", _PY / "thermal_scene_prepare.py")
     scene = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scene)
     return types.SimpleNamespace(scene=scene, unreal=unreal, out=tmp_path / "out")
