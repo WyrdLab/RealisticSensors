@@ -1,5 +1,5 @@
-// A thermal sensor that notes the capture state at each of its renders, and reaches the true-depth check's pieces
-// (RS ADR-0055) for RealisticSensors.Thermal.TrueDepth.* and RealisticSensors.CameraSensor.FirstRenderCut.*.
+// A thermal sensor that notes the capture state at each of its renders, and reaches material mode's twins of a pass
+// instance (RS ADR-0055) for RealisticSensors.Thermal.TrueDepth.* and RealisticSensors.CameraSensor.FirstRenderCut.*.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -7,8 +7,6 @@
 #include "Components/MeshComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "Materials/MaterialParameterCollectionInstance.h"
-#include "Control/ThermalWorldSubsystem.h"
 #include "TestTrueDepthThermalSensor.generated.h"
 
 /** What one render of a capture was sent with. */
@@ -29,10 +27,6 @@ struct FTrueDepthRenderSeen
     bool bDynamicShadows = true;
     bool bLumenGlobalIllumination = true;
     bool bTranslucency = true;
-    /** MPC_ThermalScene's TrueDepth_Params.x (the check's switch) as the render was sent; -1 when unreadable. */
-    float TrueDepthSwitch = -1.0f;
-    /** MPC_ThermalScene's TrueDepth_Params in full as the render was sent; all -1 when unreadable. */
-    FLinearColor TrueDepthParams = FLinearColor(-1.0f, -1.0f, -1.0f, -1.0f);
 };
 
 UCLASS()
@@ -45,24 +39,7 @@ public:
     TArray<TWeakObjectPtr<UMeshComponent>> WatchedMeshes;
     /** One entry per render, in order; the test empties it between captures. */
     TArray<FTrueDepthRenderSeen> Renders;
-    /** The check's switch (TrueDepth_Params.x) at each sun shadow map render, in order; -1 when unreadable. */
-    TArray<float> SunShadowSwitch;
 
-    /** MPC_ThermalScene's TrueDepth_Params in this sensor's world now; all -1 when it cannot be read. */
-    FLinearColor ReadTrueDepthParams() const
-    {
-        UWorld* World = GetWorld();
-        const UMaterialParameterCollectionInstance* MPCI =
-            (World && Config.ThermalSceneMPC) ? World->GetParameterCollectionInstance(Config.ThermalSceneMPC) : nullptr;
-        FLinearColor V;
-        return (MPCI && MPCI->GetVectorParameterValue(FName(TEXT("TrueDepth_Params")), V)) ? V
-            : FLinearColor(-1.0f, -1.0f, -1.0f, -1.0f);
-    }
-
-    /** MPC_ThermalScene's TrueDepth_Params.x in this sensor's world now; -1 when it cannot be read. */
-    float ReadTrueDepthSwitch() const { return ReadTrueDepthParams().R; }
-
-    UTextureRenderTarget2D* GetTrueDepthRT() const { return TrueDepthRT; }
     UMaterialInstanceDynamic* GetAmbientMID() const { return AmbientFallbackMID; }
     UMaterialInstanceDynamic* FindTwin(UMaterialInstanceDynamic* Checked) const
     {
@@ -107,14 +84,6 @@ protected:
         Seen.bDynamicShadows = ShowFlags.DynamicShadows != 0;
         Seen.bLumenGlobalIllumination = ShowFlags.LumenGlobalIllumination != 0;
         Seen.bTranslucency = ShowFlags.Translucency != 0;
-        Seen.TrueDepthParams = ReadTrueDepthParams();
-        Seen.TrueDepthSwitch = Seen.TrueDepthParams.R;
         Super::RenderCapturePass();
-    }
-
-    virtual void RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubsys, const bool bDepthOnlyShowFlags) override
-    {
-        SunShadowSwitch.Add(ReadTrueDepthSwitch());
-        Super::RenderSunShadowDepthMap(ThermalSubsys, bDepthOnlyShowFlags);
     }
 };

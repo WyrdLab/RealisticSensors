@@ -22,9 +22,6 @@ public:
     /** One letter per engine call (ask or wait), in order: 'y' when WatchedMesh's first material was one of the
      *  pass material's (the swap in place), 'n' otherwise. */
     FString SwapAtCall;
-    /** One digit per engine call (ask or wait), in order: the renders the capture had sent at that call (0 before
-     *  any; capped at 9). */
-    FString RendersAtCall;
 #endif
 
 protected:
@@ -53,7 +50,6 @@ protected:
         const UMaterialInterface* Pass = Config.ThermalPassMaterial;
         const bool bSwapped = Now && Pass && Now->GetMaterial() == Pass->GetMaterial();
         SwapAtCall.AppendChar(bSwapped ? TEXT('y') : TEXT('n'));
-        RendersAtCall.AppendChar(TCHAR(TEXT('0') + FMath::Clamp(GetRenderCountOfLastCapture(), 0, 9)));
     }
 #endif
 };

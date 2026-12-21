@@ -14,8 +14,6 @@
 //     distance and counted, a moving mesh that cannot be held is counted and left alone, a still one is not touched;
 //     at the hold's end each held mesh gets its own value back (0, the default, included), and one destroyed during
 //     the hold is skipped.
-//   .MotionHold.LogLineAtEveryChange — (A)'s log line comes once, again when its switch changes, and again when the
-//     world's vertex movement is held off (B), and says so then.
 //   .VertexMotionHold.TwoHoldersLastRestores — (B): the first holder turns every mesh's movement off; the hold lives
 //     until the LAST holder leaves; then each mesh it turned off gets its movement back, and one that was off before
 //     stays off.
@@ -48,7 +46,6 @@
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
-#include "HAL/IConsoleManager.h"
 #include "Misc/OutputDevice.h"
 #include "Misc/OutputDeviceRedirector.h"
 #include "Serialization/JsonReader.h"
@@ -99,8 +96,7 @@ namespace
     bool Start(FAutomationTestBase& Test, UTestTrueDepthThermalSensor* S)
     {
         static_cast<UCameraSensorBase*>(S)->InitializeSensor();
-        return Test.TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())
-            && Test.TestNotNull(TEXT("precondition: it has its distance picture"), S->GetTrueDepthRT());
+        return Test.TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized());
     }
 
     bool CaptureOnce(UThermalSensor* S, int64 Frame, int64& PreviousNs)
@@ -146,34 +142,6 @@ namespace
         {
             GLog->Flush();
             return Lines.Num();
-        }
-    };
-
-    /** Sets rs.Thermal.TrueDepth.HoldMovingMeshes for its scope and puts the value it found back. */
-    struct FHoldSwitchScope
-    {
-        IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("rs.Thermal.TrueDepth.HoldMovingMeshes"));
-        int32 Saved = 1;
-        FHoldSwitchScope()
-        {
-            if (Var)
-            {
-                Saved = Var->GetInt();
-            }
-        }
-        void Set(int32 Value) const
-        {
-            if (Var)
-            {
-                Var->Set(Value, ECVF_SetByCode);
-            }
-        }
-        ~FHoldSwitchScope()
-        {
-            if (Var)
-            {
-                Var->Set(Saved, ECVF_SetByCode);
-            }
         }
     };
 }
@@ -226,48 +194,6 @@ bool FRSThermalMotionHoldCountsAndRestoreTest::RunTest(const FString& Parameters
     TestTrue(TEXT("own value 5000 comes back"), Set.FindRef(M[2]) == (TArray<int32>{ 1, 5000 }));
     TestTrue(TEXT("a mesh destroyed during the hold gets nothing at its end"), Set.FindRef(M[4]) == (TArray<int32>{ 1 }));
     TestFalse(TEXT("still nothing on the still mesh"), Set.Contains(M[0]));
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMotionHoldLogLineTest,
-    "RealisticSensors.Thermal.MotionHold.LogLineAtEveryChange", TestFlags)
-
-bool FRSThermalMotionHoldLogLineTest::RunTest(const FString& Parameters)
-{
-    RealisticSensorsTests::FControllerFixture Fx;
-    UTestTrueDepthThermalSensor* S = AddSensor(Fx, TEXT("MotionHoldLogLine"));
-    if (!Start(*this, S))
-    {
-        return false;
-    }
-    UVertexMotionHoldSubsystem* World = Fx.World->GetSubsystem<UVertexMotionHoldSubsystem>();
-    if (!TestNotNull(TEXT("precondition: the world's vertex-movement hold"), World))
-    {
-        return false;
-    }
-    FHoldSwitchScope Switch;
-    Switch.Set(1);
-    FLineCounter Held(TEXT("MotionHoldLogLine]: moving meshes held still for the distance picture: 0 Nanite, 0 skeletal; 0"));
-    FLineCounter NotHeld(TEXT("MotionHoldLogLine]: moving meshes NOT held still for the distance picture"));
-    FLineCounter WorldNote(TEXT("the world's vertex movement is held off"));
-    int64 PreviousNs = 0;
-    TestTrue(TEXT("capture 0 ran"), CaptureOnce(S, 0, PreviousNs));
-    TestTrue(TEXT("capture 1 ran"), CaptureOnce(S, 1, PreviousNs));
-    TestEqual(TEXT("the hold's line comes once for two equal captures"), Held.Num(), 1);
-    Switch.Set(0);
-    TestTrue(TEXT("capture 2 ran"), CaptureOnce(S, 2, PreviousNs));
-    TestTrue(TEXT("capture 3 ran"), CaptureOnce(S, 3, PreviousNs));
-    TestEqual(TEXT("switched off: one line that says so"), NotHeld.Num(), 1);
-    Switch.Set(1);
-    TestTrue(TEXT("capture 4 ran"), CaptureOnce(S, 4, PreviousNs));
-    TestEqual(TEXT("switched on again: the counts again"), Held.Num(), 2);
-    TestEqual(TEXT("no world hold yet"), WorldNote.Num(), 0);
-    UObject* Other = Fx.World->SpawnActor<AActor>();
-    World->Acquire(Other);
-    TestTrue(TEXT("capture 5 ran"), CaptureOnce(S, 5, PreviousNs));
-    TestEqual(TEXT("the world's hold: a new line, which says so"), WorldNote.Num(), 1);
-    TestEqual(TEXT("...with the counts"), Held.Num(), 3);
-    World->Release(Other);
     return true;
 }
 

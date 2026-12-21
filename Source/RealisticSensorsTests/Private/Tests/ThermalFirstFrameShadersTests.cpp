@@ -21,11 +21,6 @@
 //     has them, and nothing more. Any RHI.
 //   .MaterialModeAsksForThePassMaterialAtStart — at its start a material-mode sensor asks for its pass material's map
 //     (on no mesh before the first swap), without waiting; a stencil-mode sensor does not. Any RHI.
-//   .OwnMaterialsBeforeTheDistancePicture — with the true-depth check on (RS ADR-0055) the distance picture draws the
-//     scene's OWN materials before the swap: at a recording's first capture rounds run before it (own materials on the
-//     mesh, no render sent yet), then the rounds after the swap as above (the distance picture sent); none later; both
-//     again at the next recording. The tests above run with the check off, to judge the rounds after the swap alone.
-//     SEEN RED (2026-12-09, UTC): the call in RenderTrueDepthPicture removed, only the rounds after the swap ran.
 //   .PassMaterialCompleteAfterFirstCapture — after ONE capture of a world holding one mesh, with the engine's real
 //     calls, the pass material's shader map is complete. The ONE test here that proves the shaders are built, and it
 //     needs a REAL RHI: under -nullrhi no material has a resource, the test checks nothing, says "NOT RUN" in a
@@ -63,7 +58,6 @@
 #include "MaterialShared.h"
 #include "SceneInterface.h"
 #include "Misc/App.h"
-#include "HAL/IConsoleManager.h"
 #include "../TestNullRhiReadback.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
@@ -145,29 +139,6 @@ namespace
         return S;
     }
 
-    /** Sets rs.Thermal.TrueDepth for its scope and puts the value it found back. */
-    struct FTrueDepthSwitchScope
-    {
-        IConsoleVariable* Var = nullptr;
-        int32 Saved = 1;
-        explicit FTrueDepthSwitchScope(int32 Value)
-        {
-            Var = IConsoleManager::Get().FindConsoleVariable(TEXT("rs.Thermal.TrueDepth"));
-            if (Var)
-            {
-                Saved = Var->GetInt();
-                Var->Set(Value, ECVF_SetByCode);
-            }
-        }
-        ~FTrueDepthSwitchScope()
-        {
-            if (Var)
-            {
-                Var->Set(Saved, ECVF_SetByCode);
-            }
-        }
-    };
-
     /** The calls a material-mode sensor's start makes: the early ask, then the ask for its pass material. */
     FString MaterialModeStartCalls(const UThermalSensor& S)
     {
@@ -182,7 +153,6 @@ bool FRSThermalFirstFrameShadersMaterialModeTest::RunTest(const FString& Paramet
 {
     // What this test judges (the calls) needs no GPU; under NullRHI every readback is refused.
     RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
-    FTrueDepthSwitchScope NoDistancePicture(0);   // the rounds after the swap alone (.OwnMaterialsBeforeTheDistancePicture)
     RealisticSensorsTests::FControllerFixture Fx;
     // Asks: 0 the early ask (nothing); 1, 2 the first recording's rounds (work, then nothing); 3, 4 the second's.
     UTestShaderStepThermalSensor* S = StartWatchingSensor(*this, Fx, TEXT("FirstFrameShadersMaterial"),
@@ -228,7 +198,6 @@ bool FRSThermalFirstFrameShadersWorldSwitchTest::RunTest(const FString& Paramete
     RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
     // The first capture's ask leaves jobs to build with the wait off: its Warning, once.
     AddExpectedMessagePlain(WaitOffWarning, ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-    FTrueDepthSwitchScope NoDistancePicture(0);   // the rounds after the swap alone (.OwnMaterialsBeforeTheDistancePicture)
     RealisticSensorsTests::FControllerFixture Fx;
     USensorWorldSubsystem* WS = RealisticSensorsTests::GetSensorWorldSubsystemOrFail(*this, Fx.World);
     if (!WS)
@@ -272,43 +241,6 @@ bool FRSThermalFirstFrameShadersStencilModeTest::RunTest(const FString& Paramete
     TestEqual(TEXT("stencil mode: the early ask, the base's rounds at the first capture, nothing at the second"),
         S->ShaderEngine.Calls, FString(TEXT("ask ask wait ask")));
     TestEqual(TEXT("stencil mode: no swap at any call (it has no material pass)"), S->SwapAtCall, FString(TEXT("nnnn")));
-    return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalFirstFrameShadersOwnMaterialsBeforeTheDistancePictureTest,
-    "RealisticSensors.Thermal.FirstFrameShaders.OwnMaterialsBeforeTheDistancePicture", TestFlags)
-
-bool FRSThermalFirstFrameShadersOwnMaterialsBeforeTheDistancePictureTest::RunTest(const FString& Parameters)
-{
-    RealisticSensorsTests::ExpectNullRhiReadbackRefusals(*this, /*LostDataLines*/ 0);
-    FTrueDepthSwitchScope DistancePicture(1);
-    RealisticSensorsTests::FControllerFixture Fx;
-    // Asks: 0 the early ask; per recording, the rounds before the distance picture (work, then nothing) and the
-    // rounds after the swap (work, then nothing).
-    UTestShaderStepThermalSensor* S = StartWatchingSensor(*this, Fx, TEXT("FirstFrameShadersOwnMaterials"),
-        EThermalSourceMode::Material, { false, true, false, true, false, true, false, true, false });
-    if (!S)
-    {
-        return false;
-    }
-    const FString Start = MaterialModeStartCalls(*S);
-    const FString OneRecording = TEXT(" ask wait ask ask wait ask");
-    int64 PreviousNs = INDEX_NONE;
-    S->RendersAtCall.Reset();
-    TestTrue(TEXT("capture 0 ran"), CaptureOnce(S, 0, PreviousNs));
-    TestEqual(TEXT("the first capture: the rounds before the distance picture, then the rounds after the swap"),
-        S->ShaderEngine.Calls, Start + OneRecording);
-    TestEqual(TEXT("the first rounds with the mesh in its own material, the second with the swap in place"),
-        S->SwapAtCall, FString(TEXT("nnnnyyy")));
-    TestEqual(TEXT("the first rounds before any render, the second after the distance picture"), S->RendersAtCall,
-        FString(TEXT("000111")));
-    TestTrue(TEXT("capture 1 ran"), CaptureOnce(S, 1, PreviousNs));
-    TestEqual(TEXT("a later capture: no call"), S->ShaderEngine.Calls, Start + OneRecording);
-
-    S->OnRecordingSessionStarted();
-    TestTrue(TEXT("the next recording's first capture ran"), CaptureOnce(S, 2, PreviousNs));
-    TestEqual(TEXT("the next recording: both rounds again"), S->ShaderEngine.Calls, Start + OneRecording + OneRecording);
-    TestEqual(TEXT("the next recording: in the same order"), S->SwapAtCall, FString(TEXT("nnnnyyynnnyyy")));
     return true;
 }
 

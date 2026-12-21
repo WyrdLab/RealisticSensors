@@ -9,7 +9,6 @@
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
 #include "Thermal/ThermalBranchTable.h"       // branch mode's index rows (FIndexBuilder)
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
-#include "Thermal/ThermalMotionHold.h"        // ADR-0055: moving meshes held still for the distance picture
 #include "Thermal/ThermalSky.h"               // ADR-0032: FSkyTiltTable, the per-capture eps_w(β) table
 #include "Thermal/ThermalStageTiming.h"       // per-capture stage clock
 #include "ThermalSensor.generated.h"
@@ -1121,34 +1120,6 @@ protected:
      *  wait to `Stage` — the render-thread + GPU cost of the pass just submitted. No-op otherwise. */
     void DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndOfFrameUpdatesFirst = false);
 
-    /** ADR-0055: push the true-depth check's switch and tolerances (`rs.Thermal.TrueDepth`, `.AbsTolCm`, `.RelTol`)
-     *  to MPC_ThermalScene's `TrueDepth_Params` and, when the check is on, render this sensor's distance picture into
-     *  TrueDepthRT: its own view with the capture state as the thermal pass has it (render mode, show-only list,
-     *  hidden lists), scene depth, depth-only show flags. Call after the swap walk has decided every slot and before
-     *  any material is set, so every mesh still has its own material. At a recording's first capture (editor builds)
-     *  it first makes the shader rounds for those own materials (RS ADR-0053), so the picture is not drawn with the
-     *  engine's default material.
-     *  @param TimingInfo The capture's timing (the shader rounds' lines name its frame).
-     *  @return True when the distance picture was rendered (the check is on for this capture's passes). */
-    bool RenderTrueDepthPicture(const FSensorTimingInfo& TimingInfo);
-
-    /** ADR-0055: write the true-depth switch, the tolerances and the depth-shift allowance (read from their console
-     *  variables) to MPC_ThermalScene's `TrueDepth_Params` (x the switch, y AbsTolCm, z RelTol, w the allowance), for
-     *  the renders this sensor sends after it.
-     *  @param bCheckOn  True: the pass instances check each pixel; false: none does.
-     *  @return True when the world's collection instance took the value (false: no collection, or it has no
-     *          `TrueDepth_Params`). */
-    bool PushTrueDepthParams(bool bCheckOn) const;
-
-    /** ADR-0055: the depth-shift allowance in force, cm: `rs.Thermal.TrueDepth.DepthShiftAllowanceCm`, a value below 0
-     *  or NaN as 0.
-     *  @return The allowance, 0 or more. */
-    static float DepthShiftAllowanceCm();
-
-    /** ADR-0055: the depth-shifting slots' log line, once and at every change of their number.
-     *  @param Slots  How many slots of this capture's walk draw through a depth-shift twin. */
-    void LogDepthShiftSlots(int32 Slots);
-
     /** ADR-0055, at initialization: Config.bDisableWorldPositionOffset as it stands now is in force until the sensor
      *  shuts down (bVertexMotionHeld): on, the world's vertex movement is held off for this sensor
      *  (UVertexMotionHoldSubsystem::Acquire); off, this sensor holds nothing. A world with no hold (not a game or
@@ -1164,17 +1135,12 @@ protected:
      *  is back to the value in force. */
     void WarnOnLiveVertexMotionChange();
 
-    /** ADR-0055: the automatic hold's log line, once and at every change (FMotionHoldLogState).
-     *  @param Counts  This distance picture's hold counts; null when the hold is switched off. */
-    void LogMotionHold(const RS::Thermal::FMotionHoldCounts* Counts);
-
     /** ADR-0014: render the sun-POV depth shadow map for this sensor's view (the world's thermal subsystem does it).
-     *  Virtual so a test sensor can see the state that render is sent with (ADR-0055: the check is off for it).
      *  @param ThermalSubsys        The world's thermal subsystem.
      *  @param bDepthOnlyShowFlags  Render it with the thermal pass's show flags and no translucency (branch mode:
      *                              its depth needs none of the lighting, post-processing or see-through work the
      *                              scene's own materials would bring); false keeps the capture's own (material mode). */
-    virtual void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
+    void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
 
     /** ADR-0055: the pass instance a see-through slot draws through: the unchecked twin of Checked
      *  (`bTrueDepthCheck` 0), made on first use as a copy of Checked's values and kept in UncheckedTwins, so a checked
@@ -1362,12 +1328,6 @@ protected:
     /** Async readback for ThermalIdRT. */
     TUniquePtr<FSensorAsyncReadback> ThermalIdAsyncReadback;
 
-    /** ADR-0055: this sensor's own distance picture (R32f, the sensor's size), rendered before each capture's swap
-     *  with the scene's own materials; every pass instance reads it as `TrueDepthTex`. Made in InitializeMaterialMode
-     *  before the first pass instance, released in ShutdownMaterialMode. */
-    UPROPERTY(Transient)
-    TObjectPtr<UTextureRenderTarget2D> TrueDepthRT;
-
     /** ADR-0055: the unchecked twin of each checked pass instance a see-through slot resolved to (UncheckedTwinOf),
      *  keyed by the checked instance. A twin no walk used is dropped after that walk. */
     UPROPERTY(Transient)
@@ -1377,47 +1337,6 @@ protected:
      *  (DepthShiftTwinOf), keyed by the checked instance. A twin no walk used is dropped after that walk. */
     UPROPERTY(Transient)
     TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>> DepthShiftTwins;
-
-    /** ADR-0055: the check's state as written to the log: logged once, and again at every change of the VALUES (a
-     *  tolerance or allowance change smaller than the printed digits is a change). The values are kept only while the
-     *  check is on. */
-    struct FTrueDepthLogState
-    {
-        enum class EKind : uint8 { Off, NoPicture, NoCollection, On };
-        EKind Kind = EKind::Off;
-        float AbsTolCm = 0.0f;
-        float RelTol = 0.0f;
-        float AllowanceCm = 0.0f;
-        /** Bit for bit, so a NaN tolerance is one state, not a new one at every capture. */
-        bool operator==(const FTrueDepthLogState& Other) const
-        {
-            return Kind == Other.Kind && FMemory::Memcmp(&AbsTolCm, &Other.AbsTolCm, sizeof(float)) == 0
-                && FMemory::Memcmp(&RelTol, &Other.RelTol, sizeof(float)) == 0
-                && FMemory::Memcmp(&AllowanceCm, &Other.AllowanceCm, sizeof(float)) == 0;
-        }
-    };
-    /** Unset before the first capture. */
-    TOptional<FTrueDepthLogState> LastTrueDepthState;
-
-    /** ADR-0055: the number of depth-shifting slots as written to the log (LogDepthShiftSlots); unset before the first
-     *  walk. */
-    TOptional<int32> LastDepthShiftSlots;
-
-    /** ADR-0055: the automatic hold of moving meshes for the distance picture, as written to the log: once, and again
-     *  at every change of its counts or its switch (`rs.Thermal.TrueDepth.HoldMovingMeshes`), or of whether the
-     *  world's vertex movement is held off (Config.bDisableWorldPositionOffset of some thermal sensor). */
-    struct FMotionHoldLogState
-    {
-        bool bOn = false;
-        bool bWorldHeld = false;
-        RS::Thermal::FMotionHoldCounts Counts;
-        bool operator==(const FMotionHoldLogState& Other) const
-        {
-            return bOn == Other.bOn && bWorldHeld == Other.bWorldHeld && Counts == Other.Counts;
-        }
-    };
-    /** Unset before the first distance picture. */
-    TOptional<FMotionHoldLogState> LastMotionHoldState;
 
     /** ADR-0055: Config.bDisableWorldPositionOffset as taken at this sensor's initialization, in force until it shuts
      *  down (false while not initialized, and in a world with no hold). What sensor_config.json states. */
@@ -1969,9 +1888,6 @@ private:
     /** RealisticSensors.Thermal.LevelRegistry.InlineMIDIgnoresUnusedFixedTemperature mints pooled
      *  inline MIDs through GetOrCreateInlineMID, as the swap loop does, and reads their parameters. */
     friend class FRSThermalInlineMIDUnusedFixedTemperatureTest;
-    /** RealisticSensors.Thermal.TrueDepth.HeldInstancesReadTheNewPicture mints an inline MID and reads the actor
-     *  bindings, to see both, kept across a re-init in place, read the current distance picture (ADR-0055). */
-    friend class FRSThermalTrueDepthHeldInstancesTest;
 
     /** Automation fence for the sink seam (RealisticSensors.Sink.RecordsFromThermalFrame): the test
      *  seeds the cached per-pixel fields and runs ExportOutputs to assert each channel's pixel-

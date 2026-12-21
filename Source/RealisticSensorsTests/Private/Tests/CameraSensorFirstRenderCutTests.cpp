@@ -25,9 +25,6 @@
 //     sends TWO, its id render cut too (ThermalSensor.cpp, at the id pass's RenderCapturePass;
 //     RS ADR-0023, 2026-11-23), and so does a two-draw segmentation capture, its second instance
 //     draw cut too (CapturePasses in SemanticSegmentationExport.cpp; RS ADR-0052, decision 9);
-//     material-mode thermal with its true-depth check on (rs.Thermal.TrueDepth 1, the default)
-//     sends one more, its distance picture (RS ADR-0055): three with the id pass, two without;
-//     with the check off, two and one;
 //   - no cut is left pending on the component;
 //   - the capture made the renders its mode has (two for material-mode thermal with the id pass
 //     and for segmentation with instances in a world that draws twice, RS ADR-0052; one for
@@ -62,7 +59,6 @@
 #include "CameraSensors/SceneCaptureSensor.h"
 #include "CameraSensors/Segmentation/SemanticSegmentationSensor.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
-#include "HAL/IConsoleManager.h"
 #include "../TestNullRhiReadback.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -127,41 +123,24 @@ bool FRSCameraSensorFirstRenderCutThermalTest::RunTest(const FString& Parameters
     AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     AddExpectedError(TEXT("\\[NoSun\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     // The material-id render is a camera cut too, so both pictures of a frame are made under the same conditions (RS
-    // ADR-0023, 2026-11-23): material mode with that output sends two. With the true-depth check on, the distance
-    // picture is one more render, and a cut too, so it is made under the thermal pass's conditions (RS ADR-0055).
-    IConsoleVariable* TrueDepth = IConsoleManager::Get().FindConsoleVariable(TEXT("rs.Thermal.TrueDepth"));
-    if (!TestNotNull(TEXT("precondition: rs.Thermal.TrueDepth exists"), TrueDepth))
+    // ADR-0023, 2026-11-23): material mode with that output sends two.
     {
-        return false;
+        RealisticSensorsTests::FControllerFixture Fx;
+        UThermalSensor* Material = AddSensor<UThermalSensor>(Fx, TEXT("CutMaterial"), [](UThermalSensor& S)
+        {
+            S.Config.SourceMode = EThermalSourceMode::Material;
+            S.Config.bExportAllDebugChannels = true;   // the material-id pass: a second render
+        });
+        CaptureThrice(*this, Material, TEXT("thermal, material mode, material-id pass"), /*Renders*/ 2, /*Cuts*/ 2);
     }
-    const int32 SavedTrueDepth = TrueDepth->GetInt();
-    for (const int32 Switch : { 1, 0 })
     {
-        TrueDepth->Set(Switch, ECVF_SetByCode);
-        const int32 DistancePicture = Switch;   // one more render (and cut) a capture with the check on
+        RealisticSensorsTests::FControllerFixture Fx;
+        UThermalSensor* MaterialNoId = AddSensor<UThermalSensor>(Fx, TEXT("CutMaterialNoId"), [](UThermalSensor& S)
         {
-            RealisticSensorsTests::FControllerFixture Fx;
-            UThermalSensor* Material = AddSensor<UThermalSensor>(Fx, *FString::Printf(TEXT("CutMaterial%d"), Switch),
-                [](UThermalSensor& S)
-            {
-                S.Config.SourceMode = EThermalSourceMode::Material;
-                S.Config.bExportAllDebugChannels = true;   // the material-id pass: a second render
-            });
-            CaptureThrice(*this, Material, *FString::Printf(TEXT("thermal, material mode, material-id pass, true depth %d"),
-                Switch), /*Renders*/ 2 + DistancePicture, /*Cuts*/ 2 + DistancePicture);
-        }
-        {
-            RealisticSensorsTests::FControllerFixture Fx;
-            UThermalSensor* MaterialNoId = AddSensor<UThermalSensor>(Fx, *FString::Printf(TEXT("CutMaterialNoId%d"), Switch),
-                [](UThermalSensor& S)
-            {
-                S.Config.SourceMode = EThermalSourceMode::Material;   // the default outputs: no material_type, no id pass
-            });
-            CaptureThrice(*this, MaterialNoId, *FString::Printf(TEXT("thermal, material mode, no material-id pass, true depth %d"),
-                Switch), /*Renders*/ 1 + DistancePicture, /*Cuts*/ 1 + DistancePicture);
-        }
+            S.Config.SourceMode = EThermalSourceMode::Material;   // the default outputs: no material_type, no id pass
+        });
+        CaptureThrice(*this, MaterialNoId, TEXT("thermal, material mode, no material-id pass"), /*Renders*/ 1, /*Cuts*/ 1);
     }
-    TrueDepth->Set(SavedTrueDepth, ECVF_SetByCode);
     {
         RealisticSensorsTests::FControllerFixture Fx;
         UThermalSensor* Stencil = AddSensor<UThermalSensor>(Fx, TEXT("CutStencil"), [](UThermalSensor& S)

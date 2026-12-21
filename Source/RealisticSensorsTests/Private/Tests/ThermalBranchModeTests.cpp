@@ -46,8 +46,7 @@
 //     resolve; another world's levels do not.
 //   .LandscapeDirectRead — DirectCollectionRead names a material's direct read of MPC_ThermalScene, in its graph or a
 //     function it calls, and none through MF_ThermalScene; the plugin's landscape and sun functions read none directly.
-//   .HideShowsWhatThePassDraws — UntaggedFallback Hide (material mode's version:
-//     RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws): the bound mesh is on the show-only list, the
+//   .HideShowsWhatThePassDraws — UntaggedFallback Hide: the bound mesh is on the show-only list, the
 //     untagged one is not (what is behind it shows) and is on the left-out list as hide mode's; at Ambient both are
 //     drawn. With a renderer (not under -nullrhi, where the tables have no render resource) the capture is sent that
 //     list as a show-only list.
@@ -1014,7 +1013,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
 {
-    // Material mode's version: RealisticSensors.Thermal.TrueDepth.HideModeShowsWhatThePassDraws.
     RealisticSensorsTests::FControllerFixture Fx;
     UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestHide"));
     AActor* BoundActor = Fx.World->SpawnActor<AActor>();
@@ -2025,8 +2023,7 @@ bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
     if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
     const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
     TestTrue(TEXT("capture 0 ran"), S->PerformCapture(Timing));
-    // The thermal pass is the render whose watched surface carries the pass material (the distance picture before it
-    // draws the scene's own).
+    // The thermal pass is the render whose watched surface carries the pass material.
     const FTrueDepthRenderSeen* Pass = S->Renders.FindByPredicate([Surface](const FTrueDepthRenderSeen& R)
     {
         return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Surface->GetMaterial(0);

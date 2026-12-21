@@ -91,14 +91,6 @@ namespace
         TEXT("numbers are not representative)."),
         ECVF_Default);
 
-    // ADR-0055: the true-depth check of the material pass (RenderTrueDepthPicture). Read at every capture.
-    TAutoConsoleVariable<int32> CVarThermalTrueDepth(
-        TEXT("rs.Thermal.TrueDepth"),
-        1,
-        TEXT("Material-mode thermal: 1 = before the material swap each thermal sensor renders a distance picture with ")
-        TEXT("the scene's own materials, and the pass drops a pixel whose distance does not match it (leaf cards keep ")
-        TEXT("their holes, see-through slots exempt); 0 = no distance picture and no check (the pass stays two-sided)."),
-        ECVF_Default);
     TAutoConsoleVariable<int32> CVarThermalBranchSwitch(
         TEXT("rs.Thermal.Branch.Switch"),
         1,
@@ -114,34 +106,6 @@ namespace
         TEXT("instead, at its start and whenever its source mode is set to material later, with one line in the log each ")
         TEXT("time; 0 = off (the default). For running scenes saved in material mode in branch mode from the engine's start: ")
         TEXT("-ini:Engine:[ConsoleVariables]:rs.Thermal.Branch.ReplacesMaterialMode=1 on the launch line."),
-        ECVF_Default);
-    TAutoConsoleVariable<float> CVarThermalTrueDepthAbsTolCm(
-        TEXT("rs.Thermal.TrueDepth.AbsTolCm"),
-        0.5f,
-        TEXT("The true-depth check's absolute tolerance, cm: a pixel is dropped where |its depth - the distance ")
-        TEXT("picture| > max(AbsTolCm, RelTol * its depth)."),
-        ECVF_Default);
-    TAutoConsoleVariable<float> CVarThermalTrueDepthRelTol(
-        TEXT("rs.Thermal.TrueDepth.RelTol"),
-        0.0005f,
-        TEXT("The true-depth check's relative tolerance (times the pixel's depth); see rs.Thermal.TrueDepth.AbsTolCm."),
-        ECVF_Default);
-    TAutoConsoleVariable<int32> CVarThermalTrueDepthHold(
-        TEXT("rs.Thermal.TrueDepth.HoldMovingMeshes"),
-        1,
-        TEXT("With the true-depth check on: 1 = every moving Nanite and skeletal mesh is held still for the distance ")
-        TEXT("picture (its proxy's World Position Offset disable distance, its own value back after), so a leaf the ")
-        TEXT("wind moves is at the distance the thermal pass draws it at; 0 = not held (the check drops what moved)."),
-        ECVF_Default);
-    // NOTE: the default is 0 (no allowance), so a depth-shifting slot is checked exactly as every other slot; the
-    // owner decides the default from the stage's measurements (ADR-0055, "Known limits": what an allowance costs).
-    TAutoConsoleVariable<float> CVarThermalTrueDepthDepthShiftAllowanceCm(
-        TEXT("rs.Thermal.TrueDepth.DepthShiftAllowanceCm"),
-        0.0f,
-        TEXT("The true-depth check's allowance, cm, for a slot whose own material shifts its depth (a Pixel Depth ")
-        TEXT("Offset, which only moves a surface away from the camera): such a pixel passes while the distance picture ")
-        TEXT("is farther than it by no more than the tolerance plus this, and nearer by no more than the tolerance. ")
-        TEXT("Every other slot keeps the two-sided tolerance. 0 (default) = no allowance; below 0 counts as 0."),
         ECVF_Default);
 
     /** ADR-0055: is a slot whose own material is Original left out of the distance picture? Only opaque and masked
@@ -1292,15 +1256,6 @@ void UThermalSensor::InitializeMaterialMode()
         ThermalIdAsyncReadback->SetCompanionRole(true);   // a companion channel
     }
 
-    // ADR-0055: the sensor's own distance picture, BEFORE the first pass instance below (CreateThermalMID binds it to
-    // each). R32f scene depth in cm; cleared to 0, which the pass reads as "no distance here" and keeps the pixel.
-    TrueDepthRT = NewObject<UTextureRenderTarget2D>(this, TEXT("TrueDepthRT"));
-    TrueDepthRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_R32f;
-    TrueDepthRT->ClearColor = FLinearColor::Transparent;
-    TrueDepthRT->Filter = TF_Nearest;
-    TrueDepthRT->InitAutoFormat(ImageWidth, ImageHeight);
-    TrueDepthRT->UpdateResourceImmediate(true);
-
     PushSceneScalarsToMPC();
     BuildAmbientFallbackMID();
 
@@ -1393,16 +1348,9 @@ void UThermalSensor::ShutdownMaterialMode()
         ThermalIdRT = nullptr;
     }
 
-    // ADR-0055: the distance picture and the twins go with the pass instances.
-    if (TrueDepthRT)
-    {
-        TrueDepthRT->ReleaseResource();
-        TrueDepthRT = nullptr;
-    }
+    // ADR-0055: the twins go with the pass instances.
     UncheckedTwins.Empty();
     DepthShiftTwins.Empty();
-    LastTrueDepthState.Reset();
-    LastDepthShiftSlots.Reset();
 
     ClassFallbackMIDs.Empty();
     AmbientFallbackMID = nullptr;
@@ -2982,18 +2930,6 @@ UMaterialInstanceDynamic* UThermalSensor::CreateThermalMID(
     if (ThermalDataTex)
     {
         SetPassTexture(MID, TEXT("ThermalDataTex"), ThermalDataTex);
-    }
-
-    // ADR-0055: this sensor's own distance picture. Every pass instance comes from here, or is a copy of one that
-    // did (a member instance, an unchecked twin), so each sensor's instances read its own picture and never another's.
-    // NOTE: an instance kept across a re-init in place (InlineOverrideMIDs, and the actor bindings when
-    // Config.bAutoLabelOnInit is off: shutdown empties neither) is not written again, and still reads the CURRENT
-    // picture: it holds the picture object, which stays alive through it, and InitializeMaterialMode's NewObject
-    // with the same outer and name reuses that object. Rename the picture or give it another outer and those
-    // instances read a released one. Test: RealisticSensors.Thermal.TrueDepth.HeldInstancesReadTheNewPicture.
-    if (TrueDepthRT)
-    {
-        SetPassTexture(MID, TEXT("TrueDepthTex"), TrueDepthRT);
     }
 
     return MID;
@@ -4886,239 +4822,6 @@ void UThermalSensor::RenderSunShadowDepthMap(UThermalWorldSubsystem& ThermalSubs
     });
 }
 
-bool UThermalSensor::PushTrueDepthParams(bool bCheckOn) const
-{
-    UWorld* World = GetWorld();
-    UMaterialParameterCollectionInstance* MPCI =
-        (World && Config.ThermalSceneMPC) ? World->GetParameterCollectionInstance(Config.ThermalSceneMPC) : nullptr;
-    return MPCI && MPCI->SetVectorParameterValue(TEXT("TrueDepth_Params"),
-        FLinearColor(bCheckOn ? 1.0f : 0.0f, CVarThermalTrueDepthAbsTolCm.GetValueOnGameThread(),
-                     CVarThermalTrueDepthRelTol.GetValueOnGameThread(), DepthShiftAllowanceCm()));
-}
-
-float UThermalSensor::DepthShiftAllowanceCm()
-{
-    // Below 0 counts as 0: a negative allowance would make a depth-shifting slot stricter than every other slot. So does
-    // a NaN, which in the material would fail the far-side comparison and so pass every farther picture.
-    const float Value = CVarThermalTrueDepthDepthShiftAllowanceCm.GetValueOnGameThread();
-    return Value > 0.0f ? Value : 0.0f;
-}
-
-bool UThermalSensor::RenderTrueDepthPicture(const FSensorTimingInfo& TimingInfo)
-{
-    // ADR-0055. The pass material drops a pixel where |its depth - the distance picture| > max(AbsTol, RelTol * its
-    // depth): pushed far away by Pixel Depth Offset, writing the background value, so what is really behind it shows.
-    // NOTE: not an opacity mask. A mask on M_ThermalPass had no effect in three rounds of a throw-away prototype,
-    // cause not found; the depth push did. The material is opaque and two-sided (its node TrueDepthFail).
-    // A depth-shifting slot (DepthShiftTwinOf) passes while the distance picture lies farther than its pixel by up to
-    // the tolerance plus the allowance (TrueDepth_Params.w); with the allowance 0 it is checked as every other slot.
-    const bool bSwitchOn = CVarThermalTrueDepth.GetValueOnGameThread() != 0;
-    const float AbsTolCm = CVarThermalTrueDepthAbsTolCm.GetValueOnGameThread();
-    const float RelTol   = CVarThermalTrueDepthRelTol.GetValueOnGameThread();
-    const float AllowanceCm = DepthShiftAllowanceCm();
-    const bool bRender = bSwitchOn && TrueDepthRT;
-
-    // The switch reaches the material through the world's collection, so it is this sensor's value for its own passes:
-    // each sensor writes it before its renders, and a world's sensors capture one after the other.
-    const bool bPushed = PushTrueDepthParams(bRender);
-
-    // NOTE: said once, and again at every change: whether the check is on, with which tolerances and depth-shift
-    // allowance, and when it is
-    // asked for and cannot act, why (no distance picture; no collection to carry the switch). The pass keeps a
-    // pixel whose distance value is 0 or less, so a sensor without a picture would otherwise be silently unchecked.
-    // A change is judged on the values, and they are printed in full (%.9g), so every line that follows a change
-    // shows it. Test: RealisticSensors.Thermal.TrueDepth.LogLineAtEveryChange.
-    using EKind = FTrueDepthLogState::EKind;
-    FTrueDepthLogState Now;
-    Now.Kind = !bSwitchOn ? EKind::Off : !TrueDepthRT ? EKind::NoPicture : !bPushed ? EKind::NoCollection : EKind::On;
-    if (Now.Kind == EKind::On)
-    {
-        Now.AbsTolCm = AbsTolCm;
-        Now.RelTol = RelTol;
-        Now.AllowanceCm = AllowanceCm;
-    }
-    if (!LastTrueDepthState.IsSet() || !(*LastTrueDepthState == Now))
-    {
-        LastTrueDepthState = Now;
-        const FString State =
-            Now.Kind == EKind::Off ? FString(TEXT("off (rs.Thermal.TrueDepth 0)"))
-            : Now.Kind == EKind::NoPicture ? FString(TEXT("asked for but OFF for this sensor: it has no distance picture"))
-            : Now.Kind == EKind::NoCollection
-                ? FString(TEXT("asked for but OFF for this sensor: MPC_ThermalScene has no TrueDepth_Params to carry "
-                               "the switch"))
-            : FString::Printf(TEXT("on (abs %.9g cm, rel %.9g, depth-shift allowance %.9g cm)"), AbsTolCm, RelTol,
-                              AllowanceCm);
-        // Named by owner actor and component, so two cameras of a world (often both "ThermalSensor") are told apart.
-        if (bSwitchOn && !(bRender && bPushed))
-        {
-            UE_LOG(LogRealisticSensors, Warning, TEXT("ThermalSensor[%s.%s]: true-depth check %s (ADR-0055)"),
-                *GetNameSafe(GetOwner()), *GetName(), *State);
-        }
-        else
-        {
-            UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[%s.%s]: true-depth check %s (ADR-0055)"),
-                *GetNameSafe(GetOwner()), *GetName(), *State);
-        }
-    }
-    if (!bRender || !bPushed)
-    {
-        return false;
-    }
-
-#if WITH_EDITOR
-    // RS ADR-0053 for the distance picture: it draws the scene's OWN materials, and the rounds that wait for the pass
-    // run after the swap, when the meshes hold the pass instances; the early ask at the sensor's start only asks. So at
-    // a recording's first capture the rounds run here too, with every mesh still in its own material (a cut-out
-    // material not yet built is drawn solid, and the check would then drop what really shows through its holes). The
-    // rounds after the swap still run: the flag is theirs. With nothing left to build, this ask finds nothing and
-    // writes no line. Test: RealisticSensors.Thermal.FirstFrameShaders.OwnMaterialsBeforeTheDistancePicture.
-    if (AreFirstFrameShaderRoundsPending())
-    {
-        MakeFirstFrameShaderRoundsFor(TimingInfo, TEXT("its distance picture, before the swap"));
-    }
-#endif
-
-    // The capture as the thermal pass will make it (pose, field of view, render mode, show-only and hidden lists, a
-    // camera cut): only the source, the target and the show flags below change, and every mesh has its own material.
-    const ESceneCaptureSource SavedSource = CaptureSource;
-    UTextureRenderTarget2D* const SavedTarget = TextureTarget;
-    const FEngineShowFlags SavedFlags = ShowFlags;
-    CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
-    TextureTarget = TrueDepthRT;
-    // A depth-only render: nothing it draws is lit or post-processed. Measured with the throw-away prototype: the
-    // distance picture equal on every pixel with and without these flags, and the colour camera's picture moved less.
-    ShowFlags.SetLighting(false);
-    ShowFlags.SetDeferredLighting(false);
-    ShowFlags.SetGlobalIllumination(false);
-    ShowFlags.SetLumenGlobalIllumination(false);
-    ShowFlags.SetLumenReflections(false);
-    ShowFlags.SetReflectionEnvironment(false);
-    ShowFlags.SetScreenSpaceReflections(false);
-    ShowFlags.SetAmbientOcclusion(false);
-    ShowFlags.SetScreenSpaceAO(false);
-    ShowFlags.SetDistanceFieldAO(false);
-    ShowFlags.SetAmbientCubemap(false);
-    ShowFlags.SetSkyLighting(false);
-    ShowFlags.SetDynamicShadows(false);
-    ShowFlags.SetContactShadows(false);
-    ShowFlags.SetCapsuleShadows(false);
-    ShowFlags.SetRayTracedDistanceFieldShadows(false);
-    ShowFlags.SetLightFunctions(false);
-    ShowFlags.SetLightShafts(false);
-    ShowFlags.SetMegaLights(false);
-    ShowFlags.SetVolumetricLightmap(false);
-    ShowFlags.SetIndirectLightingCache(false);
-    ShowFlags.SetFog(false);
-    ShowFlags.SetVolumetricFog(false);
-    ShowFlags.SetAtmosphere(false);
-    ShowFlags.SetCloud(false);
-    ShowFlags.SetTranslucency(false);
-    ShowFlags.SetSeparateTranslucency(false);
-    ShowFlags.SetParticles(false);
-    ShowFlags.SetDecals(false);
-    ShowFlags.SetPostProcessing(false);
-    ShowFlags.SetAntiAliasing(false);
-    ShowFlags.SetTemporalAA(false);
-    ShowFlags.SetMotionBlur(false);
-    ShowFlags.SetBloom(false);
-    ShowFlags.SetEyeAdaptation(false);
-    ShowFlags.SetLocalExposure(false);
-    ShowFlags.SetDepthOfField(false);
-
-    // The moving meshes the thermal pass draws at rest are held still for this render only (ThermalMotionHold.h):
-    // the hold's end, the destructor, gives each its own value back on every path out of this scope.
-    TOptional<RS::Thermal::FScopedMotionHold> Hold;
-    const bool bHoldMovingMeshes = CVarThermalTrueDepthHold.GetValueOnGameThread() != 0;
-    if (bHoldMovingMeshes)
-    {
-        // NOTE: the hold reads each mesh's kind off its scene proxy, so the proxies must show the meshes' own
-        // materials first. Right after another thermal sensor's capture they do not: its restore (SetMaterial) only
-        // marks render state dirty, and the proxies keep the pass materials, which never move, until the next
-        // end-of-frame updates. A second thermal camera captured right after the first then held nothing and lost
-        // the moved leaves (seen on a GPU: every leaf pixel of the stage's wind-moved Nanite tree, in every frame
-        // read, while the first camera kept them all). The scene capture sends these same updates before it renders
-        // (USceneCaptureComponent2D::CaptureScene), so sending them here first adds no work.
-        // Its time is booked in true_depth, outside the hold's own span (true_depth_hold times the hold alone).
-        // Test: the testbed's S15_TrueDepth, "two thermal cameras back to back".
-        if (UWorld* World = GetWorld())
-        {
-            World->SendAllEndOfFrameUpdates();
-        }
-    }
-    {
-        const double HoldStart = FPlatformTime::Seconds();
-        if (bHoldMovingMeshes)
-        {
-            Hold.Emplace(RS::Thermal::FScopedMotionHold::MeshesOf(GetWorld()), RS::Thermal::FMotionHoldHooks::Engine());
-        }
-        StageClock.Add(RS::Thermal::EStage::TrueDepthHold, (FPlatformTime::Seconds() - HoldStart) * 1000.0);
-    }
-    LogMotionHold(Hold ? &Hold->Counts() : nullptr);
-    RenderCapturePass();
-    {
-        const double HoldStart = FPlatformTime::Seconds();
-        Hold.Reset();
-        StageClock.Add(RS::Thermal::EStage::TrueDepthHold, (FPlatformTime::Seconds() - HoldStart) * 1000.0);
-    }
-    ShowFlags = SavedFlags;
-    CaptureSource = SavedSource;
-    TextureTarget = SavedTarget;
-    return true;
-}
-
-void UThermalSensor::LogDepthShiftSlots(int32 Slots)
-{
-    // NOTE: said once, and again at every change: how many slots of the walk draw through a depth-shift twin (their
-    // own material has a Pixel Depth Offset, IsDepthShifting), so a run's log says which slots the allowance can reach.
-    // Test: RealisticSensors.Thermal.TrueDepth.DepthShiftingSlots.
-    if (LastDepthShiftSlots.IsSet() && *LastDepthShiftSlots == Slots)
-    {
-        return;
-    }
-    LastDepthShiftSlots = Slots;
-    UE_LOG(LogRealisticSensors, Log,
-        TEXT("ThermalSensor[%s.%s]: %d depth-shifting slot(s): their own material has a Pixel Depth Offset; the check ")
-        TEXT("gives them rs.Thermal.TrueDepth.DepthShiftAllowanceCm (ADR-0055)"),
-        *GetNameSafe(GetOwner()), *GetName(), Slots);
-}
-
-void UThermalSensor::LogMotionHold(const RS::Thermal::FMotionHoldCounts* Counts)
-{
-    // NOTE: said once, and again at every change: how many moving meshes were held still for the distance picture,
-    // by kind, and how many moving meshes could NOT be held (they keep moving there, and the check drops what moved
-    // of them). With the world's vertex movement held off (Config.bDisableWorldPositionOffset) no mesh moves, so the
-    // counts are 0 and the line says why. Test: RealisticSensors.Thermal.MotionHold.LogLineAtEveryChange.
-    const UWorld* World = GetWorld();
-    const UVertexMotionHoldSubsystem* WorldHold = World ? World->GetSubsystem<UVertexMotionHoldSubsystem>() : nullptr;
-    FMotionHoldLogState Now;
-    Now.bOn = Counts != nullptr;
-    Now.bWorldHeld = WorldHold && WorldHold->IsHeld();
-    if (Counts)
-    {
-        Now.Counts = *Counts;
-    }
-    if (LastMotionHoldState.IsSet() && *LastMotionHoldState == Now)
-    {
-        return;
-    }
-    LastMotionHoldState = Now;
-    const TCHAR* const WorldNote = Now.bWorldHeld
-        ? TEXT("; the world's vertex movement is held off (a thermal sensor's bDisableWorldPositionOffset)")
-        : TEXT("");
-    if (!Now.bOn)
-    {
-        UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalSensor[%s.%s]: moving meshes NOT held still for the distance picture "
-                 "(rs.Thermal.TrueDepth.HoldMovingMeshes 0)%s (ADR-0055)"),
-            *GetNameSafe(GetOwner()), *GetName(), WorldNote);
-        return;
-    }
-    UE_LOG(LogRealisticSensors, Log,
-        TEXT("ThermalSensor[%s.%s]: moving meshes held still for the distance picture: %d Nanite, %d skeletal; %d moving "
-             "meshes NOT held (not Nanite or skeletal, or a material that always moves)%s (ADR-0055)"),
-        *GetNameSafe(GetOwner()), *GetName(), Now.Counts.Nanite, Now.Counts.Skeletal, Now.Counts.NotHeld, WorldNote);
-}
-
 UThermalSensor::FThermalDetectorSettings UThermalSensor::FThermalDetectorSettings::FromConfig(const FThermalConfig& InConfig)
 {
     FThermalDetectorSettings S;
@@ -5853,7 +5556,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // NOTE: stage clock — the walk is booked as swap_walk (iteration + resolve + mint) and
     // swap_set (its SetMaterial calls), the sweep/fold and the deferral's release as sweep_fold.
     double SweepFoldStart = 0.0;
-    bool bTrueDepthCheckOn = false;   // ADR-0055: the distance picture was rendered (in the walk), the check is on for this capture
     {
     // ResolvePerSlotMID may mint an inline override MID below, and EnsureMemberMID a member one
     // (ADR-0027 2b); both their cold starts must wait for the walk to finish. RAII, so an early
@@ -5884,12 +5586,10 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
 
     const double WalkStart = FPlatformTime::Seconds();
     double WalkSetMs = 0.0;
-    double TrueDepthMs = 0.0;
-    // ADR-0055: the checked instances whose unchecked twin a see-through slot of THIS walk drew through, and whose
-    // depth-shift twin a depth-shifting slot did; and how many depth-shifting slots it found.
+    // ADR-0055: the instances whose unchecked twin a see-through slot of THIS walk drew through, and whose depth-shift
+    // twin a depth-shifting slot did.
     TSet<UMaterialInstanceDynamic*> TwinsUsedThisWalk;
     TSet<UMaterialInstanceDynamic*> DepthShiftTwinsUsedThisWalk;
-    int32 DepthShiftSlotsThisWalk = 0;
 
     // Swap materials on every visible mesh in the world.
     for (TActorIterator<AActor> It(World); It; ++It)
@@ -6039,12 +5739,8 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
                     }
                 }
                 Swap.OriginalMaterials[i] = Mesh->GetMaterial(i);
-                // ADR-0055: a see-through slot is not in the distance picture, so its surface would always fail the
-                // check: it draws through the unchecked twin of its instance, never through the instance itself. A
-                // slot whose own material shifts its depth is in the picture, shifted away from the camera: it draws
-                // through the depth-shift twin, which the check gives the allowance (rs.Thermal.TrueDepth.
-                // DepthShiftAllowanceCm; at 0 it is checked as the instance itself). See-through wins: such a slot
-                // is not in the picture at all.
+                // ADR-0055: a see-through slot draws through the unchecked twin of its instance, a slot whose own
+                // material shifts its depth through the depth-shift twin. See-through wins.
                 if (SlotMID && IsSeeThrough(Swap.OriginalMaterials[i]))
                 {
                     TwinsUsedThisWalk.Add(SlotMID);
@@ -6054,7 +5750,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
                 {
                     DepthShiftTwinsUsedThisWalk.Add(SlotMID);
                     SlotMID = DepthShiftTwinOf(SlotMID);
-                    ++DepthShiftSlotsThisWalk;
                 }
                 Swap.PassMaterials[i] = SlotMID;
                 bAnySwapped |= SlotMID != nullptr;
@@ -6078,22 +5773,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
         }
     }
 
-    // The walk above DECIDES every slot and sets no material; the materials go on here, after it. Until the loop
-    // below every mesh still has its own materials, and the walk's show-only list (Hide) is complete.
-    //
-    // So the distance picture is rendered HERE (ADR-0055): with the scene's own materials, and hiding and showing
-    // exactly what the thermal pass will. In Hide mode that is the walk's show-only list: a mesh the pass does not
-    // draw must not stand in the distance picture either, or a drawn mesh behind it would fail the check there.
-    {
-        TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_TrueDepth);
-        const double TrueDepthStart = FPlatformTime::Seconds();
-        const double HoldMsBefore = StageClock.Get(RS::Thermal::EStage::TrueDepthHold);
-        bTrueDepthCheckOn = RenderTrueDepthPicture(TimingInfo);
-        TrueDepthMs = (FPlatformTime::Seconds() - TrueDepthStart) * 1000.0;
-        // true_depth_hold books its own (inside this span)
-        StageClock.Add(RS::Thermal::EStage::TrueDepth,
-                       TrueDepthMs - (StageClock.Get(RS::Thermal::EStage::TrueDepthHold) - HoldMsBefore));
-    }
+    // The walk above DECIDES every slot and sets no material; the materials go on here, after it.
     {
         const double SetStart = FPlatformTime::Seconds();
         for (const FMaterialSwap& Swap : MaterialSwaps)
@@ -6125,7 +5805,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // sweep is the complement of a full walk rather than a notification.
     {
         const double WalkMs = (FPlatformTime::Seconds() - WalkStart) * 1000.0;
-        StageClock.Add(RS::Thermal::EStage::SwapWalk, WalkMs - WalkSetMs - TrueDepthMs);   // true_depth books its own
+        StageClock.Add(RS::Thermal::EStage::SwapWalk, WalkMs - WalkSetMs);
         StageClock.Add(RS::Thermal::EStage::SwapSet, WalkSetMs);
         SweepFoldStart = FPlatformTime::Seconds();
     }
@@ -6147,7 +5827,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     {
         if (!DepthShiftTwinsUsedThisWalk.Contains(It->Key.Get())) { It.RemoveCurrent(); }
     }
-    LogDepthShiftSlots(DepthShiftSlotsThisWalk);
 
     // Fold the render set HERE: the walk above has minted every member this frame resolves
     // and the sweep has just dropped every one it does not, so `MemberMIDs` is now exactly this
@@ -6188,8 +5867,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // the meshes only from this point, and the ask takes the materials the world's primitives
     // hold NOW (their own maps: the pass draws only dynamic instances of its material, which the
     // engine's call alone skips, RS ADR-0053 decision 9). The base skips its own rounds for this mode, so the wait is paid once;
-    // the early ask at the sensor's start is unchanged. Editor builds only. With the true-depth check on, rounds for the
-    // scene's own materials ran before the distance picture too (RenderTrueDepthPicture, RS ADR-0055).
+    // the early ask at the sensor's start is unchanged. Editor builds only.
     // NOTE: why the pass needs them: its output is DECODED AS DATA. Measured 2026-10-08 on
     // S12_Radiometry (512x512, a static plates scene, the map recording by itself from BeginPlay,
     // every tick) in a freshly started editor process, before thermal had any shader step: at the
@@ -6239,14 +5917,7 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
         {
             {
                 RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
-                // ADR-0055: the check is off for the sun's view and on again after it, whatever path the render
-                // takes. Every swapped mesh holds the pass material here, and the distance picture is THIS camera's:
-                // with the check on, the sun's view would compare its own pixels with this camera's distances at the
-                // same screen position and push them away, so swapped meshes would cast no shadow.
-                // Test: RealisticSensors.Thermal.TrueDepth.OffForTheSunShadowMap.
-                if (bTrueDepthCheckOn) { PushTrueDepthParams(false); }
                 RenderSunShadowDepthMap(*ThermalSubsys, /*bDepthOnlyShowFlags=*/false);
-                if (bTrueDepthCheckOn) { PushTrueDepthParams(true); }
             }
             DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
         }
