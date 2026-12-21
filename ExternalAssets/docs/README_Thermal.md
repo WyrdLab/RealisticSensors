@@ -267,6 +267,8 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "dead_pixel_mode": "StuckCold",
     "fixed_pattern_seed": 1,
     "world_position_offset_disabled": false,   // Config.bDisableWorldPositionOffset as this sensor was initialized
+    "thermal_draw": "scene_materials",   // material mode only: the scene's own materials drew the picture
+                                         // (absent in stencil mode, and in a recording made before this way)
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
         "solar_absorptivity": 0.85, "fixed_temperature": false,

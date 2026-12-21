@@ -8061,6 +8061,13 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
     // The value IN FORCE, taken at the sensor's initialization, not the live Config field: a change on a started sensor
     // acts from its next initialization. Written always, on or off (false while not initialized).
     ThermalObj->SetBoolField(TEXT("world_position_offset_disabled"), bVertexMotionHeld);
+    // ADR-0057: how material mode draws its picture: the scene's own materials, with their thermal side switched on.
+    // Written in material mode only, so a reader can tell a recording made this way from one made before it (which
+    // has no such key); stencil mode's file is unchanged. Test: RealisticSensors.Thermal.SourceMode.ConfigSaysHowItDraws.
+    if (Config.SourceMode == EThermalSourceMode::Material)
+    {
+        ThermalObj->SetStringField(TEXT("thermal_draw"), TEXT("scene_materials"));
+    }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);
 

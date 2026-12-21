@@ -14,6 +14,9 @@
 //   Thermal.SourceMode.RpcRefusesOldName             attach_sensor's config refuses the old name in each spelling
 //                                                    the RPC takes for an enum (bare, "ThermalSourceMode.", the
 //                                                    qualified one) and attaches nothing; the current names apply
+//   Thermal.SourceMode.ConfigSaysHowItDraws          sensor_config.json's thermal_config carries
+//                                                    "thermal_draw": "scene_materials" in material mode, and no such
+//                                                    key in stencil mode
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -24,9 +27,11 @@
 #include "../TestWorldHelpers.h"
 #include "Api/SensorApiSubsystem.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Core/SensorMetadata.h"
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMeshActor.h"
 #include "Misc/OutputDeviceNull.h"
+#include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Serialization/MemoryReader.h"
@@ -157,6 +162,40 @@ bool FRSThermalSourceModeRpcRefusesOldNameTest::RunTest(const FString& Parameter
                 S->Config.SourceMode == (bMaterial ? EThermalSourceMode::Material : EThermalSourceMode::Stencil));
         }
     }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalSourceModeConfigSaysHowItDrawsTest,
+    "RealisticSensors.Thermal.SourceMode.ConfigSaysHowItDraws",
+    TestFlags)
+bool FRSThermalSourceModeConfigSaysHowItDrawsTest::RunTest(const FString& Parameters)
+{
+    // thermal_config.thermal_draw as the sensor's sensor_config.json would carry it, or "<absent>".
+    auto ThermalDraw = [](const UThermalSensor* S) -> FString
+    {
+        FSensorMetadataBuilder Builder;
+        static_cast<const UCameraSensorBase*>(S)->PopulateConfigMetadata(Builder);
+        TSharedPtr<FJsonObject> Root;
+        const TSharedPtr<FJsonObject>* Thermal = nullptr;
+        FString Value;
+        if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Builder.ToJSON()), Root) && Root.IsValid()
+            && Root->TryGetObjectField(TEXT("thermal_config"), Thermal) && Thermal
+            && (*Thermal)->TryGetStringField(TEXT("thermal_draw"), Value))
+        {
+            return Value;
+        }
+        return TEXT("<absent>");
+    };
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* S = NewObject<UThermalSensor>(Fx.HostActor, TEXT("ThermalDrawSays"));
+    S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    Fx.HostActor->AddInstanceComponent(S);
+    S->RegisterComponent();
+    S->Config.SourceMode = EThermalSourceMode::Material;
+    TestEqual(TEXT("material mode: the scene's own materials"), ThermalDraw(S), FString(TEXT("scene_materials")));
+    S->Config.SourceMode = EThermalSourceMode::Stencil;
+    TestEqual(TEXT("stencil mode: no such key"), ThermalDraw(S), FString(TEXT("<absent>")));
     return true;
 }
 
