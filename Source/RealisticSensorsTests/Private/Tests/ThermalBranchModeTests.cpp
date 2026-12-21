@@ -925,12 +925,22 @@ bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a spawned actor's rescan makes the next capture resolve it"),
              Sensor->bBranchRowsDirty || Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Spawned)));
 
+    // Each says why, for the resolve's log line, and the resolve empties the reasons.
+    auto HasReason = [Sensor](const TCHAR* Want)
+    {
+        for (const TCHAR* Reason : Sensor->BranchRowsDirtyReasons) { if (FCString::Strcmp(Reason, Want) == 0) { return true; } }
+        return false;
+    };
     Sensor->ResolveBranchRows(*Fx.World);
+    TestEqual(TEXT("a resolve empties the reasons"), Sensor->BranchRowsDirtyReasons.Num(), 0);
     Sensor->HandleLevelAdded(Fx.World->PersistentLevel, Fx.World);
     TestTrue(TEXT("a level added to its world does"), Sensor->bBranchRowsDirty);
+    TestTrue(TEXT("... and says so"), HasReason(TEXT("a level was added to the world")));
     Sensor->ResolveBranchRows(*Fx.World);
     Sensor->HandleLevelRemoved(Fx.World->PersistentLevel, Fx.World);
     TestTrue(TEXT("a level removed from it does"), Sensor->bBranchRowsDirty);
+    TestTrue(TEXT("... and says so"), HasReason(TEXT("a level was removed from the world")));
+    TestFalse(TEXT("... and not the reason before the last resolve"), HasReason(TEXT("a level was added to the world")));
 
     Sensor->ResolveBranchRows(*Fx.World);
     UWorld* Other = UWorld::CreateWorld(EWorldType::Game, false, TEXT("RsBranchLateOther"));
@@ -1227,6 +1237,8 @@ bool FRSThermalBranchSceneChangesTest::RunTest(const FString& Parameters)
     S->bBranchRowsDirty = false;
     S->NoteBranchSceneChanges(*Fx.World);
     TestTrue(TEXT("a sensor setting changed: every row is resolved again"), S->bBranchRowsDirty);
+    TestTrue(TEXT("... and says why"), S->BranchRowsDirtyReasons.ContainsByPredicate([](const TCHAR* Reason)
+        { return FCString::Strcmp(Reason, TEXT("a setting of the sensor or its library changed")) == 0; }));
     S->ResolveBranchRows(*Fx.World);
     UMaterialThermalLibrary* Lib = NewObject<UMaterialThermalLibrary>(GetTransientPackage());
     S->Config.MaterialLibrary = Lib;

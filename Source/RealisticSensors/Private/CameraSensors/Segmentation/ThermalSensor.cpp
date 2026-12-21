@@ -565,13 +565,13 @@ void UThermalSensor::HandleLevelAdded(ULevel* Level, UWorld* InWorld)
     {
         if (IsValid(Actor)) { RescanActor(Actor); }
     }
-    bBranchRowsDirty = true;
+    MarkBranchRowsDirty(TEXT("a level was added to the world"));
 }
 
 void UThermalSensor::HandleLevelRemoved(ULevel* /*Level*/, UWorld* InWorld)
 {
     if (!InWorld || InWorld != GetWorld()) { return; }
-    bBranchRowsDirty = true;
+    MarkBranchRowsDirty(TEXT("a level was removed from the world"));
 }
 
 void UThermalSensor::TeardownSensor()
@@ -4581,7 +4581,7 @@ void UThermalSensor::Rescan()
 
     const bool bMaterial = RS::Thermal::UsesPassInstances(Config.SourceMode);
     ForgetMaterialClasses(nullptr);   // a rescan reads every class again
-    bBranchRowsDirty = true;          // branch mode: the rows are resolved again at the next capture
+    MarkBranchRowsDirty(TEXT("a rescan"));   // branch mode: the rows are resolved again at the next capture
 
     // H9b — the bindings the per-actor loop below can never reach. A binding is released
     // by RescanActor (a retag) or by OnActorRemoved (an explicit Destroy, dispatched off
@@ -6473,7 +6473,7 @@ void UThermalSensor::ResetBranchRows()
     BranchActorHashes.Reset();
     bBranchStatesValid = false;
     BranchTouchedActors.Reset();
-    bBranchRowsDirty = true;
+    MarkBranchRowsDirty(TEXT("the rows were reset"));
 }
 
 void UThermalSensor::LeaveBranchWorld()
@@ -6481,7 +6481,7 @@ void UThermalSensor::LeaveBranchWorld()
     // Out of the world's rows: its components' states describe rows it no longer holds, so the next resolve is a full
     // one (it hands every component to the world again).
     bBranchStatesValid = false;
-    bBranchRowsDirty = true;
+    MarkBranchRowsDirty(TEXT("the sensor left the world's rows"));
     if (GBranchTableWriter.Get() == this) { GBranchTableWriter.Reset(); }
     UWorld* World = GetWorld();
     FBranchWorld* Shared = World ? GBranchWorlds.Find(World) : nullptr;
@@ -7482,6 +7482,23 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     // sensor's index picture from them.
     Shared.Rows.SetSensor(this, MoveTemp(KeyOf));
     BranchIndexGeneration.Reset();
+    // Why this resolve walked what it walked, for the line below: in part, the actors told of a change; in full, every
+    // reason recorded since the last resolve (none: it was asked for directly, or a partial one had no states to keep).
+    FString ResolvedHow;
+    if (bPartial)
+    {
+        ResolvedHow = FString::Printf(TEXT("in part, for the %d actor(s) told of a change (%d of their components walked)"),
+                                      ActorsWalked, WalkedNow.Num());
+    }
+    else
+    {
+        TArray<FString> Why;
+        for (const TCHAR* Reason : BranchRowsDirtyReasons) { Why.Add(Reason); }
+        if (OnlyActors) { Why.Add(TEXT("actors were told of a change, with no states to keep")); }
+        if (Why.Num() == 0) { Why.Add(TEXT("asked for directly")); }
+        ResolvedHow = TEXT("in full: ") + FString::Join(Why, TEXT("; "));
+    }
+    BranchRowsDirtyReasons.Reset();
     bBranchRowsDirty = false;
     // After the walk (the private copies it put on slots are part of the world it resolved): each walked actor's hash
     // (SceneActorHashes's), and the world's as their sum, which is SceneComponentsHash's.
@@ -7511,10 +7528,9 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     BranchTouchedActors.Reset();
 
     UE_LOG(LogRealisticSensors, Log,
-        TEXT("ThermalSensor[branch] %s: rows resolved%s: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
+        TEXT("ThermalSensor[branch] %s: rows resolved %s: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
         TEXT("%d left out (and %d more the capture would not draw anyway), %d lines, in %.2f ms."),
-        *GetName(), bPartial ? *FString::Printf(TEXT(" for the %d actor(s) told of a change (%d of their components walked)"),
-                                                ActorsWalked, WalkedNow.Num()) : TEXT(""),
+        *GetName(), *ResolvedHow,
         Components, Numbered, Index.NumKeys(), Hidden, LeftOutCounted, LeftOutNotDrawn,
         BranchLineMIDs.Num() - BranchFreeLines.Num(), 1000.0 * (FPlatformTime::Seconds() - ResolveStart));
     // The left-out Warning once per sensor; after it, a changed count in a Log line at most every 10 s (objects that
@@ -7924,8 +7940,14 @@ void UThermalSensor::NoteBranchActorChanged(AActor* Actor)
     }
     else
     {
-        bBranchRowsDirty = true;
+        MarkBranchRowsDirty(TEXT("an actor changed with no states to compare"));
     }
+}
+
+void UThermalSensor::MarkBranchRowsDirty(const TCHAR* Reason)
+{
+    bBranchRowsDirty = true;
+    BranchRowsDirtyReasons.AddUnique(Reason);
 }
 
 bool UThermalSensor::BranchRowsMatchWorld(const UWorld& World) const
@@ -7962,20 +7984,20 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     // A setting of the sensor or of its library changed while it runs: every row.
     if (bBranchStatesValid && BranchSettingsHash() != BranchSettingsHashAtResolve)
     {
-        bBranchRowsDirty = true;
+        MarkBranchRowsDirty(TEXT("a setting of the sensor or its library changed"));
     }
     const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
     const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
     if (Generation != BranchRowsLabelGeneration)
     {
         BranchRowsLabelGeneration = Generation;
-        bBranchRowsDirty = true;
+        MarkBranchRowsDirty(TEXT("the label numbering changed"));
     }
     const uint64 GrassHash = GrassComponentsHash(World);
     if (GrassHash != BranchGrassHash)
     {
         BranchGrassHash = GrassHash;
-        bBranchRowsDirty = true;
+        MarkBranchRowsDirty(TEXT("the landscape's grass components changed"));
     }
     // NOTE: a hash of the whole world per capture, not an event: the engine has none for a component registered on an
     // actor already in the world in a game (MarkRenderStateDirtyEvent fires for a component that already has a render
@@ -7990,7 +8012,9 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     PerActor.Reserve(BranchActorHashes.Num() + 16);
     if (SceneActorHashes(World, &PerActor) != BranchSceneHash && !bBranchRowsDirty && !FindBranchChangedActors(PerActor))
     {
-        bBranchRowsDirty = true;
+        // FindBranchChangedActors gives up without states to compare, or when many actors changed at once.
+        MarkBranchRowsDirty(bBranchStatesValid ? TEXT("many actors changed at once")
+                                               : TEXT("the world's components changed with no states to compare"));
     }
 }
 

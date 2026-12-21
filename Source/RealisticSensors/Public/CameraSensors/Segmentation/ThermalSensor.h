@@ -2319,6 +2319,11 @@ private:
      *  (NoteBranchSceneChanges): a new label generation, a change of the landscape's grass components, of any
      *  component, its mesh or its materials. */
     bool bBranchRowsDirty = true;
+    /** Why every row is to be resolved again, each reason once, said by the resolve's log line and emptied by it. */
+    TArray<const TCHAR*, TInlineAllocator<4>> BranchRowsDirtyReasons = { TEXT("the first resolve") };
+    /** Set bBranchRowsDirty and record why, for the resolve's log line.
+     *  @param Reason  A short plain reason (a string literal: it is kept as a pointer). */
+    void MarkBranchRowsDirty(const TCHAR* Reason);
     /** The landscape grass components the rows were resolved with (GrassComponentsHash): the engine builds and drops
      *  them itself, telling no one, so a branch-mode capture compares them with the world's. */
     uint64 BranchGrassHash = 0;
