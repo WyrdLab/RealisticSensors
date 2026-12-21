@@ -1,16 +1,15 @@
-// A thermal sensor that notes the capture state at each of its renders, and reaches material mode's twins of a pass
-// instance (RS ADR-0055) for RealisticSensors.Thermal.TrueDepth.* and RealisticSensors.CameraSensor.FirstRenderCut.*.
+// A thermal sensor that notes the capture state at each of its renders (what a render was sent with), for the
+// thermal tests that judge what a capture drew.
 #pragma once
 
 #include "CoreMinimal.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Components/MeshComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
-#include "Materials/MaterialInstanceDynamic.h"
-#include "TestTrueDepthThermalSensor.generated.h"
+#include "TestRenderNotingThermalSensor.generated.h"
 
 /** What one render of a capture was sent with. */
-struct FTrueDepthRenderSeen
+struct FThermalRenderSeen
 {
     ESceneCaptureSource Source = SCS_FinalColorLDR;
     const UTextureRenderTarget2D* Target = nullptr;
@@ -30,7 +29,7 @@ struct FTrueDepthRenderSeen
 };
 
 UCLASS()
-class UTestTrueDepthThermalSensor : public UThermalSensor
+class UTestRenderNotingThermalSensor : public UThermalSensor
 {
     GENERATED_BODY()
 
@@ -38,29 +37,12 @@ public:
     /** Meshes whose first material slot is noted at each render. */
     TArray<TWeakObjectPtr<UMeshComponent>> WatchedMeshes;
     /** One entry per render, in order; the test empties it between captures. */
-    TArray<FTrueDepthRenderSeen> Renders;
-
-    UMaterialInstanceDynamic* GetAmbientMID() const { return AmbientFallbackMID; }
-    UMaterialInstanceDynamic* FindTwin(UMaterialInstanceDynamic* Checked) const
-    {
-        const TObjectPtr<UMaterialInstanceDynamic>* Found = UncheckedTwins.Find(Checked);
-        return Found ? Found->Get() : nullptr;
-    }
-    int32 NumTwins() const { return UncheckedTwins.Num(); }
-    UMaterialInstanceDynamic* MakeTwin(UMaterialInstanceDynamic* Checked) { return UncheckedTwinOf(Checked); }
-    UMaterialInstanceDynamic* FindDepthShiftTwin(UMaterialInstanceDynamic* Checked) const
-    {
-        const TObjectPtr<UMaterialInstanceDynamic>* Found = DepthShiftTwins.Find(Checked);
-        return Found ? Found->Get() : nullptr;
-    }
-    int32 NumDepthShiftTwins() const { return DepthShiftTwins.Num(); }
-    UMaterialInstanceDynamic* MakeDepthShiftTwin(UMaterialInstanceDynamic* Checked) { return DepthShiftTwinOf(Checked); }
-    void WriteScalar(UMaterialInstanceDynamic* MID, FName Name, float Value) const { SetPassScalar(MID, Name, Value); }
+    TArray<FThermalRenderSeen> Renders;
 
 protected:
     virtual void RenderCapturePass() override
     {
-        FTrueDepthRenderSeen& Seen = Renders.AddDefaulted_GetRef();
+        FThermalRenderSeen& Seen = Renders.AddDefaulted_GetRef();
         Seen.Source = CaptureSource;
         Seen.Target = TextureTarget;
         Seen.RenderMode = PrimitiveRenderMode;

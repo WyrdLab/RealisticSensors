@@ -126,7 +126,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture.h"
 #include "UObject/Package.h"
-#include "../TestTrueDepthThermalSensor.h"
+#include "../TestRenderNotingThermalSensor.h"
 #include "../TestNullRhiReadback.h"
 #include "Thermal/ThermalNonSurface.h"
 #include "Components/MaterialBillboardComponent.h"
@@ -1020,7 +1020,7 @@ bool FRSThermalBranchHideTest::RunTest(const FString& Parameters)
     UStaticMeshComponent* Bound = AddCube(BoundActor, Switched);
     UStaticMeshComponent* Untagged = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
 
-    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("BranchHide"));
+    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("BranchHide"));
     S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     S->GetCommonSettings().bExportConfigMetadata = false;
     S->GetCommonSettings().bExportFrameMetadata = false;
@@ -1449,7 +1449,7 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
         AddCube(Actor, a % 3 == 0 ? Other : Switched);
         Actors.Add(Actor);
     }
-    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnly"));
+    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnly"));
     S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     S->GetCommonSettings().bExportConfigMetadata = false;
     S->GetCommonSettings().bExportFrameMetadata = false;
@@ -1652,7 +1652,7 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
         for (int32 i = 0; i < 70; ++i) { AddCube(Fx.World->SpawnActor<AActor>(), Switched); }
     });
     // Two sensors of the world: each walks the changed actors alone, and each equals its walk of every actor.
-    UTestTrueDepthThermalSensor* S2 = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnlyTwo"));
+    UTestRenderNotingThermalSensor* S2 = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnlyTwo"));
     S2->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     S2->GetCommonSettings().bExportConfigMetadata = false;
     S2->GetCommonSettings().bExportFrameMetadata = false;
@@ -2009,7 +2009,7 @@ bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
     SpriteActor->AddInstanceComponent(Sprite);
     Sprite->RegisterComponent();
 
-    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("MatModeNonSurface"));
+    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("MatModeNonSurface"));
     S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     S->GetCommonSettings().bExportConfigMetadata = false;
     S->GetCommonSettings().bExportFrameMetadata = false;
@@ -2024,7 +2024,7 @@ bool FRSThermalNonSurfaceMaterialModeTest::RunTest(const FString& Parameters)
     const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
     TestTrue(TEXT("capture 0 ran"), S->PerformCapture(Timing));
     // The thermal pass is the render whose watched surface carries the pass material.
-    const FTrueDepthRenderSeen* Pass = S->Renders.FindByPredicate([Surface](const FTrueDepthRenderSeen& R)
+    const FThermalRenderSeen* Pass = S->Renders.FindByPredicate([Surface](const FThermalRenderSeen& R)
     {
         return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Surface->GetMaterial(0);
     });
@@ -2065,7 +2065,7 @@ bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameter
     UStaticMeshComponent* Marked = AddCube(MarkedActor, Opaque);
     UStaticMeshComponent* SkyCube = AddCube(Fx.World->SpawnActor<AActor>(), StockSky);
 
-    UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, TEXT("MatModeMixed"));
+    UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("MatModeMixed"));
     S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     S->GetCommonSettings().bExportConfigMetadata = false;
     S->GetCommonSettings().bExportFrameMetadata = false;
@@ -2078,7 +2078,7 @@ bool FRSThermalNonSurfaceMaterialModeMixedTest::RunTest(const FString& Parameter
     static_cast<UCameraSensorBase*>(S)->InitializeSensor();
     if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
     TestTrue(TEXT("capture 0 ran"), S->PerformCapture(FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE)));
-    const FTrueDepthRenderSeen* Pass = S->Renders.FindByPredicate([Opaque](const FTrueDepthRenderSeen& R)
+    const FThermalRenderSeen* Pass = S->Renders.FindByPredicate([Opaque](const FThermalRenderSeen& R)
     {
         return R.WatchedMaterials.Num() == 3 && R.WatchedMaterials[0] != Opaque;
     });

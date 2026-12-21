@@ -115,7 +115,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float4 V2 = ValuesTex.Load(int3(2, Line, 0));   // CurvatureGain, NoiseScale, NoiseAmplitude_C, SurfaceVariationStrength
     float4 V3 = ValuesTex.Load(int3(3, Line, 0));   // bUseThermalTexture, ThermalTexMin_C, ThermalTexMax_C, ThermalTexOffset_C
     float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
-    float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId, bTrueDepthCheck, bTrueDepthShift
+    float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
 

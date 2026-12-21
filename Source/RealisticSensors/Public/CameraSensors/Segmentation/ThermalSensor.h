@@ -1142,32 +1142,6 @@ protected:
      *                              scene's own materials would bring); false keeps the capture's own (material mode). */
     void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys, bool bDepthOnlyShowFlags);
 
-    /** ADR-0055: the pass instance a see-through slot draws through: the unchecked twin of Checked
-     *  (`bTrueDepthCheck` 0), made on first use as a copy of Checked's values and kept in UncheckedTwins, so a checked
-     *  and an unchecked slot never share an instance. Every later write to Checked reaches the twin (SetPassScalar).
-     *  @param Checked  The pass instance the walk resolved for the slot; not null.
-     *  @return The twin; null only when no instance could be created. */
-    UMaterialInstanceDynamic* UncheckedTwinOf(UMaterialInstanceDynamic* Checked);
-
-    /** ADR-0055: the pass instance a depth-shifting slot (its own material has a Pixel Depth Offset) draws through: the
-     *  depth-shift twin of Checked (`bTrueDepthShift` 1, so the check gives it the depth-shift allowance), made on
-     *  first use as a copy of Checked's values and kept in DepthShiftTwins, so a checked, an unchecked and a
-     *  depth-shifting slot never share an instance. Every later write to Checked reaches the twin (SetPassScalar).
-     *  @param Checked  The pass instance the walk resolved for the slot; not null.
-     *  @return The twin; null only when no instance could be created. */
-    UMaterialInstanceDynamic* DepthShiftTwinOf(UMaterialInstanceDynamic* Checked);
-
-    /** ADR-0055: the twin of Checked in Twins, made on first use: a sibling instance of the same parent with Checked's
-     *  values and KindName set to KindValue.
-     *  @param Checked    The pass instance; null gives null.
-     *  @param Twins      The map of one kind of twin, keyed by the checked instance.
-     *  @param KindName   The scalar that marks the twin's kind.
-     *  @param KindValue  Its value on the twin.
-     *  @return The twin; null only when Checked is null or no instance could be created. */
-    UMaterialInstanceDynamic* TwinOf(UMaterialInstanceDynamic* Checked,
-        TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>>& Twins, FName KindName,
-        float KindValue);
-
     /** The render set accumulated by the CURRENT capture's swap walk
      *  (`PushPerActorEnvironmentToMIDs`), before `CapturePasses` stamps it into that frame's
      *  view. Reset at the top of the walk so a walk that binds nothing reports 0, not the
@@ -1327,16 +1301,6 @@ protected:
 
     /** Async readback for ThermalIdRT. */
     TUniquePtr<FSensorAsyncReadback> ThermalIdAsyncReadback;
-
-    /** ADR-0055: the unchecked twin of each checked pass instance a see-through slot resolved to (UncheckedTwinOf),
-     *  keyed by the checked instance. A twin no walk used is dropped after that walk. */
-    UPROPERTY(Transient)
-    TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>> UncheckedTwins;
-
-    /** ADR-0055: the depth-shift twin of each checked pass instance a depth-shifting slot resolved to
-     *  (DepthShiftTwinOf), keyed by the checked instance. A twin no walk used is dropped after that walk. */
-    UPROPERTY(Transient)
-    TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>> DepthShiftTwins;
 
     /** ADR-0055: Config.bDisableWorldPositionOffset as taken at this sensor's initialization, in force until it shuts
      *  down (false while not initialized, and in a world with no hold). What sensor_config.json states. */
@@ -1909,9 +1873,6 @@ private:
      *  normally drives the export needs a renderer a -nullrhi test world has not got. */
     friend class FRSThermalDetectorPerFrameCaptureTimeTest;
     friend class FRSThermalDetectorPerFrameEveryKeyTest;
-    /** ADR-0055 (RealisticSensors.Thermal.TrueDepth.*): the test sensor makes a twin and writes through the one write
-     *  door, SetPassScalar, without the capture walk around them. */
-    friend class UTestTrueDepthThermalSensor;
 
     void ApplyStencilMaterial();
     /** ClassValues from Palette (the world's data asset at a start; the default one in the constructor); with none,
@@ -2046,9 +2007,7 @@ private:
     void PushPerActorHeatSourcesToMIDs(
         TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>* OutBranchTexels = nullptr) const;
 
-    /** Set a scalar parameter on one of this sensor's pass instances, and on its twins when it has them
-     *  (UncheckedTwins, DepthShiftTwins, ADR-0055). Every write to a pass instance goes through this function or
-     *  SetPassTexture, never through the instance's own setter: a direct write leaves the twins stale.
+    /** Set a scalar parameter on one of this sensor's pass instances.
      *  @param MID    The pass instance; null is ignored.
      *  @param Name   The parameter's name.
      *  @param Value  The value. */

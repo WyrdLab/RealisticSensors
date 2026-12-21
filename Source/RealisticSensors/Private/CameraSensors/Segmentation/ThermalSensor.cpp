@@ -47,7 +47,6 @@
 #include "Materials/MaterialInterface.h"             // usage-flag guard
 #include "Materials/Material.h"                      // GetUsageByFlag — pure read, no auto-fixup
 #include "Materials/MaterialInstanceDynamic.h"
-#include "MaterialCachedData.h"                      // ADR-0055: a slot that shifts its depth (IsDepthShifting)
 #include "MaterialShared.h"                          // branch mode: IsTranslucentBlendMode
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
@@ -107,31 +106,6 @@ namespace
         TEXT("time; 0 = off (the default). For running scenes saved in material mode in branch mode from the engine's start: ")
         TEXT("-ini:Engine:[ConsoleVariables]:rs.Thermal.Branch.ReplacesMaterialMode=1 on the launch line."),
         ECVF_Default);
-
-    /** ADR-0055: is a slot whose own material is Original left out of the distance picture? Only opaque and masked
-     *  materials write depth there; every other blend mode (translucent, additive, modulate, ...) does not, so its
-     *  swapped surface would always fail the check. No material is the engine's default one, which is opaque. */
-    bool IsSeeThrough(const UMaterialInterface* Original)
-    {
-        if (!Original) { return false; }
-        const EBlendMode Blend = Original->GetBlendMode();
-        return Blend != BLEND_Opaque && Blend != BLEND_Masked;
-    }
-
-    /** ADR-0055: does a slot whose own material is Original shift its depth (a Pixel Depth Offset), so the distance
-     *  picture holds the shifted depth while the pass draws the unshifted one? Asked of the material's graph analysis,
-     *  the one the engine's own Nanite path asks (UMaterial::HasPixelDepthOffsetConnected, NaniteResourcesHelper.h):
-     *  an instance answers with its parent's, down to the base material, unless it has graph data of its own (layer
-     *  overrides).
-     *  NOTE: what it cannot see. The analysis walks every node of the graph and its functions without following a
-     *  static switch, so it says yes for an offset that is connected but zero (a parameter at 0, a switch that leaves
-     *  it out, a node left unused); such a slot gets the allowance though it needs none. It says no for a surface that
-     *  moves by anything else: vertex movement (World Position Offset) and displacement are not a Pixel Depth Offset.
-     *  No material is the engine's default one, which has none. */
-    bool IsDepthShifting(const UMaterialInterface* Original)
-    {
-        return Original && Original->GetCachedExpressionData().IsPropertyConnected(MP_PixelDepthOffset);
-    }
 
     /** Whether a scene capture could draw this component at all as things stand: registered, rendered in a game world
      *  (visible, not hidden in game, its actor not hidden: USceneComponent::ShouldRender), not editor-only, not hidden
@@ -1347,10 +1321,6 @@ void UThermalSensor::ShutdownMaterialMode()
         ThermalIdRT->ReleaseResource();
         ThermalIdRT = nullptr;
     }
-
-    // ADR-0055: the twins go with the pass instances.
-    UncheckedTwins.Empty();
-    DepthShiftTwins.Empty();
 
     ClassFallbackMIDs.Empty();
     AmbientFallbackMID = nullptr;
@@ -2775,68 +2745,14 @@ void UThermalSensor::PushPerActorHeatSourcesToMIDs(
     }
 }
 
-// NOTE: the ONE door for a write to a pass instance (ADR-0055). A see-through slot draws through the unchecked twin of
-// the instance its walk resolved (UncheckedTwinOf), and a depth-shifting slot through its depth-shift twin
-// (DepthShiftTwinOf); a twin copies that instance's values once, when it is made, and every later value reaches it only
-// because it is written here. A direct Set*ParameterValue on a pass instance anywhere else leaves its twins stale: the
-// slot then draws an older temperature, with nothing to say so. A twin's own kind (`bTrueDepthCheck` 0, or
-// `bTrueDepthShift` 1) is the one value written to it directly, at its making.
-// Tests: RealisticSensors.Thermal.TrueDepth.TwinTakesLaterWrites, .DepthShiftTwinTakesLaterWrites.
 void UThermalSensor::SetPassScalar(UMaterialInstanceDynamic* MID, FName Name, float Value) const
 {
-    if (!MID) { return; }
-    MID->SetScalarParameterValue(Name, Value);
-    for (const TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>>* Twins :
-         { &UncheckedTwins, &DepthShiftTwins })
-    {
-        if (const TObjectPtr<UMaterialInstanceDynamic>* Twin = Twins->Find(MID))
-        {
-            (*Twin)->SetScalarParameterValue(Name, Value);
-        }
-    }
+    if (MID) { MID->SetScalarParameterValue(Name, Value); }
 }
 
 void UThermalSensor::SetPassTexture(UMaterialInstanceDynamic* MID, FName Name, UTexture* Texture) const
 {
-    if (!MID) { return; }
-    MID->SetTextureParameterValue(Name, Texture);
-    for (const TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>>* Twins :
-         { &UncheckedTwins, &DepthShiftTwins })
-    {
-        if (const TObjectPtr<UMaterialInstanceDynamic>* Twin = Twins->Find(MID))
-        {
-            (*Twin)->SetTextureParameterValue(Name, Texture);
-        }
-    }
-}
-
-UMaterialInstanceDynamic* UThermalSensor::UncheckedTwinOf(UMaterialInstanceDynamic* Checked)
-{
-    return TwinOf(Checked, UncheckedTwins, TEXT("bTrueDepthCheck"), 0.0f);
-}
-
-UMaterialInstanceDynamic* UThermalSensor::DepthShiftTwinOf(UMaterialInstanceDynamic* Checked)
-{
-    return TwinOf(Checked, DepthShiftTwins, TEXT("bTrueDepthShift"), 1.0f);
-}
-
-UMaterialInstanceDynamic* UThermalSensor::TwinOf(UMaterialInstanceDynamic* Checked,
-    TMap<TObjectPtr<UMaterialInstanceDynamic>, TObjectPtr<UMaterialInstanceDynamic>>& Twins, FName KindName,
-    float KindValue)
-{
-    if (!Checked) { return nullptr; }
-    if (const TObjectPtr<UMaterialInstanceDynamic>* Found = Twins.Find(Checked))
-    {
-        return *Found;
-    }
-    // A sibling of the checked instance (its parent, M_ThermalPass), not a child of it: a child MID did not see the
-    // values later set on its parent MID in the throw-away prototype (it drew as background).
-    UMaterialInstanceDynamic* Twin = UMaterialInstanceDynamic::Create(Checked->Parent, this);
-    if (!Twin) { return nullptr; }
-    Twin->CopyParameterOverrides(Checked);
-    Twin->SetScalarParameterValue(KindName, KindValue);
-    Twins.Add(Checked, Twin);
-    return Twin;
+    if (MID) { MID->SetTextureParameterValue(Name, Texture); }
 }
 
 UMaterialInstanceDynamic* UThermalSensor::CreateThermalMID(
@@ -5586,10 +5502,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
 
     const double WalkStart = FPlatformTime::Seconds();
     double WalkSetMs = 0.0;
-    // ADR-0055: the instances whose unchecked twin a see-through slot of THIS walk drew through, and whose depth-shift
-    // twin a depth-shifting slot did.
-    TSet<UMaterialInstanceDynamic*> TwinsUsedThisWalk;
-    TSet<UMaterialInstanceDynamic*> DepthShiftTwinsUsedThisWalk;
 
     // Swap materials on every visible mesh in the world.
     for (TActorIterator<AActor> It(World); It; ++It)
@@ -5739,18 +5651,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
                     }
                 }
                 Swap.OriginalMaterials[i] = Mesh->GetMaterial(i);
-                // ADR-0055: a see-through slot draws through the unchecked twin of its instance, a slot whose own
-                // material shifts its depth through the depth-shift twin. See-through wins.
-                if (SlotMID && IsSeeThrough(Swap.OriginalMaterials[i]))
-                {
-                    TwinsUsedThisWalk.Add(SlotMID);
-                    SlotMID = UncheckedTwinOf(SlotMID);
-                }
-                else if (SlotMID && IsDepthShifting(Swap.OriginalMaterials[i]))
-                {
-                    DepthShiftTwinsUsedThisWalk.Add(SlotMID);
-                    SlotMID = DepthShiftTwinOf(SlotMID);
-                }
                 Swap.PassMaterials[i] = SlotMID;
                 bAnySwapped |= SlotMID != nullptr;
             }
@@ -5816,17 +5716,6 @@ void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
     // the TOP of this function, i.e. from levels advanced before this walk — one capture of lag on
     // a change, as for every other MID pool.
     SweepMemberMIDs(/*bAfterFullWalk=*/true);
-
-    // ADR-0055: a twin this walk did not use goes, as a member instance does (the walk is world-wide, so a twin in
-    // use stays from capture to capture). One made again later copies its checked instance's values afresh.
-    for (auto It = UncheckedTwins.CreateIterator(); It; ++It)
-    {
-        if (!TwinsUsedThisWalk.Contains(It->Key.Get())) { It.RemoveCurrent(); }
-    }
-    for (auto It = DepthShiftTwins.CreateIterator(); It; ++It)
-    {
-        if (!DepthShiftTwinsUsedThisWalk.Contains(It->Key.Get())) { It.RemoveCurrent(); }
-    }
 
     // Fold the render set HERE: the walk above has minted every member this frame resolves
     // and the sweep has just dropped every one it does not, so `MemberMIDs` is now exactly this

@@ -38,7 +38,7 @@ bool FRSThermalBranchTableSurfaceLineTest::RunTest(const FString& Parameters)
 {
     // The positions ThermalSide.ush reads (texel k / 4, channel k % 4). Spot-checked one per texel and every one the
     // shader reads a second time by hand.
-    TestEqual(TEXT("24 scalars"), SurfaceScalarNames().Num(), 24);
+    TestEqual(TEXT("22 scalars"), SurfaceScalarNames().Num(), 22);
     TestEqual(TEXT("Emissivity t0.x"), PositionOf(TEXT("Emissivity")), 0);
     TestEqual(TEXT("SolarAbsorptivity t0.y"), PositionOf(TEXT("SolarAbsorptivity")), 1);
     TestEqual(TEXT("FixedTemperature_C t0.z"), PositionOf(TEXT("FixedTemperature_C")), 2);

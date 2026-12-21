@@ -24,7 +24,7 @@ namespace RS::Thermal::Branch
             // texel 4
             TEXT("NumHeatSources"), TEXT("KGain"), TEXT("DMin"), TEXT("HeatSrcRefContribution_C"),
             // texel 5
-            TEXT("MaterialTypeId"), TEXT("bEmitMaterialId"), TEXT("bTrueDepthCheck"), TEXT("bTrueDepthShift"),
+            TEXT("MaterialTypeId"), TEXT("bEmitMaterialId"),
         };
         return Names;
     }

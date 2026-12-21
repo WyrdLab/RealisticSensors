@@ -38,7 +38,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
-#include "../TestTrueDepthThermalSensor.h"
+#include "../TestRenderNotingThermalSensor.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Components/StaticMeshComponent.h"
 #include "Control/VertexMotionHoldSubsystem.h"
@@ -79,9 +79,9 @@ namespace
     bool Moves(const UStaticMeshComponent* SMC) { return SMC && SMC->bEvaluateWorldPositionOffset != 0; }
 
     /** A Manual material-mode test sensor of 16 x 16 on the fixture's host, registered, not started. */
-    UTestTrueDepthThermalSensor* AddSensor(RealisticSensorsTests::FControllerFixture& Fx, const TCHAR* Name)
+    UTestRenderNotingThermalSensor* AddSensor(RealisticSensorsTests::FControllerFixture& Fx, const TCHAR* Name)
     {
-        UTestTrueDepthThermalSensor* S = NewObject<UTestTrueDepthThermalSensor>(Fx.HostActor, FName(Name));
+        UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, FName(Name));
         S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
         S->GetCommonSettings().bExportConfigMetadata = false;
         S->GetCommonSettings().bExportFrameMetadata = false;
@@ -93,7 +93,7 @@ namespace
         return S;
     }
 
-    bool Start(FAutomationTestBase& Test, UTestTrueDepthThermalSensor* S)
+    bool Start(FAutomationTestBase& Test, UTestRenderNotingThermalSensor* S)
     {
         static_cast<UCameraSensorBase*>(S)->InitializeSensor();
         return Test.TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized());
@@ -332,7 +332,7 @@ bool FRSVertexMotionHoldThermalSettingTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     UVertexMotionHoldSubsystem* Hold = Fx.World->GetSubsystem<UVertexMotionHoldSubsystem>();
     UStaticMeshComponent* Cube = SpawnCube(Fx.World);
-    UTestTrueDepthThermalSensor* S = AddSensor(Fx, TEXT("MotionHoldSetting"));
+    UTestRenderNotingThermalSensor* S = AddSensor(Fx, TEXT("MotionHoldSetting"));
     if (!TestNotNull(TEXT("precondition: the hold"), Hold) || !TestNotNull(TEXT("precondition: a cube"), Cube))
     {
         return false;
