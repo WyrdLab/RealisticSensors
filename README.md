@@ -35,6 +35,13 @@ their components, so they cannot name, label or reach packed objects:
   with the values that kind shares, never at a temperature of their own or a held one. With no sun, three views of a
   large packed city matched the same city unpacked within 0.05 C in 99.8 to 99.97 % of the solid pixels where both
   runs saw the same surface (the traffic stood elsewhere).
+  With the sun 60 degrees up the two agreed within 0.5 C in 99.5 % of those pixels, the packed city 0.1 C cooler
+  at the median; with the sun 13 degrees up, within 0.05 C in 99.9 %. That holds for temperatures that have
+  settled under that sun. A kind's shared level is solved for a flat sheet facing up, and the sun pattern drawn on
+  it takes that same share back. If the hour is changed while the thermal clock stands still and nothing is solved
+  again, or the kind's level is pinned, the level holds another share: a road or a roof still reads right, a wall
+  or a rounded object reads too cold until the level has settled (an unpacked mesh whose shape cannot be measured,
+  such as a skeletal one, does the same; one whose shape is measured does not).
   A packed object whose material has no thermal switch is drawn in its own look, which reads as a temperature and is
   none, and nothing at run time can tell: in that city one such wall read 1 C among walls at 20 C. The check is in the
   editor: the scene tool's dry run (`Content/Python/thermal_branch_scene.py`) lists every material a map draws with no

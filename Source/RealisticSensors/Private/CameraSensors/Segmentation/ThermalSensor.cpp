@@ -1224,8 +1224,12 @@ float UThermalSensor::SharedSetPatternMean(const UThermalWorldSubsystem* Thermal
 {
     // ADR-0027 2b, amended 2026-12-21: a shared set's level is solved with `m` =
     // ComputeLevelSolarShapeFactor(Key) (the flat sheet's sin(elev) for every pooled, inline and ambient key), so
-    // its pattern subtracts that same number, read from the same call. It used to keep the isotropic 0.25, a
-    // sphere's mean, and every surface on such a set read `alpha*Gain*SunVis*(m - 0.25)` too warm, sunlit or shaded.
+    // its pattern subtracts that same number, read from the same call AT THIS CAPTURE'S SUN. It used to keep the
+    // isotropic 0.25, a sphere's mean, and once its level had settled every surface on such a set read
+    // `alpha*Gain*SunVis*(m - 0.25)` too warm, sunlit or shaded. Level and pattern now cancel at equilibrium for
+    // every shape. NOTE: a level that is NOT in equilibrium with this sun (held from another hour under a frozen
+    // clock, or pinned) holds another sun share than the one subtracted here, so a body that is not a flat sheet
+    // facing up then reads too cold by `alpha*Gain*SunVis*(m - its own mean)`; a flat sheet stays right.
     // No directional source: the solve's own answer is 0 and the shader multiplies the whole pattern by a sun
     // visibility of 0, so any number renders the same. The isotropic 0.25 is kept there because it is the value
     // these sets held before, so a sunless world's scalars, and its bytes, stay as they were by construction.
@@ -1958,12 +1962,15 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                 const FSemanticClassEntry* const* EntryPtr = EntryByID.Find(Pair.Key);
                 if (!EntryPtr || !*EntryPtr)
                 {
-                    // No palette entry for this MID's class — shouldn't happen
-                    // since BuildClassFallbackMIDs constructed from the palette,
-                    // but keep the legacy flat-T behaviour rather than NaN.
+                    // No palette entry for this MID's class: BuildClassFallbackMIDs constructed the MIDs
+                    // from the palette, so this takes a palette that lost the entry afterwards. Keep the
+                    // legacy flat-T behaviour rather than NaN. The set draws about air here, with no level,
+                    // so it takes the isotropic pattern mean: an earlier capture may have pushed a level's
+                    // sun share (SharedSetPatternMean), which no longer belongs to anything.
                     SetPassScalar(MID, TEXT("BaseT_C"), Env.AirTemperature_C);
                     SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar);
                     SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
+                    SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
                     continue;
                 }
                 const FMaterialThermal Mat = (*EntryPtr)->GetEffectiveMaterialThermal();
@@ -1988,7 +1995,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         else
         {
             // No palette → no FMaterialThermal source; fall back to flat air-T
-            // for any pre-existing class MIDs.
+            // for any pre-existing class MIDs, with the isotropic pattern mean (no level, so no
+            // level's sun share: see the branch above).
             for (const TPair<uint8, TObjectPtr<UMaterialInstanceDynamic>>& Pair : ClassFallbackMIDs)
             {
                 if (UMaterialInstanceDynamic* MID = Pair.Value)
@@ -1996,6 +2004,7 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                     SetPassScalar(MID, TEXT("BaseT_C"), Env.AirTemperature_C);
                     SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar);
                     SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
+                    SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
                 }
             }
         }
@@ -7938,9 +7947,13 @@ void UThermalSensor::NoteBranchActorChanged(AActor* Actor)
     {
         BranchTouchedActors.Add(TObjectKey<AActor>(Actor));
     }
-    else
+    else if (!bBranchStatesValid)
     {
         MarkBranchRowsDirty(TEXT("an actor changed with no states to compare"));
+    }
+    else
+    {
+        MarkBranchRowsDirty(TEXT("a change was told with no actor"));
     }
 }
 

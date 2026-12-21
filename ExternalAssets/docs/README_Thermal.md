@@ -373,9 +373,12 @@ Or in the editor: `Config → Source → SourceMode = Material`.
    shadow when the sensor renders the depth picture from the sun. `PatternMean` is the mean of that sun term over the
    object's own shape. Where it is measured (an actor's own MID, the landscape) the pattern averages to zero and
    the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared MID's level is solved for a flat
-   surface facing up, and the MID subtracts that same value, `sin(elevation)` (with no sun, 0.25, which then renders
-   nothing: the term is multiplied by a sun visibility of 0); a flat mesh on it averages to its level, a mesh of
-   another shape does not. Small details are added on top:
+   surface facing up, and the MID subtracts that same value, `sin(elevation)` (with no directional source, 0.25,
+   which then renders nothing: the term is multiplied by a sun visibility of 0). Once the level has settled under
+   that sun, every pixel reads what it would on a measured MID; a flat mesh facing up and unshadowed averages to
+   its level, a mesh of another shape averages below it. While the level holds another hour's share (the hour
+   changed under a frozen clock with no solve, or a pinned level), a mesh that is not flat reads too cold
+   (RS ADR-0027, the amendment of 2026-12-21). Small details are added on top:
    creases and noise on every path, and the pattern of nearby heat sources on an actor's own MID.
 5. **Output**, RGBA on a 16-bit float render target: **R = ε, G = T_surface (°C), B = the pixel's sky-view factor,
    A = validity**. B is `min(SkyOpenness, saturate((1 + N·up) / 2))`: how much sky a surface tilted like this pixel

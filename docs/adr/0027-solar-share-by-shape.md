@@ -96,20 +96,36 @@ shaped — with both halves in place, a pixel's sunlight reduces to its own inci
           route); a DYNAMIC tag-only actor_override pin stays legal, H8e unchanged.
      **Amendment (2026-12-21): a pooled MID's `PatternMean` is its level's `m`, not 0.25.** The text above
      keeps the pooled class/type MID (and with it the inline and ambient MIDs) at `PatternMean` 0.25 while its
-     level is solved with the flat sheet's `m = sin(elev)`. The two halves then disagree: the shader's pattern
-     `alpha·SolarGain_C·SunVis·(sat(N·Sun)·ShadowVis − PatternMean)` is zero-mean about a level only when
-     `PatternMean` is the `m` that level was solved with, so every surface on a shared MID read
-     `alpha·SolarGain_C·SunVis·(sin(elev) − 0.25)` too warm, sunlit or shaded (too cool with the sun below
-     14.5°). Measured with the sun 60° up: a road +19.0 °C, a wall +12.6 °C. The 0.25 is a sphere's mean; the
-     level is the flat sheet's, so the pattern mean must be the flat sheet's too. Now every shared MID is pushed,
-     each capture beside its `BaseT_C`, `PatternMean = ComputeLevelSolarShapeFactor(its key)`, read from the
-     solve and never derived a second way (`UThermalSensor::SharedSetPatternMean`). Levels do not change; member
-     and per-actor MIDs do not change. With no directional source the pushed value stays 0.25: the pattern is
-     multiplied by a sun visibility of 0 there, and the unchanged number keeps a sunless world's output
-     byte-identical. What remains: a non-flat mesh on a shared MID renders its pixel mean off the flat level by
-     its own shape's mean less `sin(elev)`, which is decision 2's flat-fallback rule seen from the pixel side;
-     every measurable mesh owns a member level instead. Tests: `RealisticSensors.Thermal.SolarShape.SharedSetPatternMean`,
-     `.SharedSetNoSun`.
+     level is solved with the flat sheet's `m = sin(elev)`. The two halves then disagree. A settled level holds
+     the sun rise of the share it was solved with, and the shader's pattern
+     `alpha·SolarGain_C·SunVis·(sat(N·Sun)·ShadowVis − PatternMean)` takes `PatternMean` of it back, so level
+     and pattern cancel only when the two numbers are the same. With 0.25 against `sin(elev)`, every surface on
+     a shared MID read `alpha·SolarGain_C·SunVis·(sin(elev) − 0.25)` too warm once its level had settled, sunlit
+     or shaded (too cool with the sun below 14.5°). Measured on a large city packed by FastGeo against the same
+     city unpacked, with the sun 60° up: a road +19.0 °C, a wall +12.6 °C. Now a shared MID is pushed, each
+     capture beside its level, `PatternMean = ComputeLevelSolarShapeFactor(its key)` at that capture's sun
+     (`UThermalSensor::SharedSetPatternMean`): the four pool pushes, the inline mint and the replay of MIDs
+     minted during a walk. The two class pushes that draw about air with no level push 0.25. Levels do not
+     change; member and per-actor MIDs do not change. With no directional source the pushed value stays 0.25:
+     the pattern is multiplied by a sun visibility of 0 there, and the unchanged number keeps a sunless world's
+     output byte-identical.
+     What this gives: at equilibrium a pixel of a shared MID reads what a measured MID's pixel reads, for every
+     shape (the same city, sun 60° up: 99.5 % of the pixels within 0.5 °C, median 0.09 °C cooler packed; sun
+     13° up: 99.9 % within 0.05 °C). The pattern is zero-mean about the level only for the shape the level
+     assumes, a flat sheet facing up; a body of another shape draws its pixel mean BELOW its flat level by
+     `alpha·SolarGain_C·SunVis·(sin(elev) − its own mean)`, which is decision 2's flat-fallback rule seen from
+     the pixel side.
+     What it costs: the subtracted share is the present sun's, not the one a held level was solved with. A
+     level that is not in equilibrium with the present sun (the hour changed under a frozen clock with no
+     solve; a pinned shared level) keeps its old share, and a body that is not flat then reads too cold by
+     `alpha·SolarGain_C·SunVis·(sin(elev) − its own mean)` less whatever share the level does hold: a skeletal
+     car's rubber read −13 °C at 14:00 on a level held from 05:00 (9 °C before this amendment, which was about
+     right there and 22 °C too warm once settled). A flat sheet facing up is right in every state. Ways not
+     taken: the pooled level solved with 0.25 (the mirror image: right for a compact body, a flat road then
+     takes most of its sun with no lag); a second, round pooled level per key for skeletal and compact
+     members; a pattern mean blended by the share of its sun rise the level holds, which needs the solver to
+     track that share. Every measurable mesh owns a member level and has none of this. Tests:
+     `RealisticSensors.Thermal.SolarShape.SharedSetPatternMean`, `.SharedSetNoSun`.
    - **ambient (the untagged fallback class)**: **flat, `bShapeMeasured = false`, by design.** Its
      members would be every untagged mesh in the world (the swap loop falls through to the ambient
      MID for all of them), and on M1 that is instanced foliage nearly throughout — a normal table per
