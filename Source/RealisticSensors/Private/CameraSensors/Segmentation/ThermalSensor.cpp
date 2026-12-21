@@ -1132,10 +1132,12 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
     const float AtmFac = ThermalSubsys ? ThermalSubsys->GetSolarAtmosphericFactor() : 1.0f;
     FVector SunDirToward = FVector::ZeroVector;
     bool    bHaveSun     = false;
+    bool    bSunSource   = false;   // a directional source at all: the shared sets' PatternMean (SharedSetPatternMean)
     if (ThermalSubsys)
     {
         if (const UThermalObjectComponent* Sun = ThermalSubsys->FindDirectionalSource())
         {
+            bSunSource   = true;
             SunDirToward = Sun->GetEffectiveDirectionOrPosition().GetSafeNormal();
             bHaveSun     = !SunDirToward.IsNearlyZero();
         }
@@ -1158,9 +1160,8 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
 
         // The replay GetOrCreateInlineMID could not do at mint time: its level had not been seeded
         // yet, so BaseT_C would have been the 25 C struct default on the frame the MID appears.
-        // PatternMean is deliberately NOT pushed here: a POOLED key (inline included) keeps the
-        // isotropic 0.25 CreateThermalMID gave it, because since 2b its level is the FLAT sheet's
-        // and its members are the ones that could not be measured (ADR-0027 decision 2's fallback).
+        // PatternMean with it, from the same key: a shared set subtracts the `m` its level is solved
+        // with (SharedSetPatternMean; ADR-0027 2b as amended 2026-12-21), not the creation default.
         // `CachedPushSolar_C` is the undiluted ENVIRONMENT gain; the per-level factor is this
         // key's own, from the same lookup as its base (ADR-0029 decision 3).
         // TODO(test): UNFENCED. Reaching this replay needs a MID minted DURING a membership
@@ -1170,6 +1171,7 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
         SetPassScalar(P.Key, TEXT("BaseT_C"), ResolveLevelT_C(P.Value, AirT_C, &Dilution));
         SetPassScalar(P.Key, TEXT("SolarGain_C"), CachedPushSolar_C * Dilution);
         SetPassScalar(P.Key, TEXT("SkyOpenness"), CachedPushSkyOpen);
+        SetPassScalar(P.Key, TEXT("PatternMean"), SharedSetPatternMean(ThermalSubsys, P.Value, bSunSource));
     }
     MIDsMintedDuringWalk.Reset();
 }
@@ -1215,6 +1217,20 @@ float UThermalSensor::ResolveLevelT_C(const FThermalLevelKey& Key, float Fallbac
             (int32)Key.Scope, *Key.Name.ToString(), Key.ClassId);
     }
     return FallbackAirT_C;
+}
+
+float UThermalSensor::SharedSetPatternMean(const UThermalWorldSubsystem* ThermalSubsys, const FThermalLevelKey& Key,
+                                           bool bSunSource)
+{
+    // ADR-0027 2b, amended 2026-12-21: a shared set's level is solved with `m` =
+    // ComputeLevelSolarShapeFactor(Key) (the flat sheet's sin(elev) for every pooled, inline and ambient key), so
+    // its pattern subtracts that same number, read from the same call. It used to keep the isotropic 0.25, a
+    // sphere's mean, and every surface on such a set read `alpha*Gain*SunVis*(m - 0.25)` too warm, sunlit or shaded.
+    // No directional source: the solve's own answer is 0 and the shader multiplies the whole pattern by a sun
+    // visibility of 0, so any number renders the same. The isotropic 0.25 is kept there because it is the value
+    // these sets held before, so a sunless world's scalars, and its bytes, stay as they were by construction.
+    if (!ThermalSubsys || !bSunSource) { return RS::Thermal::IsotropicPatternMean; }
+    return ThermalSubsys->ComputeLevelSolarShapeFactor(Key);
 }
 
 void UThermalSensor::InitializeMaterialMode()
@@ -1906,17 +1922,20 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         const float FallbackSolar   = Env.SolarSurfaceGain_C * AtmFac;
         const float FallbackSkyOpen = FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f);
 
-        // ADR-0027 2b: a POOLED class/type/inline/ambient MID keeps the isotropic 0.25
-        // `CreateThermalMID` gave it, and nothing here pushes a `PatternMean` over it. That is not
-        // an omission — its LEVEL is the flat sheet's (`bShapeMeasured=false`) and its members are
-        // exactly the ones whose geometry could NOT be measured, for which 0.25 is the pattern
-        // mean already in use. Every MEASURABLE member renders through its own member
-        // MID instead (the loop at the bottom of this function), with its own level and its own m.
+        // ADR-0027 2b, amended 2026-12-21: a POOLED class/type/inline/ambient MID subtracts the
+        // `m` its own LEVEL is solved with, read from the solve for the same key
+        // (SharedSetPatternMean), pushed every capture beside its `BaseT_C` because it follows the
+        // sun. For these keys that `m` is the flat sheet's sin(elev) (`bShapeMeasured=false`). The
+        // isotropic 0.25 these sets kept until then is a sphere's mean: about a level solved for a
+        // flat sheet it put every surface on the set `alpha*Gain*SunVis*(sin(elev) - 0.25)` too
+        // warm, sunlit or shaded (too cool below 14.5 degrees of sun). Every MEASURABLE member
+        // renders through its own member MID instead (the loop at the bottom of this function),
+        // with its own level and its own m.
         //
-        // The predecessor — pushing the class's area-weighted member mean here — is what S14
-        // killed: one 30 x 24 m wall dominated the Stone type's mean and the sphere rendered its
-        // pattern about the WALL's number, +0.74 C off its own level.
-        //
+        // NOT the class's area-weighted member mean: that predecessor is what S14 killed: one
+        // 30 x 24 m wall dominated the Stone type's mean and the sphere rendered its pattern about
+        // the WALL's number, +0.74 C off its own level.
+        const bool bSunSource = (SunComp != nullptr);   // SharedSetPatternMean's no-sun case
 
         if (WorldLabelPalette())
         {
@@ -1956,6 +1975,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                 SetPassScalar(MID, TEXT("BaseT_C"), BaseT_C);
                 SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar * Dilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
+                SetPassScalar(MID, TEXT("PatternMean"),
+                    SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeClassKey(Pair.Key), bSunSource));
                 // ADR-0010 micro-variation params (consumed by shader in P3;
                 // pushed in P2 so the material has them populated and the next
                 // shader update needs no additional C++ wiring).
@@ -1996,6 +2017,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                 ResolveLevelT_C(RS::Thermal::MakeAmbientKey(), Env.AirTemperature_C, &AmbientDilution));
             SetPassScalar(AmbientFallbackMID, TEXT("SolarGain_C"), FallbackSolar * AmbientDilution);
             SetPassScalar(AmbientFallbackMID, TEXT("SkyOpenness"), FallbackSkyOpen);
+            SetPassScalar(AmbientFallbackMID, TEXT("PatternMean"),
+                SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeAmbientKey(), bSunSource));
         }
 
         // ADR-0020: push env to the per-material-type MIDs (mirror of the
@@ -2013,6 +2036,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                     ResolveLevelT_C(RS::Thermal::MakeTypeKey(Pair.Key), Env.AirTemperature_C, &TypeDilution));
                 SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar * TypeDilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
+                SetPassScalar(MID, TEXT("PatternMean"),
+                    SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeTypeKey(Pair.Key), bSunSource));
             }
         }
 
@@ -2030,6 +2055,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                     ResolveLevelT_C(RS::Thermal::MakeInlineKey(Pair.Key), Env.AirTemperature_C, &InlineDilution));
                 SetPassScalar(MID, TEXT("SolarGain_C"), CachedPushSolar_C * InlineDilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), CachedPushSkyOpen);
+                SetPassScalar(MID, TEXT("PatternMean"),
+                    SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeInlineKey(Pair.Key), bSunSource));
             }
         }
 
@@ -2911,17 +2938,13 @@ UMaterialInstanceDynamic* UThermalSensor::CreateThermalMID(
     // The mean of this MID's sun pattern, so the material can make that pattern
     // ZERO-MEAN about the level (the level already carries the mean solar share —
     // contract section 3 item 2).
-    // This is the SHARED-MID default and, since RS 2c397ae, the SHARED-MID answer: a
-    // class-fallback / material-type / ambient / inline MID serves MANY meshes at once, so
-    // there is no single geometry whose mean it could carry — 0.25, the isotropic (sphere)
-    // value, is the honest choice for a pool of unknown shapes, and the S14 sphere referee
-    // rides this path deliberately. It is also the SEED for a per-actor MID: those are
-    // overwritten every capture by PushPerActorEnvironmentToMIDs with the mean measured over
-    // that actor's own geometry (UThermalWorldSubsystem::ComputeActorSunPatternMean), so frame
-    // 0 never renders a mesh about a mean that is not its own.
-    // DEBT(thermal): the proper version for the shared pools is a per-MESH inline MID (the
-    // proposal's option (ii)); M1's deliverable-path objects — water, vehicles — are tagged or
-    // component-driven and take the per-actor path, so the background tier keeps 0.25.
+    // A CREATION default only, the isotropic (sphere) value. Every MID is pushed its own number
+    // before it draws: a SHARED set (class-fallback / material-type / ambient / inline) the `m`
+    // its level is solved with (SharedSetPatternMean: the flat sheet's sin(elev) with a sun, this
+    // same 0.25 without one), and a per-actor or member MID the mean measured over that actor's
+    // own geometry (UThermalWorldSubsystem::ComputeActorSunPatternMean), every capture in
+    // PushPerActorEnvironmentToMIDs, so frame 0 never renders a mesh about a mean that is not
+    // its level's.
     // Consumed by MF_ThermalCore, which subtracts this value — and by the LIVE `M_ThermalPass`,
     // because the Task 9 swap already happened: RS `77a8aef` ("swap M_ThermalPass_T9 into place")
     // renamed the `_T9` graph over `M_ThermalPass` and kept the original as
@@ -2931,12 +2954,8 @@ UMaterialInstanceDynamic* UThermalSensor::CreateThermalMID(
     // CHECKED, not inferred: `Content/Materials/M_ThermalPass.uasset` carries the string
     // `PatternMean` (and `T9:PatternMean`), `M_ThermalPass_pre_T9.uasset` carries neither.
     // It matters here because RS 2c397ae makes the two spellings DIFFERENT for a per-actor MID —
-    // an inline 0.25 would have silently discarded every measured mean.
-    // A CREATION default, and since ADR-0027 2b the STANDING value for a pooled MID: a per-actor
-    // binding and a per-actor MEMBER MID are re-pushed with their own measured mean every capture
-    // (PushPerActorEnvironmentToMIDs), while a POOLED class/type/inline/ambient MID keeps this
-    // number — its level is the flat sheet's and its members are the unmeasurable ones, whose
-    // pattern mean is the isotropic 0.25 anyway.
+    // an inline 0.25 would have silently discarded every measured mean (and, since ADR-0027 2b's
+    // amendment of 2026-12-21, every shared set's `m`).
     SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
 
     if (ThermalDataTex)
@@ -3183,6 +3202,9 @@ UMaterialInstanceDynamic* UThermalSensor::GetOrCreateInlineMID(const FMaterialTh
                                 &Dilution));
             SetPassScalar(MID, TEXT("SolarGain_C"), CachedPushSolar_C * Dilution);
             SetPassScalar(MID, TEXT("SkyOpenness"), CachedPushSkyOpen);
+            // The pattern mean its level is solved with, as the per-capture push gives it (SharedSetPatternMean).
+            SetPassScalar(MID, TEXT("PatternMean"), SharedSetPatternMean(ThermalSubsys, LevelKey,
+                ThermalSubsys && ThermalSubsys->FindDirectionalSource() != nullptr));
         }
     }
     return MID;
@@ -4363,8 +4385,8 @@ void UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
         FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f));
 
     // THE point of 2b: this MID's pattern is zero-mean about THIS ACTOR's level, because both
-    // halves use the actor's own measured mean. The pooled MID keeps the isotropic 0.25 and the
-    // pooled level keeps the flat sheet — neither is this actor's any more.
+    // halves use the actor's own measured mean. The pooled MID and the pooled level both use the
+    // flat sheet's `m` (SharedSetPatternMean) — neither is this actor's any more.
     // With no directional source the mean is undefined and 0.25 is a placeholder that cannot be
     // read: SunVis is 0 at night, so the shader's whole pattern term is 0.
     float M = RS::Thermal::IsotropicPatternMean;
@@ -5494,11 +5516,11 @@ float UThermalSensor::BranchLineScalar(const UMaterialInstanceDynamic& LineMID, 
     const UMaterialInstanceDynamic* const Source = Terrain ? Terrain->Set.Get() : &LineMID;
     if (!Source) { return 0.0f; }
     // NOTE: a shared value set's level is solved for a flat sheet in the sun (its shape factor `m`, the sun's height
-    // in the sky: ComputeLevelSolarShapeFactor), while its own line subtracts the isotropic mean (0.25), which the
-    // meshes drawing it keep (their numbers are left as they are). A terrain is close to that flat sheet and its
-    // switch reads the sun at each pixel: its pattern must subtract the `m` its level was solved with, or part of the
-    // sun is counted twice, about 19 C on a flat terrain at noon. So its line reads the level's `m` at every table
-    // write (the sun moves), and the meshes on the set keep their line.
+    // in the sky: ComputeLevelSolarShapeFactor), and with a sun its own line subtracts that same `m`
+    // (SharedSetPatternMean pushes it every capture). A terrain's line reads `m` from its own key at every table write
+    // (the sun moves) rather than from the set: the two agree whenever a sun is up, and with no directional source the
+    // set keeps the isotropic 0.25 while the terrain's line reads the solve's 0, as it always has (the pattern term is
+    // multiplied by a sun visibility of 0 there, and keeping both numbers keeps a sunless world's table as it was).
     if (Terrain && Name == FName(TEXT("PatternMean")))
     {
         const UWorld* World = GetWorld();

@@ -1837,6 +1837,21 @@ protected:
     float ResolveLevelT_C(const FThermalLevelKey& Key, float FallbackAirT_C,
                           float* OutSolarDilution = nullptr);
 
+    /** The `PatternMean` a SHARED value set subtracts (a class-fallback, material-type, inline or ambient MID): the
+     *  shape factor `m` its level is solved with, read from the solve (`ComputeLevelSolarShapeFactor` of the same key),
+     *  never derived a second way. The shader writes `T = BaseT_C + alpha*SolarGain_C*SunVis*(sat(N.Sun)*ShadowVis
+     *  - PatternMean)`, and that pattern is zero-mean about the level only when `PatternMean` is the level's own `m`;
+     *  for these keys that is the flat sheet's `sin(elev)` (ADR-0027 decision 2b, amended 2026-12-21). It follows the
+     *  sun, so it is pushed every capture beside `BaseT_C`. With no directional source the isotropic 0.25, the value
+     *  every such set held before: the shader's pattern term is then multiplied by a sun visibility of 0, and keeping
+     *  the old number keeps every scalar of a sunless world as it was.
+     *  @param ThermalSubsys  The world's thermal subsystem; null gives the isotropic 0.25.
+     *  @param Key            The set's level key, the one its `BaseT_C` is read from.
+     *  @param bSunSource     Whether the world has a directional source (`FindDirectionalSource` not null).
+     *  @return The pattern mean to push. */
+    static float SharedSetPatternMean(const UThermalWorldSubsystem* ThermalSubsys, const FThermalLevelKey& Key,
+                                      bool bSunSource);
+
     /** Parse an RS_Thermal= override value as a sparse patch onto `InOut`
      *  (ADR-0010 per-instance override). Function-call grammar:
      *    [Preset] [, positional… | , key=value…]
@@ -1948,6 +1963,9 @@ private:
     friend class FRSThermalSolarShapeStaleLatchMemberSeedsTest;         // ...and a stale latch's
     friend class FRSThermalSolarShapeGroundMemberMaterialChangeTest;
     friend class FRSThermalSolarShapeMemberPushMeasuresOnceTest;   // one measurement per actor per push
+    friend class FRSThermalSolarShapeSharedSetPatternMeanTest;     // a shared set subtracts its level's m
+    friend class FRSThermalSolarShapeSharedSetNoSunTest;           // ...and keeps 0.25 with no sun
+    friend struct FRSThermalSharedSetsTestAccess;                  // installs the shared sets those two read
     /** RealisticSensors.Thermal.LevelRegistry.InlineMIDIgnoresUnusedFixedTemperature mints pooled
      *  inline MIDs through GetOrCreateInlineMID, as the swap loop does, and reads their parameters. */
     friend class FRSThermalInlineMIDUnusedFixedTemperatureTest;
@@ -2544,8 +2562,8 @@ private:
         const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const;
 
     /** Branch mode: the terrain's own line for a shared value set (BranchTerrainSets), made once per set. Its values
-     *  are the set's but for PatternMean (BranchLineScalar): a terrain is the flat sheet the shared level is solved for,
-     *  while a mesh on the set keeps the set's own line.
+     *  are the set's but for PatternMean, read from the set's level key at every table write (BranchLineScalar): with
+     *  a sun the same `m` the set itself holds, with no directional source the solve's 0 where the set keeps 0.25.
      *  @param Set  The shared value set.
      *  @param Key  The set's level key.
      *  @return The instance that holds the terrain's line of the set. */

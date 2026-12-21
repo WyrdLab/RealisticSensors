@@ -22,7 +22,8 @@
 // (the landscape) never compiles a derivative.
 //
 // DEBT: two residuals are accepted here —
-//   1. PAID for per-actor bindings; class-shared MIDs keep 0.25 (RS 2c397ae).
+//   1. PAID for per-actor bindings (RS 2c397ae); a class-shared MID is made consistent
+//      with its level instead (ADR-0027 2b, amended 2026-12-21).
 //      The sun pattern is exactly zero-mean only when the pushed PatternMean equals
 //      the geometry's true mean of saturate(dot(N, SunDirToward)) * ShadowVis. Three
 //      producers now, all in C++:
@@ -35,11 +36,13 @@
 //        * the LANDSCAPE is MEASURED per capture over the actual terrain
 //          (ComputeLandscapeSunPatternMean), shadow-aware when the sensor renders the sun
 //          depth map. Flat, unshadowed ground reduces that measurement to sin(elevation).
-//        * a CLASS-SHARED MID (palette class / material type / ambient / inline) keeps the
-//          isotropic 0.25: one MID serves many meshes, so no single geometry's mean exists
-//          to push. That residual is the remainder of this debt; the proper version is a
-//          per-mesh inline MID. The untagged S14 sphere referee rides this path, where 0.25
-//          is exactly right.
+//        * a CLASS-SHARED MID (palette class / material type / ambient / inline) serves many
+//          meshes, so no single geometry's mean exists to push. Its LEVEL is solved for a flat
+//          sheet (m = sin(elevation)), and it pushes that same m, read from the solve, so the
+//          pattern is zero-mean about the level for a flat surface. The remainder of this debt
+//          is a non-flat mesh on such a MID: its pixel mean sits off the level by its shape's
+//          own mean less sin(elevation). Every mesh whose shape CAN be measured owns a member
+//          level and MID with its own m instead.
 //   2. RsThermalCurvature is 0 on flats (the old node's `- 0.5` cooled every flat
 //      pixel by half the gain — #95) but strictly >= 0, so it carries a residual
 //      positive bias of (crease fraction x CurvatureGain) over a creased mesh.
@@ -64,8 +67,9 @@
 //   ShadowVis    per-pixel cast-shadow visibility [0,1], 1 = lit (MF_SunShadowVis)
 //   GainC        peak solar gain in deg C: alpha*SolarGain_C (mesh) or Land_SolarGain_C
 //   PatternMean  the mean of saturate(dot(N, SunDirToward)) * ShadowVis for this geometry
-//                class, pushed from C++ (0.25 isotropic mesh / the measured terrain mean
-//                for the landscape, which is sin(elev) on flat, unshadowed ground)
+//                class, pushed from C++ (a mesh's measured mean / a shared MID's level's
+//                sin(elev) / the measured terrain mean for the landscape, which is sin(elev)
+//                on flat, unshadowed ground)
 float RsThermalSunPattern(float3 N, float3 SunDirToward, float SunVis, float ShadowVis,
                           float GainC, float PatternMean)
 {

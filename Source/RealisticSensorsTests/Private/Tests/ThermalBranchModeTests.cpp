@@ -86,7 +86,8 @@
 //     them is on the left-out list.
 //   .TerrainSharedSet — a terrain drawn with a shared value set takes a line of its own (one for every terrain on that
 //     set): it reads the set's values but for PatternMean, which is the shape factor the set's level is solved with
-//     (the sun's height, a flat sheet's); the set's own line, which a mesh on the set draws, keeps its 0.25.
+//     (the sun's height, a flat sheet's); the set's own line, which a mesh on the set draws, holds the same number
+//     once the capture's push has run, and both follow the sun.
 //   .TerrainProxyTag — a streaming proxy of a partitioned terrain with no value set of its own takes its main landscape
 //     actor's; one with its own keeps it.
 //   RealisticSensors.Thermal.NonSurface.MaterialModeHidesThem — material mode keeps the same things out of its pass: a
@@ -2113,6 +2114,7 @@ bool FRSThermalBranchTerrainSetTest::RunTest(const FString& Parameters)
     if (!TestTrue(TEXT("precondition: the type's value set was built"), Found && *Found)) { return false; }
     UMaterialInstanceDynamic* Set = *Found;
     const FThermalLevelKey Key = RS::Thermal::MakeTypeKey(FName(TEXT("Soil")));
+    Sensor->PushPerActorEnvironmentToMIDs();   // the capture's push: the set's own PatternMean
     Set->SetScalarParameterValue(TEXT("BaseT_C"), 41.5f);
 
     UMaterialInstanceDynamic* const Terrain = Sensor->BranchTerrainSet(*Set, Key);
@@ -2129,12 +2131,15 @@ bool FRSThermalBranchTerrainSetTest::RunTest(const FString& Parameters)
               Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")), LevelM, 1.e-6f);
     TestEqual(TEXT("the terrain's line reads the set's other values"), Sensor->BranchLineScalar(*Terrain, TEXT("BaseT_C")),
               41.5f, 1.e-6f);
-    TestEqual(TEXT("the set's own line, a mesh's on that set, keeps the isotropic mean"),
-              Sensor->BranchLineScalar(*Set, TEXT("PatternMean")), RS::Thermal::IsotropicPatternMean, 1.e-6f);
-    // The sun moves: the terrain's line follows at the next table write.
+    TestEqual(TEXT("the set's own line, a mesh's on that set, subtracts the same m once pushed"),
+              Sensor->BranchLineScalar(*Set, TEXT("PatternMean")), LevelM, 1.e-6f);
+    // The sun moves: the terrain's line follows at the next table write, the set's at the next push.
     Sun->SetWorldRotation(FRotator(-30.0f, 0.0f, 0.0f));
     TestEqual(TEXT("the terrain's line follows the sun"), Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")),
               FMath::Sin(FMath::DegreesToRadians(30.0f)), 1.e-3f);
+    Sensor->PushPerActorEnvironmentToMIDs();
+    TestEqual(TEXT("...and so does the set's own line"), Sensor->BranchLineScalar(*Set, TEXT("PatternMean")),
+              Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")), 1.e-6f);
     return true;
 }
 

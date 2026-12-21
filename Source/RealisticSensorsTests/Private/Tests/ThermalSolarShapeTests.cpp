@@ -442,9 +442,12 @@ bool FRSThermalSolarShapeMemberLevelsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("...and the two are genuinely different numbers, so the assertion has a gap "
                   "to fail through"),
              !FMath::IsNearlyEqual(SphereM, PlaneM, 0.1f));
-    TestEqual(TEXT("the POOLED MID keeps the isotropic 0.25 (its level is the flat sheet's)"),
+    // The POOLED MID subtracts its pooled level's m, the flat sheet's (ADR-0027 2b as amended
+    // 2026-12-21): 1 overhead, where it used to keep the isotropic 0.25.
+    TestEqual(TEXT("the POOLED MID renders its pattern about its pooled level's m (the flat sheet's)"),
               PooledMID->K2_GetScalarParameterValue(TEXT("PatternMean")),
-              RS::Thermal::IsotropicPatternMean, 1.e-4f);
+              Subsys->ComputeLevelSolarShapeFactor(Pooled.Key), 1.e-6f);
+    TestEqual(TEXT("...which overhead is 1"), PooledMID->K2_GetScalarParameterValue(TEXT("PatternMean")), 1.0f, 1.e-3f);
     TestEqual(TEXT("a member MID is a clone of its pool: same emissivity, so a member cannot "
                    "silently render a different material from its type"),
               SphereMID->K2_GetScalarParameterValue(TEXT("Emissivity")),
@@ -1754,6 +1757,187 @@ bool FRSThermalSolarShapeMemberPushMeasuresOnceTest::RunTest(const FString& Para
     TestFalse(TEXT("...and the two actors' means differ, so a crossed memo entry would show"),
               FMath::IsNearlyEqual(Subsys->ComputeActorSunPatternMean(Sphere, SunDirToward),
                                    Subsys->ComputeActorSunPatternMean(Plane, SunDirToward), 0.05f));
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A SHARED value set subtracts the `m` its level is solved with (ADR-0027 2b, amended 2026-12-21).
+// ---------------------------------------------------------------------------------------------
+// The four shared kinds (class fallback, material type, inline, ambient) are installed as the builders
+// install them and pushed as a capture pushes them, at several sun heights, one of them below 14.5 degrees
+// (where sin(elev) < 0.25 and the old 0.25 made the set too COOL). Each set's PatternMean must be
+// bit-identical to ComputeLevelSolarShapeFactor of its own key, which is the call its level is solved with,
+// and that is the flat sheet's sin(elev). An inline set minted while the sun is up carries it from its mint.
+// RED before the amendment: every shared set kept the creation default 0.25 at every height.
+/** The four shared value sets of one sensor, each with its level key. */
+struct FRSThermalSharedSets
+{
+    TArray<TPair<UMaterialInstanceDynamic*, FThermalLevelKey>> Sets;
+};
+
+/** A friend of UThermalSensor: installs the shared sets the two tests below read. */
+struct FRSThermalSharedSetsTestAccess
+{
+    /** Install a class-fallback, a material-type, an inline and the ambient set on `Sensor`, as
+     *  BuildClassFallbackMIDs / BuildMaterialTypeMIDs / GetOrCreateInlineMID / BuildAmbientFallbackMID
+     *  install them (the library and palette builders want assets a transient world has not got).
+     *  @param Test    The running test, for its errors.
+     *  @param World   The fixture's world (its label palette is set here).
+     *  @param Subsys  Its thermal subsystem.
+     *  @param Sensor  The sensor, a friend's.
+     *  @param Out     Set to the four sets and their keys.
+     *  @return False when one could not be made. */
+    static bool Install(FAutomationTestBase& Test, UWorld* World, UThermalWorldSubsystem& Subsys,
+                        UThermalSensor& Sensor, FRSThermalSharedSets& Out)
+    {
+        const FMaterialThermal Mat = MakeMat(0.7f);
+
+        UMaterialInstanceDynamic* TypeMID = Sensor.CreateThermalMID(Mat.Emissivity, Mat.SolarAbsorptivity,
+            Mat.FixedTemperature_C, Mat.bFixedTemperature);
+        const FThermalLevelKey TypeKey = RS::Thermal::MakeTypeKey(FName(TEXT("Asphalt")));
+        if (!TypeMID) { Test.AddError(TEXT("no type set")); return false; }
+        Sensor.MaterialTypeMIDs.Add(FName(TEXT("Asphalt")), TypeMID);
+        Subsys.RegisterLevel(TypeKey, Mat, FVector::ZeroVector);
+
+        USemanticPaletteAsset* Palette = NewObject<USemanticPaletteAsset>(World);
+        FSemanticClassEntry Entry(7, TEXT("Road"), FColor(128, 64, 128));
+        Entry.Thermal = Mat;
+        Palette->Classes.Add(Entry);
+        FString Why;
+        if (!World->GetSubsystem<USensorWorldSubsystem>()->SetLabelDefinition(Palette, TEXT("RS_Seg="), Why))
+        {
+            Test.AddError(FString::Printf(TEXT("the world refused the palette: %s"), *Why));
+            return false;
+        }
+        UMaterialInstanceDynamic* ClassMID = Sensor.CreateThermalMID(Mat.Emissivity, Mat.SolarAbsorptivity,
+            Mat.FixedTemperature_C, Mat.bFixedTemperature);
+        const FThermalLevelKey ClassKey = RS::Thermal::MakeClassKey(7);
+        if (!ClassMID) { Test.AddError(TEXT("no class set")); return false; }
+        Sensor.ClassFallbackMIDs.Add(7, ClassMID);
+        Subsys.RegisterLevel(ClassKey, Mat, FVector::ZeroVector);
+
+        const FMaterialThermal InlineMat = MakeMat(0.4f);
+        UMaterialInstanceDynamic* InlineMID = Sensor.GetOrCreateInlineMID(InlineMat);
+        if (!InlineMID) { Test.AddError(TEXT("no inline set")); return false; }
+
+        Sensor.BuildAmbientFallbackMID();
+        if (!Sensor.AmbientFallbackMID) { Test.AddError(TEXT("no ambient set")); return false; }
+
+        Out.Sets = { { TypeMID, TypeKey }, { ClassMID, ClassKey },
+                     { InlineMID, RS::Thermal::MakeInlineKey(InlineMat.LevelHash()) },
+                     { Sensor.AmbientFallbackMID.Get(), RS::Thermal::MakeAmbientKey() } };
+        return true;
+    }
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalSolarShapeSharedSetPatternMeanTest,
+    "RealisticSensors.Thermal.SolarShape.SharedSetPatternMean",
+    TestFlags)
+bool FRSThermalSolarShapeSharedSetPatternMeanTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    if (!Fx.World) { AddError(TEXT("Test fixture provided no UWorld.")); return false; }
+    UThermalWorldSubsystem* Subsys = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    if (!Subsys) { AddError(TEXT("UThermalWorldSubsystem not present.")); return false; }
+    UThermalObjectComponent* Sun = SpawnSun(Fx.World, 60.0f);
+
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    if (!Sensor->Config.ThermalPassMaterial)
+    {
+        AddError(TEXT("Sensor has no Config.ThermalPassMaterial -- no MID can be minted."));
+        return false;
+    }
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    FRSThermalSharedSets Shared;
+    if (!FRSThermalSharedSetsTestAccess::Install(*this, Fx.World, *Subsys, *Sensor, Shared)) { return false; }
+
+    // Minted with the sun 60 degrees up, before any capture's push: the mint itself pushes the level's m.
+    const FThermalLevelKey& InlineKey = Shared.Sets[2].Value;
+    TestTrue(TEXT("an inline set minted under a sun holds its level's m from its mint"),
+             Shared.Sets[2].Key->K2_GetScalarParameterValue(TEXT("PatternMean"))
+                 == Subsys->ComputeLevelSolarShapeFactor(InlineKey));
+
+    for (const float Elev : { 5.0f, 12.0f, 30.0f, 60.0f, 90.0f })
+    {
+        Sun->SetWorldRotation(FRotator(-Elev, 0.0f, 0.0f));
+        Sensor->PushPerActorEnvironmentToMIDs();
+        const float SinElev = FMath::Sin(FMath::DegreesToRadians(Elev));
+        for (const TPair<UMaterialInstanceDynamic*, FThermalLevelKey>& S : Shared.Sets)
+        {
+            const float Pushed = S.Key->K2_GetScalarParameterValue(TEXT("PatternMean"));
+            bool bMeasured = true;
+            const float LevelM = Subsys->ComputeLevelSolarShapeFactor(S.Value, &bMeasured);
+            const FString Which = FString::Printf(TEXT("[elev %.0f, scope %d class %d name %s]"), Elev,
+                (int32)S.Value.Scope, (int32)S.Value.ClassId, *S.Value.Name.ToString());
+            TestTrue(FString::Printf(TEXT("%s the set's PatternMean is bit-identical to its level's m"), *Which),
+                     Pushed == LevelM);
+            TestFalse(FString::Printf(TEXT("%s ...a fallback, not a measurement"), *Which), bMeasured);
+            TestEqual(FString::Printf(TEXT("%s ...which is the flat sheet's sin(elev)"), *Which), Pushed, SinElev,
+                      1.e-3f);
+            TestFalse(FString::Printf(TEXT("%s ...and not the isotropic 0.25"), *Which),
+                      FMath::IsNearlyEqual(Pushed, RS::Thermal::IsotropicPatternMean, 0.02f));
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// With NO directional source a shared set keeps the isotropic 0.25, the number it held before the
+// amendment: the shader multiplies the pattern by a sun visibility of 0 there, and an unchanged scalar
+// keeps every byte of a sunless world as it was. The solve's own answer there is 0; a terrain's line of
+// a shared set in branch mode keeps reading that 0, as it always has.
+// ---------------------------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalSolarShapeSharedSetNoSunTest,
+    "RealisticSensors.Thermal.SolarShape.SharedSetNoSun",
+    TestFlags)
+bool FRSThermalSolarShapeSharedSetNoSunTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    if (!Fx.World) { AddError(TEXT("Test fixture provided no UWorld.")); return false; }
+    UThermalWorldSubsystem* Subsys = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    if (!Subsys) { AddError(TEXT("UThermalWorldSubsystem not present.")); return false; }
+    if (!TestTrue(TEXT("precondition: no directional source"), Subsys->FindDirectionalSource() == nullptr))
+    {
+        return false;
+    }
+
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    if (!Sensor->Config.ThermalPassMaterial)
+    {
+        AddError(TEXT("Sensor has no Config.ThermalPassMaterial -- no MID can be minted."));
+        return false;
+    }
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    FRSThermalSharedSets Shared;
+    if (!FRSThermalSharedSetsTestAccess::Install(*this, Fx.World, *Subsys, *Sensor, Shared)) { return false; }
+    Sensor->PushPerActorEnvironmentToMIDs();
+
+    for (const TPair<UMaterialInstanceDynamic*, FThermalLevelKey>& S : Shared.Sets)
+    {
+        const FString Which = FString::Printf(TEXT("[scope %d class %d name %s]"),
+            (int32)S.Value.Scope, (int32)S.Value.ClassId, *S.Value.Name.ToString());
+        TestTrue(FString::Printf(TEXT("%s no sun: the set keeps exactly the isotropic 0.25"), *Which),
+                 S.Key->K2_GetScalarParameterValue(TEXT("PatternMean")) == RS::Thermal::IsotropicPatternMean);
+        TestTrue(FString::Printf(TEXT("%s ...while its level is solved with m = 0"), *Which),
+                 Subsys->ComputeLevelSolarShapeFactor(S.Value) == 0.0f);
+    }
+    TestTrue(TEXT("no subsystem: the isotropic 0.25"),
+             UThermalSensor::SharedSetPatternMean(nullptr, Shared.Sets[0].Value, true)
+                 == RS::Thermal::IsotropicPatternMean);
+
+    // Branch mode's terrain line of a shared set reads the solve's 0 without a sun, the number it read before.
+    UMaterialInstanceDynamic* const Terrain = Sensor->BranchTerrainSet(*Shared.Sets[0].Key, Shared.Sets[0].Value);
+    if (!TestNotNull(TEXT("a terrain line of the type set"), Terrain)) { return false; }
+    TestTrue(TEXT("no sun: the terrain's line of a shared set reads the solve's 0"),
+             Sensor->BranchLineScalar(*Terrain, TEXT("PatternMean")) == 0.0f);
+    TestTrue(TEXT("...and the set's own line its 0.25"),
+             Sensor->BranchLineScalar(*Shared.Sets[0].Key, TEXT("PatternMean")) == RS::Thermal::IsotropicPatternMean);
     return true;
 }
 

@@ -95,7 +95,8 @@ struct REALISTICSENSORS_API FThermalLevelKey
     //
     // NAME_None on a Class/Type key is the POOLED key: the level of every UNMEASURABLE member
     // (skeletal, CPU-inaccessible) and of the pooled MID they render through — flat
-    // `m = sin(elev)`, `bShapeMeasured = false`.
+    // `m = sin(elev)`, `bShapeMeasured = false`, and the pooled MID's `PatternMean` is that same
+    // `m` (UThermalSensor::SharedSetPatternMean; ADR-0027 2b, amended 2026-12-21).
     //
     // NAME_None on every other scope. An ActorOverride key already names its actor in `Name`;
     // a member key and an ActorOverride key never coexist on the same actor (the bind path wins

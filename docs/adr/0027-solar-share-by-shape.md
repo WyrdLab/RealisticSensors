@@ -94,6 +94,22 @@ shaped — with both halves in place, a pixel's sunlight reduces to its own inci
           included, now lives in ADR-0026 decision 5, which the same review extended for the
           actor_override key of a FIXED-tag actor (stranded for the same reason, by a different
           route); a DYNAMIC tag-only actor_override pin stays legal, H8e unchanged.
+     **Amendment (2026-12-21): a pooled MID's `PatternMean` is its level's `m`, not 0.25.** The text above
+     keeps the pooled class/type MID (and with it the inline and ambient MIDs) at `PatternMean` 0.25 while its
+     level is solved with the flat sheet's `m = sin(elev)`. The two halves then disagree: the shader's pattern
+     `alpha·SolarGain_C·SunVis·(sat(N·Sun)·ShadowVis − PatternMean)` is zero-mean about a level only when
+     `PatternMean` is the `m` that level was solved with, so every surface on a shared MID read
+     `alpha·SolarGain_C·SunVis·(sin(elev) − 0.25)` too warm, sunlit or shaded (too cool with the sun below
+     14.5°). Measured with the sun 60° up: a road +19.0 °C, a wall +12.6 °C. The 0.25 is a sphere's mean; the
+     level is the flat sheet's, so the pattern mean must be the flat sheet's too. Now every shared MID is pushed,
+     each capture beside its `BaseT_C`, `PatternMean = ComputeLevelSolarShapeFactor(its key)`, read from the
+     solve and never derived a second way (`UThermalSensor::SharedSetPatternMean`). Levels do not change; member
+     and per-actor MIDs do not change. With no directional source the pushed value stays 0.25: the pattern is
+     multiplied by a sun visibility of 0 there, and the unchanged number keeps a sunless world's output
+     byte-identical. What remains: a non-flat mesh on a shared MID renders its pixel mean off the flat level by
+     its own shape's mean less `sin(elev)`, which is decision 2's flat-fallback rule seen from the pixel side;
+     every measurable mesh owns a member level instead. Tests: `RealisticSensors.Thermal.SolarShape.SharedSetPatternMean`,
+     `.SharedSetNoSun`.
    - **ambient (the untagged fallback class)**: **flat, `bShapeMeasured = false`, by design.** Its
      members would be every untagged mesh in the world (the swap loop falls through to the ambient
      MID for all of them), and on M1 that is instanced foliage nearly throughout — a normal table per

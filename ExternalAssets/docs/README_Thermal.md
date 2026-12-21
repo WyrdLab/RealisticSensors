@@ -358,7 +358,7 @@ Or in the editor: `Config → Source → SourceMode = Material`.
    Pushed before each capture: `BaseT_C`, the surface's bulk temperature (its level, see "Levels" below);
    `SolarGain_C`, the environment's solar surface gain times the sun's atmospheric factor (0 at night) and a
    dilution factor that comes back with the surface's level; `SkyOpenness`, the environment's sky openness (an
-   actor's thermal component can lower it with `svf=`); and `PatternMean` on an actor's own MID. An
+   actor's thermal component can lower it with `svf=`); and `PatternMean`, the `m` its level is solved with. An
    actor's own MID reads the environment at the actor, a shared MID (one per class, type or the ambient pool) at the
    sensor. Optional: a texture, `ThermalDataTex`, for sub-mesh
    variation.
@@ -372,8 +372,10 @@ Or in the editor: `Config → Source → SourceMode = Material`.
    `saturate(N·Sun)` is how squarely the pixel faces the sun. `ShadowVis` is 1 in the open and lower in a cast
    shadow when the sensor renders the depth picture from the sun. `PatternMean` is the mean of that sun term over the
    object's own shape. Where it is measured (an actor's own MID, the landscape) the pattern averages to zero and
-   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared MID subtracts 0.25, the value
-   for a sphere, whatever the shape of its meshes, so there the mean is only as right as that value. Small details are added on top:
+   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared MID's level is solved for a flat
+   surface facing up, and the MID subtracts that same value, `sin(elevation)` (with no sun, 0.25, which then renders
+   nothing: the term is multiplied by a sun visibility of 0); a flat mesh on it averages to its level, a mesh of
+   another shape does not. Small details are added on top:
    creases and noise on every path, and the pattern of nearby heat sources on an actor's own MID.
 5. **Output**, RGBA on a 16-bit float render target: **R = ε, G = T_surface (°C), B = the pixel's sky-view factor,
    A = validity**. B is `min(SkyOpenness, saturate((1 + N·up) / 2))`: how much sky a surface tilted like this pixel
@@ -509,7 +511,7 @@ go. Stencil mode reads no level.
 | A slot with an inline per-slot override | one per distinct set of values, shared | the sensor |
 | An untagged mesh with no class from its tags (every untagged mesh under `UntaggedFallback = Ambient`) | one ambient level, shared | the sensor |
 | The landscape | one for the whole landscape; its material values are the sensor's `Config.LandscapeThermal` | the centre of the landscape's bounds |
-| Branch mode: a landscape whose ordinary material (not built on the plugin's landscape functions) the scene tool gave the switch | taken as a mesh slot's: its material's library type (shared), else its actor's `RS_Thermal=` value set (its own), else its actor's label class (shared), else the ambient one; never a level of the actor's measured shape. One for each material the landscape draws (its own, a per-LOD one, its hole material), whatever its paint: a value set per painted layer is not in this version. A streaming proxy of a partitioned landscape with no value set or label class of its own takes its main landscape actor's. On a shared set the landscape draws a line of its own that subtracts the level's own shape factor (the sun's height: the flat sheet the level is solved for), not the 0.25 the set's meshes keep | as that level's |
+| Branch mode: a landscape whose ordinary material (not built on the plugin's landscape functions) the scene tool gave the switch | taken as a mesh slot's: its material's library type (shared), else its actor's `RS_Thermal=` value set (its own), else its actor's label class (shared), else the ambient one; never a level of the actor's measured shape. One for each material the landscape draws (its own, a per-LOD one, its hole material), whatever its paint: a value set per painted layer is not in this version. A streaming proxy of a partitioned landscape with no value set or label class of its own takes its main landscape actor's. On a shared set the landscape draws a line of its own that subtracts the level's own shape factor (the sun's height: the flat sheet the level is solved for), the same value the set's meshes subtract while a sun is up | as that level's |
 
 Not on a level: an actor whose thermal component owns its temperature (the component steps its own), and an actor
 with a texture and no thermal component (its `BaseT_C` is the air temperature at the actor). A surface with a fixed
