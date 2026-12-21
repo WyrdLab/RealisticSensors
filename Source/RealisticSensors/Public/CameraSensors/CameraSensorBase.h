@@ -687,31 +687,6 @@ protected:
      */
     void MakeFirstFrameShaderRoundsIfPending(const FSensorTimingInfo& TimingInfo);
 
-    /**
-     * Whether this recording's first-frame shader rounds are still to be made (MakeFirstFrameShaderRoundsIfPending
-     * has not run since the recording began). Editor builds only.
-     * @return True from a recording's start until its rounds ran.
-     */
-    bool AreFirstFrameShaderRoundsPending() const { return bShadersBeforeFirstFramePending; }
-
-    /**
-     * The rounds of "ask, wait" now, whatever the pending flag says, and without clearing it: for a sensor that draws
-     * a pass with OTHER materials before the pass the flag's rounds cover (material-mode thermal's distance picture,
-     * RS ADR-0055, which draws the scene's own materials before the swap). Nothing for a sensor that does not cut the
-     * camera on every render. Editor builds only.
-     * @param TimingInfo The capture's timing: its frame number is the one the lines name.
-     * @param ForWhat    Named in the lines after the sensor's name, so these rounds' lines are told from the flag's.
-     */
-    void MakeFirstFrameShaderRoundsFor(const FSensorTimingInfo& TimingInfo, const FString& ForWhat);
-
-    /**
-     * Whether this sensor makes its first-frame shader rounds itself, later in its capture than PerformCapture would
-     * (by calling MakeFirstFrameShaderRoundsIfPending from its own passes), because what it draws is set up only
-     * there: material-mode thermal, after its material swap (RS ADR-0053, decision 10). The base then skips its own
-     * call, so the rounds run once per recording either way. Editor builds only.
-     * @return False (the default): PerformCapture makes the rounds before the passes.
-     */
-    virtual bool MakesFirstFrameShaderRoundsItself() const { return false; }
 #endif
 
     /** Block until every managed readback's in-flight requests are retrievable.

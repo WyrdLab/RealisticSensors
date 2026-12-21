@@ -1145,8 +1145,8 @@ protected:
 
     /** Fold this capture's ACTUAL render set into `PendingRenderSet*`.
      *
-     *  Called at the END of the swap walk, after `SweepMemberMIDs(true)`. It cannot be done in
-     *  `PushPerActorEnvironmentToMIDs`, which runs at the TOP of `CaptureThermalPass`: at that
+     *  Called at the END of the resolve walk, after `SweepMemberMIDs(true)`. It cannot be done in
+     *  `PushPerActorEnvironmentToMIDs`, which runs at the TOP of `CaptureBranchPass`: at that
      *  point `MemberMIDs` still describes the PREVIOUS frame — this frame's walk has not yet
      *  minted (`EnsureMemberMID`) or swept. Folding there stamped frame N with frame N-1's
      *  residency, which is a subtly wrong answer rather than a missing one. */
@@ -1343,8 +1343,8 @@ protected:
      *  X is alive — it only follows UPROPERTY references. Without the
      *  reflection wrappers, the MID is unreachable from GC's perspective
      *  and gets collected at the next GC pass (default ~60s of PIE), after
-     *  which CaptureThermalPass crashes calling SetMaterial on a stale
-     *  pointer. ClassFallbackMIDs and AmbientFallbackMID do not have this
+     *  which the capture used a stale pointer (it crashed calling SetMaterial on one while
+     *  material mode swapped materials). ClassFallbackMIDs and AmbientFallbackMID do not have this
      *  problem because they are already correctly UPROPERTY. */
     UPROPERTY(Transient)
     TArray<struct FThermalMaterialModeBinding> ActorMIDBindings;
@@ -1597,9 +1597,9 @@ protected:
      *  closes (the owed seed, if this was the world's outermost scope), the count drops, and at 0
      *  `FlushMIDsMintedDuringWalk` replays onto what this sensor minted — seed, then flush.
      *
-     *  The capture path scopes it to the swap walk alone, not to the whole function: the deferral
+     *  The capture path scopes it to the resolve walk alone, not to the whole function: the deferral
      *  has to end as soon as the walk stops minting, while the surrounding scope continues on to
-     *  render and then restore the swapped materials. */
+     *  render. */
     struct FLevelColdStartDeferral
     {
         explicit FLevelColdStartDeferral(UThermalSensor* InOwner);
@@ -1972,7 +1972,7 @@ private:
      *                 in the material multiplies it by α_s·max(0,n·L)·sunVisibility).
      *  The shared untagged-fallback MIDs (ClassFallbackMIDs / AmbientFallbackMID)
      *  get the sensor-location environment (CapturedEnvironment). Called each
-     *  capture from CaptureThermalPass. */
+     *  capture from CaptureBranchPass. */
     /** Non-const only because a missing level trips the one-shot report flag —
      *  the method itself steps nothing (contract section 2: the sensor is stateless). */
     void PushPerActorEnvironmentToMIDs();
@@ -1983,13 +1983,11 @@ private:
      *  `UThermalWorldSubsystem::CollectTopHeatSources` — the top-N positional
      *  sources visible from each actor. Applies to ALL bindings (any rendered
      *  actor can receive per-pixel source contributions). Called each capture
-     *  from CaptureThermalPass, right after PushPerActorEnvironmentToMIDs.
-     *  @param OutBranchTexels  Branch mode: each binding's sources are put here, by its pass instance (row 0 then row 1
-     *                          of the texture, MaxHeatSourceSlots texels each), for the instance's line of the table,
-     *                          and the binding's texture is not written (branch mode does not read it). Null: material
-     *                          mode, the texture is written. */
+     *  from CaptureBranchPass, right after PushPerActorEnvironmentToMIDs.
+     *  @param OutBranchTexels  Each binding's sources are put here, by its pass instance (row 0 then row 1,
+     *                          MaxHeatSourceSlots texels each), for the instance's line of the table. */
     void PushPerActorHeatSourcesToMIDs(
-        TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>* OutBranchTexels = nullptr) const;
+        TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>& OutBranchTexels) const;
 
     /** Set a scalar parameter on one of this sensor's pass instances.
      *  @param MID    The pass instance; null is ignored.
@@ -2098,9 +2096,6 @@ private:
      *
      *  The LEVEL deliberately survives this call itself; see the comment at the definition. */
     bool ReleaseActorMIDBinding(AActor* Actor);
-
-    // Material-mode capture pass (M3.10): swap materials, CaptureScene, readback
-    void CaptureThermalPass(const FSensorTimingInfo& TimingInfo);
 
     // ---- Material mode's capture (RS ADR-0057) ---------------------------------------------------------------
 
@@ -2436,11 +2431,10 @@ private:
     void DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA);
 
     // ADR-0023: gated material-id pass. WantsMaterialIdPass = a material_type output
-    // is requested (or bExportAllDebugChannels); SetEmitMaterialIdOnAllMIDs flips the
-    // bEmitMaterialId scalar across all five MID pools; DecodeIdPassPixels fills
+    // is requested (or bExportAllDebugChannels); the id pass writes the values table with
+    // bEmitMaterialId 1 (EnqueueBranchTableWrite); DecodeIdPassPixels fills
     // CachedMaterialType from the id RT's R channel.
     bool WantsMaterialIdPass() const;
-    void SetEmitMaterialIdOnAllMIDs(float Value);
     void DecodeIdPassPixels(const TArray<FLinearColor>& RGBA);
 
     // Per-actor rescan helpers

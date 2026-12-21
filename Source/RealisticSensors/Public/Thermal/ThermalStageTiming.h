@@ -1,14 +1,12 @@
 // ThermalStageTiming.h — where one thermal PerformCapture spends its time.
 //
 // FrameCosts records one number per sensor per tick (`cost_ms`, the game-thread span of
-// PerformCapture). That number cannot say WHICH part of a thermal capture costs: the per-capture
-// material swap, the passes, the decode, the exports. These stages can.
+// PerformCapture). That number cannot say WHICH part of a thermal capture costs: the value pushes,
+// the scene check, the passes, the decode, the exports. These stages can.
 //
 // NOTE: the clock is always running. Its cost is FPlatformTime reads: two per stage scope (~50 per
-// capture), two per ComputeActorSunPatternMean call (~180 on M1) and two per swapped-IN material slot
-// (the swap_set split; M1's 2,320 SetMaterial calls are swap-in + restore, only swap-in is timed, so
-// ~2,320 reads): ~2,550 reads per M1 capture, about 0.05 ms at
-// ~20 ns a read. That per-read figure is an ESTIMATE, not measured here. It is
+// capture) and two per ComputeActorSunPatternMean call, about 0.01 ms at ~20 ns a read. That
+// per-read figure is an ESTIMATE, not measured here. It is
 // only REPORTED when `rs.Thermal.StageTiming` is non-zero, as one `ThermalStageTiming:` log line per
 // PerformCapture (parse it; FrameCosts stays byte-for-byte what the golden pins). Every stage is also
 // a TRACE_CPUPROFILER_EVENT_SCOPE named `Thermal_<Stage>`, so `-trace=cpu` / `Trace.File` shows the
@@ -32,23 +30,15 @@ namespace RS::Thermal
         PushScalars,    // PushSceneScalarsToMPC
         PushEnv,        // PushPerActorEnvironmentToMIDs
         PushHeat,       // PushPerActorHeatSourcesToMIDs
-        SwapWalk,       // the swap walk MINUS its SetMaterial calls: actor iteration, per-slot MID resolve, member mint
-        SwapSet,        // SetMaterial(MID) on the way in
-        SweepFold,      // SweepMemberMIDs + FoldRenderSetAfterWalk + the deferred cold start's release
-        ShadowDepth,    // RenderSunShadowDepthForView (game thread). NOTE: the FIRST CaptureScene after the swap, so it
-                        //   also carries the swap's render-state recreation (SendAllEndOfFrameUpdates, ~13 ms on M1);
-                        //   mode 2 moves that into gpu_swap
-        CaptureThermal, // CaptureScene for the thermal pass (game thread; carries the recreation when there is no shadow pass)
-        IdPass,         // bEmitMaterialId on/off over every MID pool + CaptureScene + enqueue
-        SwapRestore,    // SetMaterial back to the originals
+        ShadowDepth,    // RenderSunShadowDepthForView (game thread)
+        CaptureThermal, // CaptureScene for the thermal pass (game thread)
+        IdPass,         // the id pass's table write + CaptureScene + enqueue
         Enqueue,        // the thermal pass's readback enqueue
         GpuPre,         // mode 2: drain of render work queued before the shadow pass — other sensors' captures and
-                        //   this capture's own MPC / MID parameter pushes; NOT the swap's render-state rebuild (gpu_swap)
-        GpuSwap,        // mode 2: SendAllEndOfFrameUpdates after the swap-in + drain — the render-state recreation the swap causes
+                        //   this capture's own MPC / MID parameter pushes
         GpuShadow,      // mode 2: render thread + GPU of the shadow-depth pass
         GpuThermal,     // mode 2: render thread + GPU of the thermal pass
         GpuId,          // mode 2: render thread + GPU of the id pass
-        GpuRestore,     // mode 2: SendAllEndOfFrameUpdates after the swap-out + drain (otherwise paid at the frame's end, outside cost_ms)
         ReadbackFlush,  // Manual mode: the base's synchronous drain of every readback queue
         Poll,           // readback poll + copy-out of an exported frame's passes
         Decode,         // DecodeMaterialPassPixels / DecodeIdPassPixels / stencil LUT
@@ -67,14 +57,13 @@ namespace RS::Thermal
 
     /** The stage's name in the `ThermalStageTiming:` log line.
      *  @param Stage  The stage; must be a real stage, not Num (the table is not bounds-checked).
-     *  @return The snake_case name, e.g. "swap_walk" for SwapWalk. */
+     *  @return The snake_case name, e.g. "push_env" for PushEnv. */
     inline const TCHAR* StageName(EStage Stage)
     {
         static const TCHAR* const Names[] = {
             TEXT("prepare"), TEXT("push_scalars"), TEXT("push_env"), TEXT("push_heat"),
-            TEXT("swap_walk"), TEXT("swap_set"), TEXT("sweep_fold"), TEXT("shadow_depth"),
-            TEXT("capture_thermal"), TEXT("id_pass"), TEXT("swap_restore"), TEXT("enqueue"),
-            TEXT("gpu_pre"), TEXT("gpu_swap"), TEXT("gpu_shadow"), TEXT("gpu_thermal"), TEXT("gpu_id"), TEXT("gpu_restore"),
+            TEXT("shadow_depth"), TEXT("capture_thermal"), TEXT("id_pass"), TEXT("enqueue"),
+            TEXT("gpu_pre"), TEXT("gpu_shadow"), TEXT("gpu_thermal"), TEXT("gpu_id"),
             TEXT("readback_flush"), TEXT("poll"), TEXT("decode"), TEXT("temp_field"), TEXT("range"),
             TEXT("out_raw"), TEXT("out_png"), TEXT("metadata"), TEXT("visualization"),
             TEXT("branch_scene"), TEXT("branch_rows"), TEXT("branch_table"),
@@ -83,15 +72,12 @@ namespace RS::Thermal
         return Names[static_cast<int32>(Stage)];
     }
 
-    /** One PerformCapture's stage times (ms) and the swap walk's counts. Reset per capture. */
+    /** One PerformCapture's stage times (ms) and counts. Reset per capture. */
     struct FStageClock
     {
         double Ms[static_cast<int32>(EStage::Num)] = {};
-        int32  WalkedMeshes   = 0;   // visible mesh components the walk looked at
-        int32  SwappedMeshes  = 0;   // components that took a thermal MID (restored after)
-        int32  SetMaterials   = 0;   // SetMaterial calls, in + out
         int32  ExportedFrames = 0;   // frames exported during this capture (0 while the queue fills; 2 in catch-up)
-        // A SUBSET of push_env + swap_walk, not a stage of its own: UThermalWorldSubsystem::
+        // A SUBSET of push_env + branch_rows, not a stage of its own: UThermalWorldSubsystem::
         // ComputeActorSunPatternMean's wall time, calls and table rebuilds during this capture.
         double PatternMeanMs       = 0.0;
         int32  PatternMeanCalls    = 0;

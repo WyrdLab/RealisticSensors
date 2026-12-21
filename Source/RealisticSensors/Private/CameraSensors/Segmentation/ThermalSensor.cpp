@@ -85,7 +85,7 @@ namespace
         TEXT("rs.Thermal.StageTiming"),
         0,
         TEXT("Thermal capture stage report. 0 = off; 1 = one 'ThermalStageTiming:' log line ")
-        TEXT("per PerformCapture (game-thread ms per stage + swap counts); 2 = also drain the render thread + ")
+        TEXT("per PerformCapture (game-thread ms per stage); 2 = also drain the render thread + ")
         TEXT("GPU after each render pass and book the wait to gpu_<pass> (serialises CPU and GPU: its other ")
         TEXT("numbers are not representative)."),
         ECVF_Default);
@@ -236,7 +236,8 @@ namespace
         // pixels differed from a run without thermal, where two runs of one build differ on 86,362; with them off, 125,540,
         // the level of the thermal camera before the change. The thermal picture itself was the same on every pixel either
         // way. Which flag matters was not separated (a lighting cache both renders share is a guess, not measured).
-        // Measured since (2026-12-13): the swap's SetMaterial calls are the cause, not these flags (the FIXME at the swap).
+        // Measured since (2026-12-13): the swap's SetMaterial calls were the cause, not these flags. The swap is gone
+        // (RS ADR-0057).
         Flags.SetDeferredLighting(false);
         Flags.SetGlobalIllumination(false);
         Flags.SetLumenGlobalIllumination(false);
@@ -2595,7 +2596,7 @@ bool UThermalSensor::ParseMaterialThermalOverride(const FString& Value,
 }
 
 void UThermalSensor::PushPerActorHeatSourcesToMIDs(
-    TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>* OutBranchTexels) const
+    TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>>& OutBranchTexels) const
 {
     UWorld* World = GetWorld();
     if (!World) { return; }
@@ -2604,12 +2605,6 @@ void UThermalSensor::PushPerActorHeatSourcesToMIDs(
     if (!ThermalSubsys) { return; }
 
     const int32 MaxN = UThermalWorldSubsystem::MaxHeatSourceSlots;
-
-    // Periodic debug: dump the selected sources for the first valid binding
-    // (once every ~30 captures) so the selection can be eyeballed in the log.
-    static int32 PushCounter = 0;
-    const bool bLogThisPush = ((++PushCounter) % 30) == 1;
-    bool bLoggedOne = false;
 
     TArray<FLinearColor> PosTempK;   // MaxN entries (row 0)
     TArray<FLinearColor> VisRows;    // MaxN entries (row 1)
@@ -2622,10 +2617,7 @@ void UThermalSensor::PushPerActorHeatSourcesToMIDs(
 
         const FVector ActorLoc = Actor->GetActorLocation();
 
-        FString DebugSummary;
-        const int32 N = ThermalSubsys->CollectTopHeatSources(
-            Actor, ActorLoc, MaxN, PosTempK, VisRows,
-            (bLogThisPush && !bLoggedOne) ? &DebugSummary : nullptr);
+        const int32 N = ThermalSubsys->CollectTopHeatSources(Actor, ActorLoc, MaxN, PosTempK, VisRows, nullptr);
 
         SetPassScalar(Binding.MID, TEXT("NumHeatSources"), static_cast<float>(N));
 
@@ -2665,50 +2657,13 @@ void UThermalSensor::PushPerActorHeatSourcesToMIDs(
             SetPassScalar(Binding.MID, TEXT("HeatSrcRefContribution_C"), RefContrib_C);
         }
 
-        if (OutBranchTexels)
-        {
-            // Branch mode: the same texels, for the instance's line of the table (EnqueueBranchTableWrite); the binding's
-            // own texture is read by nothing there, so it is not written.
-            TArray<FLinearColor>& Texels = OutBranchTexels->FindOrAdd(Binding.MID.Get());
-            Texels.SetNumZeroed(MaxN * 2);
-            for (int32 i = 0; i < MaxN; ++i)
-            {
-                if (PosTempK.IsValidIndex(i)) { Texels[i] = PosTempK[i]; }
-                if (VisRows.IsValidIndex(i))  { Texels[MaxN + i] = VisRows[i]; }
-            }
-            continue;
-        }
-
-        // Build the texel buffer: row 0 = PosTempK[0..MaxN-1], row 1 = VisRows.
-        // Heap-allocated + a cleanup lambda so it outlives the render-thread
-        // upload (UpdateTextureRegions consumes it asynchronously).
-        const int32 NumTexels = MaxN * 2;
-        uint8* SrcData = static_cast<uint8*>(FMemory::Malloc(NumTexels * sizeof(FLinearColor)));
-        FLinearColor* AsColors = reinterpret_cast<FLinearColor*>(SrcData);
+        // The sources' texels, for the instance's line of the table (EnqueueBranchTableWrite).
+        TArray<FLinearColor>& Texels = OutBranchTexels.FindOrAdd(Binding.MID.Get());
+        Texels.SetNumZeroed(MaxN * 2);
         for (int32 i = 0; i < MaxN; ++i)
         {
-            AsColors[i]        = PosTempK.IsValidIndex(i) ? PosTempK[i] : FLinearColor(0.f, 0.f, 0.f, 0.f);
-            AsColors[MaxN + i] = VisRows.IsValidIndex(i)  ? VisRows[i]  : FLinearColor(0.f, 0.f, 0.f, 0.f);
-        }
-
-        FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, MaxN, 2);
-        Binding.HeatSrcTex->UpdateTextureRegions(
-            /*MipIndex*/ 0, /*NumRegions*/ 1, Region,
-            /*SrcPitch*/ static_cast<uint32>(MaxN * sizeof(FLinearColor)),
-            /*SrcBpp*/   static_cast<uint32>(sizeof(FLinearColor)),
-            SrcData,
-            [](uint8* Data, const FUpdateTextureRegion2D* Regions)
-            {
-                FMemory::Free(Data);
-                delete Regions;
-            });
-
-        if (bLogThisPush && !bLoggedOne)
-        {
-            bLoggedOne = true;
-            UE_LOG(LogRealisticSensors, Log,
-                TEXT("[ThermalSensor %s] per-pixel heat sources for '%s' (N=%d):%s"),
-                *GetName(), *Actor->GetName(), N, *DebugSummary);
+            if (PosTempK.IsValidIndex(i)) { Texels[i] = PosTempK[i]; }
+            if (VisRows.IsValidIndex(i))  { Texels[MaxN + i] = VisRows[i]; }
         }
     }
 }
@@ -2958,7 +2913,7 @@ void UThermalSensor::BuildMaterialTypeMIDs()
 
 void UThermalSensor::RefreshMaterialTypeReverseMap()
 {
-    // Rebuilt at init and at the top of every capture's slot walk (CaptureThermalPass), not once:
+    // Rebuilt at init and at the top of every resolve walk (ResolveBranchRows), not once:
     // the map holds only the bound materials loaded when it is built, so a bound material that
     // loads later (an actor spawned mid-run) would read untyped — or, as an instance of a bound
     // parent, the PARENT's type — for the rest of the session. A rebuild
@@ -4038,8 +3993,8 @@ void UThermalSensor::RestampMemberIfMoved(const FThermalLevelKey& MemberKey, FTh
 
 void UThermalSensor::FollowBranchMembers()
 {
-    // Material mode re-stamps a moved member's probe at every capture, through its swap walk (EnsureMemberMID); branch
-    // mode walks only on a change, and a move is none (the rows do not change), so it follows its members here.
+    // The resolve walk (EnsureMemberMID) runs only on a change, and a move is none (the rows do not change), so the
+    // capture follows its members here.
     for (TPair<FThermalLevelKey, FThermalMemberMID>& Pair : MemberMIDs)
     {
         if (AActor* Owner = Pair.Value.Actor.Get()) { RestampMemberIfMoved(Pair.Key, Pair.Value, *Owner); }
@@ -4657,12 +4612,11 @@ bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
             MemberActors.Add(P.Value.Actor.Get());
         }
         UE_LOG(LogRealisticSensors, Log,
-            TEXT("ThermalStageTiming: sensor=%s frame=%lld mode=%s total=%.3f other=%.3f exported=%d walked=%d ")
-            TEXT("swapped=%d setmat=%d members=%d member_actors=%d pm_ms=%.3f pm_calls=%d pm_rebuilds=%d%s"),
+            TEXT("ThermalStageTiming: sensor=%s frame=%lld mode=%s total=%.3f other=%.3f exported=%d ")
+            TEXT("members=%d member_actors=%d pm_ms=%.3f pm_calls=%d pm_rebuilds=%d%s"),
             *GetSensorName(), TimingInfo.FrameNumber,
             Config.SourceMode == EThermalSourceMode::Material ? TEXT("material") : TEXT("stencil"),
-            TotalMs, TotalMs - Claimed, StageClock.ExportedFrames, StageClock.WalkedMeshes,
-            StageClock.SwappedMeshes, StageClock.SetMaterials, MemberMIDs.Num(), MemberActors.Num(),
+            TotalMs, TotalMs - Claimed, StageClock.ExportedFrames, MemberMIDs.Num(), MemberActors.Num(),
             StageClock.PatternMeanMs, StageClock.PatternMeanCalls, StageClock.PatternMeanRebuilds, *Stages);
     }
     return bCaptured;
@@ -4808,7 +4762,7 @@ void UThermalSensor::PrepareCapture(const FSensorTimingInfo& TimingInfo)
     {
         View.StencilTable = RefreshStencilTable();
     }
-    // The render set is not known yet — the swap walk runs inside CapturePasses, which
+    // The render set is not known yet — the resolve walk runs inside CapturePasses, which
     // the base calls right after this. `CapturePasses` stamps it into this same entry afterwards.
 
     // A readback that never lands must not leak: drop the oldest snapshots past a depth no
@@ -4883,9 +4837,9 @@ FSensorWarmup UThermalSensor::ComputeWarmup() const
     // NOTE: one cause of a wrong first frame is known and removed — in a fresh EDITOR process the
     // pass drew the engine's fallback material until its own shaders had compiled, for up to three
     // frames (measured with thermal's own shader step of 2026-10-08, and with it frame 0 of that
-    // plates scene was the settled image; that step is now the first-frame shader rounds after the
-    // swap, CaptureThermalPass, RS ADR-0053 decision 10). The landscape scene's frame 0 has not been
-    // measured again since, so the declaration stays.
+    // plates scene was the settled image; that step is now the camera base's first-frame shader
+    // rounds, RS ADR-0053). The landscape scene's frame 0 has not been measured again since, and the
+    // way material mode draws changed (RS ADR-0057), so the declaration stays.
     Warmup.Frames = 1;
 
     // NOTE: no material_type warm-up. Frame 0 used to lack the id mask when free-running: its
@@ -4917,9 +4871,9 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
         CaptureBranchPass(CaptureTimingInfo);
     }
 
-    // Stamp the RENDER SET the swap walk just produced into this frame's view snapshot, so
+    // Stamp the RENDER SET the last resolve walk produced into this frame's view snapshot, so
     // two captures at the same pose whose residency differed are DISTINGUISHABLE on disk rather
-    // than only in their pixels. `CaptureThermalPass` runs the walk; `PrepareCapture` created the
+    // than only in their pixels. `CaptureBranchPass` runs the walk when the rows are stale; `PrepareCapture` created the
     // entry above us, so `Find` (not `FindOrAdd`) is the honest lookup — a missing entry means the
     // capture path did not run and there is nothing to stamp.
     //
@@ -5007,7 +4961,7 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent
     }
 
     // 2. Hide mode: no per-actor binding → skip this mesh entirely.
-    //    CaptureThermalPass excludes it from ShowOnlyComponents, so the pixel comes back
+    //    The capture draws only its drawn list in hide mode (CaptureBranchPass), so the pixel comes back
     //    as RT clear colour and decodes as BACKGROUND: the surface channels read
     //    no-surface (eps 0, T NaN, F_sky 0) and the apparent-T image reads the sky
     //    temperature. A hidden mesh is indistinguishable from empty sky by construction —
@@ -5271,589 +5225,6 @@ bool UThermalSensor::WantsMaterialIdPass() const
         }
     }
     return false;
-}
-
-// ADR-0023: flip bEmitMaterialId across ALL five material-mode MID pools (there is no
-// unified list) so the id pass renders MaterialTypeId into emissive, and back to 0
-// after. Both scalars are M_ThermalPass's own; on a pass material that lacks them
-// setting one is a harmless no-op.
-void UThermalSensor::SetEmitMaterialIdOnAllMIDs(float Value)
-{
-    for (const TPair<uint8, TObjectPtr<UMaterialInstanceDynamic>>& Pair : ClassFallbackMIDs)
-    {
-        if (Pair.Value) { SetPassScalar(Pair.Value, TEXT("bEmitMaterialId"), Value); }
-    }
-    if (AmbientFallbackMID) { SetPassScalar(AmbientFallbackMID, TEXT("bEmitMaterialId"), Value); }
-    for (const TPair<FName, TObjectPtr<UMaterialInstanceDynamic>>& Pair : MaterialTypeMIDs)
-    {
-        if (Pair.Value) { SetPassScalar(Pair.Value, TEXT("bEmitMaterialId"), Value); }
-    }
-    for (const TPair<uint32, TObjectPtr<UMaterialInstanceDynamic>>& Pair : InlineOverrideMIDs)
-    {
-        if (Pair.Value) { SetPassScalar(Pair.Value, TEXT("bEmitMaterialId"), Value); }
-    }
-    for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
-    {
-        if (Binding.MID) { SetPassScalar(Binding.MID, TEXT("bEmitMaterialId"), Value); }
-    }
-    // ADR-0027 2b: and the member MIDs, which is the pool the id mask CANNOT afford to miss — a
-    // member MID is what a measurable library-type object renders through, so leaving it out would
-    // blank exactly the objects `debug_material_type` is read for (S14's sphere is one).
-    for (const TPair<FThermalLevelKey, FThermalMemberMID>& Pair : MemberMIDs)
-    {
-        if (Pair.Value.MID) { SetPassScalar(Pair.Value.MID, TEXT("bEmitMaterialId"), Value); }
-    }
-}
-
-void UThermalSensor::CaptureThermalPass(const FSensorTimingInfo& TimingInfo)
-{
-    if (!ThermalDataRT || !ThermalDataAsyncReadback || !Config.ThermalPassMaterial)
-    {
-        return;
-    }
-
-    UWorld* World = GetWorld();
-    if (!World) { return; }
-
-    TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_CaptureThermalPass);
-
-    // Refresh the scene-global sun parameters in the MPC.
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, PushScalars);
-        PushSceneScalarsToMPC();
-    }
-
-    // M3.10.3 + M3.10.7: refresh per-actor BaseT_C / SolarGain_C from
-    // GetEnvironmentAt(actor centroid) — dynamic receivers render at their
-    // physics-evolved bulk; static/tag bindings track the local (diurnal) air
-    // temperature; the shared untagged-fallback MIDs get the sensor-location env.
-    // Render set: this walk's per-member component tally starts empty — it is a statement about THIS
-    // capture, and a stale entry would report a component that is no longer resident.
-    MemberComponentsThisWalk.Reset();
-
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, PushEnv);
-        PushPerActorEnvironmentToMIDs();
-    }
-
-    // M3.10.5: refresh each actor's 16-slot per-pixel heat-source array
-    // (HeatSrc*_PosTemp / HeatSrcVis*) from the world subsystem's top-N
-    // visible-source selection. The material accumulates per-pixel
-    // contributions from these using WorldPosition / WorldNormal.
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, PushHeat);
-        PushPerActorHeatSourcesToMIDs();
-    }
-
-    const bool bHideUntagged = (Config.UntaggedFallback == EUntaggedFallback::Hide);
-
-    // Save current state
-    FEngineShowFlags SavedShowFlags = ShowFlags;
-    ESceneCapturePrimitiveRenderMode SavedPRM = PrimitiveRenderMode;
-    UTextureRenderTarget2D* SavedTarget = TextureTarget;
-    TArray<FWeightedBlendable> SavedBlendables = PostProcessSettings.WeightedBlendables.Array;
-    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedShowOnly = ShowOnlyComponents;
-    TArray<TWeakObjectPtr<UPrimitiveComponent>> SavedHidden = HiddenComponents;
-
-    // Configure for thermal pass: same flags as instance pass — Unlit material,
-    // no lighting/shadows/AA/PP. Hide mode swaps to PRM_UseShowOnlyList so
-    // untagged meshes are excluded from rendering entirely.
-    SetThermalPassShowFlags(ShowFlags);
-
-    PrimitiveRenderMode = bHideUntagged
-        ? ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList
-        : ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
-    TextureTarget = ThermalDataRT;
-    PostProcessSettings.WeightedBlendables.Array.Empty();
-    if (bHideUntagged)
-    {
-        ShowOnlyComponents.Reset();
-    }
-
-    // The library's material→type map as of THIS capture, before the walk's first per-slot
-    // resolve (the material-id pass re-renders the same swapped slots; it resolves nothing).
-    RefreshMaterialTypeReverseMap();
-
-    // Build name→MID lookup for O(1) per-mesh resolution.
-    RefreshMaterialClasses();   // once per capture: the kept classes go when the world's labels changed
-    TMap<FString, UMaterialInstanceDynamic*> ActorNameToMID;
-    ActorNameToMID.Reserve(ActorMIDBindings.Num());
-    for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
-    {
-        if (Binding.MID && Binding.Actor.IsValid())
-        {
-            ActorNameToMID.Add(Binding.ActorName, Binding.MID);
-        }
-    }
-
-    // ---- MEMBER LEVELS (ADR-0027 2b) --------------------------------------------------------
-    // THE mint site. This walk is the only place that knows which actor renders through which
-    // pooled class/type MID, so it is the only place that can give a MEASURABLE one its own level
-    // and its own MID (`EnsureMemberMID`, called per slot below).
-    //
-    // WORLD-WIDE, not view-culled: the actor iteration below walks every AActor in the world and
-    // every visible UMeshComponent on it, regardless of the capture frustum, so which actors own
-    // member levels does not depend on what happens to be on screen this frame. (Hide mode narrows
-    // what RENDERS, via ShowOnlyComponents, but not what this loop resolves.)
-    //
-    // The sun direction the measurability test and the mint's first push need. Resolved once here
-    // from the same two calls PushPerActorEnvironmentToMIDs makes; measurability itself is a
-    // property of the GEOMETRY, not of the sun, so a night capture mints the same members a noon
-    // one does and a member level does not blink in and out over a diurnal sweep.
-    FVector WalkSunDirToward = FVector::ZeroVector;
-    const UThermalWorldSubsystem* WalkSubsys = World->GetSubsystem<UThermalWorldSubsystem>();
-    if (WalkSubsys)
-    {
-        if (const UThermalObjectComponent* WalkSun = WalkSubsys->FindDirectionalSource())
-        {
-            WalkSunDirToward = WalkSun->GetEffectiveDirectionOrPosition().GetSafeNormal();
-        }
-    }
-
-    // DECLARED OUT HERE so the deferral below can be a real RAII guard. These three outlive the
-    // walk — the material-RESTORE pass at the end of the capture reads MaterialSwaps, and the
-    // usage report reads UnsupportedUsageCounts — but only their DECLARATIONS need to; the guard's
-    // scope only has to cover the walk and the publish. The earlier version used explicit
-    // Begin/Release calls and justified it by "MaterialSwaps is read after the capture", which
-    // confused declaration placement with lifetime and left the depth counter exposed to any early
-    // return added later.
-    struct FMaterialSwap
-    {
-        TWeakObjectPtr<UMeshComponent> Mesh;
-        TArray<UMaterialInterface*> OriginalMaterials;
-        TArray<UMaterialInstanceDynamic*> PassMaterials;   // per slot; null = the slot keeps its own material
-    };
-    TArray<FMaterialSwap> MaterialSwaps;
-    MaterialSwaps.Reserve(256);
-
-    // Count components the thermal pass material is not legal on. See the
-    // guard inside the loop for why this cannot be repaired here, only reported.
-    TMap<EMaterialUsage, int32> UnsupportedUsageCounts;
-    UMaterialInterface* const ThermalPassMat = Config.ThermalPassMaterial;
-
-    // NOTE: stage clock — the walk is booked as swap_walk (iteration + resolve + mint) and
-    // swap_set (its SetMaterial calls), the sweep/fold and the deferral's release as sweep_fold.
-    double SweepFoldStart = 0.0;
-    {
-    // ResolvePerSlotMID may mint an inline override MID below, and EnsureMemberMID a member one
-    // (ADR-0027 2b); both their cold starts must wait for the walk to finish. RAII, so an early
-    // return added to this block in future cannot leave the depth counter stuck.
-    //
-    // A STUCK DEPTH IS SILENT AND SEVERE, which is why the fence below is an ensure and not a
-    // comment: RequestColdStart would record the debt for ever and seed nothing, so under a
-    // frozen clock (every stage pins its hour) every newly created level keeps FThermalLevel's
-    // 25 C struct default and RENDERS it, with no warning anywhere in the log.
-    //
-    // NOTE: the fence is on the WORLD's depth (testbed 2.1f B), and per world is valid because no
-    // sensor's walk or init can run inside another sensor's scope. The two scopes (InitializeSensor,
-    // this walk) reach no other sensor. The routes in RS from one sensor into another all go
-    // through USensorWorldSubsystem::ForEachWorldSensor: DispatchActorRescan (-> RescanActor;
-    // from NotifyOwnerMutated / NotifyActorMutated / the pending-rescan drain), RescanAllSensors
-    // (-> Rescan; the world's and USensorController's, from the RPC) and HandleActorDestroyed
-    // (-> OnActorRemoved; an actor's OnDestroyed). Neither scope calls any of them or destroys an
-    // actor; ShutdownSensor is reached only from EndPlay and a session-fixed change (testbed 2.1f
-    // "Reading", `.ai/plans/2026-10-27-2.1f-log.md`). So "depth 0 here" still means "no walk of
-    // anyone's is open". Test: RealisticSensors.Thermal.ColdStartScope.TwoSensorsOneWorld.
-    const int32 WorldColdStartDepth = WalkSubsys ? WalkSubsys->GetColdStartScopeDepth() : 0;
-    ensureMsgf(WorldColdStartDepth == 0,
-        TEXT("ThermalSensor[material]: entering the capture walk with a cold-start scope "
-             "already open in this world (depth %d) — a previous walk or init did not release. Every "
-             "level created from now on would keep its 25 C struct default and render it silently."),
-        WorldColdStartDepth);
-    FLevelColdStartDeferral ColdStartDeferral(this);
-
-    const double WalkStart = FPlatformTime::Seconds();
-    double WalkSetMs = 0.0;
-
-    // Swap materials on every visible mesh in the world.
-    for (TActorIterator<AActor> It(World); It; ++It)
-    {
-        // A sprite is no mesh, so the swap never reaches it: hidden for the pass, as an effect, the sky and a light-like
-        // mesh are below (Thermal/ThermalNonSurface.h); particle effects the pass's show flags keep out.
-        TArray<UMaterialBillboardComponent*> Sprites;
-        (*It)->GetComponents<UMaterialBillboardComponent>(Sprites);
-        for (UMaterialBillboardComponent* Sprite : Sprites)
-        {
-            if (Sprite) { HiddenComponents.Add(Sprite); }
-        }
-        TArray<UMeshComponent*> Meshes;
-        (*It)->GetComponents<UMeshComponent>(Meshes);
-        for (UMeshComponent* Mesh : Meshes)
-        {
-            if (!Mesh || !Mesh->IsVisible()) { continue; }
-            // Not a surface (the sky, a light-like material): hidden for the pass, never swapped, so what is behind it
-            // shows, or the sky model where nothing is. A sky dome swapped to the pass material would draw as a surface
-            // around the world; an additive or modulated slot has no colour of its own to stand for.
-            if (RS::Thermal::NonSurfaceReason(*Mesh))
-            {
-                HiddenComponents.Add(Mesh);
-                continue;
-            }
-
-            // #96: a landscape must NOT be swapped — it carries a permanent
-            // M_ThermalLandscape that renders the thermal encoding itself, gated on the
-            // MPC's ThermalPassActive (PushLandscapePassScalarsToMPC). Swapping it
-            // replaces that with a per-class MID, so the terrain silently reports the
-            // class ε for whatever RS_Seg class it carries, instead of its own thermal state.
-            //
-            // This skip is REQUIRED, not belt-and-braces. #96 assumed the swap "cannot
-            // reach a landscape" — that a Nanite landscape bakes its material at build
-            // time. MEASURED FALSE on UE 5.8: ULandscapeNaniteComponent
-            // derives from UStaticMeshComponent, so GetComponents<UMeshComponent>() finds
-            // it and SetMaterial sticks. The instrumented S07 run logged
-            // 'LandscapeNaniteComponent_0, slots=64' entering the swap list, and the
-            // terrain rendered its RS_Seg class ε (Road -> Asphalt, 0.93) instead of
-            // M_ThermalLandscape's output, whose Eps input is unconnected and defaults to 0.95.
-            // The tag is NOT in conflict: RS_Seg labels the SEGMENTATION mask (untouched here);
-            // the landscape's thermal state comes from its own material because it is an AREA
-            // consumer that a flat per-object MID cannot represent. Proof it was never intended:
-            // pre-fix, the 612 px where the swap did NOT stick (legacy component, gated by
-            // bIsUsedWithLandscape) rendered 0.95 under the SAME tag.
-            //
-            // Matched by class NAME so RS keeps no Landscape-module dependency — the same
-            // idiom PushLandscapePassScalarsToMPC already uses to find the landscape bounds.
-            if (Mesh->GetClass()->GetName().Contains(TEXT("Landscape"))) { continue; }
-            ++StageClock.WalkedMeshes;
-
-            // UE renders a component with the DEFAULT material — silently —
-            // when the assigned material does not declare that component type's usage
-            // flag. The substitution site for instanced meshes, UE 5.8:
-            //     InstancedStaticMesh.cpp:1488
-            //     if (!Section.Material->CheckMaterialUsage_Concurrent(MATUSAGE_InstancedStaticMeshes))
-            //         Section.Material = UMaterial::GetDefaultMaterial(MD_Surface);
-            // No log, no error, and SetMaterial() still reports success — so the swap
-            // below "works" and the capture then decodes the DEFAULT material's output as
-            // (eps, T, skyView). The result is a PLAUSIBLE thermal frame carrying
-            // meaningless numbers, which is the dangerous shape for a dataset generator.
-            //
-            // MEASURED 2026-08-24, Mediterranean_Coasts_Thermal: M_ThermalPass had
-            // bUsedWithInstancedStaticMeshes=false, every tree and rock being foliage
-            // instances. 300,407 of 307,200 px resolved no material type, and the
-            // vegetation read eps 0.046-0.089 where the library says 0.96 — i.e. the
-            // substituted material's albedo decoded as emissivity. The image looked right.
-            //
-            // Usage is a COOK-TIME shader permutation: a runtime SetMaterialUsage cannot
-            // fix it (same rule as skeletal meshes). So this can only be
-            // REPORTED. Do not "fix" it by calling SetMaterialUsage here.
-            {
-                EMaterialUsage NeededUsage = MATUSAGE_SkeletalMesh;
-                // Read the flag, do NOT call CheckMaterialUsage[_Concurrent]: that call has
-                // a side effect in an editor build — it enables the missing usage and kicks
-                // off a compile (the auto-fixup that makes PIE work where -game substitutes).
-                // GetUsageByFlag is a pure read on the base UMaterial.
-                //
-                // KNOWN LIMITATION, measured 2026-08-24 — this guard is NOT reliable in an
-                // editor build, which is what run_stage_headless.sh launches today.
-                // Forced control: M_ThermalPass's ISM usage was set false and confirmed false
-                // by a fresh process reading the asset back; the in-game guard nonetheless saw
-                // it satisfied and stayed silent, twice, with both CheckMaterialUsage_Concurrent
-                // and this pure read. Best model (NOT isolated): the engine's own ISM render
-                // path auto-enables the usage on the in-memory UMaterial before any capture
-                // runs, while the shader permutation is still compiling — so the renderer keeps
-                // substituting the default material even though the flag now reads true. That
-                // would make the DEFECT visible in the output while being INVISIBLE to any
-                // in-process flag read.
-                //
-                // So: a warning here is trustworthy (it fired for MATUSAGE_SplineMesh on 807
-                // real components, same run), but SILENCE HERE IS NOT EVIDENCE OF CORRECTNESS
-                // in an editor build. The authoritative check is the asset on disk, read from
-                // a separate process, or debug_material_type showing untyped pixels where the
-                // library says otherwise. Do not promote this to a gate until it has been shown
-                // to go red in a cooked build.
-                UMaterial* const BaseMat = ThermalPassMat ? ThermalPassMat->GetMaterial() : nullptr;
-                if (BaseMat
-                    && RequiredThermalPassUsage(Mesh, NeededUsage)
-                    && !BaseMat->GetUsageByFlag(NeededUsage))
-                {
-                    UnsupportedUsageCounts.FindOrAdd(NeededUsage)++;
-                }
-            }
-
-            FThermalPooledSlot ActorPooled;
-            UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, ActorNameToMID, &ActorPooled);
-            // ActorMID may be null for untagged meshes; per-slot library types can
-            // still apply, so don't early-out on null unless there's also no library.
-            if (!ActorMID && !Config.MaterialLibrary) { continue; }
-
-            // ADR-0027 2b: an actor the BIND path owns never gets a member key — its temperature
-            // and its ActorOverride level are the binding's, and a second level for the same
-            // surface is the double temperature H8b removed. Asked once per mesh off the map the
-            // walk already built.
-            const bool bActorBound = ActorNameToMID.Contains(It->GetName());
-
-            FMaterialSwap Swap;
-            Swap.Mesh = Mesh;
-            // Render set: the member keys THIS component resolved to (deduped across its slots).
-            TSet<FThermalLevelKey> MemberKeysThisMesh;
-            const int32 NumMats = Mesh->GetNumMaterials();
-            Swap.OriginalMaterials.SetNum(NumMats);
-            Swap.PassMaterials.SetNumZeroed(NumMats);
-            bool bAnySwapped = false;
-            for (int32 i = 0; i < NumMats; i++)
-            {
-                FThermalPooledSlot SlotPooled;
-                UMaterialInstanceDynamic* SlotMID =
-                    ResolvePerSlotMID(Mesh, i, ActorMID, ActorPooled, &SlotPooled);
-                // ADR-0027 2b: if that slot resolved to a POOLED class/type MID and this actor's
-                // geometry is measurable, it renders through its OWN member MID instead — one per
-                // (actor, type), so an actor's several slots of the same type share it. Null means
-                // "not eligible" (not pooled, bound, or unmeasurable), and the pooled MID stands.
-                if (SlotMID)
-                {
-                    FThermalLevelKey SlotMemberKey;
-                    if (UMaterialInstanceDynamic* MemberMID =
-                            EnsureMemberMID(SlotPooled, *It, SlotMID, WalkSunDirToward, bActorBound,
-                                            &SlotMemberKey))
-                    {
-                        SlotMID = MemberMID;
-                        // Render set: this COMPONENT resolved to that member. Deduped per mesh below —
-                        // several SLOTS of one mesh share a member key, and counting slots would
-                        // make a two-material mesh look like two resident components.
-                        MemberKeysThisMesh.Add(SlotMemberKey);
-                    }
-                }
-                Swap.OriginalMaterials[i] = Mesh->GetMaterial(i);
-                Swap.PassMaterials[i] = SlotMID;
-                bAnySwapped |= SlotMID != nullptr;
-            }
-            if (!bAnySwapped) { continue; }   // nothing thermal here; leave untouched
-            // Render set: one component, counted once per member it resolved to. Placed AFTER the
-            // `bAnySwapped` refusal so a component that rendered nothing thermal is not counted
-            // as resident — the tally has to mean "drew through the thermal pass".
-            for (const FThermalLevelKey& K : MemberKeysThisMesh)
-            {
-                ++MemberComponentsThisWalk.FindOrAdd(K);
-            }
-            MaterialSwaps.Add(MoveTemp(Swap));
-            ++StageClock.SwappedMeshes;
-
-            // Hide mode: only swapped (per-actor-bound) meshes render.
-            if (bHideUntagged)
-            {
-                ShowOnlyComponents.Add(Mesh);
-            }
-        }
-    }
-
-    // The walk above DECIDES every slot and sets no material; the materials go on here, after it.
-    {
-        const double SetStart = FPlatformTime::Seconds();
-        for (const FMaterialSwap& Swap : MaterialSwaps)
-        {
-            UMeshComponent* Mesh = Swap.Mesh.Get();
-            if (!Mesh) { continue; }
-            for (int32 i = 0; i < Swap.PassMaterials.Num(); i++)
-            {
-                if (Swap.PassMaterials[i])
-                {
-                    // FIXME: every SetMaterial here and in the restore re-creates the mesh's render state, and Lumen then
-                    // frees the mesh's cards: a colour camera in the same world loses its bounce light while this sensor
-                    // captures (measured 2026-12-13; README_Thermal.md, "Known fault"; ADR-0055, addendum). The remedy is
-                    // to stop swapping.
-                    Mesh->SetMaterial(i, Swap.PassMaterials[i]);
-                    ++StageClock.SetMaterials;
-                }
-            }
-        }
-        WalkSetMs = (FPlatformTime::Seconds() - SetStart) * 1000.0;
-    }
-
-    // ADR-0027 2b: this walk is this sensor's COMPLETE answer about who renders through what, so
-    // an entry it did not touch is an actor that STOPPED resolving to that class/type — retagged,
-    // or its library binding changed — and its unpinned member level goes with its MID. (An actor
-    // merely HIDDEN is not one of them: the sweep treats present-but-invisible as seen, because
-    // the loop above skips invisible meshes and a hide is not a statement about temperature.)
-    // There is no "stopped being a member" event to drive an incremental removal, which is why the
-    // sweep is the complement of a full walk rather than a notification.
-    {
-        const double WalkMs = (FPlatformTime::Seconds() - WalkStart) * 1000.0;
-        StageClock.Add(RS::Thermal::EStage::SwapWalk, WalkMs - WalkSetMs);
-        StageClock.Add(RS::Thermal::EStage::SwapSet, WalkSetMs);
-        SweepFoldStart = FPlatformTime::Seconds();
-    }
-    //
-    // ORDERING. A member MID minted above got its BaseT_C from a level created DURING this walk,
-    // which the deferral below has not seeded yet; FlushMIDsMintedDuringWalk performs that push
-    // after the seed. Everything already standing was pushed by PushPerActorEnvironmentToMIDs at
-    // the TOP of this function, i.e. from levels advanced before this walk — one capture of lag on
-    // a change, as for every other MID pool.
-    SweepMemberMIDs(/*bAfterFullWalk=*/true);
-
-    // Fold the render set HERE: the walk above has minted every member this frame resolves
-    // and the sweep has just dropped every one it does not, so `MemberMIDs` is now exactly this
-    // capture's set. Folding at the top of this function (where it was) described the PREVIOUS
-    // frame — the instrument reported a residency that was one capture stale, which is worse than
-    // reporting none because it looks right.
-    FoldRenderSetAfterWalk();
-    }   // <- the deferral releases HERE, after the walk: a deferred cold start (an inline or member
-        //    MID minted in the swap loop above) seeds, and those MIDs then get their
-        //    BaseT_C / PatternMean replay.
-    StageClock.Add(RS::Thermal::EStage::SweepFold, (FPlatformTime::Seconds() - SweepFoldStart) * 1000.0);
-
-    // Report what the swap could not legally paint. Warned once per
-    // (material, usage) pair rather than per component — a foliage scene has thousands
-    // of them, and the defect is a property of the ASSET, not of any one component.
-    if (UnsupportedUsageCounts.Num() > 0 && ThermalPassMat)
-    {
-        static TSet<FString> ReportedOnce;
-        for (const TPair<EMaterialUsage, int32>& Pair : UnsupportedUsageCounts)
-        {
-            const FString UsageName = ThermalUsageName(Pair.Key);
-            const FString Key = FString::Printf(TEXT("%s|%s"), *GetNameSafe(ThermalPassMat), *UsageName);
-            if (ReportedOnce.Contains(Key)) { continue; }
-            ReportedOnce.Add(Key);
-            UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[material]: %d visible component(s) need material usage '%s', which "
-                     "'%s' does not declare. UE renders those with the DEFAULT material, so this "
-                     "capture's values for them are MEANINGLESS (they decode the default material's "
-                     "output as thermal). Enable that usage on the material and re-save it — the "
-                     "permutation is cook-time, so a runtime fix is not possible."),
-                Pair.Value, *UsageName, *GetNameSafe(ThermalPassMat));
-        }
-    }
-
-    // The swap is in place and the component is set up for the pass: what it would draw now is what
-    // the pass draws. THE FIRST-FRAME SHADER ROUNDS (RS ADR-0053, decision 10), once per recording,
-    // here and not before the passes (MakesFirstFrameShaderRoundsItself): the swapped-in MIDs are on
-    // the meshes only from this point, and the ask takes the materials the world's primitives
-    // hold NOW (their own maps: the pass draws only dynamic instances of its material, which the
-    // engine's call alone skips, RS ADR-0053 decision 9). The base skips its own rounds for this mode, so the wait is paid once;
-    // the early ask at the sensor's start is unchanged. Editor builds only.
-    // NOTE: why the pass needs them: its output is DECODED AS DATA. Measured 2026-10-08 on
-    // S12_Radiometry (512x512, a static plates scene, the map recording by itself from BeginPlay,
-    // every tick) in a freshly started editor process, before thermal had any shader step: at the
-    // captures of frames 0 and 1 the pass material's shader map held 0 shaders, and those frames
-    // differed from the settled image on 38,988 px by up to 34.47 K (debug_material_type 0
-    // everywhere, debug_emissivity at most 0.159 against 0.95: the fallback's output decoded as
-    // emissivity and temperature). How many frames it takes is a race with the compile (two in that
-    // run, three in others). With thermal's own step of then (a gather of what the pass draws and a
-    // blocking EnsureIsComplete per incomplete material, here, which these rounds replace) frames
-    // 0..5 were the settled image, 0 px. Not measured again with the rounds: the real-GPU test
-    // below proves the pass material's shader map complete after the first capture, not the
-    // pixels. A packaged build has every shader, and was right from frame 0 before either.
-    // NOTE: what that old step's wait cost (not the rounds'; theirs is at
-    // MakeFirstFrameShaderRoundsIfPending): on S12, 1.3 s the first time (the pass material's whole
-    // map, 28 shaders, where on-demand drawing had only ever compiled 5) and 43 ms in the processes
-    // after it (the shader cache had them; 2026-10-08), an empty shader cache not measured; on a
-    // large outdoor map, 8 of the 431 materials the pass drew were
-    // incomplete and the wait was 169 ms (date and shader cache state not recorded).
-    // DEBT: a material that first renders LATER in a recording (the instances of a landscape proxy
-    // streamed in, a scene material on a primitive spawned later) is drawn as the fallback until it
-    // compiles: the rounds run at a recording's first frame only (RS ADR-0053, "What it does not
-    // do"). The proper version asks when such a material first appears.
-    // DEBT: a component that needs a usage flag M_ThermalPass lacks (the Warning above) is not
-    // covered: in an editor the engine can add the flag at the draw and recompile the pass material
-    // AFTER the rounds, and the fallback is drawn meanwhile. Plausible from the engine's usage-flag
-    // path, NOT tested. The proper version has no such component: every usage flag a scene's
-    // components need is saved on M_ThermalPass (the flags are cook-time), or the swap refuses the
-    // component instead of warning.
-    // Tests: RealisticSensors.Thermal.FirstFrameShaders.* (the real-GPU one names its command).
-#if WITH_EDITOR
-    MakeFirstFrameShaderRoundsIfPending(TimingInfo);
-#endif
-
-    // #96: landscapes can't be swapped per-capture — drive their permanent
-    // M_ThermalLandscape for this pass via the MPC switch, then turn it off after.
-    PushLandscapePassScalarsToMPC(/*bActive=*/true);
-
-    // ADR-0014 (S09 slice-2): render the sun-POV depth shadow-map BEFORE our
-    // capture, so the thermal material can sample it for per-pixel cast-shadow
-    // Vis. Geometry-only and into a separate RT, so it's safely orderable here
-    // (after ThermalPassActive=1, before CaptureScene). Opt-in per sensor.
-    DrainGpuIntoStage(RS::Thermal::EStage::GpuPre);
-    DrainGpuIntoStage(RS::Thermal::EStage::GpuSwap, /*bSendEndOfFrameUpdatesFirst=*/true);
-    if (bThermalUsesSunShadowDepthMap && Config.ThermalSceneMPC && World)
-    {
-        if (UThermalWorldSubsystem* ThermalSubsys = World->GetSubsystem<UThermalWorldSubsystem>())
-        {
-            {
-                RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
-                RenderSunShadowDepthMap(*ThermalSubsys, /*bDepthOnlyShowFlags=*/false);
-            }
-            DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
-        }
-    }
-
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, CaptureThermal);
-        RenderCapturePass();
-    }
-    DrainGpuIntoStage(RS::Thermal::EStage::GpuThermal);
-
-    // ADR-0023: gated material-id pass. Materials are still swapped and the landscape
-    // pass still active, so re-capturing with bEmitMaterialId=1 renders each slot's
-    // MaterialTypeId (flat emissive) into a second RT. Off by default → zero extra
-    // pass.
-    // NOTE: the id is written by M_ThermalPass, not by MF_ThermalEncode: its scalar
-    // bEmitMaterialId puts MaterialTypeId in place of that function's result, and only
-    // the swapped MIDs carry it. A landscape (M_ThermalLandscape) goes through
-    // MF_ThermalEncode too but has neither scalar, so it draws its normal thermal R=ε in
-    // this pass: untyped (1) where ε is 0.5 or more, else background (0). Acceptable (it
-    // has no library material type), but not a true "untyped" tag. Give its material the
-    // two scalars if a scene needs it id-tagged.
-    if (ThermalIdRT && ThermalIdAsyncReadback && WantsMaterialIdPass())
-    {
-        {
-            RS_THERMAL_STAGE_SCOPE(StageClock, IdPass);
-            SetEmitMaterialIdOnAllMIDs(1.0f);
-            TextureTarget = ThermalIdRT;
-            // A camera cut, as the temperature picture's render is (every render of a sensor that asks is one:
-            // CutsCameraOnEveryRender), so both pictures of the frame are made under the same conditions. Until
-            // 2026-11-23 this render was not a cut and culled on the occlusion results the first had just issued:
-            // the arrangement a two-draw segmentation capture's second draw had when a consumer's scene showed it
-            // reading another surface than its first (RS ADR-0023, 2026-11-23; ADR-0052 decision 9). Test:
-            // RealisticSensors.CameraSensor.FirstRenderCut.ThermalBothModes.
-            RenderCapturePass();
-        }
-        DrainGpuIntoStage(RS::Thermal::EStage::GpuId);
-        {
-            RS_THERMAL_STAGE_SCOPE(StageClock, IdPass);
-            // NOTE: accounting only — a refused enqueue is told to the rendezvous (EnqueueSlotReadback);
-            // what is rendered, encoded and written when it queues is unchanged.
-            EnqueueSlotReadback(*ThermalIdAsyncReadback, ThermalIdRT, TimingInfo);
-            SetEmitMaterialIdOnAllMIDs(0.0f);
-            TextureTarget = ThermalDataRT;
-        }
-    }
-
-    PushLandscapePassScalarsToMPC(/*bActive=*/false);
-
-    // Restore materials
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, SwapRestore);
-        for (const FMaterialSwap& Swap : MaterialSwaps)
-        {
-            if (UMeshComponent* Mesh = Swap.Mesh.Get())
-            {
-                for (int32 i = 0; i < Swap.OriginalMaterials.Num(); i++)
-                {
-                    Mesh->SetMaterial(i, Swap.OriginalMaterials[i]);
-                    ++StageClock.SetMaterials;
-                }
-            }
-        }
-    }
-
-    {
-        RS_THERMAL_STAGE_SCOPE(StageClock, Enqueue);
-        // NOTE: accounting only — a refused enqueue is told to the rendezvous (EnqueueSlotReadback);
-        // what is rendered, encoded and written when it queues is unchanged.
-        EnqueueSlotReadback(*ThermalDataAsyncReadback, ThermalDataRT, TimingInfo);
-    }
-    DrainGpuIntoStage(RS::Thermal::EStage::GpuRestore, /*bSendEndOfFrameUpdatesFirst=*/true);
-
-    // Restore capture state
-    ShowFlags = SavedShowFlags;
-    PrimitiveRenderMode = SavedPRM;
-    TextureTarget = SavedTarget;
-    PostProcessSettings.WeightedBlendables.Array = MoveTemp(SavedBlendables);
-    ShowOnlyComponents = MoveTemp(SavedShowOnly);
-    HiddenComponents = MoveTemp(SavedHidden);
-
-    UE_LOG(LogRealisticSensors, Verbose,
-        TEXT("ThermalSensor[material]: Captured pass (%d mesh swaps, fallback=%s)"),
-        MaterialSwaps.Num(),
-        *UEnum::GetValueAsString(Config.UntaggedFallback));
 }
 
 // ============================================================================
@@ -6267,7 +5638,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     }
 
     // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
-    // a row instead of a material. Its member mints are deferred exactly as the swap walk's are.
+    // a row instead of a material. Its member mints are deferred until the walk ends (FLevelColdStartDeferral).
     const double ResolveStart = FPlatformTime::Seconds();
     MemberComponentsThisWalk.Reset();
     BranchLeftOut.Reset();
@@ -6446,7 +5817,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     }
                     else if (!NotThermal)
                     {
-                        // Hide: material mode's show-only list never holds the landscape (its swap walk skips it).
+                        // Hide: the drawn list never holds the landscape.
                         if (bHide)
                         {
                             LeaveOut(Prim, bLandDrawable, LandMats[0], TEXT("hide mode: the landscape is not drawn"),
@@ -6806,7 +6177,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     continue;
                 }
 
-                // The swap walk's own skip: a hidden mesh mints no member level, as in material mode. It keeps the
+                // A hidden mesh mints no member level. It keeps the
                 // key it holds, unchanged (FSensorCells::KeepKey); a row no other row holds goes back to 0, its kind's.
                 // Its visibility is part of the capture's check of the world (ComponentHash), so the capture after it
                 // is shown again resolves it afresh, before the picture.
@@ -7559,7 +6930,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, PushHeat);
         BranchHeatTexels.Reset();
-        PushPerActorHeatSourcesToMIDs(&BranchHeatTexels);
+        PushPerActorHeatSourcesToMIDs(BranchHeatTexels);
     }
 
     // The rows: once, and again only when something told RS of a change.
@@ -7736,7 +7107,7 @@ void UThermalSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
     {
         Out.Add(FCameraReadbackSlot{ThermalDataAsyncReadback.Get(), TEXT("thermal"), true});
     }
-    // The same gate CaptureThermalPass enqueues the id pass under.
+    // The same gate CaptureBranchPass enqueues the id pass under.
     if (ThermalIdRT && ThermalIdAsyncReadback && ThermalIdAsyncReadback->IsInitialized() && WantsMaterialIdPass())
     {
         Out.Add(FCameraReadbackSlot{ThermalIdAsyncReadback.Get(), TEXT("material_type"), false});
@@ -7746,7 +7117,7 @@ void UThermalSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
 bool UThermalSensor::DrawsPostProcessMaterialData() const
 {
     // Material mode keeps the stencil blendable on the component but strips it for its own passes
-    // (CaptureThermalPass) and never reads the base image, so it must not change that sensor's view
+    // (CaptureBranchPass) and never reads the base image, so it must not change that sensor's view
     // state: its render path is unchanged by the post-process view-state rule.
     return !RS::Thermal::UsesPassInstances(Config.SourceMode) && Super::DrawsPostProcessMaterialData();
 }
@@ -7755,7 +7126,7 @@ bool UThermalSensor::CutsCameraOnEveryRender() const
 {
     // Both modes, every render. What the cut restarts is not in either image:
     //  - material mode: the first render is the (eps, T) pass — unlit, no anti-aliasing, no
-    //    post-processing (CaptureThermalPass's show flags); the id pass that follows is a cut too,
+    //    post-processing (SetThermalPassShowFlags); the id pass that follows is a cut too,
     //    so both pictures are made under the same conditions (RS ADR-0023, 2026-11-23).
     //  - stencil mode: the one render is the lit scene, but the image is the stencil post-process
     //    material's — a per-pixel lookup of the class the custom stencil holds. The lit history a
@@ -8028,8 +7399,8 @@ void UThermalSensor::DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA)
     RS::Thermal::DecodeMaterialPassPicture(RGBA, CachedEps, CachedT_surface, CachedSkyView, CachedBackground);
 }
 
-// ADR-0023: decode the gated material-id pass. In that pass the swapped MIDs flood
-// emissive with their MaterialTypeId (bEmitMaterialId=1), so every channel carries
+// ADR-0023: decode the gated material-id pass. In that pass the thermal side floods
+// emissive with its MaterialTypeId (bEmitMaterialId=1 in the values table), so every channel carries
 // the id; read R. Background clears to 0 (the id itself encodes validity, so no A
 // test is needed here). Only called when the id pass actually ran this frame.
 void UThermalSensor::DecodeIdPassPixels(const TArray<FLinearColor>& RGBA)
@@ -8829,9 +8200,9 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
     // Two captures at the same pose, the same hour and the same config can still differ because
     // the grass/foliage residency race dropped or added actors between them.
     // Before this, nothing on disk said so and the difference read as physics.
-    // `render_set_count` is how many actor bindings the swap walk pushed to; `render_set_hash` is
+    // `render_set_count` is how many actor bindings the resolve walk resolved to; `render_set_hash` is
     // an order-independent sum over their NAMES, so it also separates a same-size set that
-    // swapped one actor for another. Equal hash + equal count ⇒ the same set was drawn.
+    // traded one actor for another. Equal hash + equal count ⇒ the same set was drawn.
     //
     // It is an INSTRUMENT, not a fix: nothing here waits for residency or changes it.
     // The hash is written as a string — a uint64 does not survive a JSON double.

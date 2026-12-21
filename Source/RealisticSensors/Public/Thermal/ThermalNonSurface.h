@@ -3,15 +3,15 @@
 // surface a thermal camera sees as one: smoke and sparks are drawn by their own colour, a sky dome is where the sky
 // model belongs, and a material that adds to or scales what is behind it has no colour of its own to replace.
 //
-// Both modes keep such a component out of the thermal picture, so what is behind it shows (a surface, or the sky model
-// where there is none): material mode hides it for the pass (UThermalSensor::CaptureThermalPass), branch mode leaves
-// it off the capture's drawn list and puts it on its hidden list (UThermalSensor::ResolveBranchRows). The thermal pictures' show flags also
+// Material mode keeps such a component out of the thermal picture, so what is behind it shows (a surface, or the sky
+// model where there is none): it leaves it off the capture's drawn list and puts it on its hidden list
+// (UThermalSensor::ResolveBranchRows). The thermal pictures' show flags also
 // switch particles and clouds off (SetThermalPassShowFlags), so an effect the walk never saw (one attached after it)
 // draws nothing either.
 //
 // A component is not a surface only when EVERY slot is one (sky or light-like): a mesh with one light-like slot among
-// surface slots is a surface. Material mode draws such a mesh whole, as it always has; branch mode draws its surface
-// slots and lets the light-like slot add nothing (its switch: UThermalSensor::ResolveBranchRows).
+// surface slots is a surface. Material mode draws its surface slots and lets the light-like slot add nothing (its
+// switch: UThermalSensor::ResolveBranchRows).
 #pragma once
 
 #include "CoreMinimal.h"

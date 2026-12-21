@@ -269,14 +269,12 @@ void UCameraSensorBase::InitializeSensor()
         static_cast<int32>(CaptureSource));
 
     // One Warning when the world holds packed objects, which no sensor of this plugin can label (Core/PackedWorld.h).
-    // A thermal sensor's mode is settled before it calls this init (UThermalSensor::ApplyBranchLaunchSwitch).
     RS::PackedWorld::WarnIfPacked(GetWorld(), GetPackedWorldKind(), GetSensorName());
 
 #if WITH_EDITOR
     // THE EARLY ASK (RS ADR-0053, decision 1): a sensor that cuts the camera on every render asks the engine to build
     // every missing shader of every material in the world, in the background, and does not wait, so a recording that
-    // starts later finds the work done. Its first frame still asks again and waits (PerformCapture; material-mode
-    // thermal after its material swap, MakesFirstFrameShaderRoundsItself): the ask covers
+    // starts later finds the work done. Its first frame still asks again and waits (PerformCapture): the ask covers
     // only meshes registered now, and the sensor's own materials can appear after this point (thermal asked for 18 to
     // 266 more jobs at its first frame in the testbed's probe records, 2026-11-24).
     // NOTE: the cost, from the testbed's probe records (2026-11-24, editor build), of the ENGINE's call alone, before
@@ -350,11 +348,6 @@ void UCameraSensorBase::MakeFirstFrameShaderRoundsIfPending(const FSensorTimingI
         return;
     }
     bShadersBeforeFirstFramePending = false;
-    MakeFirstFrameShaderRoundsFor(TimingInfo, FString());
-}
-
-void UCameraSensorBase::MakeFirstFrameShaderRoundsFor(const FSensorTimingInfo& TimingInfo, const FString& ForWhat)
-{
     if (!CutsCameraOnEveryRender())
     {
         return;
@@ -364,8 +357,7 @@ void UCameraSensorBase::MakeFirstFrameShaderRoundsFor(const FSensorTimingInfo& T
     const bool bWait = WorldSubsystem ? WorldSubsystem->bWaitForShadersAtRecordingStart : true;
     FString RecordedBy;
     const bool bInRecording = FSensorInterfaceUtils::IsInRunningSession(this, RecordedBy);
-    const FString Name = ForWhat.IsEmpty() ? GetSensorName() : FString::Printf(TEXT("%s (%s)"), *GetSensorName(), *ForWhat);
-    RS::FirstFrameShaders::RunAtRecordingStart(Name, TimingInfo.FrameNumber, bWait, bInRecording,
+    RS::FirstFrameShaders::RunAtRecordingStart(GetSensorName(), TimingInfo.FrameNumber, bWait, bInRecording,
         GetFirstFrameShaderCalls());
 }
 #endif
@@ -455,12 +447,7 @@ bool UCameraSensorBase::PerformCapture(const FSensorTimingInfo& TimingInfo)
     // calls, and the ask syncs with the render thread itself where it updates materials (UE 5.8 MaterialInterface.cpp:963,
     // FMaterialUpdateContext with SyncWithRenderingThread). The probe ran them after the flush only.
     // The ask and the wait are inside this capture's own cost (the driver's per-sensor cost_ms in FrameCosts).
-    // A sensor that makes them itself, later in its passes (material-mode thermal, after its swap: RS ADR-0053,
-    // decision 10), is skipped here, so they are not made twice.
-    if (!MakesFirstFrameShaderRoundsItself())
-    {
-        MakeFirstFrameShaderRoundsIfPending(TimingInfo);
-    }
+    MakeFirstFrameShaderRoundsIfPending(TimingInfo);
 #endif
 
     double StartTime = FPlatformTime::Seconds();

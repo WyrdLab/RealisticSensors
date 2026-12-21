@@ -487,8 +487,8 @@ bool FRSMatBindRebuildLateMaterialTest::RunTest(const FString& Parameters)
 // mesh slot using that material to its bound type's MID at the next capture walk — including a
 // late INSTANCE whose parent is bound to another type, which never misses (it reads the parent's).
 //
-// NOT covered: that CaptureThermalPass calls RefreshMaterialTypeReverseMap. The walk needs render
-// targets the -nullrhi world has not got, so the test calls what the walk calls first.
+// NOT covered: that the resolve walk (ResolveBranchRows) calls RefreshMaterialTypeReverseMap. The capture needs
+// render targets the -nullrhi world has not got, so the test calls what the walk calls first.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSMatLibLateMaterialResolvesTest,
     "RealisticSensors.MaterialLibrary.Binding.LateMaterialResolvesPerSlot",
