@@ -445,8 +445,7 @@ the wind (World Position Offset). A moved leaf then stands at two distances, and
 Without the setting, leaves are drawn in thermal at rest while the colour and label cameras draw them swaying, as
 before this check.
 
-**Materials that shift their own depth.** (A step-by-step explanation with pictures, for a first reading:
-[README_Thermal_DepthShiftAllowance](README_Thermal_DepthShiftAllowance.md).) A material can push its surface away
+**Materials that shift their own depth.** A material can push its surface away
 from the camera as it draws (a Pixel
 Depth Offset), as some leaf materials do. The distance picture then holds the pushed depth, the pass material draws
 the surface where it really is, nearer, and the check drops it: such a leaf card is missing from thermal, and its
