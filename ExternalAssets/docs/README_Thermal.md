@@ -643,7 +643,7 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
 | 256-class limit | N/A | yes |
 | Stencil pool exhaustion (>240 RS_Thermal overrides) | N/A | yes |
 | Capture passes per frame | 1; one more for the material-type picture, one more for the sun's depth picture | 1 |
-| Custom Depth-Stencil pass required | optional (StencilClass fallback uses it) | required |
+| Custom Depth-Stencil pass required | for see-through surfaces (glass): the sensor switches custom depth on for their meshes, and a see-through pixel behind that depth is dropped; nothing else in this mode reads the pass | required |
 
 ### Known limits
 

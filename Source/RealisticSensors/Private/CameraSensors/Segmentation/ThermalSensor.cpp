@@ -231,13 +231,8 @@ namespace
         Flags.SetColorGrading(false);
         Flags.SetMotionBlur(false);
         Flags.SetVignette(false);
-        // NOTE: and none of the lighting the pass never uses (ADR-0055). The pass material is unlit; with these features
-        // on, the two-sided pass material changed the COLOUR camera's picture of the same world: 440,745 of 1,048,576
-        // pixels differed from a run without thermal, where two runs of one build differ on 86,362; with them off, 125,540,
-        // the level of the thermal camera before the change. The thermal picture itself was the same on every pixel either
-        // way. Which flag matters was not separated (a lighting cache both renders share is a guess, not measured).
-        // Measured since (2026-12-13): the swap's SetMaterial calls were the cause, not these flags. The swap is gone
-        // (RS ADR-0057).
+        // NOTE: and none of the lighting the pass never uses: the thermal look is unlit, and the thermal picture was the
+        // same on every pixel with these features on and off (measured; RS ADR-0055, ADR-0057).
         Flags.SetDeferredLighting(false);
         Flags.SetGlobalIllumination(false);
         Flags.SetLumenGlobalIllumination(false);
@@ -1072,8 +1067,8 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
         // `CachedPushSolar_C` is the undiluted ENVIRONMENT gain; the per-level factor is this
         // key's own, from the same lookup as its base (ADR-0029 decision 3).
         // TODO(test): UNFENCED. Reaching this replay needs a MID minted DURING a membership
-        // walk (`ColdStartScopesHeld > 0`), which wants the capture swap loop and a
-        // render target; a deferral fixture would fence it.
+        // walk (`ColdStartScopesHeld > 0`), which wants the capture's resolve walk; a
+        // deferral fixture would fence it.
         float Dilution = 1.0f;
         SetPassScalar(P.Key, TEXT("BaseT_C"), ResolveLevelT_C(P.Value, AirT_C, &Dilution));
         SetPassScalar(P.Key, TEXT("SolarGain_C"), CachedPushSolar_C * Dilution);
@@ -1177,8 +1172,8 @@ void UThermalSensor::InitializeMaterialMode()
         RegisterManagedReadback(ThermalDataAsyncReadback.Get());
     }
 
-    // ADR-0023: second RT for the gated material-id pass (seg-style dual-pass,
-    // mirrors InstanceRT). Only captured to when a material_type output is requested
+    // ADR-0023: second RT for the gated material-id pass (the same capture rendered a
+    // second time). Only captured to when a material_type output is requested
     // (WantsMaterialIdPass) — allocated unconditionally here since Outputs can be
     // reconfigured at runtime; an idle RGBA16f RT is cheap.
     ThermalIdRT = NewObject<UTextureRenderTarget2D>(this, TEXT("ThermalIdRT"));
@@ -1210,8 +1205,8 @@ void UThermalSensor::InitializeMaterialMode()
     BuildMaterialTypeMIDs();   // ADR-0020 per-slot material-type MID pool
 
     // The landscape's level (contract section 2). Exactly one, and only when the world
-    // actually has a Landscape-class actor — the landscape carries a permanent
-    // M_ThermalLandscape rather than a swapped MID, so nothing else would create it.
+    // actually has a Landscape-class actor — the landscape's material reads its values from
+    // the table's scene line, not from a value set (a MID), so nothing else would create it.
     // Its environment probe is the terrain's bounds centre, not the sensor's location:
     // the landscape IS the region.
     LandscapeLevelKey.Reset();
@@ -1373,7 +1368,7 @@ float UThermalSensor::ResolveLandscapeGroundTemperature_C(bool& bOutHaveLandscap
         if (const FThermalLevel* Level = ThermalSubsys->GetLevel(*LandscapeLevelKey))
         {
             bOutHaveLandscapeLevel = true;
-            // THE SAME `Level->T_C` `PushLandscapePassScalarsToMPC` pushes as `Land_BaseT_C`, via
+            // THE SAME `Level->T_C` `ComputeLandscapePassValues` puts in the table as `LandBaseT_C`, via
             // the same key. One number: the ground a tilted surface reflects and the ground the
             // landscape material renders cannot drift apart, because there is only one read.
             //
@@ -1553,8 +1548,7 @@ void UThermalSensor::ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValue
             bMeanUsedOcclusion ? TEXT("on") : TEXT("off"), MeanShadowedFrac,
             LevelPatternMean, PatternMean - LevelPatternMean);
     }
-    // Consumed since Task 9: MPC_ThermalScene carries the Land_PatternMean scalar and
-    // MF_ThermalEnvT feeds it to MF_ThermalCore, so the landscape pattern is
+    // The table's scene line carries it to the landscape's material (MF_ThermalScene), whose pattern is
     // Land_SolarGain_C·Vis·(saturate(N·Sun)·ShadowVis − Land_PatternMean). For that to be zero-mean
     // about the LEVEL, Land_PatternMean must be E[saturate(N·Sun)] over the terrain that is actually
     // there — which is what ComputeLandscapeSunPatternMean measures (owner decision
@@ -1573,16 +1567,15 @@ void UThermalSensor::ComputeLandscapePassValues(RS::Thermal::Branch::FSceneValue
     // unshadowed form — a referee probe, never a capture setting.
 
     // --- Spatial weather for the landscape: bake the env-field texture (ADR-0017) -----
-    // The landscape is an AREA consumer — it can't take a per-object MID (#96: it ignores runtime
-    // material/MID swaps), and weather must not live on the MPC (ADR-0011). So each capture we bake
-    // GetEnvironmentAt + the per-texel surface-condition resolve onto Config.EnvFieldTexture (a
-    // persistent PF_FloatRGBA asset M_ThermalLandscape samples by world XY), and push only the
-    // world→UV transform to the MPC (geometry, not weather state). ONE resolver; per-texel overlap
-    // by Priority; snow & rain & any future kind fall out of the same bake. Supersedes the slice-5
-    // Land_Rain* OBB transport.
-    // No landscape, no bake: the field's only reader is a landscape material that samples it through
-    // MPC_ThermalScene's Land_EnvField* (today the testbed's M_ThermalLandscape_S09; RS's own
-    // M_ThermalLandscape does not read it), so a world without a landscape has nothing to bake it for.
+    // The landscape is an AREA consumer: one value set cannot hold weather that varies over it, and
+    // weather must not be one scene-wide value either (ADR-0011). So each capture we bake
+    // GetEnvironmentAt + the per-texel surface-condition resolve onto Config.EnvFieldRT (a
+    // persistent RGBA16f asset a landscape material samples by world XY), and hand on only the
+    // world→UV transform, in the table's scene line (geometry, not weather state). ONE resolver;
+    // per-texel overlap by Priority; snow & rain & any future kind fall out of the same bake.
+    // No landscape, no bake: the field's only reader is a landscape material that samples it at the
+    // rectangle MF_ThermalScene gives it (Land_EnvField*; RS's own M_ThermalLandscape does not read
+    // it), so a world without a landscape has nothing to bake it for.
     // Test: RealisticSensors.Thermal.SolarShape.PatternGain, section (d).
     // NOTE: the cost (measured 2026-11-06 with a timing probe, testbed S06 and S11, 128² target): a
     // bake that runs is ~35 ms, ~72 ms on S11's first (that one also fills the ground-Z cache), not
@@ -1697,11 +1690,10 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
     const float AtmFac = ThermalSubsys ? ThermalSubsys->GetSolarAtmosphericFactor() : 1.0f;
 
     // The unit vector TOWARD the sun, for the per-actor PatternMean push at the bottom of this
-    // function. Resolved HERE from the same two calls PushLandscapePassScalarsToMPC
-    // makes (FindDirectionalSource + GetEffectiveDirectionOrPosition, ~890), rather than kept in a
-    // member that function sets: it early-outs when the sensor has no Config.ThermalSceneMPC, and
-    // nothing orders the two pushes, so a shared member would silently hand this loop a stale or
-    // zero direction on exactly the sensors that have no landscape. One registry scan per capture.
+    // function. Resolved HERE from the same two calls ComputeLandscapePassValues
+    // makes (FindDirectionalSource + GetEffectiveDirectionOrPosition), rather than kept in a
+    // member that function sets: it runs later in the capture than this push, so a shared member
+    // would hand this loop the previous capture's direction. One registry scan per capture.
     // No directional source at all => bHaveSun false => the isotropic 0.25 is pushed and the term
     // vanishes anyway, because the material multiplies the whole pattern by SunVis, which is 0.
     FVector SunDirToward = FVector::ZeroVector;
@@ -1755,8 +1747,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         // back, by the same test's block (c), but at a dilution of 1, so the multiply alone is
         // unfenced), and the two lazily-minted replays
         // (`FlushMIDsMintedDuringWalk`, `GetOrCreateInlineMID`). The replays need a MID
-        // minted DURING a membership walk, which wants the capture swap loop and a render
-        // target a NullRHI test world has not got.
+        // minted DURING the capture's resolve walk, which no fixture drives to a mint of
+        // those two kinds.
         //
         // TODO(stage): and NO RENDER REFEREES ANY OF IT. Every mesh key in every shipped stage
         // still has a dilution of 1 — S14's sphere is `Stone` at scale 1 with no ground — so
@@ -2221,7 +2213,7 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
     // ---- MEMBER MIDs (ADR-0027 2b) --------------------------------------------------------
     // The same per-actor push the bindings above get, for every measurable member of a pooled
     // class/type key: its own level's BaseT_C, the environment at its own location, and its own
-    // measured `m`. Minted by the capture swap loop, so on the frame a member first appears this
+    // measured `m`. Minted by the capture's resolve walk, so on the frame a member first appears this
     // loop has not run for it yet — FlushMIDsMintedDuringWalk performs the identical push then.
     // A member is measurable BY CONSTRUCTION (that is the mint's condition), so every one of these
     // counts as measured; an entry whose actor died since the last sweep is skipped and the sweep
@@ -2571,7 +2563,7 @@ void UThermalSensor::PushPerActorHeatSourcesToMIDs(
 
         const FVector ActorLoc = Actor->GetActorLocation();
 
-        const int32 N = ThermalSubsys->CollectTopHeatSources(Actor, ActorLoc, MaxN, PosTempK, VisRows, nullptr);
+        const int32 N = ThermalSubsys->CollectTopHeatSources(Actor, ActorLoc, MaxN, PosTempK, VisRows);
 
         SetPassScalar(Binding.MID, TEXT("NumHeatSources"), static_cast<float>(N));
 
@@ -2707,17 +2699,8 @@ UMaterialInstanceDynamic* UThermalSensor::CreateThermalMID(
     // own geometry (UThermalWorldSubsystem::ComputeActorSunPatternMean), every capture in
     // PushPerActorEnvironmentToMIDs, so frame 0 never renders a mesh about a mean that is not
     // its level's.
-    // Consumed by MF_ThermalCore, which subtracts this value — and by the LIVE `M_ThermalPass`,
-    // because the Task 9 swap already happened: RS `77a8aef` ("swap M_ThermalPass_T9 into place")
-    // renamed the `_T9` graph over `M_ThermalPass` and kept the original as
-    // `M_ThermalPass_pre_T9`. The comment that stood here until RS 2c397ae said the live
-    // material still carried the mean as an inline `Subtract ConstB=0.25` and ignored this
-    // parameter; that was written before the swap and was already wrong when RS 2c397ae was written.
-    // CHECKED, not inferred: `Content/Materials/M_ThermalPass.uasset` carries the string
-    // `PatternMean` (and `T9:PatternMean`), `M_ThermalPass_pre_T9.uasset` carries neither.
-    // It matters here because RS 2c397ae makes the two spellings DIFFERENT for a per-actor MID —
-    // an inline 0.25 would have silently discarded every measured mean (and, since ADR-0027 2b's
-    // amendment of 2026-12-21, every shared set's `m`).
+    // It reaches the picture through this set's line of the table (PackSurfaceLine): the thermal
+    // side of the scene's materials subtracts it (ThermalSide.ush).
     SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
 
     if (ThermalDataTex)
@@ -3360,7 +3343,7 @@ EThermalBindOutcome UThermalSensor::ApplyMaterialModeBindingToActor(AActor* Acto
         if (!ActorHasThermalBinding(ThermalComp, ThermalDataTex, bHasThermalTag))
         {
             // No tag, no component (or only a directional component) — fall
-            // through to the StencilClass / Ambient fallback at swap time.
+            // through to the StencilClass / Ambient fallback at the resolve walk.
             //
             // NOTHING IS REMOVED HERE (H8e). H8d put the "released to NOBODY" removal at
             // this line, and it fired for the wrong population: this early-out is reached
@@ -3587,8 +3570,8 @@ EThermalBindOutcome UThermalSensor::ApplyMaterialModeBindingToActor(AActor* Acto
     // gets a SECOND MID and a second transient HeatSrcTex (the first pair is now
     // unreachable and waits for GC), every per-capture push runs over both, the
     // "PatternMean pushed for N per-actor MIDs" count inflates by one per stale entry, and
-    // the swap map — keyed by ActorName — silently takes the LAST one written, so which
-    // MID renders depends on array order. (What it does NOT do is disturb the level:
+    // the resolve walk's map — keyed by ActorName — silently takes the LAST one written, so which
+    // MID's values are drawn depends on array order. (What it does NOT do is disturb the level:
     // RegisterLevel re-seeds only when LevelEquals differs and AdvanceLevels cold-starts
     // only a key whose LastThermalSeconds is still the sentinel, both measured on 711a3fe.)
     // That is exactly what Rescan() did on every `rescan_world` before H9 (S07's six rocks
@@ -3962,7 +3945,7 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
                                                           bool bActorBound,
                                                           FThermalLevelKey* OutMemberKey)
 {
-    // Ref: ADR-0027 2b. THE mint site — the capture swap loop is the only place that knows which
+    // Ref: ADR-0027 2b. THE mint site — the capture's resolve walk is the only place that knows which
     // actor renders through which pooled MID (the per-actor bind path mints ActorOverride keys
     // only), so it is also the only place that can say "this actor is a measurable member".
     if (!Pooled.bPooled || !Owner || !PooledMID) { return nullptr; }
@@ -4157,7 +4140,7 @@ void UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
 
 int32 UThermalSensor::SweepMemberMIDs(bool bAfterFullWalk)
 {
-    // HIDDEN IS NOT GONE. The swap loop skips a mesh component that is not visible, so an actor
+    // HIDDEN IS NOT GONE. The resolve walk skips a mesh component that is not visible, so an actor
     // hidden between two captures is never marked seen and reads here as "stopped resolving to
     // that class/type" — and the sweep would take its level, and with it everything that level
     // had integrated. Hiding an object says nothing about what it is made of or how warm it is;
@@ -4179,7 +4162,7 @@ int32 UThermalSensor::SweepMemberMIDs(bool bAfterFullWalk)
         {
             if (!M) { continue; }
             bAnyMesh = true;
-            if (M->IsVisible()) { return false; }   // the swap loop's own predicate
+            if (M->IsVisible()) { return false; }   // the resolve walk's own predicate
         }
         return bAnyMesh;
     };
@@ -4404,7 +4387,7 @@ void UThermalSensor::Rescan()
     }
 
     // ADR-0027 2b: a rescan no longer REPORTS anything about which key owns which surface — there
-    // is no membership map to feed, and a member key is minted by the capture swap loop, the only
+    // is no membership map to feed, and a member key is minted by the capture's resolve walk, the only
     // site that knows which actor renders through which pooled MID. What a rescan still does for
     // member levels it did a hundred lines above: ReleaseOrphanedActorMIDBindings sweeps the
     // member MIDs whose ACTOR is gone, alongside the per-actor bindings (H9).
@@ -4459,7 +4442,7 @@ void UThermalSensor::OnActorRemoved(AActor* Actor)
 }
 
 // ============================================================================
-// Material-Mode Dual-Pass Capture (M3.10)
+// The capture (material and stencil mode)
 // ============================================================================
 
 void UThermalSensor::TakeVertexMotionSetting()
@@ -4576,7 +4559,7 @@ bool UThermalSensor::PerformCapture(const FSensorTimingInfo& TimingInfo)
     return bCaptured;
 }
 
-void UThermalSensor::DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndOfFrameUpdatesFirst)
+void UThermalSensor::DrainGpuIntoStage(RS::Thermal::EStage Stage)
 {
     if (CVarThermalStageTiming.GetValueOnGameThread() < 2)
     {
@@ -4584,12 +4567,6 @@ void UThermalSensor::DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndO
     }
     TRACE_CPUPROFILER_EVENT_SCOPE(Thermal_DrainGpu);
     const double Start = FPlatformTime::Seconds();
-    // The render-state recreation a SetMaterial marks is otherwise flushed inside the next
-    // CaptureScene (swap-in) or at the frame's end (swap-out); flushing it here isolates its cost.
-    if (bSendEndOfFrameUpdatesFirst)
-    {
-        if (UWorld* World = GetWorld()) { World->SendAllEndOfFrameUpdates(); }
-    }
     ENQUEUE_RENDER_COMMAND(RSThermalStageTimingDrain)([](FRHICommandListImmediate& RHICmdList)
     {
         RHICmdList.SubmitAndBlockUntilGPUIdle();
@@ -5586,8 +5563,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         }
     }
 
-    // The walk: material mode's per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as
-    // a row instead of a material. Its member mints are deferred until the walk ends (FLevelColdStartDeferral).
+    // The walk: the per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as each
+    // object's row. Its member mints are deferred until the walk ends (FLevelColdStartDeferral).
     const double ResolveStart = FPlatformTime::Seconds();
     MemberComponentsThisWalk.Reset();
     BranchLeftOut.Reset();
@@ -5776,8 +5753,8 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         }
 #if WITH_EDITORONLY_DATA
                         // Every value of MPC_ThermalScene its thermal look reads must come through MF_ThermalScene: the
-                        // collection is not written for one capture's view (another sensor's capture, or material
-                        // mode, writes it), so a direct read would draw values that are not this capture's.
+                        // collection is shared by every sensor of the world and nothing writes its terrain values, so a
+                        // direct read would draw values that are not this capture's.
                         FString DirectRead;
                         const UMaterialInterface* DirectMaterial = nullptr;
                         for (UMaterialInterface* M : LandMats)
@@ -6114,7 +6091,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                             State->Key = MoveTemp(Key);
                         }
                     }
-                    else if (bHide)   // row 0 is no value set in hide mode: not drawn, as material mode never swaps it
+                    else if (bHide)   // row 0 is no value set of its own: not drawn in hide mode
                     {
                         LeaveOut(Prim, bDrawable, nullptr, TEXT("hide mode: no value set of its own"), false);
                         HideUntagged += bDrawable ? 1 : 0;
@@ -6574,7 +6551,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     using namespace RS::Thermal::Branch;
     UWorld* World = GetWorld();
 
-    // The scene line: what M_ThermalPass reads from MPC_ThermalScene, read back from the same collection now, and the
+    // The scene line: the sun's values, read back from the collection they were just written to, and the
     // terrain's values of this capture (CaptureBranchPass).
     FSceneValues Scene = BranchLand;
     Scene.EmitMaterialId = EmitMaterialId;
@@ -7114,7 +7091,7 @@ bool UThermalSensor::ExportReadbackFrame(const FReadbackFrame& Frame)
     {
         if (bMaterial)
         {
-            // Material mode: per-pixel (eps, T_surface) come from the dual-pass RGBA readback.
+            // Material mode: per-pixel (eps, T_surface) come from the thermal pass's RGBA readback.
             TArray<FLinearColor> ThermalRGBA;
             FSensorTimingInfo ThermalTimingInfo;
             if (ThermalDataAsyncReadback &&
@@ -8177,7 +8154,7 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
     // is how the data says so.
     ThermalStats->SetNumberField(TEXT("pattern_mean_unmeasured_meshes"), CapturedPatternMeanUnmeasuredMeshes);
     // How much of this frame is sky. The only tell outside the channels themselves, and
-    // the cheap way to notice a framing or swap regression (a frame that went all-background).
+    // the cheap way to notice a framing or drawing regression (a frame that went all-background).
     int32 BackgroundPx = 0;
     for (bool bBg : CachedBackground) { BackgroundPx += bBg ? 1 : 0; }
     ThermalStats->SetNumberField(TEXT("background_px"), BackgroundPx);

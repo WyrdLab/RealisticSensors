@@ -3395,7 +3395,7 @@ void UThermalWorldSubsystem::BakeEnvironmentField(UTextureRenderTarget2D* RT, co
     // Flush so the new RT contents are live before the capture samples them. The skip-if-unchanged
     // guard above means this bakes+flushes only on a TOD/weather/volume CHANGE, per target — but the
     // time of day changes on every step while the clock runs, and then it is every capture (~35 ms,
-    // the NOTE at UThermalSensor::PushLandscapePassScalarsToMPC). NOTE: two more exceptions, both
+    // the NOTE at UThermalSensor::ComputeLandscapePassValues). NOTE: two more exceptions, both
     // left as they are. A target with NO render-target resource
     // stores nothing, so it redoes the bake's work (the W·H resolve, without upload or flush) on
     // every call — under -nullrhi, every call. And a target whose resource is re-created at the same
@@ -3696,8 +3696,7 @@ int32 UThermalWorldSubsystem::CollectTopHeatSources(
     const FVector& ReceiverLocation,
     int32 MaxSlots,
     TArray<FLinearColor>& OutPosTempK,
-    TArray<FLinearColor>& OutVisRows,
-    FString* OutDebugSummary)
+    TArray<FLinearColor>& OutVisRows)
 {
     OutPosTempK.Reset();
     OutVisRows.Reset();
@@ -3712,7 +3711,6 @@ int32 UThermalWorldSubsystem::CollectTopHeatSources(
         float   T_K;
         float   Vis;
         float   Score;
-        const UThermalObjectComponent* Comp;
     };
     TArray<FCandidate> Cands;
     Cands.Reserve(RegisteredComponents.Num());
@@ -3735,7 +3733,7 @@ int32 UThermalWorldSubsystem::CollectTopHeatSources(
         // is applied per-pixel in the shader as (T_src^4 - T_pixel^4).)
         const float T_K2  = T_K * T_K;
         const float Score = (T_K2 * T_K2) * Vis / (d_m * d_m);
-        Cands.Add({ Loc, T_K, Vis, Score, Src });
+        Cands.Add({ Loc, T_K, Vis, Score });
     }
 
     Cands.Sort([](const FCandidate& X, const FCandidate& Y) { return X.Score > Y.Score; });
@@ -3770,22 +3768,6 @@ int32 UThermalWorldSubsystem::CollectTopHeatSources(
     {
         OutVisRows.Add(i < N ? FLinearColor(Cands[i].Vis, 0.f, 0.f, 0.f)
                              : FLinearColor(0.f, 0.f, 0.f, 0.f));
-    }
-
-    if (OutDebugSummary)
-    {
-        FString S;
-        for (int32 i = 0; i < N; ++i)
-        {
-            const FCandidate& C = Cands[i];
-            S += FString::Printf(TEXT(" [%d]%s(T=%.0fK,d=%.1fm,vis=%.2f)"),
-                i,
-                *ActorLogName(C.Comp ? C.Comp->GetOwner() : nullptr),
-                C.T_K,
-                FVector::Dist(C.Loc, ReceiverLocation) * 0.01f,
-                C.Vis);
-        }
-        *OutDebugSummary = (N == 0) ? TEXT(" (none)") : S;
     }
 
     return N;
@@ -5712,8 +5694,7 @@ bool UThermalWorldSubsystem::MakeActorSignature(const AActor* Actor, bool bReadO
         const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(AC);
         if (!SMC || !SMC->GetStaticMesh()) { continue; }
         // A HIDDEN component renders nothing, so it is not part of the surface whose mean this is
-        // — mirroring the `!Mesh->IsVisible()` skip in ThermalSensor.cpp's ApplyMaterialMode swap
-        // loop ("swap materials on every VISIBLE mesh"). The signature pass and the build pass
+        // — mirroring the `!Mesh->IsVisible()` skip of the thermal sensor's resolve walk. The signature pass and the build pass
         // below must apply the SAME test, or a hidden component moves Sig without contributing
         // geometry and the table rebuilds every capture for nothing.
         if (!SMC->IsVisible()) { continue; }
@@ -6151,7 +6132,7 @@ bool UThermalWorldSubsystem::FindLandscapeBounds(FBox& OutBounds) const
     // describe different terrain.
     //
     // Found by CLASS NAME so this module keeps no Landscape-module dependency — the same idiom
-    // the swap loop's landscape skip and ComputeLandscapeSunPatternMean's occluder pass use.
+    // ComputeLandscapeSunPatternMean's occluder pass uses.
     const UWorld* World = GetWorld();
     if (!World) { return false; }
     OutBounds.Init();
@@ -6387,7 +6368,6 @@ bool UThermalWorldSubsystem::EnsureSunShadowCapture()
     // right before the thermal capture). SCS_SceneDepth → linear distance (UU) from
     // the capture along view. Captures all opaque+masked geometry by default
     // (empty ShowOnly == everything); translucent self-excludes (no depth write).
-    // Geometry-only, so the scene's ThermalPassActive toggle is irrelevant to it.
     SunShadowCapture->ProjectionType     = ECameraProjectionMode::Orthographic;
     SunShadowCapture->CaptureSource      = ESceneCaptureSource::SCS_SceneDepth;
     SunShadowCapture->bCaptureEveryFrame = false;

@@ -357,7 +357,7 @@ bool FRSThermalReinitDoesNotReseedTest::RunTest(const FString& Parameters)
 //   * the world ends up bit-for-bit where ONE sensor doing both captures leaves it: every level, every
 //     field (the two-sensor world also takes the second sensor's init, whose cold start is a dt-0 step
 //     on every level that already advanced).
-// The captures run under -nullrhi: nothing renders, but the swap walk, the member mint and the
+// The captures run under -nullrhi: nothing renders, but the resolve walk, the member mint and the
 // deferral all run (CameraSensorFirstRenderCutTests drives the same path). The mint needs a sun and a
 // measurable mesh, so a directional thermal source and engine spheres are spawned; the spheres carry a
 // palette class's stencil so their slot resolves to that class's POOLED MID.

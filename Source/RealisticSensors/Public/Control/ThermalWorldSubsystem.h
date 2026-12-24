@@ -775,8 +775,7 @@ public:
 
     /**
      * Accumulated bounds of every Landscape-class actor in the world, false when there is none.
-     * Found by CLASS NAME so this module keeps no Landscape-module dependency — the same idiom
-     * the swap loop's landscape skip uses.
+     * Found by CLASS NAME so this module keeps no Landscape-module dependency.
      *
      * MOVED here from `ThermalSensor.cpp`'s anonymous namespace (ADR-0027): the landscape LEVEL's
      * shape factor is world state and has to be computable with no sensor in the world at all, so
@@ -868,7 +867,7 @@ public:
     /**
      * Per-texel environment-field outputs for an AREA consumer (the landscape), packed into the
      * baked field texture (R19 / S09 slice-5; ADR-0017). The landscape can't be a registered
-     * UThermalObjectComponent (#96: it ignores runtime material/MID swaps, hence the MPC path)
+     * UThermalObjectComponent (it is one surface with weather that varies over it)
      * and the per-object evap solver never touches it. ADR-0017's bridge: each capture, bake
      * GetEnvironmentAt + this per-texel resolve onto a 2D world-XY texture the landscape material
      * samples by world position — ONE resolver (GetEnvironmentAt), no weather on the MPC, no HLSL
@@ -1358,7 +1357,7 @@ public:
      * transform it RENDERS at: its own for a plain component, and one per INSTANCE for an
      * ISM/HISM (`GetInstanceTransform(i, world)`) — an instanced component renders nothing at its
      * component transform, and M1's scene is instanced foliage nearly throughout. A component
-     * failing `IsVisible()` is skipped, mirroring the thermal swap loop's own test. A MIRRORED
+     * failing `IsVisible()` is skipped, mirroring the thermal resolve walk's own test. A MIRRORED
      * component (negative-determinant world transform) keeps an OUTWARD normal: the bake negates
      * a reversed-winding cross product, and the runtime fold applies the cofactor of the scale
      * with the same determinant sign, so baked and direct agree (zero scale axes included). A
@@ -1559,8 +1558,7 @@ public:
      *   `OutVisRows[i]`  = `(visibility [0..1], 0, 0, 0)`; empty = `(0,0,0,0)`.
      *                      (rgb reserved for future per-source attributes.)
      * Returns the count of real sources `[0..MaxSlots]` -- the `NumHeatSources`
-     * scalar the shader uses as its loop bound. If `OutDebugSummary` is
-     * non-null it receives a human-readable list of the selected sources.
+     * scalar the shader uses as its loop bound.
      * Called per-capture by `UThermalSensor` for each material-mode actor
      * binding (visibility reuses Phase C's occlusion trace).
      *
@@ -1569,16 +1567,13 @@ public:
      * @param MaxSlots          The slot count; <= 0 empties both arrays and returns 0.
      * @param OutPosTempK       Emptied, then filled as above.
      * @param OutVisRows        Emptied, then filled as above.
-     * @param OutDebugSummary   Optional; as above (" (none)" with no source; untouched when
-     *                          MaxSlots <= 0).
      * @return The count of real sources, 0..MaxSlots.
      */
     int32 CollectTopHeatSources(AActor* ReceiverActor,
                                 const FVector& ReceiverLocation,
                                 int32 MaxSlots,
                                 TArray<FLinearColor>& OutPosTempK,
-                                TArray<FLinearColor>& OutVisRows,
-                                FString* OutDebugSummary = nullptr);
+                                TArray<FLinearColor>& OutVisRows);
 
     /**
      * Iteratively run the ODE until all dynamic component temperatures
@@ -1986,13 +1981,13 @@ public:
      * close performs the owed seed, once. Holds the subsystem by weak pointer and does nothing
      * when it is null or gone, so a scope can never reach another world's subsystem or a dead one
      * (the suite runs two-world fixtures). A thermal sensor holds one across its init and across
-     * its capture swap walk (UThermalSensor::FLevelColdStartDeferral).
+     * its capture's resolve walk (UThermalSensor::FLevelColdStartDeferral).
      *
      * WHY IT STILL EXISTS AFTER ADR-0027 2b. The membership half of the original reason went with
      * the class mean — no key is a reduction over a set any more, so nothing can be seeded against
      * the wrong set. What remains, and is why every part of this machinery stays:
      *   * A cold start is ONCE PER KEY (it seeds only keys whose LastThermalSeconds is still the
-     *     sentinel) and it is WORLD-WIDE. A key MINTED IN THE MIDDLE of the capture swap walk —
+     *     sentinel) and it is WORLD-WIDE. A key MINTED IN THE MIDDLE of the capture's resolve walk —
      *     an inline override MID (`UThermalSensor::GetOrCreateInlineMID`) or, since 2b, a MEMBER MID
      *     (`UThermalSensor::EnsureMemberMID`) — would otherwise seed every other un-seeded key in the
      *     registry at that moment, and would itself be seeded before the walk finished minting.

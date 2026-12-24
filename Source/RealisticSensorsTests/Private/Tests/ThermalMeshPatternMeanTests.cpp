@@ -42,7 +42,7 @@
 //     mean of the two analytic values, (0.2276709 + 0.2874575)/2 = 0.2575642 -- not the
 //     component-transform value 0.2276709, which is what folding the component alone gives. M1's
 //     Mediterranean scene is instanced foliage nearly throughout, so this is the common path.
-//   * HIDDEN components. The thermal swap loop only swaps VISIBLE meshes, so an invisible
+//   * HIDDEN components. The thermal resolve walk takes VISIBLE meshes only, so an invisible
 //     component renders nothing and is not part of the surface the mean is over. A hidden second
 //     cube yawed 45 deg on the actor must leave the axis-aligned mean untouched.
 //   * MIRRORED transforms. A negative-determinant scale reverses triangle winding, so the face
@@ -222,7 +222,7 @@ bool FRSThermalMeshPatternMeanTest::RunTest(const FString& Parameters)
     else { return false; }
 
     // --- HIDDEN components are not on the rendered surface ----------------------------------
-    // The thermal swap loop swaps materials on VISIBLE meshes only (ThermalSensor.cpp, the swap loop's `!Mesh->IsVisible()` skip), so
+    // The thermal resolve walk takes VISIBLE meshes only (ThermalSensor.cpp, ResolveBranchRows' `!Mesh->IsVisible()` skip), so
     // an invisible component contributes no pixels and must contribute no area here either. The
     // hidden cube is YAWED 45 deg so that counting it would be visible in the number: it would
     // pull the axis-aligned 0.2277 to the two-pose mean 0.2576. Red before the skip went in.

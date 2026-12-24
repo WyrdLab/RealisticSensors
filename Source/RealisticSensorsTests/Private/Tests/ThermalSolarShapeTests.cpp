@@ -40,7 +40,7 @@
 //      MID renders about its own level's m, that a pin outranks the sweep, and that `get_levels`
 //      carries the actor.
 //
-// HOW THE MINT IS DRIVEN HERE. `EnsureMemberMID` is called from the capture swap loop, which needs
+// HOW THE MINT IS DRIVEN HERE. `EnsureMemberMID` is called from the capture's resolve walk, which needs
 // a render target and a rendering world a transient NullRHI test world has not got. The member
 // tests therefore drive that ONE function directly, with a pooled MID obtained from
 // `GetOrCreateInlineMID` -- an inline override is a per-material-VALUE Type key (ADR-0022), so it
@@ -803,7 +803,7 @@ bool FRSThermalSolarShapeMemberUpkeepTest::RunTest(const FString& Parameters)
     }
 
     // --- (iv) HIDDEN is not GONE --------------------------------------------------------------
-    // The swap loop skips invisible meshes, so a hidden member is never marked seen. Without the
+    // The resolve walk skips invisible meshes, so a hidden member is never marked seen. Without the
     // hidden check it reads as "stopped resolving" and loses everything it had integrated.
     AStaticMeshActor* Hidden  = SpawnMesh(Fx.World, TEXT("/Engine/BasicShapes/Sphere.Sphere"),
                                           FVector(1.0f), FVector(0.0, 600000.0, 0.0));
@@ -813,7 +813,7 @@ bool FRSThermalSolarShapeMemberUpkeepTest::RunTest(const FString& Parameters)
     Mint(Hidden);
     Mint(Visible);
     Hidden->GetStaticMeshComponent()->SetVisibility(false);
-    TestFalse(TEXT("iv: the hidden member's mesh reads as invisible (the swap loop's own test)"),
+    TestFalse(TEXT("iv: the hidden member's mesh reads as invisible (the resolve walk's own test)"),
               Hidden->GetStaticMeshComponent()->IsVisible());
 
     // TWO complete walks: the first only CLEARS the marks the mints left, so the second is the one

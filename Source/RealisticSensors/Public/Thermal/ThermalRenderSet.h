@@ -7,7 +7,7 @@
 // a different set of meshes having been drawn.
 //
 // This is an INSTRUMENT, not a fix: it changes no residency behaviour, waits for nothing, and
-// forces nothing. It records what the per-capture swap walk pushed to, so that two frames are
+// forces nothing. It records which actors the resolve walk gave values to, so that two frames are
 // DISTINGUISHABLE on disk: equal `render_set_hash` and equal `render_set_count` means the same
 // set of actors was drawn.
 #pragma once

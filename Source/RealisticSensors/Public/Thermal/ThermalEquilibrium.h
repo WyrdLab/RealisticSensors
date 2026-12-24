@@ -37,7 +37,7 @@ namespace RS::Thermal
      * IS this constant, and Task 9 relocates it into the pushed `PatternMean` parameter).
      *
      * CORRECT ONLY for the isotropic-mesh geometry class. The LANDSCAPE does not use this
-     * constant: it pushes `Land_PatternMean` per capture as the MEASURED mean of
+     * constant: its line of the table carries, per capture, the MEASURED mean of
      * `saturate(N.Sun)` over its actual terrain surface
      * (`UThermalWorldSubsystem::ComputeLandscapeSunPatternMean`, contract section 12
      * item 1). Flat ground reduces that measurement to `sin(elevation)`.

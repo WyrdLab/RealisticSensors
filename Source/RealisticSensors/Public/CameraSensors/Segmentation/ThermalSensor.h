@@ -433,19 +433,26 @@ struct REALISTICSENSORS_API FThermalConfig
         meta = (EditCondition = "SourceMode == EThermalSourceMode::Material"))
     FString ThermalTexPatternTagPrefix = TEXT("RS_ThermalTexPattern=");
 
-    /** Parent material for the material-mode dual-pass. Defaults to plugin's
-     *  M_ThermalPass — Unlit mesh-domain material that outputs RGBA emissive
-     *  = (ε, α_s, T_value, isFixed). Override to customize. */
+    /** Material mode: the parent of the material instances that hold the thermal values (emissivity,
+     *  absorptivity, temperatures, ...), one instance per value set. It is never drawn: the scene's own
+     *  materials draw, and read the values from the plugin's table (RS ADR-0057), so another parent does not
+     *  change how a surface is drawn. Of the parent's own values the table takes only those the sensor does
+     *  not set on an instance: CurvatureGain, NoiseScale and NoiseAmplitude_C of the material-type, inline
+     *  and ambient sets. With none set, material mode draws nothing and logs an Error. Defaults to the
+     *  plugin's M_ThermalPass. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Source",
         meta = (EditCondition = "SourceMode == EThermalSourceMode::Material"))
     TObjectPtr<UMaterialInterface> ThermalPassMaterial;
 
-    /** MaterialParameterCollection the sensor writes the scene-wide thermal scalars to each
-     *  material-mode capture, for the thermal and landscape materials: the sun (direction,
-     *  temperature, visibility), SunShadow_* (with bThermalUsesSunShadowDepthMap), the landscape's
-     *  Land_BaseT_C, Land_SolarGain_C, Land_SkyView, Land_PatternMean and Land_EnvField*, and
-     *  ThermalPassActive. Air temperature and solar gain go to each MID instead. Defaults to
-     *  plugin's MPC_ThermalScene. */
+    /** Material mode: the MaterialParameterCollection the sun's values pass through. The sensor writes to it, when
+     *  it starts and at each capture, Sun_Direction_Toward, Sun_Temperature_K and Sun_Visibility, and with
+     *  bThermalUsesSunShadowDepthMap the SunShadow_* values at each capture; it then reads the sun's direction
+     *  and visibility and the SunShadow_* values back into the table the scene's materials read in the thermal
+     *  view (RS ADR-0057). With none set the thermal picture has no sun pattern and no cast shadows. Nothing
+     *  writes the collection's other values: the landscape's (Land_*) go into the table alone, so a material that
+     *  reads them from the collection gets the collection's defaults. In the editor a landscape whose thermal look
+     *  reads any value of this collection directly, not through MF_ThermalScene, is left out of the thermal
+     *  picture. Defaults to the plugin's MPC_ThermalScene. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Source",
         meta = (EditCondition = "SourceMode == EThermalSourceMode::Material"))
     TObjectPtr<UMaterialParameterCollection> ThermalSceneMPC;
@@ -512,9 +519,9 @@ struct REALISTICSENSORS_API FThermalConfig
     FMaterialThermal AmbientThermal;
 
     // TODO(scope): resolve from the landscape's RS_Seg class once landscapes are tagged.
-    /** Thermal properties of the LANDSCAPE. The landscape carries a permanent
-     *  M_ThermalLandscape rather than a swapped MID, so it has no tag and no library
-     *  binding — this IS its material bundle, and it drives the landscape level's
+    /** Thermal properties of the LANDSCAPE. The landscape draws through its own material
+     *  and has no value set, no tag and no library binding — this IS its material
+     *  bundle, and it drives the landscape level's
      *  energy balance. Defaults: eps 0.95 (matches the bake's kLandscapeEmissivity),
      *  alpha 0.8, tau Slow, SkyViewFactor 1.0 (open flat ground sees the whole sky). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Material Mode")
@@ -653,8 +660,8 @@ struct REALISTICSENSORS_API FThermalMaterialModeBinding
     UPROPERTY()
     TWeakObjectPtr<AActor> Actor;
 
-    /** The actor's own MID of Config.ThermalPassMaterial, swapped onto its meshes for the material
-     *  pass. */
+    /** The actor's own MID of Config.ThermalPassMaterial: its values, which its meshes read from the
+     *  table in the thermal view. No mesh wears it. */
     UPROPERTY()
     TObjectPtr<UMaterialInstanceDynamic> MID;
 
@@ -752,7 +759,7 @@ struct REALISTICSENSORS_API FThermalMaterialModeBinding
 /**
  * FThermalMemberMID — one MEMBER of a class/type key that owns its own level (ADR-0027 2b).
  *
- * Minted by the capture swap loop when a mesh slot resolves to a POOLED class/type MID and the
+ * Minted by the capture's resolve walk when a mesh slot resolves to a POOLED class/type MID and the
  * owning actor's geometry is MEASURABLE (`ComputeActorSunPatternMean` → measured). It is a
  * per-actor instance of that type's material: same parameters as the pooled MID it was cloned
  * from, but `BaseT_C` from the member level and `PatternMean` the actor's OWN mean incidence —
@@ -786,7 +793,7 @@ struct REALISTICSENSORS_API FThermalMemberMID
     /** The type's material bundle its level is registered with (a re-registration for a moved actor takes it). */
     FMaterialThermal Mat;
 
-    /** Set by the capture swap loop every time it resolves this actor to this key, cleared by the
+    /** Set by the capture's resolve walk every time it resolves this actor to this key, cleared by the
      *  post-walk sweep. FALSE after a complete walk means the actor STOPPED resolving to that type
      *  — retagged, hidden, its library binding changed — which is when an unpinned member level is
      *  removed. Ref: ADR-0027 2b (lifetime). */
@@ -1102,7 +1109,7 @@ protected:
 
     /** `rs.Thermal.StageTiming 2`: block until the render thread and the GPU are idle and book the
      *  wait to `Stage` — the render-thread + GPU cost of the pass just submitted. No-op otherwise. */
-    void DrainGpuIntoStage(RS::Thermal::EStage Stage, bool bSendEndOfFrameUpdatesFirst = false);
+    void DrainGpuIntoStage(RS::Thermal::EStage Stage);
 
     /** ADR-0057, at initialization: Config.bDisableWorldPositionOffset as it stands now is in force until the sensor
      *  shuts down (bVertexMotionHeld): on, the world's vertex movement is held off for this sensor
@@ -1125,15 +1132,15 @@ protected:
      *  @param ThermalSubsys  The world's thermal subsystem. */
     void RenderSunShadowDepthMap(class UThermalWorldSubsystem& ThermalSubsys);
 
-    /** The render set accumulated by the CURRENT capture's swap walk
-     *  (`PushPerActorEnvironmentToMIDs`), before `CapturePasses` stamps it into that frame's
+    /** The render set of the CURRENT capture: the actor bindings and members its last resolve walk
+     *  left (`FoldRenderSetAfterWalk`), before `CapturePasses` stamps it into that frame's
      *  view. Reset at the top of the walk so a walk that binds nothing reports 0, not the
      *  previous frame's set. */
     uint64 PendingRenderSetHash  = 0;
     int32  PendingRenderSetCount = 0;
     int32  PendingRenderSetComponentCount = 0;
 
-    /** Render set: how many COMPONENTS resolved to each member key during THIS capture's swap walk.
+    /** Render set: how many COMPONENTS resolved to each member key during THIS capture's resolve walk.
      *  Rebuilt every walk; consumed by `FoldRenderSetAfterWalk` and then cleared.
      *
      *  A member key is per (actor, material type), so `Landscape_2`'s entire grass HISM set is ONE
@@ -1152,7 +1159,7 @@ protected:
     void FoldRenderSetAfterWalk();
 
     /** ADR-0032 decision 2: the landscape level's temperature right now, and whether one exists.
-     *  Reads the SAME level `PushLandscapePassScalarsToMPC` pushes as `Land_BaseT_C`, through the
+     *  Reads the SAME level `ComputeLandscapePassValues` puts in the table as `LandBaseT_C`, through the
      *  same key, so the ground a surface reflects and the ground the landscape material renders
      *  are one number rather than two reads that can drift apart. */
     float ResolveLandscapeGroundTemperature_C(bool& bOutHaveLandscapeLevel) const;
@@ -1190,7 +1197,7 @@ protected:
         float  GroundTemperature_C = 20.0f;
         bool   bHaveLandscapeLevel = false;
         /** The RENDER SET this capture's thermal pass actually drew — the number of actor
-         *  bindings the per-capture swap walk pushed to, and an order-independent hash of their
+         *  bindings and members the resolve walk left, and an order-independent hash of their
          *  names. Filled after the walk (which runs inside `CapturePasses`, i.e. AFTER the rest
          *  of this struct is snapshotted in `PrepareCapture`). */
         uint64 RenderSetHash  = 0;
@@ -1264,7 +1271,7 @@ protected:
     // Material Mode (M3.10) — runtime artifacts
     // ========================================================================
 
-    /** Render target for the material-mode dual pass. RGBA16f: ε, T_surface (°C), F_sky and
+    /** Render target of the material-mode thermal pass. RGBA16f: ε, T_surface (°C), F_sky and
      *  validity, in the layout Thermal/ThermalPixelDecode.h states. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> ThermalDataRT;
@@ -1272,12 +1279,12 @@ protected:
     /** Async readback for ThermalDataRT. */
     TUniquePtr<FSensorAsyncReadback> ThermalDataAsyncReadback;
 
-    // ADR-0023: second RT for the gated material-id pass (seg-style dual-pass). The
-    // swapped MIDs flood emissive with their MaterialTypeId (bEmitMaterialId=1); we
-    // read R and decode round(R). Captured only when a material_type output is
+    // ADR-0023: second RT for the gated material-id pass. The same render with the table's
+    // scene line saying "emit the id" (EnqueueBranchTableWrite): each pixel carries its line's
+    // MaterialTypeId in R; we decode round(R). Captured only when a material_type output is
     // requested (WantsMaterialIdPass); RGBA16f like ThermalDataRT.
-    /** Material mode: the RGBA16f render target of the material-id pass, where each MID draws its
-     *  material-type id into R. Rendered only when a MaterialType output (or every debug channel)
+    /** Material mode: the RGBA16f render target of the material-id pass, where each surface draws its
+     *  value set's material-type id into R. Rendered only when a MaterialType output (or every debug channel)
      *  is asked for. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> ThermalIdRT;
@@ -1342,15 +1349,14 @@ protected:
      *  X is alive — it only follows UPROPERTY references. Without the
      *  reflection wrappers, the MID is unreachable from GC's perspective
      *  and gets collected at the next GC pass (default ~60s of PIE), after
-     *  which the capture used a stale pointer (it crashed calling SetMaterial on one while
-     *  material mode swapped materials). ClassFallbackMIDs and AmbientFallbackMID do not have this
-     *  problem because they are already correctly UPROPERTY. */
+     *  which the capture uses a stale pointer. ClassFallbackMIDs and AmbientFallbackMID do not
+     *  have this problem because they are already correctly UPROPERTY. */
     UPROPERTY(Transient)
     TArray<struct FThermalMaterialModeBinding> ActorMIDBindings;
 
     // ADR-0027 2b: one MID per (actor, class/type) for every MEASURABLE member of a pooled
     // class/type key, keyed by the MEMBER KEY (`FThermalLevelKey::Actor` names the actor).
-    // Minted in the capture swap loop, pushed each capture like a per-actor binding, swept after
+    // Minted in the capture's resolve walk, pushed each capture like a per-actor binding, swept after
     // each complete walk and by the H9 orphan sweep. UPROPERTY for the GC reason above.
     /** Material mode: one MID per (actor, class or type) for each actor of a pooled class or type
      *  whose own sun-pattern mean can be measured, keyed by its member level key; made and pushed
@@ -1496,8 +1502,8 @@ public:
      *  its actor_override level and is still BOUND, and the two answers part company there.
      *
      *  This is the predicate ADR-0027 2b's member rule needs: `EnsureMemberMID` refuses to
-     *  mint a member MID for a bound actor whatever binds it (`bActorBound` in the capture
-     *  swap loop is exactly "the walk found a per-actor MID for this actor"), so a member
+     *  mint a member MID for a bound actor whatever binds it (`bActorBound` in the capture's
+     *  resolve walk is exactly "the walk found a per-actor MID for this actor"), so a member
      *  level on a bound actor renders nowhere. `ApplyMaterialModeBindingToActor`'s
      *  NothingBinds early-out and `pin_thermal_level`'s member guard both read THIS.
      *  @param Comp               The actor's temperature-owning component, or null.
@@ -1618,7 +1624,7 @@ protected:
 
     /**
      * MINT (or find) the per-actor MEMBER MID for one resolved slot — the ADR-0027 2b step of the
-     * capture swap loop. Returns null when this slot does not get one, which is every case but
+     * capture's resolve walk. Returns null when this slot does not get one, which is every case but
      * the eligible one:
      *   * the slot's MID is not a pooled class/type MID (`!Pooled.bPooled`) — a per-actor binding
      *     or the ambient pool;
@@ -1673,11 +1679,11 @@ protected:
                               TMap<const AActor*, float>* PatternMeanMemo = nullptr);
 
     /** Drop member MIDs that no longer describe anything, and their UNPINNED levels (ADR-0027 2b
-     *  lifetime). `bAfterFullWalk` means the caller just completed a world-wide swap walk, so an
+     *  lifetime). `bAfterFullWalk` means the caller just completed a world-wide resolve walk, so an
      *  entry it did not mark is one the actor stopped resolving to — retagged, or its library
      *  binding changed. Without it only a GONE actor is swept, which is what the H9 orphan sweep
      *  in Rescan asks for. A member that is still present but wholly HIDDEN counts as seen (the
-     *  swap loop skips invisible meshes, and hiding an object says nothing about its temperature).
+     *  resolve walk skips invisible meshes, and hiding an object says nothing about its temperature).
      *  A PINNED level is never removed: a pin is declared state and outranks the sweep. Returns
      *  how many entries went. */
     int32 SweepMemberMIDs(bool bAfterFullWalk);
@@ -1816,7 +1822,7 @@ private:
     friend class FRSThermalBranchLeftOutWarnedOnceTest;
 
     /** Automation fences for ADR-0027 2b (RealisticSensors.Thermal.SolarShape.*). The member
-     *  tests drive the MINT the capture swap loop performs — GetOrCreateInlineMID for a pooled
+     *  tests drive the MINT the capture's resolve walk performs — GetOrCreateInlineMID for a pooled
      *  key, then EnsureMemberMID / PushPerActorEnvironmentToMIDs / SweepMemberMIDs — without a
      *  render target, which a transient NullRHI test world has not got. They also read MemberMIDs
      *  to assert the MID's own PatternMean. All of that lives behind this access wall; a friend is
@@ -1833,7 +1839,7 @@ private:
     friend class FRSThermalSolarShapeSharedSetNoSunTest;           // ...and keeps 0.25 with no sun
     friend struct FRSThermalSharedSetsTestAccess;                  // installs the shared sets those two read
     /** RealisticSensors.Thermal.LevelRegistry.InlineMIDIgnoresUnusedFixedTemperature mints pooled
-     *  inline MIDs through GetOrCreateInlineMID, as the swap loop does, and reads their parameters. */
+     *  inline MIDs through GetOrCreateInlineMID, as the resolve walk does, and reads their parameters. */
     friend class FRSThermalInlineMIDUnusedFixedTemperatureTest;
 
     /** Automation fence for the sink seam (RealisticSensors.Sink.RecordsFromThermalFrame): the test
@@ -2057,7 +2063,7 @@ private:
      *  Before H9 the full Rescan() called Apply directly with no release. Apply appends
      *  unconditionally, so every `rescan_world` DUPLICATED each bound actor's binding
      *  (S07 calls it 6×; its six rocks reached 22 entries in ActorMIDBindings — a second
-     *  MID and HeatSrcTex per stale entry, an inflated per-capture push count, and a swap
+     *  MID and HeatSrcTex per stale entry, an inflated per-capture push count, and a walk
      *  map keyed by name that takes whichever was written last), and a tag removed by any
      *  route other than `set_actor_tags` — an editor edit, a `Tags.Remove` in code —
      *  left the stale binding and its MID rendering, because only a release can notice.
@@ -2096,9 +2102,8 @@ private:
      *  @param TimingInfo  This capture's timing; its frame names the readbacks. */
     void CaptureBranchPass(const FSensorTimingInfo& TimingInfo);
 
-    /** The resolve walk: what material mode's swap walk decides per slot (the same ResolvePerSlotMID and
-     *  EnsureMemberMID), written ONCE as each object's row (custom primitive data) and as the index picture,
-     *  instead of as materials. Runs in full when bBranchRowsDirty (a rescan, a level added or removed, a new label
+    /** The resolve walk: which value set each slot reads (ResolvePerSlotMID and EnsureMemberMID), written ONCE as
+     *  each object's row (custom primitive data) and as the index picture. Runs in full when bBranchRowsDirty (a rescan, a level added or removed, a new label
      *  generation, the first capture), and for the actors told of a change alone (BranchTouchedActors: an actor
      *  rescanned or removed, one whose components the capture's check found changed), never per capture. What it
      *  decides per component is kept (BranchStates), so walking some actors gives what a full walk gives. It makes the

@@ -85,7 +85,7 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API void PackHeatSources(FLine& Line, TConstArrayView<FLinearColor> PosTempK,
                                               TConstArrayView<FLinearColor> Vis);
 
-    /** The scene-wide values the thermal side reads (M_ThermalPass reads them from MPC_ThermalScene). */
+    /** The scene-wide values the thermal side reads. */
     struct FSceneValues
     {
         FLinearColor SunDirectionToward = FLinearColor::Transparent;   // xyz used
@@ -98,7 +98,7 @@ namespace RS::Thermal::Branch
         FLinearColor SunShadowForward  = FLinearColor::Transparent;
         FLinearColor SunShadowParams   = FLinearColor::Transparent;
         FLinearColor SunShadowBias     = FLinearColor::Transparent;
-        // The terrain's values (material mode pushes them to MPC_ThermalScene as Land_*): a landscape's material reads
+        // The terrain's values (UThermalSensor::ComputeLandscapePassValues): a landscape's material reads
         // them through MF_ThermalScene, one terrain per world (the landscape's one level).
         float LandBaseT_C       = 0.0f;
         float LandSolarGain_C   = 0.0f;

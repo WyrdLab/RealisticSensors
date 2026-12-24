@@ -61,7 +61,7 @@
 //       re-seed its level. Every rescan_world duplicated each bound actor's binding
 //       instead -- S07 calls it 6x and its six rocks reached 22 entries: a second MID and
 //       a second HeatSrcTex per stale entry, a per-capture push (and its "PatternMean
-//       pushed for N" count) running over all of them, and a swap map keyed by ActorName
+//       pushed for N" count) running over all of them, and a walk map keyed by ActorName
 //       that takes whichever was written last. The LEVEL is not disturbed by a duplicate
 //       -- RegisterLevel re-seeds only on a LevelEquals difference and AdvanceLevels
 //       cold-starts only the sentinel -- which is why (k) asserts T_C / LastThermalSeconds
@@ -582,7 +582,7 @@ bool FRSThermalBindingProvenanceTest::RunTest(const FString& Parameters)
     // (k) TWO FULL RESCANS, ONE BINDING (H9). Rescan() called the bind straight, with no
     //     release, and the bind appends unconditionally -- so a second rescan_world gave
     //     every already-bound actor a SECOND binding, a second MID and a second HeatSrcTex,
-    //     with the swap map (keyed by ActorName) free to pick whichever was written last.
+    //     with the walk's map (keyed by ActorName) free to pick whichever was written last.
     //     The level assertions are NOT the defect -- a duplicate never disturbed T_C or
     //     LastThermalSeconds, and both were green on 711a3fe -- they are the standing
     //     contract-section-5 invariant: a rescan re-stamps Mat and the probe and must

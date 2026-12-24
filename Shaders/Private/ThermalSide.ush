@@ -14,7 +14,7 @@
 //   pixel = lerp(RsThermalEncodePixel(saturate(eps), T, saturate(F_sky)), MaterialTypeId, emit)
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
-// The true-depth check of material mode does not exist here: no swap, nothing to check.
+// No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
 
 #ifndef RS_THERMAL_SIDE_USH
 #define RS_THERMAL_SIDE_USH

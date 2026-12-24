@@ -160,8 +160,9 @@ segmentation or thermal sensor would then draw unlabelled cut-out or wind-animat
 cards and hide labelled things behind them. So in an editor run, segmentation and thermal ask the engine to build the
 missing shaders when they start, and wait for them before the first frame of every recording (or before a sensor's
 first capture outside a recording). The wait covers every material on a mesh in the world, material instances
-included, and a material-mode thermal sensor waits after it has put its own materials on the meshes. Frame 0 is
-data; no throw-away recording is needed.
+included; a material-mode thermal sensor draws with those same materials, so it waits for them as a segmentation
+sensor does. Frame 0 is data (a material-mode thermal sensor's is still declared a warm-up frame, `warmup_frames`
+in `sensor_config.json`); no throw-away recording is needed.
 - The wait can pause the engine. On a large scene, the first frame of the first recording after a launch waited about
   4 seconds the first time, and not at all in the later launches measured (the shaders asked for when the sensors
   started were built by then). The first time on a machine whose shader cache is empty it can take longer: about 10
