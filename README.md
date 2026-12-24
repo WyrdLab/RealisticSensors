@@ -151,18 +151,18 @@ temperatures, colorize, the event image, the LiDAR's point files) on a pool of t
 owns, the frame worker, and hands the finished frame to the sinks on the game thread at the sensor's
 NEXT capture: its files, live view and ROS messages come one capture later than the frame's readback
 (for the LiDAR, than its scan), in frame order, with the stamps and the settings of its capture
-([ADR-0049](docs/adr/0049-one-sensor-pipeline.md)). A synchronous capture and `StopRecording`
-write everything before they return. So after ONE asynchronous capture made by hand the frame's files
-are not there yet: they go out at the next capture, at a session's start or end, or at the sensor's
-shutdown. Ask for a synchronous capture (`FSensorTimingInfo::bSynchronous`) to have them at once. A frame's per-pixel loops run on a second pool the plugin
-owns, the loop pool, and on the frame's own thread: never on the engine's task workers, which the
-render thread also needs. The pools' sizes are the console variables `rs.FrameWorker.Threads`
-(frames computed at once) and `rs.PixelLoop.Threads` (loop threads), each read once, when the first
-frame creates the pools (so set them at startup, in an ini or on the command line). 0 = automatic,
-from the logical core count: below 16 logical cores 1 frame thread and 2 loop threads, 16 to 127
-cores 2 and 4, 128 and more 4 and 8 (ADR-0049 decision 5, amended 2026-11-15). Measured on one
-machine with 128 logical cores; the smaller tiers only by limiting the cores the engine sees, so
-without the contention of a real smaller machine.
+([ADR-0049](docs/adr/0049-one-sensor-pipeline.md)). A synchronous capture and `StopRecording` write
+everything before they return. So after ONE asynchronous capture made by hand the frame's files are
+not there yet: they go out at the next capture, at a session's start or end, or at the sensor's
+shutdown. Ask for a synchronous capture (`FSensorTimingInfo::bSynchronous`) to have them at once. A
+frame's per-pixel loops run on a second pool the plugin owns, the loop pool, and on the frame's own
+thread: never on the engine's task workers, which the render thread also needs. The pools' sizes are
+the console variables `rs.FrameWorker.Threads` (frames computed at once) and `rs.PixelLoop.Threads`
+(loop threads), each read once, when the first frame creates the pools (so set them at startup, in
+an ini or on the command line). 0 = automatic, from the logical core count: below 16 logical cores 1
+frame thread and 2 loop threads, 16 to 127 cores 2 and 4, 128 and more 4 and 8 (ADR-0049 decision 5,
+amended 2026-11-15). Measured on one machine with 128 logical cores; the smaller tiers only by
+limiting the cores the engine sees, so without the contention of a real smaller machine.
 A frame's big arrays (its landed picture, its images, the temporaries of its computing) are reused
 by later frames instead of newly allocated each time: the plugin keeps them in a small store,
 `RS::RecycledArrays`, at most 256 MiB of idle arrays (16 of one type and size, none under
