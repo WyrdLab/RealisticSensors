@@ -52,13 +52,19 @@ InitializeSensor
 Per Capture
     └─ PrepareCapture()                   (the capture's view keeps the stencil table in force)
 
-Per Frame (ExportReadbackFrame — one frame the readback rendezvous decided, ADR-0035)
-    ├─ ExtractClassIDs()                  (HDR pixels → uint8 stencil values)
-    ├─ PopulatePerPixelFromLUT()          (each stencil → values, from the table of the frame's capture)
-    ├─ ComputeTemperatureField()          (stencil → apparent temperature)
-    ├─ DetectTemperatureRange()           (min/max stats)
-    └─ ExportOutputs()                    (EXR, PNG, colorized)
+Per Frame (one frame the readback rendezvous decided, ADR-0035)
+    ├─ GatherFrame()                      (game thread: the landed pictures and the settings of the frame's capture)
+    ├─ ComputeFrame()                     (frame worker, ADR-0049)
+    │      ├─ DecodeFrame()               (each pixel → surface temperature, emissivity, sky view: from the class table in
+    │      │                               stencil mode, from the picture in material mode)
+    │      ├─ ComputeTemperatureField()   (→ apparent temperature, then the detector stages)
+    │      ├─ DetectTemperatureRange()    (min/max stats)
+    │      └─ the images                  (EXR, PNG, colorized)
+    └─ delivery at the next capture       (game thread: files, live view, metadata; a synchronous capture: before it returns)
 ```
+
+`rs.Thermal.StageTiming 1` logs one line per capture with each stage's time. The stages of `ComputeFrame` are printed
+after `off_game_thread=`: they are those of the frames delivered in that capture, and are not part of its `total`.
 
 ## Setup
 

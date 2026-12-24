@@ -20,6 +20,10 @@
 > they landed instead of converted, segmentation makes its images in one walk, and whole-picture arrays are reused
 > (`RS::RecycledArrays`); with the measured result, what was not done, and what a consumer sees for steps 1 and 2
 > together. The amendment is at the foot; it names the earlier sentences it replaces.
+>
+> **Amended 2026-12-24:** depth, optical flow, thermal, the cube and the LiDAR's file contents are on the pipeline; only
+> the IMU is not. The pipeline is a class of its own, `FSensorFramePipeline`, which a sensor owns. The amendment is at the
+> foot; it names the earlier sentences it replaces.
 
 ## In plain terms
 
@@ -816,3 +820,71 @@ on a measurement of the allocator.
   did both; its result is above.
 - The 2026-11-15 amendment, "What a consumer sees": it lists the two deleted scopes and leaves out step 2; replaced
   by "What a consumer sees, steps 1 and 2 together" above.
+
+## Amendment, 2026-12-24: every sensor but the IMU, and one class
+
+**What was decided.** The owner agreed on 2026-12-24 to move the remaining sensors, knowing that ROS messages of these
+sensors then come one capture later (same stamps), that the cube gains no speed, and that of the LiDAR only the building
+of its files moves: its rays stay inside the capture.
+
+**What changed.**
+- Depth, optical flow and thermal compute their frames as decision 1 says. What a frame carries over to the next (depth's
+  range, thermal's previous picture and noise stream, its background) lives in one object only the computing touches, in
+  frame order. Values a Blueprint reads (`LastMinTemperature` and the like) are set at delivery.
+- The pipeline left `UCameraSensorBase` for `FSensorFramePipeline` (`Public/Core/SensorFramePipeline.h`): no UObject, owned
+  by a sensor, which answers it through `ISensorFrameSource`. The cube's own older copy of the code is deleted. The frame
+  structs are `FSensorFrame...` (were `FCameraFrame...`). There is no second way: the export inside the tick is gone.
+- The cube lists six required queues: six faces or nothing. A frame with a face that does not poll is counted lost.
+- The LiDAR has no readback queue. Its capture casts the rays, then hands over the points and a description of the scan
+  taken before the sweep moves on. Under `drop` it decides AFTER the rays, so the rotation, the noise and the instance ids
+  go on, and every frame that is written equals the one a session without a drop writes. The price: a dropped frame
+  still costs its rays.
+- `session_stats` of the five sensors gains `frame_worker_waits`, `frame_worker_wait_ms` and `frames_dropped_by_policy`; the
+  LiDAR's keeps its seven other keys.
+
+**Measured result.** One machine (128 logical cores, a desktop graphics card with its clock held), one large outdoor scene,
+each sensor alone, three runs each, median frame time in ms:
+
+| Sensor | Before | After |
+|---|---|---|
+| Thermal, every layer written | 45.9 / 44.8 / 45.0 | 34.0 / 35.6 / 36.0 |
+| LiDAR | 38.0 / 37.9 / 37.0 | 24.0 / 18.1 / 18.6 |
+| Optical flow | 24.0 / 23.9 / 24.0 | 17.9 / 17.9 / 17.8 |
+| Depth | 17.8 / 17.9 / 17.9 | 17.9 / 18.1 / 17.4 |
+| Cube | 46.0 / 46.9 / 47.0 | 46.1 / 46.9 / 45.3 |
+
+Depth and the cube were limited by the render thread before and still are; depth's game thread fell from about 14 ms to 6.
+Why the LiDAR's first run was slower than the other two was not looked into.
+
+**Output.** A moving scene with every sensor, recorded with a fixed step and in real time before and after: every file
+identical but `sensor_config.json`, whose only new keys are the three counters (in some recordings the material-mode
+thermal camera had one more frame in flight at the session's end; none was lost). The three reference recordings differ
+in those keys alone. Not compared: a packaged game, which compiles the plugin with other floating-point rules than the
+editor; and a LiDAR in its NonRepetitive and SolidState modes on a real recording (unit tests and reading only).
+
+**What a consumer sees.** Files, live view and ROS messages of the five sensors one capture later. After ONE asynchronous
+capture made by hand, a LiDAR's files are no longer there when the call returns; they go out at the next capture, a session's
+start or end, or the sensor's shutdown (`FlushPendingExports` does not bring them out). A synchronous capture, and so
+every recorded Manual session, delivers inside the call as before. The LiDAR's `OnCaptureComplete` fires before an
+asynchronous frame's files go out. `drop` now acts on these sensors. C++ subclasses of `UCameraSensorBase`:
+`ExportReadbackFrame`, `ComputesFramesOnWorker`, `PollAsyncPixelsHDRForFrame`, `EmitImageChannel`, `EmitHdrChannel`,
+`UploadVisualizationPixels`, `ExportWithCapturedSettings` and `GenerateVisualizationPixels` are gone; a sensor implements
+`GatherFrame`.
+
+**What would make this wrong.** What the first version names, now for five more sensors. The worker holds up to 8 frames
+per sensor: a cube with very large faces holds a lot of memory when the worker falls behind (not measured).
+
+**Tests.** `RealisticSensors.FramePipeline.*` (the class, on a sensor that is no camera), `.Depth.OnWorker.*`,
+`.OpticalFlow.OnWorker.*`, `.Thermal.OnWorker.*`, `.CubeSensor.OnWorker.*`, `.LiDAR.OnWorker.*`.
+
+**Earlier sentences this replaces.**
+- Decision 2, "Not on it: depth, optical flow, thermal, the cube, LiDAR and IMU": the IMU alone.
+- Decision 8's table, row "Frame order, pairing, room-making, drain", "The cube carries a copy": it does not.
+- "Deviations from the plan" 2 and "Not in this work", on moving these sensors: done.
+- "Known debts": the `.flo` header now takes the frame's own raster, and the cube's copy is deleted; both `DEBT` notes are gone.
+- "Known debts", "a sensor on the pipeline delivers frame N after the sensors not on it": among frame-producing sensors none
+  is off it now; the IMU and `/clock` still go out in their own tick.
+- Decision 2, "`ComputesFramesOnWorker()` returns true (a class decision, read at init)": the function is gone; every camera
+  sensor does.
+- Wherever the text names `UCameraSensorBase::GatherAndSubmitFrame`, `SubmitFrameCompute`, `DeliverFrame`, `FlushFrameWorker`,
+  `ExportDecidedFrame` or `MakeFrameWorkerRoom` (decisions 1, 4, 6 and 8): they are `FSensorFramePipeline`'s now.

@@ -2209,7 +2209,7 @@ class RsClient:
         of it is written, its number is not reused) and counted (``session_stats``
         ``frames_dropped_by_policy``; :meth:`stop_recording`'s ``frames_dropped_by_policy``, which does
         not raise: the session asked for it). A DVS's next frame covers a dropped frame's time window,
-        so no event window is lost. It governs the frame worker stage (RGB, segmentation, DVS) and the
+        so no event window is lost. It governs the frame worker stage (every sensor but the IMU) and the
         DVS's own queues only: GPU readback queues still drop a whole frame when full, the file export
         queue still waits. A synchronous capture (``mode="Manual"``) never drops. Fixed for the
         session: every ``sensor_config.json`` states it (``backlog_policy``); the next

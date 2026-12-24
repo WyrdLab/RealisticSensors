@@ -26,9 +26,14 @@ Per Frame (ProcessCapture)
     │      └─ InstanceID (per-session id, first-hit order)
     ├─ 4. ApplyRayNoise()               (per hit: ray drop, Gaussian range jitter; seeded per ray)
     ├─ 5. DrawDebugPoints()             (optional viewport viz)
-    ├─ 6. ExportOutputs()               (KITTI bin, CSV, labels)
-    ├─ 7. ExportFrameMetadata()         (incl. sweep_id, sweep_complete)
-    └─ 8. Finalize sweep                (increment sweep_id, reset accumulators)
+    ├─ 6. HandOverFrame()               (the points and a copy of the frame's settings, to the frame worker)
+    └─ 7. Finalize sweep                (increment sweep_id, reset accumulators)
+
+On the frame worker (ADR-0049)
+    └─ ComputeFrame()                   (the contents of the KITTI bin, CSV and label files)
+
+At the next capture, a session's start or end, or shutdown (a synchronous capture: before it returns)
+    └─ delivery on the game thread      (the files, then the frame metadata, incl. sweep_id, sweep_complete)
 ```
 
 ## Setup

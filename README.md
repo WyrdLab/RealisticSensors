@@ -146,13 +146,15 @@ World recording sessions only — for controller (Group) captures, and anywhere 
 be reproducible without this, use placed instanced foliage or static-mesh actors
 ([ADR-0036](docs/adr/0036-capture-deterministic-landscape-grass.md)).
 
-**Where a frame's work runs.** The RGB, segmentation and DVS sensors compute each frame's pixels
-(tonemap, class ids, colorize, the event image) on a pool of threads the plugin owns, the frame
-worker, and hand the finished frame to the sinks on the game thread at the sensor's NEXT capture:
-their files, live view and ROS messages come one capture later than the frame's readback, in frame
-order, with the stamps and the settings of its capture
+**Where a frame's work runs.** Every sensor but the IMU computes its frames (tonemap, class ids,
+temperatures, colorize, the event image, the LiDAR's point files) on a pool of threads the plugin
+owns, the frame worker, and hands the finished frame to the sinks on the game thread at the sensor's
+NEXT capture: its files, live view and ROS messages come one capture later than the frame's readback
+(for the LiDAR, than its scan), in frame order, with the stamps and the settings of its capture
 ([ADR-0049](docs/adr/0049-one-sensor-pipeline.md)). A synchronous capture and `StopRecording`
-write everything before they return. A frame's per-pixel loops run on a second pool the plugin
+write everything before they return. So after ONE asynchronous capture made by hand the frame's files
+are not there yet: they go out at the next capture, at a session's start or end, or at the sensor's
+shutdown. Ask for a synchronous capture (`FSensorTimingInfo::bSynchronous`) to have them at once. A frame's per-pixel loops run on a second pool the plugin
 owns, the loop pool, and on the frame's own thread: never on the engine's task workers, which the
 render thread also needs. The pools' sizes are the console variables `rs.FrameWorker.Threads`
 (frames computed at once) and `rs.PixelLoop.Threads` (loop threads), each read once, when the first
@@ -170,7 +172,8 @@ Shipping builds; at launch `-ini:Engine:[ConsoleVariables]:rs.Debug.PoisonRecycl
 every kept array with a fixed byte, so code that read an element it did not write would change the
 output; the log line "RecycledArrays: a take was served by a poisoned array" shows a run was
 poisoned and reused.
-Depth, optical flow, thermal, the cube, LiDAR and the IMU still do their work on the game thread.
+Still on the game thread: the LiDAR's rays (cast inside the capture), the DVS's event generators and the
+IMU.
 
 **Falling behind: wait or drop.** A sensor whose own work is slower than the capture rate fills
 its queues. One setting per recording session says what then happens: the backlog policy,
@@ -183,10 +186,12 @@ a `USensorController`'s `BacklogPolicy` property, read at `StartCapturing`).
   not the "LOST DATA" line: each sensor logs one Warning at the session end, and
   `rs_client`'s `stop_recording` does not raise on it (it still raises on skipped files).
 
-It governs the frame worker stage (RGB, segmentation, the DVS) and the DVS's own queues (its
+It governs the frame worker stage (every sensor but the IMU) and the DVS's own queues (its
 source RGB in flight, the GPU generator's readbacks, the CPU generator's queue). A dropped DVS
 frame never reaches the generator, so the next frame's event window starts at the last frame it
-took and covers the dropped frame's time ([README_DVS](ExternalAssets/docs/README_DVS.md)).
+took and covers the dropped frame's time ([README_DVS](ExternalAssets/docs/README_DVS.md)). A dropped
+LiDAR frame is dropped after its rays, so the frames that are written equal those of a session
+without a drop; the drop saves only the building and writing of its files.
 Under either value the GPU readback queues still drop a whole frame when full
 ([ADR-0035](docs/adr/0035-per-frame-readback-rendezvous.md)) and the file export queue still
 waits ([ADR-0041](docs/adr/0041-exports-wait-and-skips-are-counted.md)). A synchronous capture (a
@@ -195,7 +200,7 @@ call. Outside a session a sensor waits. The setting is fixed for the session; a 
 to the next one. Every `sensor_config.json` states it as `"backlog_policy": "wait"` or `"drop"`,
 whatever the sensor type; a config without the key is from before 2026-11-14 and ran as `wait`.
 
-*What `session_stats` counts.* A sensor on the frame worker writes `frame_worker_waits` and
+*What `session_stats` counts.* Every sensor but the IMU writes `frame_worker_waits` and
 `frame_worker_wait_ms` (the times its capture waited for the worker, and their wall time) and
 `frames_dropped_by_policy`; a DVS also `generator_waits` / `generator_wait_ms` and
 `source_rgb_waits` / `source_rgb_wait_ms`. All are written always, 0 when nothing happened.

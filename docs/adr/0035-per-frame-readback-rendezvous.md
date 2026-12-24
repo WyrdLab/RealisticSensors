@@ -146,3 +146,6 @@ companion is pending, catch-up, paired landing, every loss accounted) and
   counted in `FStats::FramesDroppedByPolicy` (`session_stats` `frames_dropped_by_policy`), not as lost. The readback
   queues' own overflow (decision 4) is unchanged under either policy. Sensors not on the worker (depth, optical flow,
   thermal, the cube) export inside the tick as before.
+- **2026-12-24 (ADR-0049's amendment of that day).** Depth, optical flow, thermal and the cube are on the worker too: the
+  block above holds for every sensor with readback queues, and none exports inside the tick any more. The code that
+  calls the rendezvous moved from `UCameraSensorBase` to `FSensorFramePipeline`.
