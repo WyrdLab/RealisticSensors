@@ -10,6 +10,7 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Dom/JsonObject.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RenderingThread.h"   // FlushRenderingCommands - synchronous capture
 
 // ============================================================================
@@ -126,11 +127,17 @@ void USceneCaptureCubeSensor::InitializeSensor()
 
 void USceneCaptureCubeSensor::TeardownSensor()
 {
+    // The frames in the frame worker go out first, under the identity their capture recorded, before the export queue
+    // is flushed (USensorBase::TeardownSensor), as a camera sensor's (UCameraSensorBase::TeardownSensor). A frame still
+    // in a readback queue was captured outside any session: it is dropped with the queues.
+    Pipeline.FlushFrameWorker();
     // The ended session's final account is not the next init's: USensorBase::InitializeSensor
     // writes sensor_config.json before this class's init runs
     // (a re-init restated the old session's `final: true` stats).
     ResetSessionStats();
     DestroyFaceCaptures();
+    Pipeline.OnQueuesReset();
+    CapturedOutputs.Empty();
     Super::TeardownSensor();
 }
 
@@ -141,28 +148,36 @@ void USceneCaptureCubeSensor::OnExportPathChanged()
     // old session's final session_stats.
     if (bIsInitialized)
     {
-        for (int32 Face = 0; Face < NumFaces; ++Face)
-        {
-            if (FaceReadbacks[Face])
-            {
-                FaceReadbacks[Face]->Reset();
-            }
-        }
+        Pipeline.FlushFrameWorker();   // already gathered: out first, under the folder their capture recorded
+        ResetFaceReadbacks();
         bFirstCapture = true;
     }
     ResetSessionStats();
     Super::OnExportPathChanged();   // rewrites sensor_config.json at the new path
 }
 
+void USceneCaptureCubeSensor::ResetFaceReadbacks()
+{
+    for (int32 Face = 0; Face < NumFaces; ++Face)
+    {
+        if (FaceReadbacks[Face])
+        {
+            FaceReadbacks[Face]->Reset();
+        }
+    }
+    Pipeline.OnQueuesReset();   // the emptied frames' deadlines and settings: a frame number may come round again
+    CapturedOutputs.Empty();
+}
+
 void USceneCaptureCubeSensor::ResetSessionStats()
 {
     Super::ResetSessionStats();
-    WithFaceSlots([this](TArrayView<const FReadbackQueueSlot> Slots) { Rendezvous.ResetSession(Slots); });
+    Pipeline.ResetSession();
 }
 
 TSharedRef<FJsonObject> USceneCaptureCubeSensor::SessionStatsToJson() const
 {
-    return Rendezvous.StatsToJson(bSessionStatsFinal);
+    return Pipeline.SessionStatsToJson(bSessionStatsFinal);
 }
 
 void USceneCaptureCubeSensor::SetFrameCounter(int64 NewValue)
@@ -175,15 +190,10 @@ void USceneCaptureCubeSensor::SetFrameCounter(int64 NewValue)
     // on it and exports it as this session's frame 0. Reasoned from the rendezvous
     // + the ManagedReadbacks fix; NOTE: verified by parallel, a
     // cube-in-Manual run is still owed to measure it.
+    // The frames in the frame worker have their own numbers: they go out first.
+    Pipeline.FlushFrameWorker();
     CurrentFrameNumber = NewValue;
-    for (int32 Face = 0; Face < NumFaces; ++Face)
-    {
-        if (FaceReadbacks[Face])
-        {
-            FaceReadbacks[Face]->Reset();
-        }
-    }
-    Rendezvous.OnQueuesReset();   // numbering restarts: forget the emptied frames' deadlines
+    ResetFaceReadbacks();
     bFirstCapture = true;
 }
 
@@ -245,7 +255,7 @@ void USceneCaptureCubeSensor::CreateFaceCaptures()
         FaceReadbacks[Face]->Initialize(FaceResolution, FaceResolution, ESensorReadbackFormat::Ldr8);
         // NOTE: cube sensor inherits from USensorBase, not UCameraSensorBase,
         // so it can't use the latter's ManagedReadbacks registry: SetFrameCounter
-        // and OnExportPathChanged reset the six faces themselves.
+        // and OnExportPathChanged reset the six faces themselves (ResetFaceReadbacks).
     }
 }
 
@@ -263,8 +273,6 @@ void USceneCaptureCubeSensor::DestroyFaceCaptures()
         {
             CaptureComponents[Face]->DestroyComponent();
         }
-
-        FacePixels[Face].Empty();
     }
 
     CaptureComponents.Empty();
@@ -292,24 +300,45 @@ bool USceneCaptureCubeSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo
         FlushRenderingCommands();
     }
 
-    // DEBT: this capture, the export and the session-end drain below are a COPY of UCameraSensorBase's rendezvous logic
-    // (room-making, ExportReady, DrainAtSessionEnd), and it has diverged: a synchronous capture flushes the render
-    // thread every time here. The cube is a USensorBase, not a camera sensor, so it has neither the base's capture
-    // path nor the frame worker (its face export runs on the game thread). The proper version: the cube on the camera
-    // pipeline's shared code (RS ADR-0049), in the cube's own step (testbed perf 3d left it there).
-    // Every face file this capture submits is this sensor's in the session's account
-    // (session_stats `files_skipped`, the camera base's rule; RS ADR-0041).
-    FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());
+    // One capture, as every sensor with readback queues runs it (SensorFramePipeline.h). Every face file it submits is
+    // this sensor's in the session's account (session_stats `files_skipped`, the camera base's rule; RS ADR-0041).
+    // NOTE: what differs from a camera sensor: the render-thread flush above, which a synchronous capture makes every
+    // time here and a camera sensor only at a session's first capture; no shader rounds before a first frame
+    // (UCameraSensorBase::MakeFirstFrameShaderRoundsIfPending); and the return value, false when this capture gathered
+    // no frame, for which USensorBase::PerformCapture broadcasts no OnCaptureComplete.
+    FScopedExportAccount ExportScope(Pipeline.GetRendezvous().GetExportAccount());
+    Pipeline.CollectFinishedFrames();
+    Pipeline.MakeRoomForCapture(TimingInfo);
+    Pipeline.RecordFrame(TimingInfo.FrameNumber);
 
-    // Room for this frame in all six queues (the camera base's rule): a full queue
-    // exports what is ready, then loses a WHOLE frame rather than one face of it.
-    Rendezvous.BeginTick();
-    WithFaceSlots([this](TArrayView<const FReadbackQueueSlot> Slots)
+    CaptureFaces(TimingInfo);
+
+    if (TimingInfo.bSynchronous)
     {
-        Rendezvous.MakeRoomForEnqueue(Slots,
-            [this](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion>) { ExportFaceFrame(Frame); return FReadbackRendezvous::EExportResult::Exported; });
-    });
+        // Nothing ticks this sensor again before the caller expects this frame (world Manual
+        // mode: files on disk; a synchronous controller: the export in this tick):
+        // block until all six faces are retrievable, so the export below runs
+        // flushed against a full set instead of an empty one.
+        for (int32 Face = 0; Face < NumFaces; ++Face)
+        {
+            if (FaceReadbacks[Face])
+            {
+                FaceReadbacks[Face]->FlushPending();
+            }
+        }
+    }
 
+    // Gather the frames all six faces have landed, under the catch-up budget (flushed when synchronous).
+    const int32 Exported = Pipeline.ExportReady(TimingInfo);
+    if (TimingInfo.bSynchronous)
+    {
+        Pipeline.FlushFrameWorker();   // ...and deliver this one before the capture returns
+    }
+    return Exported > 0;
+}
+
+void USceneCaptureCubeSensor::CaptureFaces(const FSensorTimingInfo& TimingInfo)
+{
     // Capture all 6 faces
     // FIXME: with bUsingLumen (the class default) each face component keeps a view state
     // (bAlwaysPersistRenderingState), so each face is culled by the occlusion results of the
@@ -356,42 +385,21 @@ bool USceneCaptureCubeSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo
             && FaceReadbacks[Face]->IsInitialized())
         {
             // Refused (no render-target resource): the frame is a named drop, not unaccounted. Only
-            // an initialized face is in the rendezvous's set (WithFaceSlots), under this name.
-            Rendezvous.NoteEnqueueRefused(CaptureTimingInfo.FrameNumber,
-                FaceSlotName(Face), /*bRequired*/ true);
+            // an initialized face is one of the pipeline's slots (GatherReadbackSlots).
+            Pipeline.NoteEnqueueRefused(*FaceReadbacks[Face], CaptureTimingInfo.FrameNumber);
         }
     }
-
-    if (TimingInfo.bSynchronous)
-    {
-        // Nothing ticks this sensor again before the caller expects this frame (world Manual
-        // mode: files on disk; a synchronous controller: the export in this tick):
-        // block until all six faces are retrievable, so the rendezvous below runs
-        // flushed against a full set instead of an empty one.
-        for (int32 Face = 0; Face < NumFaces; ++Face)
-        {
-            if (FaceReadbacks[Face])
-            {
-                FaceReadbacks[Face]->FlushPending();
-            }
-        }
-    }
-
-    // Export the frames all six faces have landed, under the catch-up budget (flushed when
-    // synchronous). One frame export is six faces or nothing.
-    int32 Exported = 0;
-    WithFaceSlots([this, &TimingInfo, &Exported](TArrayView<const FReadbackQueueSlot> Slots)
-    {
-        Exported = Rendezvous.ExportReady(Slots, TimingInfo.bSynchronous,
-            [this](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion>) { ExportFaceFrame(Frame); return FReadbackRendezvous::EExportResult::Exported; });
-    });
-    return Exported > 0;
 }
 
-// NOTE: no OnRecordingSessionStarted here. USensorBase's resets the session's stats (through
-// ResetSessionStats above) and THEN restates the config, so the restated sensor_config.json
-// carries this session's stats, not the previous session's final account.
-// Test: RealisticSensors.CameraSensor.SessionStats.CubeSameFolderSessionStartIsNotFinal.
+void USceneCaptureCubeSensor::OnRecordingSessionStarted()
+{
+    // A frame gathered before the session belongs to none, or to an earlier one: out now, before the account restarts.
+    Pipeline.FlushFrameWorker();
+    // NOTE: USensorBase's resets the session's stats (through ResetSessionStats above) and THEN restates the config,
+    // so the restated sensor_config.json carries this session's stats, not the previous session's final account.
+    // Test: RealisticSensors.CameraSensor.SessionStats.CubeSameFolderSessionStartIsNotFinal.
+    Super::OnRecordingSessionStarted();
+}
 
 void USceneCaptureCubeSensor::OnRecordingSessionEnded()
 {
@@ -400,9 +408,8 @@ void USceneCaptureCubeSensor::OnRecordingSessionEnded()
         return;
     }
 
-    // Nothing ticks this sensor for the session again: flush the six faces and export every
-    // frame they hold (the camera base's drain), emptying the export queue before
-    // each frame so the burst fits it (the base drain's NOTE).
+    // Nothing ticks this sensor for the session again: flush the six faces, gather every frame they hold, and deliver
+    // everything the frame worker has (the camera base's order).
     for (int32 Face = 0; Face < NumFaces; ++Face)
     {
         if (FaceReadbacks[Face])
@@ -411,115 +418,148 @@ void USceneCaptureCubeSensor::OnRecordingSessionEnded()
         }
     }
     {
-        FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());
-        WithFaceSlots([this](TArrayView<const FReadbackQueueSlot> Slots)
-        {
-            Rendezvous.DrainAtSessionEnd(Slots, [this](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion>)
-            {
-                FSensorExportUtils::FlushPendingExports(5.0f);   // room for six faces
-                ExportFaceFrame(Frame);
-                return FReadbackRendezvous::EExportResult::Exported;
-            });
-        });
+        FScopedExportAccount ExportScope(Pipeline.GetRendezvous().GetExportAccount());
+        Pipeline.DrainReadbacks(LastTimingInfo);
+        Pipeline.FlushFrameWorker(/*bRoomPerFrame*/ true);
     }
-
-    UE_LOG(LogRealisticSensors, Log, TEXT("ReadbackRendezvous: '%s' session: %s"),
-        *GetSensorName(), *Rendezvous.SummaryLine());
-    if (Rendezvous.LostAnything())
-    {
-        UE_LOG(LogRealisticSensors, Warning, TEXT("ReadbackRendezvous: '%s' LOST DATA this session"),
-            *GetSensorName());
-    }
+    Pipeline.LogSessionEnd();
     Super::OnRecordingSessionEnded();   // the final session_stats: after the drain, which they count
 }
 
-void USceneCaptureCubeSensor::WithFaceSlots(TFunctionRef<void(TArrayView<const FReadbackQueueSlot>)> Fn)
+// ============================================================================
+// ISensorFrameSource: one frame = six faces, or nothing
+// ============================================================================
+
+void USceneCaptureCubeSensor::GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const
 {
-    TArray<FReadbackQueueSlot, TInlineAllocator<NumFaces>> Slots;
     for (int32 Face = 0; Face < NumFaces; ++Face)
     {
         if (FaceReadbacks[Face] && FaceReadbacks[Face]->IsInitialized())
         {
-            Slots.Add(FReadbackQueueSlot{FaceReadbacks[Face].Get(), FaceSlotName(Face), true});
+            Out.Add(FReadbackQueueSlot{FaceReadbacks[Face].Get(), FaceSlotName(Face), true});
         }
     }
-    Fn(Slots);
+}
+
+FSensorFrameSettings USceneCaptureCubeSensor::MakeFrameSettings()
+{
+    FSensorFrameSettings Settings = FSensorFrameSettings::FromSensor(*this);
+    Settings.Raster = FIntPoint(FaceResolution, FaceResolution);
+    return Settings;
+}
+
+void USceneCaptureCubeSensor::RecordFrameSettings(int64 Frame)
+{
+    CapturedOutputs.Capture(Frame) = Outputs;
+}
+
+void USceneCaptureCubeSensor::ReleaseFrameSettings(int64 Frame)
+{
+    FImageOutputConfig Released;
+    CapturedOutputs.Take(Frame, Released);
 }
 
 FSensorAsyncReadback::EFramePollVerdict USceneCaptureCubeSensor::PollFaceForFrame(int32 Face, int64 Frame,
-    TArray<FColor>& OutPixels, FSensorTimingInfo& OutTimingInfo)
+    FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo)
 {
     return FaceReadbacks[Face]
-        ? FaceReadbacks[Face]->PollResultForFrame(Frame, OutPixels, OutTimingInfo)
+        ? FaceReadbacks[Face]->PollRawForFrame(Frame, OutFrame, OutTimingInfo)
         : FSensorAsyncReadback::EFramePollVerdict::Missed;
 }
 
-void USceneCaptureCubeSensor::ExportFaceFrame(int64 Frame)
+bool USceneCaptureCubeSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
+    // With the Outputs now, the frame could take another frame's channel and format: refused, as a camera sensor's.
+    FCubeFrameInput In;
+    if (!CapturedOutputs.Take(Frame.Frame, In.Outputs))
+    {
+        UE_LOG(LogRealisticSensors, Error,
+            TEXT("SceneCaptureCubeSensor %s: frame %lld has no capture-time Outputs; not exported"),
+            *GetSensorName(), Frame.Frame);
+        return false;
+    }
+
     // The rendezvous decided Frame: all six faces have it landed (ADR-0025's pairing, now in
     // FReadbackRendezvous — the cube wrote 1 file per session when each face was polled on
-    // its own). Poll each for exactly Frame.
-    FSensorTimingInfo EffectiveTimingInfo;
+    // its own). Poll each for exactly Frame, raw: the worker converts them (ComputeFrame).
     for (int32 Face = 0; Face < NumFaces; ++Face)
     {
         FSensorTimingInfo FaceTimingInfo;
-        const auto Verdict = PollFaceForFrame(Face, Frame, FacePixels[Face], FaceTimingInfo);
+        FSensorReadbackFrame& Landed = In.Faces[Face];
+        auto Verdict = PollFaceForFrame(Face, Frame.Frame, Landed, FaceTimingInfo);
+        // The queue itself refuses a short payload (FSensorAsyncReadback::PollRawForFrame), so only an override of
+        // PollFaceForFrame can bring one here. It is stopped here, not at its conversion on the worker: there the frame
+        // is already counted as exported, and the other five faces would go out without it.
+        const int32 ExpectedBytes = Landed.Width * Landed.Height * static_cast<int32>(sizeof(FColor));
+        if (Verdict == FSensorAsyncReadback::EFramePollVerdict::Matched && Landed.Bytes.Num() != ExpectedBytes)
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("SceneCaptureCubeSensor: face %d of frame %lld landed %d bytes, expected %d"),
+                Face, Frame.Frame, Landed.Bytes.Num(), ExpectedBytes);
+            Verdict = FSensorAsyncReadback::EFramePollVerdict::Missed;
+        }
         // Braces to the layer's belt: a decided frame that does not poll means the rendezvous
-        // is wrong, and that must be loud rather than half a cube.
+        // is wrong, and that must be loud rather than half a cube: the whole frame is lost, and counted so.
+        // Test: RealisticSensors.CubeSensor.OnWorker.OneFaceMissingLosesTheFrame.
         if (Verdict != FSensorAsyncReadback::EFramePollVerdict::Matched)
         {
             UE_LOG(LogRealisticSensors, Warning,
                 TEXT("SceneCaptureCubeSensor: face %d did not poll decided frame %lld (verdict=%d) - ")
                 TEXT("frame not exported; this indicates a rendezvous bug"),
-                Face, Frame, static_cast<int32>(Verdict));
-            return;
+                Face, Frame.Frame, static_cast<int32>(Verdict));
+            return false;
         }
-        if (Face == 0) { EffectiveTimingInfo = FaceTimingInfo; }
+        if (Face == 0) { In.Timing = FaceTimingInfo; }
     }
-
-    TArray<FString> OutputFiles;
-    for (int32 Face = 0; Face < NumFaces; ++Face)
-    {
-        FString FilePath = ExportFaceImage(Face, EffectiveTimingInfo);
-        if (!FilePath.IsEmpty())
-        {
-            OutputFiles.Add(FilePath);
-        }
-    }
-
-    ExportFrameMetadata(EffectiveTimingInfo, OutputFiles);
-    FramesExported++;
+    OutCompute = [In = MoveTemp(In)]() mutable { return ComputeFrame(MoveTemp(In)); };
+    return true;
 }
 
-// ============================================================================
-// Export
-// ============================================================================
-
-// A face is an image record (RS ADR-0040 step 3), built and emitted by the function the camera
-// base's emit functions use (FSensorOutput::EmitFrameImage — this sensor is a USensorBase): the
-// sinks resolved for this sensor take it, and the "files" sink writes the file this function used
-// to write itself, in the face's own channel. Nothing here writes a file. Returns the frame's
-// output_files entry: the face's file relative to the export folder when the file sink took it.
-// Test: RealisticSensors.Sink.RecordsFromCubeFrame.
-FString USceneCaptureCubeSensor::ExportFaceImage(int32 FaceIndex, const FSensorTimingInfo& TimingInfo)
+// A face is an image record (RS ADR-0040 step 3), as any sensor's image: the sinks the frame was captured under take
+// it, in the face's own channel. Test: RealisticSensors.Sink.RecordsFromCubeFrame.
+FSensorFrameOutput USceneCaptureCubeSensor::ComputeFrame(FCubeFrameInput&& In)
 {
-    if (!Outputs.IsValid() || FacePixels[FaceIndex].Num() == 0)
+    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Cube_ComputeFrame);
+    FSensorFrameOutput Out;
+    Out.Timing = MoveTemp(In.Timing);
+    if (!In.Outputs.IsValid())
     {
-        return FString();
+        return Out;   // no image; the frame's metadata still goes out
     }
+    for (int32 Face = 0; Face < NumFaces; ++Face)
+    {
+        TArray<FColor> Pixels;
+        if (!ensureMsgf(FSensorAsyncReadback::ConvertToColor(In.Faces[Face], Pixels), TEXT("GatherFrame let a short face through")))
+        {
+            continue;
+        }
+        FSensorFrameRecord& Image = Out.Records.Emplace_GetRef(FSensorPayload::MakeLdr(MoveTemp(Pixels)));
+        // Channel per face: e.g., "cubemap_PosX", "cubemap_NegX"
+        Image.Channel = FString::Printf(TEXT("%s_%s"), *In.Outputs.Subfolder, FaceNames[Face]);
+        Image.Extension = In.Outputs.GetExtension();
+        Image.Encoding = ESensorPixelEncoding::Bgra8Color;
+        Image.Format = In.Outputs.Format;
+        Image.Quality = In.Outputs.Quality;
+        // The raster the pixels landed at, whatever FaceResolution says by now.
+        Image.Raster = FIntPoint(In.Faces[Face].Width, In.Faces[Face].Height);
+        // TODO(scope): a face's record carries NO camera. Each face is a pinhole of its own — square,
+        // 90 degrees, fx = fy = cx = cy = FaceResolution / 2, turned by FaceRotations[Face] — and
+        // it could be stated per face (FSensorCameraIntrinsics), so that a sink could publish a camera
+        // beside each face. Unset until that is decided: the sensor as configured is not one camera
+        // (its sensor_config.json says "projection": "cubemap").
+    }
+    return Out;
+}
 
-    // Channel per face: e.g., "cubemap_PosX", "cubemap_NegX"
-    FString FaceSubfolder = FString::Printf(TEXT("%s_%s"), *Outputs.Subfolder, FaceNames[FaceIndex]);
+void USceneCaptureCubeSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
+{
+    Pipeline.EmitFrameMetadata(Output.Timing, OutputFiles,
+        [this, &Output](FSensorMetadataBuilder& Builder) { PopulateFrameMetadata(Output.Timing, Builder); });
+}
 
-    // TODO(scope): a face's record carries NO camera. Each face is a pinhole of its own — square,
-    // 90 degrees, fx = fy = cx = cy = FaceResolution / 2, turned by FaceRotations[FaceIndex] — and
-    // it could be stated per face (FSensorCameraIntrinsics), so that a sink could publish a camera
-    // beside each face. Unset until that is decided: the sensor as configured is not one camera
-    // (its sensor_config.json says "projection": "cubemap").
-    // The face's pixels are MOVED into the payload (the next poll fills the array again).
-    return FSensorOutput::EmitFrameImage(*this, TimingInfo, FaceSubfolder, Outputs.GetExtension(),
-        FSensorPayload::MakeLdr(MoveTemp(FacePixels[FaceIndex])), FaceResolution, FaceResolution,
-        ESensorPixelEncoding::Bgra8Color, TOptional<FSensorCameraIntrinsics>(), Outputs.Format, Outputs.Quality);
+void USceneCaptureCubeSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
+{
+    ++FramesExported;
 }
 
 // ============================================================================

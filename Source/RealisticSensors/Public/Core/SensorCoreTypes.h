@@ -133,8 +133,8 @@ enum class ERescanPolicy : uint8
  * What a recording session does when a sensor's own pipeline falls behind the capture rate (testbed perf 3d, owner's
  * decision 4). One setting per SESSION, given to StartRecording / the start_recording RPC (`backlog_policy`) or read
  * from a USensorController at StartCapturing; the session's capture driver hands it to every sensor it records at the
- * session's start, and every sensor_config.json states it (`backlog_policy`). It governs the frame worker stage (the
- * RGB and segmentation sensors, the DVS) and the DVS's own full queues (its source RGB in flight, the GPU generator's
+ * session's start, and every sensor_config.json states it (`backlog_policy`). It governs the frame worker stage (every
+ * camera sensor and the cube) and the DVS's own full queues (its source RGB in flight, the GPU generator's
  * readbacks, the CPU generator's queue). It does NOT govern the GPU readback queues, which drop a whole frame when
  * full (RS ADR-0035), nor the file export queue, which waits (RS ADR-0041). A capture outside a session, and a
  * synchronous capture, behave as Wait.

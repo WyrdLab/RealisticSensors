@@ -5,9 +5,9 @@
 // than the one "current" when the export runs (RealisticSensors.Sink.LandedFrameCarriesItsOwnStamp,
 // .RecordsFromCubeFrame), or a frame whose decode state changed while it was in flight
 // (RealisticSensors.Segmentation.FrameTables.*). The RGB one, the thermal one and a second one each for segmentation, depth and optical
-// flow also fake their readback QUEUE, so the base's rendezvous decides when a frame exports
+// flow, and of the cube, also fake their readback QUEUE, so the base's rendezvous decides when a frame exports
 // (RealisticSensors.CameraSensor.CaptureTimeSettings.*, RealisticSensors.Segmentation.CaptureTimeSettings.*,
-// RealisticSensors.Depth.OnWorker.*, RealisticSensors.OpticalFlow.OnWorker.*, RealisticSensors.Thermal.OnWorker.*), and can lose a capture's settings copies,
+// RealisticSensors.Depth.OnWorker.*, RealisticSensors.OpticalFlow.OnWorker.*, RealisticSensors.Thermal.OnWorker.*, RealisticSensors.CubeSensor.OnWorker.*), and can lose a capture's settings copies,
 // so its export refuses the frame (.RefusedFrameIsLost.*, .OnWorker.NoCopyIsLost).
 #pragma once
 
@@ -115,11 +115,13 @@ public:
     int32 FaceSide = 0;
 
 protected:
-    virtual FSensorAsyncReadback::EFramePollVerdict PollFaceForFrame(int32 Face, int64 Frame, TArray<FColor>& OutPixels,
+    virtual FSensorAsyncReadback::EFramePollVerdict PollFaceForFrame(int32 Face, int64 Frame, FSensorReadbackFrame& OutFrame,
         FSensorTimingInfo& OutTimingInfo) override
     {
         if (Frame != LandedFrame) { return FSensorAsyncReadback::EFramePollVerdict::Pending; }
-        OutPixels.Init(FColor(10 * (Face + 1), 20, 30, 0), FaceSide * FaceSide);
+        TArray<FColor> Pixels;
+        Pixels.Init(FColor(10 * (Face + 1), 20, 30, 0), FaceSide * FaceSide);
+        OutFrame = RealisticSensorsTests::MakeLdrReadbackFrame(Pixels, FaceSide, FaceSide);
         OutTimingInfo = FaceTiming[Face];
         return FSensorAsyncReadback::EFramePollVerdict::Matched;
     }
@@ -318,6 +320,100 @@ struct FTestQueuedCapture
                 return Inner();
             };
         }
+    }
+};
+
+/** FTestQueuedCapture for the cube: six fake face queues, landed together (Land) or not (FailFace). */
+struct FTestQueuedFaces : FTestQueuedCapture
+{
+    static constexpr int32 NumFaces = 6;
+    FTestFakeReadbackQueue FaceQueues[NumFaces];
+    /** The raster every face lands at. */
+    int32 LandedSide = 0;
+    /** (face, frame) pairs whose poll finds nothing although the frame was decided. */
+    TArray<TPair<int32, int64>> DoesNotPoll;
+    /** (face, frame) pairs that poll with half their bytes. */
+    TArray<TPair<int32, int64>> LandsShort;
+
+    void Enqueue(const FSensorTimingInfo& TimingInfo)
+    {
+        CapturedTimings.Add(TimingInfo.FrameNumber, TimingInfo);
+        for (FTestFakeReadbackQueue& Queue : FaceQueues)
+        {
+            Queue.Add(TimingInfo.FrameNumber, /*bLanded*/ bSynchronousFlushLands && TimingInfo.bSynchronous);
+        }
+    }
+
+    /** Frame lands on all six faces. */
+    void Land(int64 Frame)
+    {
+        for (FTestFakeReadbackQueue& Queue : FaceQueues)
+        {
+            for (FReadbackEntrySnapshot& Entry : Queue.Entries)
+            {
+                if (Entry.Frame == Frame) { Entry.bComplete = true; }
+            }
+        }
+    }
+
+    /** Frame's copy of one face failed. */
+    void FailFace(int32 Face, int64 Frame)
+    {
+        for (FReadbackEntrySnapshot& Entry : FaceQueues[Face].Entries)
+        {
+            if (Entry.Frame == Frame) { Entry.bComplete = Entry.bFailed = true; }
+        }
+    }
+};
+
+/** A cube driven by the REAL capture, rendezvous, gather, frame worker and delivery, over FTestQueuedFaces' fake queues
+ *  and raw poll: it renders nothing (RealisticSensors.CubeSensor.OnWorker.*). */
+UCLASS()
+class UTestQueuedCubeSensor : public USceneCaptureCubeSensor
+{
+    GENERATED_BODY()
+
+public:
+    FTestQueuedFaces Queued;
+
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
+    /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
+    bool HoldsOwnCopy(int64 Frame) const { return CapturedOutputs.Contains(Frame); }
+    /** Every pixel of Frame's landed Face. */
+    static FColor PixelOf(int32 Face, int64 Frame) { return FColor(10 * (Face + 1), static_cast<uint8>(Frame), 30, 0); }
+    virtual void OnRecordingSessionEnded() override { Super::OnRecordingSessionEnded(); }   // public, as a camera sensor's
+
+protected:
+    virtual void CaptureFaces(const FSensorTimingInfo& TimingInfo) override { Queued.Enqueue(TimingInfo); }
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
+    {
+        for (int32 Face = 0; Face < FTestQueuedFaces::NumFaces; ++Face)
+        {
+            Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FaceQueues[Face]), FaceSlotName(Face), true});
+        }
+    }
+    virtual void RecordFrameSettings(int64 Frame) override
+    {
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { return; }
+        Super::RecordFrameSettings(Frame);
+    }
+    virtual FSensorAsyncReadback::EFramePollVerdict PollFaceForFrame(int32 Face, int64 Frame, FSensorReadbackFrame& OutFrame,
+        FSensorTimingInfo& OutTimingInfo) override
+    {
+        const FSensorTimingInfo* Own = Queued.CapturedTimings.Find(Frame);
+        if (!Own || Queued.DoesNotPoll.Contains(TPair<int32, int64>(Face, Frame))) { return FSensorAsyncReadback::EFramePollVerdict::Missed; }
+        TArray<FColor> Pixels;
+        Pixels.Init(PixelOf(Face, Frame), Queued.LandedSide * Queued.LandedSide);
+        OutFrame = RealisticSensorsTests::MakeLdrReadbackFrame(Pixels, Queued.LandedSide, Queued.LandedSide);
+        if (Queued.LandsShort.Contains(TPair<int32, int64>(Face, Frame))) { OutFrame.Bytes.SetNum(OutFrame.Bytes.Num() / 2); }
+        OutTimingInfo = *Own;
+        return FSensorAsyncReadback::EFramePollVerdict::Matched;
+    }
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
+    {
+        const bool bGathered = Super::GatherFrame(Frame, OutCompute);
+        Queued.NoteGathered(Frame.Frame, OutCompute);
+        return bGathered;
     }
 };
 

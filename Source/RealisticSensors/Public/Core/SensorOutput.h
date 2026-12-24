@@ -131,8 +131,7 @@ struct REALISTICSENSORS_API FSensorOutput
     /**
      * Build ONE per-frame image record of Sensor (MakeFrameImageRecord) and hand it to the
      * sensor's sinks: the one way a sensor emits an image, for both sensor bases —
-     * FSensorFramePipeline's delivery calls it, and so does the one sensor with images that is not on the
-     * pipeline (USceneCaptureCubeSensor's faces). The caller moves its pixels
+     * FSensorFramePipeline's delivery calls it, for a camera sensor and for the cube. The caller moves its pixels
      * into Payload (FSensorPayload::MakeLdr / MakeHdr); one payload may be emitted under several
      * channels without a copy. Camera is the camera the image was taken with AT CAPTURE, unset
      * for an image that is not one camera's view (FSensorOutputRecord::CameraIntrinsics).

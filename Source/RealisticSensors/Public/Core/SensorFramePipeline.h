@@ -164,7 +164,8 @@ using FSensorFrameCompute = TUniqueFunction<FSensorFrameOutput()>;
 
 /**
  * What a sensor supplies to its FSensorFramePipeline: what only the sensor knows. Every function is called on the game
- * thread, by the sensor's own pipeline. UCameraSensorBase implements it for every camera sensor.
+ * thread, by the sensor's own pipeline. UCameraSensorBase implements it for every camera sensor, USceneCaptureCubeSensor
+ * for itself.
  */
 class ISensorFrameSource
 {

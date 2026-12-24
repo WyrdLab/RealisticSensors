@@ -945,8 +945,8 @@ void UCameraSensorBase::OnExportPathChanged()
     // otherwise complete and write under the new path with stale frame
     // numbers (the "frame 64 in the new session" symptom). Reset() rebuilds
     // each managed readback in place with its original dimensions; subclass
-    // readbacks (ThermalDataAsyncReadback, InstanceAsyncReadback, the
-    // per-face cube readbacks) are covered automatically via the registry.
+    // readbacks (ThermalDataAsyncReadback, InstanceAsyncReadback) are
+    // covered automatically via the registry.
     for (FSensorAsyncReadback* Readback : ManagedReadbacks)
     {
         if (Readback)

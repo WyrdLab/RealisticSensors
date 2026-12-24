@@ -290,16 +290,15 @@ const TArray<FName>& FSensorOutput::ResolveSinks(ISensorInterface& Sensor, const
     // before the sensor closes its session) emits to its OWN list from then on.
     // FIXME: so part of the TAIL of a sensor detached mid-session goes to the wrong list. What it
     // captured in the session and exports after its mode was written is drained AFTER the change.
-    // Every record of a camera frame carries the list it was captured under (UCameraSensorBase's
+    // Every record of a frame on the shared pipeline carries the list it was captured under (its
     // per-frame settings, FSensorFrameSettings: the images and metadata of RGB, depth, optical flow
-    // with its .flo, segmentation and thermal, and the DVS's source RGB, event files, visualization
+    // with its .flo, segmentation, thermal and the cube, and the DVS's source RGB, event files, visualization
     // and metadata), so those go to the session's list. Still resolved HERE, after the change, and
     // handed to the sensor's own list — "files" by default, though the session's list may not hold
     // it, and never the session's other sinks: every sensor's final sensor_config.json,
-    // segmentation's instance_map.json, the IMU table's closing record, the DVS diagnostic table's
-    // closing record, and the cube sensor's faces and metadata (its own rendezvous, no per-frame
-    // copy). Frames captured in a session belong to that session's sinks: the proper version
-    // resolves every record of a frame from the list it was CAPTURED under (the cube is left), and
+    // segmentation's instance_map.json, the IMU table's closing record and the DVS diagnostic table's
+    // closing record. Frames captured in a session belong to that session's sinks: the proper version
+    // resolves every record of a frame from the list it was CAPTURED under, and
     // the session's own records from the session's (or the sensor closes its session before its
     // mode changes).
     const FSensorModeOwner ByMode = FSensorInterfaceUtils::FindOwnerByMode(SensorObj);

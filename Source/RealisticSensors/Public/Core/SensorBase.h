@@ -128,8 +128,8 @@ public:
 
     virtual FOnSensorCaptureComplete& OnCaptureCompleteDelegate() override { return OnCaptureComplete; }
 
-    /** Kept, and stated in sensor_config.json (`backlog_policy`); nothing of LiDAR, the IMU or the cube acts on it
-     *  (they have no stage the policy governs). */
+    /** Kept, and stated in sensor_config.json (`backlog_policy`); nothing of LiDAR or the IMU acts on it
+     *  (they have no stage the policy governs). The cube hands it to its frame pipeline instead. */
     virtual void SetSessionBacklogPolicy(ESensorBacklogPolicy Policy) override { SessionBacklogPolicy = Policy; }
     virtual ESensorBacklogPolicy GetSessionBacklogPolicy() const override { return SessionBacklogPolicy; }
 
@@ -228,7 +228,7 @@ protected:
      * (FReadbackRendezvous::StatsToJson) — `final`, `frames_captured`, `frames_exported`,
      * `frames_unaccounted`, `files_skipped`, `export_waits`, `export_wait_ms` — less the ones
      * that describe readback queues, which this sensor has none of. Every field, always. A
-     * subclass adds its own counts (the IMU: rows), or returns the account of a rendezvous it
+     * subclass adds its own counts (the IMU: rows), or returns the account of a frame pipeline it
      * owns instead (the cube).
      * Tests: RealisticSensors.SensorBase.SessionStats.NonCameraLifecycle,
      * RealisticSensors.Export.Queue.NonCameraSkippedFileIsCounted.

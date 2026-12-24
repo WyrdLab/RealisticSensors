@@ -718,8 +718,8 @@ protected:
     /**
      * Async readbacks owned by this sensor (raw pointers — non-owning). The
      * base class registers ``AsyncReadback`` automatically; subclasses with
-     * extra readbacks (ThermalDataAsyncReadback, InstanceAsyncReadback, the
-     * per-face cube readbacks) call ``RegisterManagedReadback`` after their
+     * extra readbacks (ThermalDataAsyncReadback, InstanceAsyncReadback)
+     * call ``RegisterManagedReadback`` after their
      * own ``Initialize()`` and ``UnregisterManagedReadback`` before their
      * own ``Shutdown()``. Lifecycle hooks (``OnExportPathChanged``,
      * ``SetFrameCounter``) iterate this list and call ``Reset()`` on each

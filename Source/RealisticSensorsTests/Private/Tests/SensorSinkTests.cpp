@@ -2445,8 +2445,8 @@ bool FRSSinkDVSDiagnosticRowsTest::RunTest(const FString& Parameters)
 // builder the camera base uses (FSensorOutput::EmitFrameImage), each in the channel its file was
 // always written to ("<Subfolder>_<Face>"), with NO camera — the sensor as configured is not one
 // pinhole (its sensor_config says "cubemap"). Each face's pixels are seeded with the face's own
-// value, so a face that lands in another face's channel shows. The face step is driven directly:
-// a readback needs a renderer.
+// value, so a face that lands in another face's channel shows. The real gather, computing and delivery run;
+// the poll is the seam (UTestPolledCubeSensor): a readback needs a renderer.
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSSinkCubeFrameRecordsTest,
@@ -2459,12 +2459,13 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_cube"));
 
     constexpr int32 Res = 8;
-    USceneCaptureCubeSensor* Cube = NewObject<USceneCaptureCubeSensor>(Fx.HostActor);
+    UTestPolledCubeSensor* Cube = NewObject<UTestPolledCubeSensor>(Fx.HostActor);
     Cube->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     const FString OutDir = SinkTestDir() / TEXT("CubeFrame");
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
     Cube->GetCommonSettings().OutputPath = OutDir;   // absolute: used as-is
     Cube->FaceResolution = Res;
+    Cube->FaceSide = Res;
     Cube->Outputs = FImageOutputConfig(true, TEXT("rgb"), EImageExportFormat::JPG, 83);
     Fx.HostActor->AddInstanceComponent(Cube);
     Cube->RegisterComponent();
@@ -2480,22 +2481,19 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
     };
     constexpr int32 NumFaces = UE_ARRAY_COUNT(Want);
 
-    // One frame as ExportFaceFrame writes it once the six faces polled: each face's image, then
-    // the frame's metadata naming the files.
-    auto ExportFrame = [Cube, Res, NumFaces](const FSensorTimingInfo& Timing)
+    // One frame as its capture records it and the rendezvous hands it on once the six faces landed: gathered, computed
+    // on the frame worker, and delivered at once: each face's image, then the frame's metadata naming the files.
+    auto ExportFrame = [](UTestPolledCubeSensor& Sensor, const FSensorTimingInfo& Timing)
     {
-        TArray<FString> Manifest;
-        for (int32 Face = 0; Face < NumFaces; ++Face)
-        {
-            Cube->FacePixels[Face].Init(FColor(10 * (Face + 1), 20, 30, 0), Res * Res);   // as a readback leaves it
-        }
-        for (int32 Face = 0; Face < NumFaces; ++Face)
-        {
-            const FString File = Cube->ExportFaceImage(Face, Timing);
-            if (!File.IsEmpty()) { Manifest.Add(File); }
-        }
-        Cube->ExportFrameMetadata(Timing, Manifest);
-        return Manifest;
+        Sensor.LandedFrame = Timing.FrameNumber;
+        for (FSensorTimingInfo& Face : Sensor.FaceTiming) { Face = Timing; }
+        Sensor.GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);
+        FReadbackFrame Frame;
+        Frame.Frame = Timing.FrameNumber;
+        Frame.TimingInfo = Timing;
+        const bool bGathered = Sensor.GetFramePipelineForTest().GatherAndSubmitFrame(Frame);
+        Sensor.GetFramePipelineForTest().FlushFrameWorker();
+        return bGathered;
     };
     auto CheckFaces = [this, &Want, NumFaces](const TCHAR* Pass, const TArray<FSensorOutputRecord>& Images)
     {
@@ -2517,15 +2515,14 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
     {
         Cube->GetCommonSettings().Sinks = { Fake.Name };
         const FSensorTimingInfo Timing = MakeTiming(7, 7000000123);
-        const TArray<FString> Manifest = ExportFrame(Timing);
+        TestTrue(TEXT("[fake] the frame was exported"), ExportFrame(*Cube, Timing));
 
         const TArray<FSensorOutputRecord> Images = ImagesOf(Fake->Records);
         CheckImageRecords(*this, TEXT("fake"), *Cube, Fx.HostActor, Images, Want, Timing, Res, Res, /*bExpectCamera*/ false);
         CheckFaces(TEXT("fake"), Images);
-        TestEqual(TEXT("[fake] no file sink listed: the file manifest is empty"), Manifest.Num(), 0);
         bool bOk = false;
         const TSet<FString> Listed = MetadataFiles(bOk);
-        TestTrue(TEXT("[fake] the metadata record's output_files parses and is empty"), bOk && Listed.Num() == 0);
+        TestTrue(TEXT("[fake] no file sink listed: the metadata record's output_files parses and is empty"), bOk && Listed.Num() == 0);
         TestTrue(TEXT("[fake] the export queue is idle"), FSensorExportUtils::FlushPendingExports(10.0f));
         const TArray<FString> OnDisk = FilesUnder(OutDir);
         TestEqual(FString::Printf(TEXT("[fake] a list without \"files\" writes NO face image (found: %s)"),
@@ -2537,7 +2534,7 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
         Fake->Records.Reset();
         Cube->GetCommonSettings().Sinks = { Fake.Name, FName(RS::FileSinkName) };
         const FSensorTimingInfo Timing = MakeTiming(8, 8000000456);
-        const TArray<FString> Manifest = ExportFrame(Timing);
+        TestTrue(TEXT("[fake+files] the frame was exported"), ExportFrame(*Cube, Timing));
 
         const TArray<FSensorOutputRecord> Images = ImagesOf(Fake->Records);
         CheckImageRecords(*this, TEXT("fake+files"), *Cube, Fx.HostActor, Images, Want, Timing, Res, Res, /*bExpectCamera*/ false);
@@ -2559,7 +2556,7 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
     }
 
     // ---- landed later: the frame's six faces polled ticks after its capture ----
-    // ExportFaceFrame is given a frame NUMBER and nothing else: the timing is the one that
+    // The gather is given a frame number and THIS tick's timing: the frame's own is the one that
     // travelled with face 0's pixels. A cube whose poll hands back frame 7 must stamp every record
     // with frame 7's number and face 0's times.
     {
@@ -2572,7 +2569,15 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
         Polled->Outputs = FImageOutputConfig(true, TEXT("rgb"), EImageExportFormat::JPG, 83);
         Fx.HostActor->AddInstanceComponent(Polled);
         Polled->RegisterComponent();
-        USceneCaptureCubeSensor* AsCube = Polled;
+        auto Gather = [Polled](int64 FrameNumber)
+        {
+            FReadbackFrame Frame;
+            Frame.Frame = FrameNumber;
+            Frame.TimingInfo = MakeTiming(11, 11000000789);   // the tick that exports it
+            const bool bGathered = Polled->GetFramePipelineForTest().GatherAndSubmitFrame(Frame);
+            Polled->GetFramePipelineForTest().FlushFrameWorker();
+            return bGathered;
+        };
 
         const FSensorTimingInfo Landed = MakeTiming(7, 7000000123);
         for (int32 Face = 0; Face < NumFaces; ++Face)
@@ -2582,7 +2587,8 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
         }
         Polled->LandedFrame = 7;
         Fake->Records.Reset();
-        AsCube->ExportFaceFrame(7);
+        Polled->GetFramePipelineForTest().RecordFrame(7);
+        TestTrue(TEXT("[landed later] frame 7 was exported"), Gather(7));
 
         const TArray<FSensorOutputRecord> Images = ImagesOf(Fake->Records);
         CheckImageRecords(*this, TEXT("landed later"), *Polled, Fx.HostActor, Images, Want, Landed, Res, Res, /*bExpectCamera*/ false);
@@ -2592,7 +2598,8 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
 
         Fake->Records.Reset();
         AddExpectedMessagePlain(TEXT("did not poll decided frame"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-        AsCube->ExportFaceFrame(8);   // not landed: nothing (and a Warning: the rendezvous decided it)
+        Polled->GetFramePipelineForTest().RecordFrame(8);
+        TestFalse(TEXT("[landed later] a frame that did not poll is refused"), Gather(8));   // and a Warning: the rendezvous decided it
         TestEqual(TEXT("[landed later] a frame that did not poll emits nothing"), Fake->Records.Num(), 0);
     }
 

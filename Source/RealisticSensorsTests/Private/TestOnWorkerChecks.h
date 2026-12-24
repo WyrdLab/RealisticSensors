@@ -1,8 +1,8 @@
 // The checks every sensor on the shared frame pipeline passes the same way (RS ADR-0049): its frames computed by a pool
 // thread and delivered at its next capture change nothing but WHEN a frame's records reach the sinks. Each is a template
 // over a KIT, what differs between the sensors, and is run as one automation test per sensor
-// (Tests/DepthFlowOnWorkerTests.cpp, Tests/ThermalOnWorkerTests.cpp, Tests/FramePipelineTests.cpp, whose headers say what
-// each check pins).
+// (Tests/DepthFlowOnWorkerTests.cpp, Tests/ThermalOnWorkerTests.cpp, Tests/FramePipelineTests.cpp,
+// Tests/CubeOnWorkerTests.cpp, whose headers say what each check pins).
 //
 // A kit gives:
 //   FSensor          the sensor, with FTestQueuedCapture's seams as `Queued` (TestPolledSensors.h), GetRendezvous(),
@@ -129,6 +129,25 @@ namespace OnWorkerChecks
         return FString::Join(Out, TEXT(" "));
     }
 
+    /** The image channels of one frame of S, in the order they are written: its Outputs'. */
+    template <typename SensorType>
+    TArray<FString> ChannelsOf(const SensorType& S)
+    {
+        TArray<FString> Out;
+        if constexpr (std::is_base_of_v<USceneCaptureCubeSensor, SensorType>)
+        {
+            for (const TCHAR* Face : { TEXT("PosX"), TEXT("NegX"), TEXT("PosY"), TEXT("NegY"), TEXT("PosZ"), TEXT("NegZ") })
+            {
+                Out.Add(FString::Printf(TEXT("%s_%s"), *S.Outputs.Subfolder, Face));
+            }
+        }
+        else
+        {
+            for (const auto& Output : S.Outputs) { Out.Add(Output.Subfolder); }
+        }
+        return Out;
+    }
+
     /** What FrameRecords gives for Frames written whole, in order, with S's Outputs as they are. */
     template <typename SensorType>
     FString WholeFrames(const SensorType& S, const TArray<int64>& Frames)
@@ -136,7 +155,7 @@ namespace OnWorkerChecks
         TArray<FString> Out;
         for (const int64 Frame : Frames)
         {
-            for (const auto& Output : S.Outputs) { Out.Add(FString::Printf(TEXT("%lld:%s"), Frame, *Output.Subfolder)); }
+            for (const FString& Channel : ChannelsOf(S)) { Out.Add(FString::Printf(TEXT("%lld:%s"), Frame, *Channel)); }
             Out.Add(FString::Printf(TEXT("%lld:metadata"), Frame));
         }
         return FString::Join(Out, TEXT(" "));
