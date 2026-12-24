@@ -58,6 +58,7 @@
 #include "../TestWorldHelpers.h"
 #include "../TestExportAccess.h"
 #include "../TestCameraSensor.h"
+#include "../TestFrameWorkerOwner.h"
 #include "Api/SensorApiSubsystem.h"
 #include "Async/Async.h"
 #include "CameraSensors/DVS/DVSSensor.h"
@@ -437,8 +438,9 @@ bool FRSExportQueueSkipCountedTest::RunTest(const FString& Parameters)
 // A refused file of a sensor without readback queues is counted for that sensor
 // ----------------------------------------------------------------------------
 //
-// A LiDAR writing one point file a frame, in a world session of three captures; the queue is
-// held full during the second for longer than the game thread waits. The LiDAR had no
+// A LiDAR writing one point file a frame, in a world session of three captures. A frame's file is
+// submitted when the frame is delivered, at the start of the next capture; the queue is held full
+// while the second frame is, for longer than the game thread waits. The LiDAR had no
 // session_stats: the file was in the session's exports_skipped and nowhere else.
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -480,14 +482,22 @@ bool FRSExportQueueNonCameraSkipCountedTest::RunTest(const FString& Parameters)
     }
     const FString SensorDir = Lidar->GetExportBasePath();
 
-    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // frame 0: room in the queue
-    if (!TestTrue(TEXT("precondition: the queue is held full"), Full.Hold(1, /*WaitSeconds*/ 0.05))) { WS->StopRecording(); return false; }
+    auto Computed = [Lidar]()
+    {
+        return FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Lidar->GetFramePipelineForTest().GetFrameWorkerForTest(), 10.0);
+    };
+    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // captures frame 0
+    bool bComputed = Computed();
+    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // delivers frame 0: room in the queue; captures frame 1
+    bComputed &= Computed();
+    if (!TestTrue(TEXT("precondition: each frame was computed before the next capture"), bComputed)
+        || !TestTrue(TEXT("precondition: the queue is held full"), Full.Hold(1, /*WaitSeconds*/ 0.05))) { WS->StopRecording(); return false; }
     AddExpectedErrorPlain(TEXT("Export skipped - queue full (1 pending) after the game thread waited"),
         EAutomationExpectedErrorFlags::Contains, 1);
-    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // frame 1: waited, then refused
-    Full.ReleaseAll();
-    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // frame 2: room again
+    RealisticSensorsTests::TickWorld(Fx.World, Step);                    // delivers frame 1: waited, then refused; captures frame 2
+    Full.ReleaseAll();                                                   // the session's end delivers frame 2: room again
 
+    AddExpectedMessagePlain(TEXT("LOST DATA this session"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedErrorPlain(FString::Printf(TEXT("session '%s' LOST 1 file(s)"), Session),
         EAutomationExpectedErrorFlags::Contains, 1);
     const TSharedPtr<FJsonObject> Stop = Call(Api, TEXT("stop_recording"));

@@ -128,8 +128,8 @@ public:
 
     virtual FOnSensorCaptureComplete& OnCaptureCompleteDelegate() override { return OnCaptureComplete; }
 
-    /** Kept, and stated in sensor_config.json (`backlog_policy`); nothing of LiDAR or the IMU acts on it
-     *  (they have no stage the policy governs). The cube hands it to its frame pipeline instead. */
+    /** Kept, and stated in sensor_config.json (`backlog_policy`); nothing of the IMU acts on it (it has no
+     *  stage the policy governs). The cube and the LiDAR hand it to their frame pipeline instead. */
     virtual void SetSessionBacklogPolicy(ESensorBacklogPolicy Policy) override { SessionBacklogPolicy = Policy; }
     virtual ESensorBacklogPolicy GetSessionBacklogPolicy() const override { return SessionBacklogPolicy; }
 
@@ -210,7 +210,8 @@ protected:
     /** Captures of the session: PerformCapture calls on the initialized sensor. */
     int64 SessionFramesCaptured = 0;
     /** ...of which ProcessCapture handed a frame to export (it returned true). As for a camera,
-     *  HANDED to export: a file of the frame the queue then refused is in SessionExports. */
+     *  HANDED to export: a file of the frame the queue then refused is in SessionExports. A sensor with a
+     *  frame pipeline (the cube, the LiDAR) writes its pipeline's count instead. */
     int64 SessionFramesExported = 0;
     /** True from the session's end to the next session start, init or reroute: until then the
      *  numbers are not a session's (readers treat them as unknown). */
@@ -228,8 +229,9 @@ protected:
      * (FReadbackRendezvous::StatsToJson) — `final`, `frames_captured`, `frames_exported`,
      * `frames_unaccounted`, `files_skipped`, `export_waits`, `export_wait_ms` — less the ones
      * that describe readback queues, which this sensor has none of. Every field, always. A
-     * subclass adds its own counts (the IMU: rows), or returns the account of a frame pipeline it
-     * owns instead (the cube).
+     * subclass adds its own counts (the IMU: rows), returns the account of a frame pipeline it
+     * owns instead (the cube), or keeps these keys with its pipeline's counts in them and adds the
+     * frame worker's three (the LiDAR).
      * Tests: RealisticSensors.SensorBase.SessionStats.NonCameraLifecycle,
      * RealisticSensors.Export.Queue.NonCameraSkippedFileIsCounted.
      */

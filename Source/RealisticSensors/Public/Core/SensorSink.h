@@ -164,7 +164,7 @@ enum class ESensorDataEncoding : uint8
                                 // beam and the normal in RADIANS, [0, pi/2] (0 = head-on); then whole
                                 // numbers: class id, the session's instance id (unsigned, not saturated),
                                 // the laser channel, and the point's colour r, g, b, a 0..255. A frame with
-                                // no return is the header line alone. ULiDARSensor::ExportPointCloudCSV.
+                                // no return is the header line alone. ULiDARSensor::ComputeFrame.
     // ---- optical flow (UOpticalFlowSensor) -------------------------------------------------
     FlowMiddleburyFlo,          // Binary. Middlebury .flo: float32 202021.25 ("PIEH"), int32 width, int32
                                 // height, then width x height pairs of float32 (dx, dy), row-major, top row

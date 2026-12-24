@@ -241,6 +241,7 @@
 #include "Misc/AutomationTest.h"
 #include "../ActorNameTestHelpers.h"
 #include "../TestRpcHelpers.h"
+#include "../TestLiDARSensor.h"
 #include "../TestWorldHelpers.h"
 #include "Api/SensorApiSubsystem.h"
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"
@@ -351,9 +352,10 @@ struct FRSThermalLabelsTestAccess
     }
 };
 
-/** ULiDARSensor's automation fence for these tests (its friend): the last frame's points, and the ray work of a capture. */
+/** ULiDARSensor's automation fence for these tests (its friend): the ray work of a capture, and its points. */
 struct FRSLiDARLabelsTestAccess
 {
+    /** The points of the last Cast: a capture hands its own over (UTestLiDARSensor::HandedOver). */
     static const TArray<FLiDARPoint>& Points(const ULiDARSensor* Lidar) { return Lidar->FramePoints; }
 
     /** One whole revolution of Rays rays (Rotating mode's pattern, 0 to 360 degrees). */
@@ -473,7 +475,7 @@ namespace
 
         ULiDARSensor* AddLidar(const TCHAR* Name, AActor* Host = nullptr, ESensorControlMode Mode = ESensorControlMode::Manual)
         {
-            ULiDARSensor* L = Make<ULiDARSensor>(Name, Host, Mode);
+            ULiDARSensor* L = Make<UTestLiDARSensor>(Name, Host, Mode);   // keeps the points it hands over
             L->bShowScanPreview = false;
             L->LabelConfig.bEnableSemanticLabels = true;
             L->RegisterComponent();
@@ -601,7 +603,7 @@ namespace
         Lidar->PerformCapture(First);
         Lidar->PerformCapture(FSensorTimingInfo::AtCapture(1, 0.1, First.CaptureEndNs));
         TMap<int32, int32> Classes;
-        for (const FLiDARPoint& P : FRSLiDARLabelsTestAccess::Points(Lidar)) { ++Classes.FindOrAdd(P.ClassID); }
+        for (const FLiDARPoint& P : CastChecked<UTestLiDARSensor>(Lidar)->HandedOver) { ++Classes.FindOrAdd(P.ClassID); }
         return Classes;
     }
 
@@ -609,7 +611,7 @@ namespace
     TMap<int32, int32> ClassesOnBox(const ULiDARSensor* Lidar, const FVector& Direction)
     {
         TMap<int32, int32> Classes;
-        for (const FLiDARPoint& P : FRSLiDARLabelsTestAccess::Points(Lidar))
+        for (const FLiDARPoint& P : CastChecked<UTestLiDARSensor>(Lidar)->HandedOver)
         {
             if (FVector::DotProduct(P.Position.GetSafeNormal(), Direction) > 0.9) { ++Classes.FindOrAdd(P.ClassID); }
         }

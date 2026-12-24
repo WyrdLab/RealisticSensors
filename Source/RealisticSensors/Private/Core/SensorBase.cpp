@@ -156,10 +156,10 @@ bool USensorBase::PerformCapture(const FSensorTimingInfo& TimingInfo)
     LastTimingInfo = CaptureTimingInfo;
     CurrentFrameNumber = CaptureTimingInfo.FrameNumber;
 
-    // Subclass capture logic. Every file it submits — a LiDAR's point clouds, any subclass's
-    // frame metadata — is this sensor's in the session's account (session_stats `files_skipped`,
-    // the camera base's rule; RS ADR-0041). A subclass with an account of its own (the cube's
-    // rendezvous) opens its scope inside this one, and the innermost counts.
+    // Subclass capture logic. Every file it submits — the IMU's frame metadata — is this sensor's
+    // in the session's account (session_stats `files_skipped`, the camera base's rule; RS ADR-0041).
+    // A subclass with an account of its own (the frame pipeline's rendezvous: the cube, the LiDAR)
+    // opens its scope inside this one, and the innermost counts.
     ++SessionFramesCaptured;
     bool bSuccess = false;
     {
@@ -366,7 +366,7 @@ void USensorBase::ExportFrameMetadata(const FSensorTimingInfo& TimingInfo, const
     PopulateFrameMetadata(TimingInfo, Builder);
 
     // Entries are relative to the export folder: each is what an emitted record's
-    // GetRelativeFilePath said (a cube face, a LiDAR point file; the IMU lists none).
+    // GetRelativeFilePath said (the IMU lists none).
     for (const FString& RelativePath : OutputFiles)
     {
         Builder.AddOutputFile(RelativePath);

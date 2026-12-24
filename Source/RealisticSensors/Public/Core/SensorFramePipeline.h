@@ -13,9 +13,9 @@
 //     off the thread   its computing runs on the frame worker (TSensorFrameWorker)
 //     a capture later  it is DELIVERED on the game thread: its records to the sinks, its live view, its metadata
 //
-//   A frame that no readback queue holds (the DVS's, whose frames come back from its event generator) skips the
-//   pairing: the sensor gathers it itself and hands its computing over (TakeFrameSettings, SubmitFrameCompute). The
-//   delivery, the order, the flush points and the account are the same.
+//   A frame that no readback queue holds (the DVS's, whose frames come back from its event generator; the LiDAR's,
+//   whose rays are cast inside its capture) skips the pairing: the sensor gathers it itself and hands its computing
+//   over (TakeFrameSettings, SubmitFrameCompute). The delivery, the order and the flush points are the same.
 //
 //   The class is no UObject and nothing of it is reflected. Everything runs on the game thread but a frame's
 //   computing, which obeys the frame worker's rule (SensorFrameWorker.h).
@@ -103,9 +103,9 @@ struct FSensorFrameSettings
 
 /** One record a frame emits, built by the frame's computing on the frame worker and handed to the sinks when
  *  the frame is delivered: an image (FSensorOutput::EmitFrameImage) or, with a DataEncoding, a data file
- *  (FSensorOutput::EmitFrameData: the DVS's event files). Every field of that call but the record identity and the
- *  sink list, which are the frame's capture-time settings (FSensorFrameOutput::Settings). Plain values and a
- *  thread-safe payload: made on any thread, emitted on the game thread. */
+ *  (FSensorOutput::EmitFrameData: the DVS's event files, the LiDAR's point files). Every field of that call but the
+ *  record identity and the sink list, which are the frame's capture-time settings (FSensorFrameOutput::Settings).
+ *  Plain values and a thread-safe payload: made on any thread, emitted on the game thread. */
 struct FSensorFrameRecord
 {
     explicit FSensorFrameRecord(FSensorPayloadRef InPayload) : Payload(MoveTemp(InPayload)) {}
@@ -118,8 +118,11 @@ struct FSensorFrameRecord
      *  deferred, FSensorPayload::MakeDeferredBinary / MakeDeferredText). */
     FSensorPayloadRef Payload;
     /** None: an image, and the fields below say how. Anything else: a data record of that encoding, and the fields
-     *  below are not read. */
+     *  below are not read, but for bAllowEmpty. */
     ESensorDataEncoding DataEncoding = ESensorDataEncoding::None;
+    /** A data record: no bytes IS its data (FSensorOutput::EmitFrameData's bAllowEmpty: a LiDAR frame with no point is
+     *  an empty .bin and .label file). false: a record with no bytes is refused. An image ignores it. */
+    bool bAllowEmpty = false;
     /** What the pixels mean; of Payload's kind. */
     ESensorPixelEncoding Encoding = ESensorPixelEncoding::None;
     /** The file sink's encoding. */
@@ -165,7 +168,7 @@ using FSensorFrameCompute = TUniqueFunction<FSensorFrameOutput()>;
 /**
  * What a sensor supplies to its FSensorFramePipeline: what only the sensor knows. Every function is called on the game
  * thread, by the sensor's own pipeline. UCameraSensorBase implements it for every camera sensor, USceneCaptureCubeSensor
- * for itself.
+ * and ULiDARSensor each for itself.
  */
 class ISensorFrameSource
 {
@@ -321,8 +324,8 @@ public:
 
     /**
      * Hand one computing to the frame worker: the rendezvous's gathered frames go through it, and so does a sensor that
-     * gathers its own (the DVS). At the worker's cap it first waits for the oldest frame and delivers it ("wait", testbed
-     * perf 3d decision 4: nothing is lost; counted, GetFrameWorkerWaitStats). The computing runs after every one submitted
+     * gathers its own (the DVS, the LiDAR). At the worker's cap it first waits for the oldest frame and delivers it ("wait",
+     * testbed perf 3d decision 4: nothing is lost; counted, GetFrameWorkerWaitStats). The computing runs after every one submitted
      * before it, and its output is delivered in that order, with Settings as its capture-time settings.
      * @param Frame     The frame's number: the worker's key.
      * @param Settings  The frame's capture-time settings, taken (TakeFrameSettings) or copied: what its delivery emits with.
@@ -425,7 +428,8 @@ public:
      *  @return true when either holds a frame. */
     bool HoldsUndeliveredFrame();
 
-    /** The per-session rendezvous state and account: a sensor whose frames are in no queue counts them here (the DVS).
+    /** The per-session rendezvous state and account: a sensor whose frames are in no queue counts them here
+     *  (the DVS, the LiDAR).
      *  @return The rendezvous. */
     FReadbackRendezvous& GetRendezvous() { return Rendezvous; }
 

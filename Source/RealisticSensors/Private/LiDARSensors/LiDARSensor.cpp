@@ -134,6 +134,10 @@ void ULiDARSensor::SetRecommendedDefaults()
 
 void ULiDARSensor::InitializeSensor()
 {
+    // A sensor initialized again while it runs starts its counts and Warnings again below: what is in flight goes out
+    // before that. Nothing is, at a first init.
+    Pipeline.FlushFrameWorker();
+
     // Apply preset if assigned.
     // NOTE: BEFORE the base initializes: the base writes sensor_config.json, which must describe
     // the scan this sensor makes (`scan_config` beside `preset`). A sensor that joins a running
@@ -210,6 +214,10 @@ void ULiDARSensor::InitializeSensor()
 
 void ULiDARSensor::TeardownSensor()
 {
+    // The frames in the frame worker go out first, under the identity their capture recorded, before the export queue
+    // is flushed (USensorBase::TeardownSensor).
+    Pipeline.FlushFrameWorker();
+
     // Scan preview cleanup
     if (PreviewNiagaraComponent)
     {
@@ -261,8 +269,26 @@ void ULiDARSensor::FollowLabelSwitch()
     }
 }
 
+void ULiDARSensor::SetFrameCounter(int64 NewValue)
+{
+    Pipeline.FlushFrameWorker();   // the frames in flight have their own numbers: they go out first
+    CurrentFrameNumber = NewValue;
+}
+
+void ULiDARSensor::OnExportPathChanged()
+{
+    if (bIsInitialized)
+    {
+        Pipeline.FlushFrameWorker();   // captured for the old folder: out first, under the folder their capture recorded
+    }
+    Super::OnExportPathChanged();   // a new account, and sensor_config.json at the new path
+}
+
 void ULiDARSensor::OnRecordingSessionStarted()
 {
+    // A frame captured before the session belongs to none, or to an earlier one: out now, before the account and the
+    // once-per-session Warnings start again.
+    Pipeline.FlushFrameWorker();
     Super::OnRecordingSessionStarted();
 
     // A refused label join is asked again once per session (its Error and its Warning then once per session, as the
@@ -277,6 +303,52 @@ void ULiDARSensor::OnRecordingSessionStarted()
     // A session's files depend on nothing an earlier session did (the header's REPEATABILITY):
     // the scan starts again, and with it the noise stream and the instance ids.
     ResetScanState();
+}
+
+void ULiDARSensor::OnRecordingSessionEnded()
+{
+    if (!bIsInitialized)
+    {
+        return;
+    }
+    // Nothing captures for the session again: everything in the frame worker goes out, with room made in the export queue
+    // before each frame.
+    Pipeline.FlushFrameWorker(/*bRoomPerFrame*/ true);
+    Pipeline.LogSessionEnd();
+    Super::OnRecordingSessionEnded();   // the final session_stats: after the flush, which they count
+}
+
+void ULiDARSensor::ResetSessionStats()
+{
+    Super::ResetSessionStats();
+    Pipeline.ResetSession();
+}
+
+TSharedRef<FJsonObject> ULiDARSensor::SessionStatsToJson() const
+{
+    // The base's object, so its seven keys keep their names, their order and their meaning, with the values the pipeline
+    // counted:
+    // - frames_exported: the base counts captures that returned true, and a capture whose frame the backlog policy
+    //   dropped, or that was refused, returns true.
+    // - the export queue's: every file of a frame is submitted at its delivery, and the pipeline opens its own export
+    //   account there, inside the base's (the innermost counts). The base's own is added, so a file submitted
+    //   under it is never left out.
+    // Setting a key that is there keeps its place.
+    TSharedRef<FJsonObject> Root = Super::SessionStatsToJson();
+    const FReadbackRendezvous& Rendezvous = Pipeline.GetRendezvous();
+    const FReadbackRendezvous::FStats& Stats = Rendezvous.GetStats();
+    auto Int = [](int64 V) { return MakeShared<FJsonValueNumber>(static_cast<double>(V)); };
+    Root->SetField(TEXT("frames_exported"), Int(Stats.FramesExported));
+    Root->SetField(TEXT("frames_unaccounted"), Int(Rendezvous.FramesUnaccounted()));
+    Root->SetField(TEXT("files_skipped"), Int(SessionExports.FilesSkipped + Stats.Exports.FilesSkipped));
+    Root->SetField(TEXT("export_waits"), Int(SessionExports.Waits + Stats.Exports.Waits));
+    Root->SetNumberField(TEXT("export_wait_ms"), SessionExports.WaitMs + Stats.Exports.WaitMs);
+    // The frame worker's three, as every sensor on the pipeline writes them (FSensorFramePipeline::SessionStatsToJson).
+    const FSensorFrameWorkerWaitStats Waits = Pipeline.GetFrameWorkerWaitStats();
+    Root->SetNumberField(TEXT("frame_worker_waits"), static_cast<double>(Waits.Waits));
+    Root->SetNumberField(TEXT("frame_worker_wait_ms"), Waits.WaitSeconds * 1000.0);
+    Root->SetNumberField(TEXT("frames_dropped_by_policy"), static_cast<double>(Stats.FramesDroppedByPolicy));
+    return Root;
 }
 
 void ULiDARSensor::ResetScanState()
@@ -349,7 +421,12 @@ bool ULiDARSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo)
 {
     check(IsInGameThread());
 
-    // The labels switch first, before the traces: a write that reached no code of RS (a Blueprint set, C++, a sequencer
+    // What the frame worker finished since the last capture goes out first, in frame order; then this capture is counted.
+    // No queue to make room in (GatherReadbackSlots): MakeRoomForCapture only begins the tick.
+    Pipeline.CollectFinishedFrames();
+    Pipeline.MakeRoomForCapture(TimingInfo);
+
+    // Then the labels switch, before the traces: a write that reached no code of RS (a Blueprint set, C++, a sequencer
     // track) takes effect here. Every capture route (Manual, every frame, fixed step; a world's or a controller's
     // session, or a caller's own PerformCapture) reaches the sensor's capture only through USensorBase::PerformCapture,
     // which calls this. Switched on, the sensor joins the world's label readers, so the world labels the scene before
@@ -404,8 +481,7 @@ bool ULiDARSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo)
         LastCaptureTransform = GetComponentTransform();
         FrameStartAngle = RotationAngle;   // a zero slice at the scan's current angle
         bSweepComplete = false;
-        ExportFrameMetadata(TimingInfo, ExportOutputs(TimingInfo));
-        FramesExported++;
+        HandOverFrame(TimingInfo);
         return true;
     }
     const float MaxSlice = GetMaxSliceSeconds();
@@ -505,13 +581,11 @@ bool ULiDARSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo)
         DrawDebugPoints(SensorTransform);
     }
 
-    // 6. Export
-    TArray<FString> OutputFiles = ExportOutputs(TimingInfo);
+    // 6. Hand the frame over (must happen before sweep finalization: the copy its metadata is made of holds this
+    //    frame's sweep_id and accumulated time)
+    HandOverFrame(TimingInfo);
 
-    // 7. Metadata (must happen before sweep finalization so sweep_id is correct)
-    ExportFrameMetadata(TimingInfo, OutputFiles);
-
-    // 8. Finalize sweep after metadata export
+    // 7. Finalize sweep
     if (bSweepComplete)
     {
         CurrentSweepID++;
@@ -523,9 +597,79 @@ bool ULiDARSensor::ProcessCapture(const FSensorTimingInfo& TimingInfo)
         }
     }
 
-    FramesExported++;
-
+    // The scan was made: true whether the frame was handed over, dropped by the session's backlog policy or refused
+    // (HandOverFrame counts each), so OnCaptureComplete fires for every one.
     return true;
+}
+
+void ULiDARSensor::HandOverFrame(const FSensorTimingInfo& TimingInfo)
+{
+    const int64 Frame = TimingInfo.FrameNumber;
+    Pipeline.RecordFrame(Frame);
+
+    // Everything the frame's files and metadata are made of, now: they are built and emitted while later captures run.
+    // Tests: RealisticSensors.LiDAR.OnWorker.SettingsChangedInFlightDoNotReachTheFrame, .MetadataSweepIsTheCaptures.
+    FLiDARFrameInput Input;
+    Input.Timing = TimingInfo;
+    Input.Points = MoveTemp(FramePoints);   // so each capture's scan allocates its array anew
+    Input.Outputs = Outputs;
+    FLiDARFrameDescription& Description = Input.Description;
+    Description.CaptureTransform = LastCaptureTransform;
+    Description.PointCount = LastPointCount;
+    Description.SweepID = CurrentSweepID;
+    Description.bSweepComplete = bSweepComplete;
+    Description.ScanMode = ScanConfig.ScanMode;
+    Description.Channels = ScanConfig.Channels;
+    Description.MaxRangeCm = ScanConfig.MaxRange;
+    Description.RotationFrequency = ScanConfig.RotationFrequency;
+    Description.IntegrationPeriod = ScanConfig.IntegrationPeriod;
+    Description.StartAngle = FrameStartAngle;
+    Description.SliceSeconds = LastSliceSeconds;
+    Description.IntegrationElapsed = SweepAccumTime;
+
+    // The session's "drop" policy (RS ADR-0049 decision 6): with no room in the frame worker once its finished frames
+    // are delivered, the WHOLE frame is dropped, its number not reused.
+    // NOTE: decided here, AFTER the rays, and not at the capture's start: the rotation, the sweep, the index the noise is
+    // drawn from and the session's instance ids (given in first-hit order) have advanced as if this frame had been
+    // written, so every frame that IS written equals the one a session without a drop writes. A drop decided before
+    // the rays would save their time, and could change the instance ids of the frames after it.
+    // A synchronous capture is never dropped. Tests: RealisticSensors.LiDAR.OnWorker.DropLeavesTheOtherFramesAsTheyWere,
+    // .SynchronousIsNeverDropped.
+    if (Pipeline.GetBacklogPolicy() == ESensorBacklogPolicy::Drop && !TimingInfo.bSynchronous && !Pipeline.MakeFrameWorkerRoom(1))
+    {
+        UE_LOG(LogRealisticSensors, Verbose,
+            TEXT("LiDARSensor '%s': frame %lld dropped whole by the session's backlog policy \"drop\" (the frame worker is full)"),
+            *GetSensorName(), Frame);
+        Pipeline.ReleaseFrame(Frame);
+        Pipeline.GetRendezvous().NoteDroppedByPolicy(1);
+        return;
+    }
+
+    // A frame with no capture-time copy (an Error), or one the worker refused, is not counted as exported: it shows as
+    // frames_unaccounted. Test: RealisticSensors.LiDAR.OnWorker.AccountAddsUp.
+    FSensorFrameSettings Settings;
+    if (Pipeline.TakeFrameSettings(Frame, Settings, /*bKeepSettings*/ false) &&
+        Pipeline.SubmitFrameCompute(Frame, MoveTemp(Settings), MakeFrameCompute(MoveTemp(Input))))
+    {
+        Pipeline.GetRendezvous().NoteExportedWithoutQueues(1, /*bAtSessionEnd*/ false);
+    }
+    if (TimingInfo.bSynchronous)
+    {
+        Pipeline.FlushFrameWorker();   // the caller asked for the frame inside the call
+    }
+}
+
+FSensorFrameSettings ULiDARSensor::MakeFrameSettings()
+{
+    return FSensorFrameSettings::FromSensor(*this);
+}
+
+bool ULiDARSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
+{
+    UE_LOG(LogRealisticSensors, Error,
+        TEXT("LiDARSensor '%s': asked to gather frame %lld, but no readback queue holds a LiDAR frame"),
+        *GetSensorName(), Frame.Frame);
+    return false;
 }
 
 // ============================================================================
@@ -1059,63 +1203,62 @@ void ULiDARSensor::UpdateScanPreview(const FTransform& SensorTransform)
 }
 
 // ============================================================================
-// Export
+// Computing (frame worker)
 // ============================================================================
 
-// Each output is ONE data record per frame (RS ADR-0040 step 4), emitted by the function every
-// sensor's data files go through (FSensorOutput::EmitFrameData — this sensor is a USensorBase),
-// tagged with what its bytes are: the sinks resolved for this sensor take it, and the "files"
-// sink writes the file this sensor used to write itself, with the same bytes at the same path.
-// Nothing here writes a file. The returned entries are the frame's output_files: the files the
-// file sink took. Test: RealisticSensors.Sink.RecordsFromLiDARFrame.
-TArray<FString> ULiDARSensor::ExportOutputs(const FSensorTimingInfo& TimingInfo)
+// Each makes one output's contents from the frame's own points: no UObject, no member of the sensor.
+namespace LiDARFrameFiles
 {
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_LiDAR_ExportOutputs);
-    TArray<FString> OutputFiles;
-
-    for (const FLiDAROutputConfig& Config : Outputs)
+    // CSV: full-fidelity export with all per-point fields
+    FString MakeCsv(const TArray<FLiDARPoint>& Points)
     {
-        if (!Config.IsValid())
+        FString Content = TEXT("x,y,z,nx,ny,nz,intensity,incidence_angle,class_id,instance_id,channel_id,r,g,b,a\n");
+        for (const FLiDARPoint& Pt : Points)
         {
-            continue;
+            Content += FString::Printf(TEXT("%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%u,%d,%d,%d,%d,%d\n"),
+                Pt.Position.X / 100.0f,
+                -Pt.Position.Y / 100.0f,
+                Pt.Position.Z / 100.0f,
+                Pt.Normal.X,
+                -Pt.Normal.Y,
+                Pt.Normal.Z,
+                Pt.Intensity,
+                Pt.IncidenceAngle,
+                Pt.ClassID,
+                Pt.InstanceID,
+                Pt.ChannelID,
+                Pt.Color.R, Pt.Color.G, Pt.Color.B, Pt.Color.A);
         }
-
-        FString FilePath;
-        switch (Config.OutputType)
-        {
-            case ELiDAROutputType::PointCloudBin:
-                FilePath = ExportPointCloudBin(Config.Subfolder, TimingInfo);
-                break;
-            case ELiDAROutputType::PointCloudCSV:
-                FilePath = ExportPointCloudCSV(Config.Subfolder, TimingInfo);
-                break;
-            case ELiDAROutputType::SemanticLabels:
-                FilePath = ExportSemanticLabels(Config.Subfolder, TimingInfo);
-                break;
-        }
-
-        if (!FilePath.IsEmpty())
-        {
-            OutputFiles.Add(FilePath);
-        }
+        return Content;
     }
 
-    return OutputFiles;
+    // SemanticKITTI .label: uint32 per point (lower 16 = semantic, upper 16 = instance)
+    TArray<uint8> MakeLabels(const TArray<FLiDARPoint>& Points, bool& bOutSaturated)
+    {
+        const int32 NumPoints = Points.Num();
+
+        TArray<uint8> BinaryData;
+        BinaryData.SetNumUninitialized(NumPoints * sizeof(uint32));
+        uint32* LabelPtr = reinterpret_cast<uint32*>(BinaryData.GetData());
+
+        // NOTE: the format's instance field is 16 bits and the session's ids are not: an id above
+        // 65535 is written as 65535 (saturated), never wrapped — masking the low 16 bits turned id
+        // 65536 into 0, which is "no instance", and 65537 into another component's id 1. Said once
+        // per session, when the frame is delivered (OnFrameDelivered); the CSV carries every id whole.
+        // Test: RealisticSensors.LiDAR.Repeat.LabelInstanceIdsSaturate.
+        for (int32 i = 0; i < NumPoints; ++i)
+        {
+            // SemanticKITTI format: lower 16 bits = semantic ID, upper 16 bits = instance ID
+            uint16 Semantic = static_cast<uint16>(Points[i].ClassID);
+            bOutSaturated |= Points[i].InstanceID > MAX_uint16;
+            uint16 Instance = static_cast<uint16>(FMath::Min<uint32>(Points[i].InstanceID, MAX_uint16));
+            LabelPtr[i] = static_cast<uint32>(Semantic) | (static_cast<uint32>(Instance) << 16);
+        }
+        return BinaryData;
+    }
 }
 
 // KITTI binary: N * (x,y,z,intensity) as float32, meters, right-handed
-FString ULiDARSensor::ExportPointCloudBin(const FString& Subfolder, const FSensorTimingInfo& TimingInfo)
-{
-    // NOTE: a frame with zero points (no interval, or no ray returned) is an EMPTY file, not a
-    // missing one: the frame's metadata lists it. A record with no bytes is refused by default,
-    // so this one says that no bytes IS its data (FSensorOutputRecord::bAllowEmpty).
-    // Tests: RealisticSensors.CaptureTime.LiDARZeroIntervalWritesEmptyFrame,
-    // RealisticSensors.Sink.RecordsFromLiDARFrame.
-    return FSensorOutput::EmitFrameData(*this, TimingInfo, Subfolder, TEXT("bin"),
-        FSensorPayload::MakeBinary(EncodeKittiBin(FramePoints)), ESensorDataEncoding::LidarPointsKittiBin,
-        /*bAllowEmpty*/ true);
-}
-
 TArray<uint8> ULiDARSensor::EncodeKittiBin(const TArray<FLiDARPoint>& Points)
 {
     int32 NumPoints = Points.Num();
@@ -1137,67 +1280,90 @@ TArray<uint8> ULiDARSensor::EncodeKittiBin(const TArray<FLiDARPoint>& Points)
     return BinaryData;
 }
 
-// CSV: full-fidelity export with all per-point fields
-FString ULiDARSensor::ExportPointCloudCSV(const FString& Subfolder, const FSensorTimingInfo& TimingInfo)
+// Each output is ONE data record per frame (RS ADR-0040 step 4), tagged with what its bytes are, and emitted by the
+// pipeline's delivery through the function every sensor's data files go through (FSensorOutput::EmitFrameData): the
+// sinks resolved for this sensor at the capture take it, and the "files" sink writes the file. Nothing here writes one.
+// Test: RealisticSensors.Sink.RecordsFromLiDARFrame.
+FSensorFrameOutput ULiDARSensor::ComputeFrame(FLiDARFrameInput&& Input)
 {
-    FString Content = TEXT("x,y,z,nx,ny,nz,intensity,incidence_angle,class_id,instance_id,channel_id,r,g,b,a\n");
-    for (const FLiDARPoint& Pt : FramePoints)
-    {
-        Content += FString::Printf(TEXT("%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%u,%d,%d,%d,%d,%d\n"),
-            Pt.Position.X / 100.0f,
-            -Pt.Position.Y / 100.0f,
-            Pt.Position.Z / 100.0f,
-            Pt.Normal.X,
-            -Pt.Normal.Y,
-            Pt.Normal.Z,
-            Pt.Intensity,
-            Pt.IncidenceAngle,
-            Pt.ClassID,
-            Pt.InstanceID,
-            Pt.ChannelID,
-            Pt.Color.R, Pt.Color.G, Pt.Color.B, Pt.Color.A);
-    }
+    TRACE_CPUPROFILER_EVENT_SCOPE(RS_LiDAR_ComputeFrame);
+    FSensorFrameOutput Output;
+    Output.Timing = Input.Timing;
+    TSharedRef<FLiDARFrameResult, ESPMode::ThreadSafe> Result = MakeShared<FLiDARFrameResult, ESPMode::ThreadSafe>();
+    Result->Description = Input.Description;
 
-    return FSensorOutput::EmitFrameData(*this, TimingInfo, Subfolder, TEXT("csv"),
-        FSensorPayload::MakeText(MoveTemp(Content)), ESensorDataEncoding::LidarPointsCsv);
+    // NOTE: a frame with zero points (no interval, or no ray returned) is an EMPTY .bin and .label file, not a
+    // missing one: the frame's metadata lists it. A record with no bytes is refused by default, so these two say that
+    // no bytes IS their data (FSensorFrameRecord::bAllowEmpty). The CSV always holds its header.
+    // Tests: RealisticSensors.CaptureTime.LiDARZeroIntervalWritesEmptyFrame, RealisticSensors.Sink.RecordsFromLiDARFrame.
+    auto Add = [&Output](const FLiDAROutputConfig& Config, const TCHAR* Extension, FSensorPayloadRef Payload,
+        ESensorDataEncoding Encoding, bool bAllowEmpty)
+    {
+        FSensorFrameRecord& Record = Output.Records.Emplace_GetRef(MoveTemp(Payload));
+        Record.Channel = Config.Subfolder;
+        Record.Extension = Extension;
+        Record.DataEncoding = Encoding;
+        Record.bAllowEmpty = bAllowEmpty;
+    };
+    for (const FLiDAROutputConfig& Config : Input.Outputs)
+    {
+        if (!Config.IsValid())
+        {
+            continue;
+        }
+        switch (Config.OutputType)
+        {
+            case ELiDAROutputType::PointCloudBin:
+                Add(Config, TEXT("bin"), FSensorPayload::MakeBinary(EncodeKittiBin(Input.Points)),
+                    ESensorDataEncoding::LidarPointsKittiBin, /*bAllowEmpty*/ true);
+                break;
+            case ELiDAROutputType::PointCloudCSV:
+                Add(Config, TEXT("csv"), FSensorPayload::MakeText(LiDARFrameFiles::MakeCsv(Input.Points)),
+                    ESensorDataEncoding::LidarPointsCsv, /*bAllowEmpty*/ false);
+                break;
+            case ELiDAROutputType::SemanticLabels:
+                Add(Config, TEXT("label"),
+                    FSensorPayload::MakeBinary(LiDARFrameFiles::MakeLabels(Input.Points, Result->bLabelIdsSaturated)),
+                    ESensorDataEncoding::LidarLabelsSemanticKitti, /*bAllowEmpty*/ true);
+                break;
+        }
+    }
+    Output.Extension = Result;
+    return Output;
 }
 
-// SemanticKITTI .label: uint32 per point (lower 16 = semantic, upper 16 = instance)
-FString ULiDARSensor::ExportSemanticLabels(const FString& Subfolder, const FSensorTimingInfo& TimingInfo)
+FSensorFrameCompute ULiDARSensor::MakeFrameCompute(FLiDARFrameInput&& Input)
 {
-    int32 NumPoints = FramePoints.Num();
+    return [Input = MoveTemp(Input)]() mutable { return ComputeFrame(MoveTemp(Input)); };
+}
 
-    TArray<uint8> BinaryData;
-    BinaryData.SetNumUninitialized(NumPoints * sizeof(uint32));
-    uint32* LabelPtr = reinterpret_cast<uint32*>(BinaryData.GetData());
+// ============================================================================
+// Delivery (game thread: at a later capture or a flush; inside a synchronous capture)
+// ============================================================================
 
-    // NOTE: the format's instance field is 16 bits and the session's ids are not: an id above
-    // 65535 is written as 65535 (saturated), never wrapped — masking the low 16 bits turned id
-    // 65536 into 0, which is "no instance", and 65537 into another component's id 1. Said once
-    // per session; the CSV carries every id whole.
-    // Test: RealisticSensors.LiDAR.Repeat.LabelInstanceIdsSaturate.
-    bool bSaturated = false;
-    for (int32 i = 0; i < NumPoints; ++i)
-    {
-        // SemanticKITTI format: lower 16 bits = semantic ID, upper 16 bits = instance ID
-        uint16 Semantic = static_cast<uint16>(FramePoints[i].ClassID);
-        bSaturated |= FramePoints[i].InstanceID > MAX_uint16;
-        uint16 Instance = static_cast<uint16>(FMath::Min<uint32>(FramePoints[i].InstanceID, MAX_uint16));
-        LabelPtr[i] = static_cast<uint32>(Semantic) | (static_cast<uint32>(Instance) << 16);
-    }
-    if (bSaturated && !bWarnedLabelSaturated)
+void ULiDARSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
+{
+    DeliveringResult = static_cast<const FLiDARFrameResult*>(Output.Extension.Get());
+    Pipeline.EmitFrameMetadata(Output.Timing, OutputFiles,
+        [this, &Output](FSensorMetadataBuilder& Builder) { PopulateFrameMetadata(Output.Timing, Builder); });
+    DeliveringResult = nullptr;
+}
+
+void ULiDARSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
+{
+    const FLiDARFrameResult* Result = static_cast<const FLiDARFrameResult*>(Output.Extension.Get());
+    checkf(Result, TEXT("ULiDARSensor: a delivered frame without its result"));
+    FramesExported++;
+
+    if (Result->bLabelIdsSaturated && !bWarnedLabelSaturated)
     {
         bWarnedLabelSaturated = true;
         UE_LOG(LogRealisticSensors, Warning,
             TEXT("LiDARSensor '%s': frame %lld has instance ids above 65535, which the .label format's 16-bit "
                  "instance field cannot hold: they are written as 65535 (saturated) there. The CSV output "
                  "carries the full ids. Further frames of this session are silent."),
-            *GetSensorName(), TimingInfo.FrameNumber);
+            *GetSensorName(), Output.Timing.FrameNumber);
     }
-
-    return FSensorOutput::EmitFrameData(*this, TimingInfo, Subfolder, TEXT("label"),
-        FSensorPayload::MakeBinary(MoveTemp(BinaryData)), ESensorDataEncoding::LidarLabelsSemanticKitti,
-        /*bAllowEmpty*/ true);   // as the .bin
 }
 
 // ============================================================================
@@ -1286,32 +1452,36 @@ void ULiDARSensor::PopulateFrameMetadata(
     const FSensorTimingInfo& TimingInfo,
     FSensorMetadataBuilder& Builder) const
 {
+    // The delivered frame's own values, never the sensor's now: a later capture has moved the scan on.
+    checkf(DeliveringResult, TEXT("ULiDARSensor::PopulateFrameMetadata outside a frame's delivery"));
+    const FLiDARFrameDescription& Frame = DeliveringResult->Description;
+
     Super::PopulateFrameMetadata(TimingInfo, Builder);
 
     // Override pose with our stored capture-time transform for consistency
-    Builder.SetPose(LastCaptureTransform);
+    Builder.SetPose(Frame.CaptureTransform);
 
     TSharedPtr<FJsonObject> LiDARObj = MakeShared<FJsonObject>();
-    LiDARObj->SetNumberField(TEXT("point_count"), LastPointCount);
-    LiDARObj->SetNumberField(TEXT("channels"), ScanConfig.Channels);
-    LiDARObj->SetNumberField(TEXT("max_range_m"), ScanConfig.MaxRange / 100.0f);
+    LiDARObj->SetNumberField(TEXT("point_count"), Frame.PointCount);
+    LiDARObj->SetNumberField(TEXT("channels"), Frame.Channels);
+    LiDARObj->SetNumberField(TEXT("max_range_m"), Frame.MaxRangeCm / 100.0f);
 
     // Sweep tracking (present for all modes)
-    LiDARObj->SetNumberField(TEXT("sweep_id"), CurrentSweepID);
-    LiDARObj->SetBoolField(TEXT("sweep_complete"), bSweepComplete);
+    LiDARObj->SetNumberField(TEXT("sweep_id"), Frame.SweepID);
+    LiDARObj->SetBoolField(TEXT("sweep_complete"), Frame.bSweepComplete);
 
     // Mode-specific fields
-    switch (ScanConfig.ScanMode)
+    switch (Frame.ScanMode)
     {
         case EScanMode::Rotating:
-            LiDARObj->SetNumberField(TEXT("rotation_angle_start_deg"), FrameStartAngle);
+            LiDARObj->SetNumberField(TEXT("rotation_angle_start_deg"), Frame.StartAngle);
             LiDARObj->SetNumberField(TEXT("rotation_angle_end_deg"),
-                FrameStartAngle + ScanConfig.RotationFrequency * 360.0f * LastSliceSeconds);
-            LiDARObj->SetNumberField(TEXT("rotation_frequency_hz"), ScanConfig.RotationFrequency);
+                Frame.StartAngle + Frame.RotationFrequency * 360.0f * Frame.SliceSeconds);
+            LiDARObj->SetNumberField(TEXT("rotation_frequency_hz"), Frame.RotationFrequency);
             break;
         case EScanMode::NonRepetitive:
-            LiDARObj->SetNumberField(TEXT("integration_elapsed_s"), SweepAccumTime);
-            LiDARObj->SetNumberField(TEXT("integration_period_s"), ScanConfig.IntegrationPeriod);
+            LiDARObj->SetNumberField(TEXT("integration_elapsed_s"), Frame.IntegrationElapsed);
+            LiDARObj->SetNumberField(TEXT("integration_period_s"), Frame.IntegrationPeriod);
             break;
         case EScanMode::SolidState:
             // No additional fields needed — every frame is self-contained

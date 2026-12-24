@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Core/SensorBase.h"
+#include "Core/SensorFramePipeline.h"
 #include "LiDARSensors/LiDARTypes.h"
 #include "Core/SensorOutputTypes.h"
 #include "UObject/ObjectKey.h"
@@ -38,9 +39,14 @@ enum class EPreviewColorMode : uint8
  *   3. ParallelFor: LineTraceSingleByChannel per beam, then the hits in RAY order
  *   4. Apply noise (range jitter, ray drop) to each hit, from its own seeded draws
  *   5. Debug visualization
- *   6. Export enabled outputs (KITTI bin, CSV, labels)
- *   7. Export frame metadata (incl. sweep_id, sweep_complete)
- *   8. Finalize sweep (increment sweep_id, reset accumulators)
+ *   6. Hand the frame over: its points, its Outputs and what its metadata says of it
+ *      (FLiDARFrameInput), taken before the sweep is finalized
+ *   7. Finalize sweep (increment sweep_id, reset accumulators)
+ *   Then, through the frame pipeline (FSensorFramePipeline, RS ADR-0049):
+ *   8. A pool thread builds the contents of the enabled outputs (KITTI bin, CSV, labels): ComputeFrame
+ *   9. The game thread emits them, then the frame's metadata (incl. sweep_id, sweep_complete), at
+ *      the sensor's next capture or flush once they are built; a synchronous capture does it before
+ *      it returns
  *
  * UNITS:
  *   Internal: centimeters (Unreal units)
@@ -75,7 +81,7 @@ enum class EPreviewColorMode : uint8
  *   Tests: RealisticSensors.LiDAR.Repeat.*
  */
 UCLASS(ClassGroup = "RealisticSensors", meta = (BlueprintSpawnableComponent))
-class REALISTICSENSORS_API ULiDARSensor : public USensorBase
+class REALISTICSENSORS_API ULiDARSensor : public USensorBase, public ISensorFrameSource
 {
     GENERATED_BODY()
 
@@ -181,13 +187,15 @@ public:
     //~ Statistics (read-only at runtime)
     //~ ========================================================================
 
-    /** Frames this sensor handed to its outputs since InitializeSensor (not reset by a session
-     *  start), empty frames included. Blueprint only. */
+    /** Frames whose files this sensor handed to its sinks since InitializeSensor (not reset by a
+     *  session start), empty frames included. A frame counts when it is delivered: at a capture after
+     *  its own, inside a synchronous capture, or wherever the frame worker is flushed (a session start
+     *  or end, a path change, SetFrameCounter, a shutdown). Blueprint only. */
     UPROPERTY(BlueprintReadOnly, Category = "Realistic Sensors")
     int64 FramesExported = 0;
 
-    /** Points in the last frame, after the noise model's drops; 0 for an empty frame. Blueprint
-     *  only. */
+    /** Points in the last captured frame, after the noise model's drops; 0 for an empty frame. Set
+     *  inside the capture, whether or not the frame has been delivered. Blueprint only. */
     UPROPERTY(BlueprintReadOnly, Category = "Realistic Sensors")
     int32 LastPointCount = 0;
 
@@ -266,7 +274,7 @@ public:
     /**
      * The bytes of a KITTI `.bin` point file: per point x, y, z, intensity as float32, metres,
      * right-handed (Unreal Y negated). Public and static only so the automation tests can drive
-     * the exact bytes ExportPointCloudBin writes (as UDVSSensor::EncodeEventsToEvt2).
+     * the exact bytes a frame's computing writes (ComputeFrame), as UDVSSensor::EncodeEventsToEvt2.
      * Test: RealisticSensors.LiDAR.KittiBin.BytesMatchTheFormat.
      *
      * @param Points  The points, sensor-local (cm, Unreal's left-handed axes), in the order
@@ -277,21 +285,136 @@ public:
      */
     static TArray<uint8> EncodeKittiBin(const TArray<FLiDARPoint>& Points);
 
+    // ========================================================================
+    // Frame pipeline
+    // ========================================================================
+
+    /** The session's backlog policy governs the LiDAR's frame worker stage (FSensorFramePipeline). */
+    virtual void SetSessionBacklogPolicy(ESensorBacklogPolicy Policy) override { Pipeline.SetBacklogPolicy(Policy); }
+    virtual ESensorBacklogPolicy GetSessionBacklogPolicy() const override { return Pipeline.GetBacklogPolicy(); }
+    /** The frames dropped whole under the session's Drop policy.
+     *  @return That count, this session's. */
+    virtual int64 GetFramesDroppedByBacklogPolicy() const override { return Pipeline.GetFramesDroppedByPolicy(); }
+
+    /** Test seam: the sensor's pipeline, for a test that delivers what is in flight or reads the account.
+     *  @return The pipeline. */
+    FSensorFramePipeline& GetFramePipelineForTest() { return Pipeline; }
+
+    /** Test seam: the sensor's pipeline, read only.
+     *  @return The pipeline. */
+    const FSensorFramePipeline& GetFramePipelineForTest() const { return Pipeline; }
+
 protected:
     virtual void InitializeSensor() override;
     virtual void TeardownSensor() override;
     virtual bool ProcessCapture(const FSensorTimingInfo& TimingInfo) override;
-    /** A session starts the scan again: see REPEATABILITY in the class comment. */
+    /** Delivers the frames in the frame worker, which have their own numbers, then sets the counter. */
+    virtual void SetFrameCounter(int64 NewValue) override;
+    /** Delivers the frames in the frame worker under the old path, then the base's. */
+    virtual void OnExportPathChanged() override;
+    /** Delivers the frames in the frame worker, which belong to no session that is starting; then a
+     *  session starts the scan again: see REPEATABILITY in the class comment. */
     virtual void OnRecordingSessionStarted() override;
+    /** Delivers every frame still in flight, then the base makes the session's account final and
+     *  writes it. */
+    virtual void OnRecordingSessionEnded() override;
+    /** The base's account and the pipeline's, both from zero. */
+    virtual void ResetSessionStats() override;
+    /** The base's seven keys, counted by the pipeline, and the frame worker's three
+     *  (`frame_worker_waits`, `frame_worker_wait_ms`, `frames_dropped_by_policy`). None of a camera's
+     *  other keys: they describe readback queues, and this sensor has none.
+     *  Test: RealisticSensors.LiDAR.OnWorker.SessionStatsHoldTheTenKeys. */
+    virtual TSharedRef<FJsonObject> SessionStatsToJson() const override;
 
     // Metadata
     virtual void PopulateConfigMetadata(FSensorMetadataBuilder& Builder) const override;
+    /** The base's, the frame's own pose and its `lidar` object, from the frame being delivered
+     *  (DeliveringResult): only inside a frame's delivery. */
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo,
         FSensorMetadataBuilder& Builder) const override;
     /** One frame: a session's first capture has no interval, so no slice and no points. */
     virtual FSensorWarmup ComputeWarmup() const override;
 
+    // ISensorFrameSource: what the pipeline asks of the LiDAR.
+    virtual const TCHAR* GetFrameSourceClass() const override { return TEXT("LiDARSensor"); }
+    virtual FString GetFrameSourceName() const override { return GetSensorName(); }
+    /** None: the rays are cast inside the capture, which hands its frame over itself (HandOverFrame). */
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override {}
+    virtual FSensorFrameSettings MakeFrameSettings() override;
+    /** Never asked: the pipeline gathers only what a readback queue holds. Refused, with an Error. */
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
+    /** Emit the frame's metadata, from the frame's own FLiDARFrameResult. */
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    /** Count the frame (FramesExported), and say once per session that its .label ids are saturated. */
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override;
+
+    /** What a frame's metadata says of it: every value PopulateFrameMetadata writes beside the timing,
+     *  copied at the capture before the sweep is finalized. */
+    struct FLiDARFrameDescription
+    {
+        /** The sensor's world transform at the capture. */
+        FTransform CaptureTransform;
+        int32 PointCount = 0;
+        int64 SweepID = 0;
+        bool bSweepComplete = false;
+        /** The scan settings the frame was captured with (ScanConfig). */
+        EScanMode ScanMode = EScanMode::Rotating;
+        int32 Channels = 0;
+        float MaxRangeCm = 0.0f;
+        float RotationFrequency = 0.0f;
+        float IntegrationPeriod = 0.0f;
+        /** The slice the frame labels: its start angle (degrees) and its length (s). */
+        float StartAngle = 0.0f;
+        float SliceSeconds = 0.0f;
+        /** NonRepetitive: the time accumulated in the sweep, this slice included (s). */
+        float IntegrationElapsed = 0.0f;
+    };
+
+    /** What one frame's computing owns, by value: everything its files and its metadata are made of. */
+    struct FLiDARFrameInput
+    {
+        /** The capture's own timing. */
+        FSensorTimingInfo Timing;
+        /** The frame's points, in ray order (moved out of FramePoints). */
+        TArray<FLiDARPoint> Points;
+        /** Outputs, as the frame was captured with them. */
+        TArray<FLiDAROutputConfig> Outputs;
+        FLiDARFrameDescription Description;
+    };
+
+    /** The LiDAR's own part of a computed frame, read at its delivery. */
+    struct FLiDARFrameResult : FSensorFrameExtension
+    {
+        FLiDARFrameDescription Description;
+        /** A .label output holds an instance id above 65535, written as 65535. */
+        bool bLabelIdsSaturated = false;
+    };
+
+    /** One frame's computing, on the frame worker (its rule: SensorFrameWorker.h): the contents of every
+     *  valid output, one record each, in the order of Outputs. Two outputs of one type are two records.
+     *  @param Input  The frame, by value.
+     *  @return Its records and its FLiDARFrameResult. */
+    static FSensorFrameOutput ComputeFrame(FLiDARFrameInput&& Input);
+
+    /** The computing HandOverFrame submits: ComputeFrame over Input. Virtual for the tests alone: one holds a
+     *  frame in the worker, or looks at what was handed over.
+     *  @param Input  The frame, by value.
+     *  @return The computing. */
+    virtual FSensorFrameCompute MakeFrameCompute(FLiDARFrameInput&& Input);
+
+    /** The LiDAR's frames from capture to delivery, with the session's account of them. */
+    FSensorFramePipeline Pipeline{*this};
+
 private:
+    /** The capture's frame, scanned, to the frame worker: FramePoints moved out, the rest copied, before the
+     *  sweep is finalized. Under the session's Drop policy a frame the worker has no room for is dropped
+     *  here, whole. A synchronous capture's frame is delivered before this returns.
+     *  @param TimingInfo  This capture's timing. */
+    void HandOverFrame(const FSensorTimingInfo& TimingInfo);
+
+    /** The result of the frame being delivered, for PopulateFrameMetadata; null outside a delivery. */
+    const FLiDARFrameResult* DeliveringResult = nullptr;
+
     /** The preset ApplyPreset last stamped into this sensor — its ModelName, or the asset's own
      *  name when it has none; empty when the sensor initialized without one. What
      *  sensor_config.json writes as `preset`. */
@@ -332,10 +455,7 @@ private:
     /** The .label saturation test starts a session's ids near 65535 (65536 colliders are not a
      *  unit test): RealisticSensors.LiDAR.Repeat.LabelInstanceIdsSaturate. */
     friend struct FRSLiDARTestAccess;
-    /** Seeds a frame's points and drives ExportOutputs against a recording sink
-     *  (RealisticSensors.Sink.RecordsFromLiDARFrame). */
-    friend class FRSSinkLiDARFrameRecordsTest;
-    /** Reads a frame's points' classes (RealisticSensors.Labels.Readers.Lidar*). */
+    /** Casts rays outside a capture and reads their points' classes (RealisticSensors.Labels.Readers.Lidar*). */
     friend struct FRSLiDARLabelsTestAccess;
 
     /** Everything a scan carries from frame to frame, back to its start: rotation and frame start
@@ -364,6 +484,8 @@ private:
     // Point Buffer
     // ========================================================================
 
+    /** The points of the capture being made: filled by CastRays, read by the previews, and moved out when
+     *  the frame is handed over (HandOverFrame), so empty between captures. */
     TArray<FLiDARPoint> FramePoints;
 
     // ========================================================================
@@ -424,16 +546,6 @@ private:
 
     /** Captures since the session started (or since init): the frame index of the next one. */
     int64 SessionFrameIndex = 0;
-
-    // ========================================================================
-    // Export
-    // ========================================================================
-
-    /** One data record per enabled output (FSensorOutput::EmitFrameData); the frame's output_files. */
-    TArray<FString> ExportOutputs(const FSensorTimingInfo& TimingInfo);
-    FString ExportPointCloudBin(const FString& Subfolder, const FSensorTimingInfo& TimingInfo);
-    FString ExportPointCloudCSV(const FString& Subfolder, const FSensorTimingInfo& TimingInfo);
-    FString ExportSemanticLabels(const FString& Subfolder, const FSensorTimingInfo& TimingInfo);
 
     // ========================================================================
     // Debug Visualization

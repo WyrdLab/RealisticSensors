@@ -43,10 +43,9 @@
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
+#include "../TestLiDARSensor.h"
 #include "../TestSinkFakes.h"
 #include "Components/StaticMeshComponent.h"
-#include "Engine/StaticMesh.h"
-#include "Engine/StaticMeshActor.h"
 #include "Core/SensorExportUtils.h"
 #include "Core/SensorFileSink.h"
 #include "Core/SensorOutput.h"
@@ -80,34 +79,7 @@ namespace
                                TEXT("RealisticSensorsTests"), TEXT("LiDARRepeat"), Leaf);
     }
 
-    /** Four blocking boxes round the origin, 5 m out on +X, +Y, -X, -Y (in that order: the order
-     *  a rotating scan that starts at azimuth 0 first meets them), each tagged with its own class
-     *  (RS_Seg=10, 20, 30, 40) so a point's class says which box it hit. Each is the engine's cube
-     *  mesh scaled to the box: the world labels MESH components from their tags while the LiDAR reads
-     *  labels (RS ADR-0051), as segmentation always did. */
-    struct FBoxScene
-    {
-        TArray<UStaticMeshComponent*> Boxes;
-
-        explicit FBoxScene(UWorld* World)
-        {
-            UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));   // 100 cm, centred
-            const FVector Centres[] = { FVector(500, 0, 0), FVector(0, 500, 0), FVector(-500, 0, 0), FVector(0, -500, 0) };
-            for (int32 i = 0; i < UE_ARRAY_COUNT(Centres); ++i)
-            {
-                AStaticMeshActor* Actor = World->SpawnActor<AStaticMeshActor>(Centres[i], FRotator::ZeroRotator);
-                UStaticMeshComponent* Box = Actor->GetStaticMeshComponent();
-                Box->SetMobility(EComponentMobility::Movable);   // before SetStaticMesh: a Static component refuses it
-                Box->SetStaticMesh(Cube);
-                const FVector Extent = i % 2 == 0 ? FVector(50, 300, 300) : FVector(300, 50, 300);
-                Box->SetWorldScale3D(Extent / 50.0);
-                Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-                Box->SetCollisionResponseToAllChannels(ECR_Block);
-                Actor->Tags.Add(FName(*FString::Printf(TEXT("RS_Seg=%d"), 10 * (i + 1))));
-                Boxes.Add(Box);
-            }
-        }
-    };
+    using RealisticSensorsTests::FBoxScene;
 
     /** A Manual LiDAR at the world origin writing every point format under OutDir. */
     ULiDARSensor* MakeLidar(RealisticSensorsTests::FControllerFixture& Fx, const FString& OutDir, EScanMode Mode)
@@ -164,8 +136,9 @@ namespace
 
     /**
      * One session on an initialized sensor: the session-start hook, then FramesPerSession
-     * captures FrameSeconds apart starting at StartSeconds (the first has no interval). The
-     * folder is emptied first, so everything read back is this session's.
+     * captures FrameSeconds apart starting at StartSeconds (the first has no interval), then the
+     * session-end hook, which delivers what is still in the frame worker. The folder is emptied
+     * first, so everything read back is this session's.
      */
     FSessionFiles RunSession(ULiDARSensor* Lidar, double StartSeconds)
     {
@@ -181,6 +154,7 @@ namespace
             PreviousNs = Timing.CaptureEndNs;
             Lidar->PerformCapture(Timing);
         }
+        static_cast<ISensorInterface*>(Lidar)->OnRecordingSessionEnded();
         FSensorExportUtils::FlushPendingExports(10.0f);
 
         FSessionFiles Files;
@@ -458,6 +432,7 @@ bool FRSLiDARRepeatLabelSaturationTest::RunTest(const FString& Parameters)
         PreviousNs = Timing.CaptureEndNs;
         Lidar->PerformCapture(Timing);
     }
+    Sensor->OnRecordingSessionEnded();   // delivers what is still in the frame worker
     FSensorExportUtils::FlushPendingExports(10.0f);
 
     TSet<int64> CsvIds;

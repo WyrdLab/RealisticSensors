@@ -961,6 +961,7 @@ bool FRSCaptureTimeLiDARSliceCapTest::RunTest(const FString& Parameters)
     // 2 s since the previous capture = 20 revolutions; then 2 s again (the Warning is once).
     TestTrue(TEXT("a long interval still captures"), Lidar->PerformCapture(FSensorTimingInfo::AtCapture(1, 3.0, 1000000000LL)));
     TestTrue(TEXT("...and again"), Lidar->PerformCapture(FSensorTimingInfo::AtCapture(2, 5.0, 3000000000LL)));
+    Lidar->GetFramePipelineForTest().FlushFrameWorker();   // deliver what is still in the frame worker
 
     const TArray<const FSensorOutputRecord*> Metas = Rec->Frames(Lidar->GetCommonSettings().MetadataSubfolder);
     if (TestEqual(TEXT("three frames"), Metas.Num(), 3))
@@ -1031,6 +1032,7 @@ bool FRSCaptureTimeLiDARZeroIntervalTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a second capture at the same world time (no interval) reports captured"),
         Lidar->PerformCapture(FSensorTimingInfo::AtCapture(2, 1.0625, 1062500000LL)));
     TestEqual(TEXT("...with zero points"), Lidar->LastPointCount, 0);
+    Lidar->GetFramePipelineForTest().FlushFrameWorker();   // deliver what is still in the frame worker
     TestEqual(TEXT("three frames exported"), Lidar->FramesExported, static_cast<int64>(3));
     FSensorExportUtils::FlushPendingExports(5.0f);
 
@@ -1128,6 +1130,7 @@ bool FRSCaptureTimeLiDARZeroPointSaidTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("frame 4 (an interval too short for one point) is written, not dropped"),
         Lidar->PerformCapture(FSensorTimingInfo::AtCapture(4, 1.06275, 1062500000LL)));
     TestEqual(TEXT("...with zero points"), Lidar->LastPointCount, 0);
+    Lidar->GetFramePipelineForTest().FlushFrameWorker();   // deliver what is still in the frame worker
     TestEqual(TEXT("five frames exported"), Lidar->FramesExported, static_cast<int64>(5));
     TestEqual(TEXT("five metadata records"), Rec->Frames(Lidar->GetCommonSettings().MetadataSubfolder).Num(), 5);
 
@@ -1135,6 +1138,7 @@ bool FRSCaptureTimeLiDARZeroPointSaidTest::RunTest(const FString& Parameters)
     Sensor->OnRecordingSessionStarted();
     TestTrue(TEXT("session 2, frame 0 is written"), Lidar->PerformCapture(FSensorTimingInfo::AtCapture(0, 2.0, INDEX_NONE)));
     TestTrue(TEXT("session 2, frame 1 (same world time) is written"), Lidar->PerformCapture(FSensorTimingInfo::AtCapture(1, 2.0, 2000000000LL)));
+    Lidar->GetFramePipelineForTest().FlushFrameWorker();   // deliver what is still in the frame worker
     TestEqual(TEXT("seven metadata records in all"), Rec->Frames(Lidar->GetCommonSettings().MetadataSubfolder).Num(), 7);
     Sensor->ShutdownSensor();
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);

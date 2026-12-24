@@ -363,9 +363,10 @@ FString FSensorFramePipeline::EmitFrameRecord(const FSensorTimingInfo& TimingInf
     }
     if (Record.DataEncoding != ESensorDataEncoding::None)
     {
-        // A data file (the DVS's event files): the call their in-tick export made, with the capture-time identity.
+        // A data file (the DVS's event files, the LiDAR's point files): the call their in-tick export made, with the
+        // capture-time identity.
         return FSensorOutput::EmitFrameData(Settings->Identity, Settings->Target, TimingInfo, Record.Channel,
-            Record.Extension, Record.Payload, Record.DataEncoding);
+            Record.Extension, Record.Payload, Record.DataEncoding, Record.bAllowEmpty);
     }
     // An image, with the fields the frame's computing filled (the capture-time raster and camera, the capture-time
     // outputs).

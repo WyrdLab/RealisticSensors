@@ -100,6 +100,7 @@
 #include "../TestWorldHelpers.h"
 #include "../TestThermalClock.h"
 #include "../TestExportAccess.h"
+#include "../TestLiDARSensor.h"
 #include "../TestCameraSensor.h"
 #include "../TestPolledSensors.h"
 #include "../TestDvsGeneratorFakes.h"
@@ -1391,9 +1392,9 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
 //
 // The LiDAR wrote its point files itself. Each is now ONE record per frame — Binary or Text, as
 // its bytes are — tagged with what the bytes are, emitted through the function the camera
-// sensors' data files use too (FSensorOutput::EmitFrameData; the LiDAR is a USensorBase). The
-// export stage is driven with seeded points (no trace runs), and the bytes are written out here
-// by hand from the formats' definitions:
+// sensors' data files use too (FSensorOutput::EmitFrameData; the LiDAR is a USensorBase). Each
+// frame is a synchronous capture handed over with seeded points, computed and delivered by the
+// sensor's own pipeline, and the bytes are written out here by hand from the formats' definitions:
 //   point 0: (100, 200, -50) cm, normal (0, -1, 0), intensity 0.5, incidence 0.25, class 7,
 //            instance 3, channel 5, colour (10, 20, 30, 255)
 //   point 1: (-300, -400, 25) cm, normal (0.6, -0.8, 0), intensity 0.25, incidence 0.125, class 9,
@@ -1413,8 +1414,9 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_lidar"));
 
-    ULiDARSensor* Lidar = NewObject<ULiDARSensor>(Fx.HostActor);
+    UTestLiDARSensor* Lidar = NewObject<UTestLiDARSensor>(Fx.HostActor);
     Lidar->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    Lidar->GetCommonSettings().bExportConfigMetadata = false;   // the frames' records alone
     const FString OutDir = SinkTestDir() / TEXT("LiDARFrame");
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
     Lidar->GetCommonSettings().OutputPath = OutDir;   // absolute: used as-is
@@ -1447,13 +1449,33 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
         FLiDARPoint B;
         B.Position = FVector(-300.0, -400.0, 25.0); B.Normal = FVector(0.6, -0.8, 0.0); B.Intensity = 0.25f; B.Range = 500.6f;
         B.IncidenceAngle = 0.125f; B.ClassID = 9; B.ChannelID = 2; B.InstanceID = 258; B.Color = FColor(1, 2, 3, 4);
-        Lidar->FramePoints = { A, B };
+        Lidar->SeedPoints = TArray<FLiDARPoint>{ A, B };
+    };
+    // One frame, delivered before this returns; its metadata's output_files. Each is its session's first capture, so
+    // the empty scan behind the seeded points is not named in a Warning.
+    ISensorInterface* Sensor = Lidar;   // the lifecycle is protected in the sensor
+    Sensor->InitializeSensor();
+    auto Capture = [this, Lidar, Sensor, &Fake](FSensorTimingInfo Timing)
+    {
+        Sensor->OnRecordingSessionStarted();
+        Timing.IntervalNs = 0;
+        Timing.bSynchronous = true;
+        TestTrue(TEXT("the capture is made"), Lidar->PerformCapture(Timing));
+        TArray<FString> Manifest;
+        const FSensorOutputRecord* Metadata = FindChannel(Fake->Records, *Lidar->GetCommonSettings().MetadataSubfolder);
+        TSharedPtr<FJsonObject> Root;
+        if (TestTrue(TEXT("the frame's metadata came last, and parses"), Metadata && Metadata == &Fake->Records.Last()
+                && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Metadata->Payload->GetText()), Root) && Root.IsValid()))
+        {
+            Root->TryGetStringArrayField(TEXT("output_files"), Manifest);
+        }
+        return Manifest;
     };
     auto BytesOf = [](const void* Data, int32 Size) { return TArray<uint8>(static_cast<const uint8*>(Data), Size); };
     auto CheckFrame = [&](const TCHAR* Pass, const FSensorTimingInfo& Timing, const TArray<uint8>& WantBin,
                           const FString& WantCsv, const TArray<uint8>& WantLabel)
     {
-        if (!TestEqual(FString::Printf(TEXT("[%s] one data record per enabled output"), Pass), Fake->Records.Num(), 3))
+        if (!TestEqual(FString::Printf(TEXT("[%s] one data record per enabled output, and the metadata"), Pass), Fake->Records.Num(), 4))
         {
             return;
         }
@@ -1488,7 +1510,7 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
         Lidar->GetCommonSettings().Sinks = { Fake.Name };
         SeedTwoPoints();
         const FSensorTimingInfo Timing = MakeTiming(7, 7000000123);
-        const TArray<FString> Manifest = Lidar->ExportOutputs(Timing);
+        const TArray<FString> Manifest = Capture(Timing);
 
         CheckFrame(TEXT("fake"), Timing, BytesOf(KittiFloats, sizeof(KittiFloats)), Csv, BytesOf(Labels, sizeof(Labels)));
         TestEqual(TEXT("[fake] no file sink listed: the file manifest is empty"), Manifest.Num(), 0);
@@ -1505,7 +1527,7 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
         Lidar->GetCommonSettings().Sinks = { Fake.Name, FName(RS::FileSinkName) };
         SeedTwoPoints();
         const FSensorTimingInfo Timing = MakeTiming(8, 8000000456);
-        const TArray<FString> Manifest = Lidar->ExportOutputs(Timing);
+        const TArray<FString> Manifest = Capture(Timing);
 
         CheckFrame(TEXT("fake+files"), Timing, BytesOf(KittiFloats, sizeof(KittiFloats)), Csv, BytesOf(Labels, sizeof(Labels)));
         TArray<FString> Relative;
@@ -1533,9 +1555,9 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
     // payload is data, and the file sink writes them as empty FILES; the CSV is its header.
     {
         Fake->Records.Reset();
-        Lidar->FramePoints.Reset();
+        Lidar->SeedPoints = TArray<FLiDARPoint>();
         const FSensorTimingInfo Timing = MakeTiming(9, 9000000789);
-        const TArray<FString> Manifest = Lidar->ExportOutputs(Timing);
+        const TArray<FString> Manifest = Capture(Timing);
 
         CheckFrame(TEXT("no points"), Timing, TArray<uint8>(), CsvHeaderOnly, TArray<uint8>());
         TestEqual(TEXT("[no points] the manifest still lists the three files"), Manifest.Num(), 3);
@@ -1547,6 +1569,7 @@ bool FRSSinkLiDARFrameRecordsTest::RunTest(const FString& Parameters)
         }
     }
 
+    Sensor->ShutdownSensor();
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
     return true;
 }
