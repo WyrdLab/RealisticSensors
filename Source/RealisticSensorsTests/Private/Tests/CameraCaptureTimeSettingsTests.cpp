@@ -22,7 +22,7 @@
 //       folder to P2 (a direct write, which resets no readback): every record of frame 0 goes to A, stamped P1,
 //       and none to B. Frame 1 goes to B, stamped P2, and none to A.
 //   CameraSensor.CaptureTimeSettings.FlowFlo
-//       Optical flow's .flo, which the flow sensor emits itself rather than through the base: frame 0's settings
+//       Optical flow's .flo, a data record rather than an image: frame 0's settings
 //       are recorded with the sink list [A] and folder P1 (what its capture records), then the list is set to [B]
 //       and the folder to P2: frame 0's .flo and its metadata go to A stamped P1, none to B.
 //   CameraSensor.CaptureTimeSettings.NoCopyRefused
@@ -36,7 +36,7 @@
 // delivers at once, FlushFrameWorkerForTest, as the next capture would). The seams are the readback
 // QUEUE and its HDR POLL (UTestPolledRgbSensor, TestPolledSensors.h): under -nullrhi no readback lands, so the
 // test says when a frame has landed. FlowFlo records and exports through the base's test seams instead
-// (RecordFrameSettingsForTest: what PerformCapture records; ExportCapturedFrameForTest: what the rendezvous
+// (RecordFrameSettingsForTest: what PerformCapture records; GatherAndSubmitFrameForTest: what the rendezvous
 // export runs) and the flow sensor's poll (UTestPolledFlowSensor). Every sink is a recording fake: nothing is
 // written to disk.
 //
@@ -300,6 +300,8 @@ bool FRSCaptureTimeSettingsFlowFloTest::RunTest(const FString& Parameters)
     Flow->Outputs = { FOpticalFlowOutputConfig(true, TEXT("flo"), EOpticalFlowOutputType::FlowFLO) };
     Fx.HostActor->AddInstanceComponent(Flow);
     Flow->RegisterComponent();
+    static_cast<UCameraSensorBase*>(Flow)->InitializeSensor();   // public on the base
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFrameWorkerForTest())) { return false; }
 
     Flow->RecordFrameSettingsForTest(0);   // what frame 0's capture records (PerformCapture -> RecordFrameSettings)
 
@@ -313,7 +315,8 @@ bool FRSCaptureTimeSettingsFlowFloTest::RunTest(const FString& Parameters)
     FReadbackFrame Tick;
     Tick.Frame = 0;
     Tick.TimingInfo = Timing(3);
-    TestTrue(TEXT("frame 0's export ran"), Flow->ExportCapturedFrameForTest(0, [Flow, &Tick]() { Flow->ExportReadbackFrame(Tick); }));
+    TestTrue(TEXT("frame 0 was gathered"), Flow->GatherAndSubmitFrameForTest(Tick));
+    Flow->FlushFrameWorkerForTest();
 
     const FSensorOutputRecord* Flo = SinkA->Records.FindByPredicate([](const FSensorOutputRecord& R)
     {

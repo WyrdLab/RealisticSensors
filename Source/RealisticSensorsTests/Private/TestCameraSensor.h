@@ -34,6 +34,19 @@ namespace RealisticSensorsTests
         return Sensor.DeliverCapturedFrameForTest(Frame, MoveTemp(Output));
     }
 
+    /** Gather Frame as the rendezvous's export gathers it, with the sensor's settings as they are now recorded as its
+     *  capture-time copies (RecordFrameSettingsForTest, then GatherAndSubmitFrameForTest), and deliver it at once, as the
+     *  next capture would (FlushFrameWorkerForTest). For an initialized sensor on the frame worker whose poll is the
+     *  test's: under -nullrhi no readback lands.
+     *  @return Whether the frame was gathered (true too when nothing had landed for it). */
+    inline bool ExportThroughFrameWorker(UCameraSensorBase& Sensor, const FReadbackFrame& Frame)
+    {
+        Sensor.RecordFrameSettingsForTest(Frame.Frame);
+        const bool bGathered = Sensor.GatherAndSubmitFrameForTest(Frame);
+        Sensor.FlushFrameWorkerForTest();
+        return bGathered;
+    }
+
     /** Pixels as an Ldr8 readback frame of Width x Height lands (FSensorAsyncReadback::PollRawForFrame's bytes). */
     inline FSensorReadbackFrame MakeLdrReadbackFrame(const TArray<FColor>& Pixels, int32 Width, int32 Height)
     {

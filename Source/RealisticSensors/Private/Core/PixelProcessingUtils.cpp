@@ -33,14 +33,13 @@ bool FPixelProcessingUtils::ViewHdr32f(const FSensorReadbackFrame& Frame, TConst
 
 void FPixelProcessingUtils::ExtractDepthFromAlpha(const TArray<FLinearColor>& HDRPixels, TArray<float>& OutDepth)
 {
-    OutDepth.SetNumUninitialized(HDRPixels.Num());
-
-    for (int32 i = 0; i < HDRPixels.Num(); i++)
-    {
-        // SCS_SceneColorSceneDepth stores world-space depth in alpha channel
-        // Units: Unreal units (centimeters by default)
-        OutDepth[i] = HDRPixels[i].A;
-    }
+    // From the recycler of whole-picture arrays (the loop below writes every value).
+    RS::RecycledArrays::TakeInto(OutDepth, HDRPixels.Num());
+    const FLinearColor* Src = HDRPixels.GetData();
+    float* Dst = OutDepth.GetData();
+    // SCS_SceneColorSceneDepth stores world-space depth in alpha channel
+    // Units: Unreal units (centimeters by default)
+    RS::ForEachPixelParallel(HDRPixels.Num(), [Src, Dst](int32 i) { Dst[i] = Src[i].A; });
 }
 
 void FPixelProcessingUtils::ExtractRGBFromHDR(TConstArrayView<FLinearColor> HDRPixels, TArray<FColor>& OutRGB, float Exposure)

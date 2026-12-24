@@ -1,9 +1,11 @@
 #include "CameraSensors/OpticalFlowSensor.h"
-#include "Core/SensorOutput.h"
+#include "Core/PixelParallel.h"    // RS::ForEachPixelParallel
+#include "Core/RecycledArrays.h"   // RS::RecycledArrays: the frame's whole-picture arrays
 #include "Core/SensorMetadata.h"
 #include "Core/LogCategories.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Dom/JsonObject.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"   // RS_* Insights scopes
 
 // ============================================================================
 // Construction
@@ -127,10 +129,25 @@ void UOpticalFlowSensor::ApplyFlowMaterial()
     }
 }
 
+void UOpticalFlowSensor::RecordFrameSettings(int64 Frame)
+{
+    Super::RecordFrameSettings(Frame);
+    FFlowFrameSettings& Settings = CapturedFrames.Capture(Frame);
+    Settings.Outputs = Outputs;
+    // The MaxFlow whose scale the material was given (InitializeSensor), not the live property.
+    Settings.MaxFlow = GetEffectiveMaxFlow();
+}
+
+void UOpticalFlowSensor::ReleaseFrameSettings(int64 Frame)
+{
+    FFlowFrameSettings Released;
+    CapturedFrames.Take(Frame, Released);
+    Super::ReleaseFrameSettings(Frame);
+}
+
 void UOpticalFlowSensor::TeardownSensor()
 {
-    CachedFlowX.Empty();
-    CachedFlowY.Empty();
+    CapturedFrames.Empty();   // the readback queues go with Super's teardown: no frame is left to export
     FlowMID = nullptr;
     AppliedMaxFlow = 0.0f;   // the next InitializeSensor takes Config.MaxFlow again
 
@@ -138,7 +155,7 @@ void UOpticalFlowSensor::TeardownSensor()
 }
 
 // ============================================================================
-// ExportReadbackFrame
+// Gather and delivery (game thread)
 // ============================================================================
 
 FSensorWarmup UOpticalFlowSensor::ComputeWarmup() const
@@ -161,41 +178,67 @@ FSensorWarmup UOpticalFlowSensor::ComputeWarmup() const
     return Warmup;
 }
 
-bool UOpticalFlowSensor::ExportReadbackFrame(const FReadbackFrame& Frame)
+bool UOpticalFlowSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
 {
-    bool bHaveData = false;
-    FSensorTimingInfo EffectiveTimingInfo = Frame.TimingInfo;
-
-    if (IsAsyncReadbackEnabled())
+    // What the frame was captured with (RecordFrameSettings). A frame with no copy is not exported, as one with no
+    // base copy: written with the settings now, it could take another frame's channels or be decoded with another
+    // material's scale.
+    FFlowFrameInput In;
+    if (!CapturedFrames.Take(Frame.Frame, In.Settings))
     {
-        TArray<FLinearColor> HDRPixels;
-        FSensorTimingInfo AsyncTimingInfo;
-        if (PollAsyncPixelsHDRForFrame(Frame.Frame, HDRPixels, AsyncTimingInfo))
-        {
-            DecodeFlow(HDRPixels);
-            bHaveData = true;
-            EffectiveTimingInfo = AsyncTimingInfo;
-            CachedTimingInfo = AsyncTimingInfo;
-        }
+        UE_LOG(LogRealisticSensors, Error,
+            TEXT("OpticalFlowSensor %s: frame %lld has no capture-time Outputs and MaxFlow; not exported"),
+            *GetSensorName(), Frame.Frame);
+        return false;   // lost, not exported (RealisticSensors.OpticalFlow.OnWorker.NoCopyIsLost)
     }
 
+    // NOTE: the poll issues render commands, so it stays on the game thread; it hands the landed bytes over
+    // unconverted, and the worker widens them (ComputeFrame).
+    bool bHaveData = false;
+    if (IsAsyncReadbackEnabled())
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_PollReadback);
+        bHaveData = PollAsyncRawFrameForFrame(Frame.Frame, In.Pixels, In.Timing);
+    }
+    if (bHaveData && !In.Pixels.IsHDR())
+    {
+        // The encoded flow is float: an 8-bit CaptureSource does not hold it. The converting poll refused such a
+        // payload (its size is the other kind's), so the frame counts as one that did not land.
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("OpticalFlowSensor %s: frame %lld came back as LDR pixels, which hold no encoded flow - not delivered"),
+            *GetSensorName(), Frame.Frame);
+        bHaveData = false;
+    }
     if (!bHaveData)
     {
         return true;   // nothing landed for it: counted as exported, as it always was
     }
 
-    TArray<FString> OutputFiles = ExportOutputs(EffectiveTimingInfo);
-
-    if (bEnableVisualizationRT && VisualizationRT)
-    {
-        TArray<FColor> VisualizationPixels;
-        GenerateVisualizationPixels(VisualizationPixels);
-        UploadVisualizationPixels(VisualizationPixels);
-    }
-
-    ExportFrameMetadata(EffectiveTimingInfo, OutputFiles);
-    FramesExported++;
+    // NOTE: the raster of the landed pixels, not the camera's (GetFrameRaster): ImageWidth and ImageHeight written
+    // directly on a running sensor (SetResolution refuses it; a Blueprint can) change the next capture's camera and not
+    // its render target, and a .flo made at the camera's size would read past the end of the flow. The two agree in
+    // every other case. Test: RealisticSensors.OpticalFlow.OnWorker.SettingsAreTheCaptures (its frame 4).
+    In.Raster = FIntPoint(In.Pixels.Width, In.Pixels.Height);
+    // NOTE: the live view (the switch and the target as they are now), read here on the game thread: it decides
+    // only whether the computing makes the live view's pixels, never what the outputs hold.
+    In.bVisualize = bEnableVisualizationRT && VisualizationRT;
+    OutCompute = [In = MoveTemp(In)]() mutable { return ComputeFrame(MoveTemp(In)); };
     return true;
+}
+
+void UOpticalFlowSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+{
+    DeliveringResult = static_cast<const FOpticalFlowFrameResult*>(Output.Extension.Get());
+    Super::DeliverFrameMetadata(Output, MoveTemp(OutputFiles));
+    DeliveringResult = nullptr;
+}
+
+void UOpticalFlowSensor::OnFrameDelivered(const FCameraFrameOutput& Output)
+{
+    const FOpticalFlowFrameResult* Result = static_cast<const FOpticalFlowFrameResult*>(Output.Extension.Get());
+    checkf(Result, TEXT("UOpticalFlowSensor: a delivered frame without its result"));
+    LastMaxMagnitude = Result->MaxMagnitude;
+    FramesExported++;
 }
 
 // ============================================================================
@@ -213,9 +256,10 @@ float UOpticalFlowSensor::MaterialScaleForMaxFlow(float MaxFlow)
 void UOpticalFlowSensor::DecodeFlowPixels(const TArray<FLinearColor>& Encoded, int32 Width, int32 Height,
     float MaxFlow, TArray<float>& OutDx, TArray<float>& OutDy)
 {
+    // From the recycler of whole-picture arrays (the loop below writes every value).
     const int32 NumPixels = Encoded.Num();
-    OutDx.SetNumUninitialized(NumPixels);
-    OutDy.SetNumUninitialized(NumPixels);
+    RS::RecycledArrays::TakeInto(OutDx, NumPixels);
+    RS::RecycledArrays::TakeInto(OutDy, NumPixels);
 
     // THE conversion from what the material wrote to what every output holds (EXR, .flo, the
     // colorized image, max_flow_magnitude_px): flow = (pixel now) - (pixel in the previous frame)
@@ -254,114 +298,145 @@ void UOpticalFlowSensor::DecodeFlowPixels(const TArray<FLinearColor>& Encoded, i
         return Value < 0.0f ? 0.0f : (Value > 1.0f ? 1.0f : Value);
     };
 
-    for (int32 i = 0; i < NumPixels; i++)
+    const FLinearColor* Src = Encoded.GetData();
+    float* Dx = OutDx.GetData();
+    float* Dy = OutDy.GetData();
+    RS::ForEachPixelParallel(NumPixels, [Src, Dx, Dy, PixelsPerEncodedX, PixelsPerEncodedY, ClampEncoded](int32 i)
     {
         // 0.5 - y, not -(y - 0.5): a pixel at rest is +0.0 in both channels.
-        OutDx[i] = (ClampEncoded(Encoded[i].R) - 0.5f) * PixelsPerEncodedX;
-        OutDy[i] = (0.5f - ClampEncoded(Encoded[i].G)) * PixelsPerEncodedY;
-    }
+        Dx[i] = (ClampEncoded(Src[i].R) - 0.5f) * PixelsPerEncodedX;
+        Dy[i] = (0.5f - ClampEncoded(Src[i].G)) * PixelsPerEncodedY;
+    });
 }
 
-void UOpticalFlowSensor::DecodeFlow(const TArray<FLinearColor>& HDRPixels)
-{
-    // The MaxFlow whose scale the material was given (InitializeSensor), not the live property.
-    DecodeFlowPixels(HDRPixels, ImageWidth, ImageHeight, GetEffectiveMaxFlow(), CachedFlowX, CachedFlowY);
+// ============================================================================
+// Computing (frame worker)
+// ============================================================================
 
-    // The largest FINITE magnitude: a NaN pixel stays NaN in the data files and is left out of
-    // the frame's maximum (FMath::Max with a NaN depends on the argument order).
-    float MaxMag = 0.0f;
-    for (int32 i = 0; i < CachedFlowX.Num(); i++)
+// Each makes a whole picture from the decoded flow; every pixel is a function of its own input pixel, so the parallel
+// ranges give the serial loop's bytes (RS::ForEachPixelParallel's NOTE).
+namespace FlowFrameImages
+{
+    /** The largest FINITE magnitude: a NaN pixel stays NaN in the data files and is left out of the frame's maximum
+     *  (FMath::Max with a NaN depends on the argument order). NOTE: one serial walk, a shared accumulator (what
+     *  ForEachPixelParallel must not be given). */
+    static float MaxFiniteMagnitude(const TArray<float>& FlowX, const TArray<float>& FlowY)
     {
-        const float Mag = FMath::Sqrt(CachedFlowX[i] * CachedFlowX[i] + CachedFlowY[i] * CachedFlowY[i]);
-        if (FMath::IsFinite(Mag) && Mag > MaxMag)
+        float MaxMag = 0.0f;
+        for (int32 i = 0; i < FlowX.Num(); i++)
         {
-            MaxMag = Mag;
+            const float Mag = FMath::Sqrt(FlowX[i] * FlowX[i] + FlowY[i] * FlowY[i]);
+            if (FMath::IsFinite(Mag) && Mag > MaxMag)
+            {
+                MaxMag = Mag;
+            }
         }
+        return MaxMag;
     }
 
-    LastMaxMagnitude = MaxMag;
+    /** dx in R, dy in G, 0 in B, 1 in A. */
+    static FSensorPayloadRef MakeRawFlow(const TArray<float>& FlowX, const TArray<float>& FlowY)
+    {
+        TArray<FLinearColor> Pixels = RS::RecycledArrays::Take<FLinearColor>(FlowX.Num());
+        const float* Dx = FlowX.GetData();
+        const float* Dy = FlowY.GetData();
+        FLinearColor* Dst = Pixels.GetData();
+        RS::ForEachPixelParallel(Pixels.Num(), [Dx, Dy, Dst](int32 i) { Dst[i] = FLinearColor(Dx[i], Dy[i], 0.0f, 1.0f); });
+        return FSensorPayload::MakeHdr(MoveTemp(Pixels));
+    }
 }
 
-// ============================================================================
-// Export
-// ============================================================================
-
-// Every output is a record (RS ADR-0040 steps 2 and 4): the raw EXR and the colorized image are
-// image records emitted through the camera base, the Middlebury .flo a data record
-// (FSensorOutput::EmitFrameData). The sinks resolved for this sensor take them, and the "files"
-// sink writes the files this sensor used to write itself — same folder, frame name, extension
-// and bytes. Nothing here writes a file. The returned entries are the frame's output_files.
+// Every output is a record the base's delivery emits, in the order of the frame's Outputs (RS ADR-0040 steps 2 and 4):
+// the raw EXR and the colorized image are image records, the Middlebury .flo a data record. The sinks the frame was
+// captured under take them, and the "files" sink writes the files. Nothing here writes a file.
 // Test: RealisticSensors.Sink.RecordsFromFlowFrame.
-TArray<FString> UOpticalFlowSensor::ExportOutputs(const FSensorTimingInfo& TimingInfo)
+FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
 {
-    TArray<FString> ExportedPaths;
+    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ComputeFlowFrame);
+    FCameraFrameOutput Out;
+    Out.Timing = MoveTemp(In.Timing);
+    const TSharedRef<FOpticalFlowFrameResult, ESPMode::ThreadSafe> Result = MakeShared<FOpticalFlowFrameResult, ESPMode::ThreadSafe>();
+    Out.Extension = Result;
 
-    for (const FOpticalFlowOutputConfig& OutputConfig : Outputs)
+    // Pixel displacements, +x right, +y down, one float per pixel each.
+    TArray<float> FlowX;
+    TArray<float> FlowY;
+    const RS::RecycledArrays::TGiveOnExit<float> GiveFlow{ &FlowX, &FlowY };
     {
-        if (!OutputConfig.IsValid())
+        TArray<FLinearColor> Encoded;
+        const RS::RecycledArrays::TGiveOnExit<FLinearColor> GiveEncoded{ &Encoded };
+        // It cannot fail: the gather handed over only a whole HDR frame.
+        if (!FSensorAsyncReadback::ConvertToLinear(In.Pixels, Encoded))
+        {
+            return Out;
+        }
+        DecodeFlowPixels(Encoded, In.Raster.X, In.Raster.Y, In.Settings.MaxFlow, FlowX, FlowY);
+    }
+    Result->MaxMagnitude = FlowFrameImages::MaxFiniteMagnitude(FlowX, FlowY);
+
+    // Each picture is made once, by the first output (or the live view) that needs it, and shared by the others.
+    using FSharedPayload = TSharedPtr<const FSensorPayload, ESPMode::ThreadSafe>;
+    FSharedPayload RawFlow, Flo, Colorized;
+    auto Once = [](FSharedPayload& Payload, auto&& Make) -> FSensorPayloadRef
+    {
+        if (!Payload.IsValid()) { Payload = Make(); }
+        return Payload.ToSharedRef();
+    };
+    auto MakeColorized = [&FlowX, &FlowY, &Result]() { return ColorizeFlow(FlowX, FlowY, Result->MaxMagnitude); };
+    auto AddRecord = [&Out, &In](const FString& Channel, const FString& Extension, FSensorPayloadRef Payload) -> FCameraFrameRecord&
+    {
+        FCameraFrameRecord& Record = Out.Records.Emplace_GetRef(MoveTemp(Payload));
+        Record.Channel = Channel;
+        Record.Extension = Extension;
+        Record.Raster = In.Raster;
+        Record.Camera = Out.Timing.CameraIntrinsics;
+        return Record;
+    };
+
+    for (const FOpticalFlowOutputConfig& Output : In.Settings.Outputs)
+    {
+        if (!Output.IsValid())
         {
             continue;
         }
 
-        FString FilePath;
-
-        switch (OutputConfig.OutputType)
+        switch (Output.OutputType)
         {
             case EOpticalFlowOutputType::FlowRawEXR:
-                FilePath = ExportFlowRawEXR(OutputConfig.Subfolder, TimingInfo);
+            {
+                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("exr"),
+                    Once(RawFlow, [&]() { return FlowFrameImages::MakeRawFlow(FlowX, FlowY); }));
+                // NOTE: a tag of its own, not FloatScalar ("one float in R"): the data is TWO floats a pixel,
+                // and a sink that re-encodes by tag would drop dy.
+                Record.Encoding = ESensorPixelEncoding::FloatFlowPx;
+                Record.Format = EImageExportFormat::EXR;
                 break;
+            }
 
             case EOpticalFlowOutputType::FlowFLO:
-                FilePath = ExportFlowFLO(OutputConfig.Subfolder, TimingInfo);
+            {
+                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("flo"),
+                    Once(Flo, [&]() { return FSensorPayload::MakeBinary(EncodeFlo(FlowX, FlowY, In.Raster.X, In.Raster.Y)); }));
+                Record.DataEncoding = ESensorDataEncoding::FlowMiddleburyFlo;
                 break;
+            }
 
             case EOpticalFlowOutputType::FlowColorized:
-                FilePath = ExportFlowColorized(OutputConfig, TimingInfo);
+            {
+                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, Output.GetExtension(), Once(Colorized, MakeColorized));
+                Record.Encoding = ESensorPixelEncoding::Bgra8FalseColor;
+                Record.Format = Output.ImageFormat;
+                Record.Quality = Output.Quality;
                 break;
-        }
-
-        if (!FilePath.IsEmpty())
-        {
-            ExportedPaths.Add(FilePath);
+            }
         }
     }
 
-    return ExportedPaths;
-}
-
-FString UOpticalFlowSensor::ExportFlowRawEXR(const FString& Subfolder, const FSensorTimingInfo& TimingInfo)
-{
-    // Pack dx into R, dy into G (2-channel float EXR)
-    TArray<FLinearColor> FlowPixels;
-    FlowPixels.SetNumUninitialized(CachedFlowX.Num());
-
-    for (int32 i = 0; i < CachedFlowX.Num(); i++)
+    if (In.bVisualize)
     {
-        FlowPixels[i] = FLinearColor(CachedFlowX[i], CachedFlowY[i], 0.0f, 1.0f);
+        Out.Visualization = Once(Colorized, MakeColorized);
     }
-
-    // NOTE: a tag of its own, not FloatScalar ("one float in R"): the data is TWO floats a pixel,
-    // and a sink that re-encodes by tag would drop dy.
-    return EmitHdrChannel(TimingInfo, Subfolder, MoveTemp(FlowPixels), ESensorPixelEncoding::FloatFlowPx);
-}
-
-FString UOpticalFlowSensor::ExportFlowFLO(const FString& Subfolder, const FSensorTimingInfo& TimingInfo)
-{
-    // The frame's capture-time identity and sink list (GetFrameSettings), as the images the base emits for it:
-    // the .flo goes to the list the frame was captured under (RealisticSensors.CameraSensor.CaptureTimeSettings.FlowFlo).
-    const FCameraFrameSettings* Settings = GetFrameSettings();
-    if (!Settings)
-    {
-        return FString();   // outside a frame export: nothing is emitted (Error logged)
-    }
-    // Encoded here, on the game thread, as it always was (a memcpy per pixel).
-    // DEBT: the header's raster is ImageWidth x ImageHeight NOW, not the frame's capture-time raster: the rest
-    // of the flow sensor's export was not moved to its capture-time settings (testbed perf 3d step 2b moved
-    // only this emit's identity and sinks). The proper version: the frame's captured raster (its
-    // FCameraFrameSettings::Raster, or its camera's).
-    return FSensorOutput::EmitFrameData(Settings->Identity, Settings->Target, TimingInfo, Subfolder, TEXT("flo"),
-        FSensorPayload::MakeBinary(EncodeFlo(CachedFlowX, CachedFlowY, ImageWidth, ImageHeight)),
-        ESensorDataEncoding::FlowMiddleburyFlo);
+    return Out;
 }
 
 TArray<uint8> UOpticalFlowSensor::EncodeFlo(const TArray<float>& FlowX, const TArray<float>& FlowY,
@@ -375,8 +450,7 @@ TArray<uint8> UOpticalFlowSensor::EncodeFlo(const TArray<float>& FlowX, const TA
     const int32 HeaderSize = 4 + 4 + 4; // magic + width + height
     const int32 BodySize = NumPixels * 2 * sizeof(float);
 
-    TArray<uint8> Data;
-    Data.SetNumUninitialized(HeaderSize + BodySize);
+    TArray<uint8> Data = RS::RecycledArrays::Take<uint8>(HeaderSize + BodySize);
     uint8* Ptr = Data.GetData();
 
     // Magic number "PIEH" = 202021.25f
@@ -391,29 +465,16 @@ TArray<uint8> UOpticalFlowSensor::EncodeFlo(const TArray<float>& FlowX, const TA
     Ptr += 4;
 
     // Interleaved (dx, dy) pairs
-    for (int32 i = 0; i < NumPixels; i++)
+    const float* Dx = FlowX.GetData();
+    const float* Dy = FlowY.GetData();
+    RS::ForEachPixelParallel(NumPixels, [Ptr, Dx, Dy](int32 i)
     {
-        FMemory::Memcpy(Ptr, &FlowX[i], sizeof(float));
-        Ptr += sizeof(float);
-        FMemory::Memcpy(Ptr, &FlowY[i], sizeof(float));
-        Ptr += sizeof(float);
-    }
+        uint8* Pair = Ptr + static_cast<SIZE_T>(i) * (2 * sizeof(float));
+        FMemory::Memcpy(Pair, &Dx[i], sizeof(float));
+        FMemory::Memcpy(Pair + sizeof(float), &Dy[i], sizeof(float));
+    });
 
     return Data;
-}
-
-FString UOpticalFlowSensor::ExportFlowColorized(const FOpticalFlowOutputConfig& OutputConfig, const FSensorTimingInfo& TimingInfo)
-{
-    TArray<FColor> ColorizedPixels;
-    GenerateVisualizationPixels(ColorizedPixels);
-
-    if (ColorizedPixels.Num() == 0)
-    {
-        return FString();
-    }
-
-    return EmitImageChannel(TimingInfo, OutputConfig.Subfolder, OutputConfig.GetExtension(), MoveTemp(ColorizedPixels),
-        ESensorPixelEncoding::Bgra8FalseColor, OutputConfig.ImageFormat, OutputConfig.Quality);
 }
 
 // ============================================================================
@@ -463,20 +524,15 @@ FColor UOpticalFlowSensor::FlowToColor(float Dx, float Dy, float MaxMagnitude)
         255);
 }
 
-void UOpticalFlowSensor::GenerateVisualizationPixels(TArray<FColor>& OutPixels)
+FSensorPayloadRef UOpticalFlowSensor::ColorizeFlow(const TArray<float>& FlowX, const TArray<float>& FlowY, float MaxMagnitude)
 {
-    if (CachedFlowX.Num() == 0)
-    {
-        return;
-    }
-
-    const float MaxMag = FMath::Max(LastMaxMagnitude, 0.001f);
-
-    OutPixels.SetNumUninitialized(CachedFlowX.Num());
-    for (int32 i = 0; i < CachedFlowX.Num(); i++)
-    {
-        OutPixels[i] = FlowToColor(CachedFlowX[i], CachedFlowY[i], MaxMag);
-    }
+    TArray<FColor> Pixels = RS::RecycledArrays::Take<FColor>(FlowX.Num());
+    const float MaxMag = FMath::Max(MaxMagnitude, 0.001f);
+    const float* Dx = FlowX.GetData();
+    const float* Dy = FlowY.GetData();
+    FColor* Dst = Pixels.GetData();
+    RS::ForEachPixelParallel(Pixels.Num(), [Dx, Dy, Dst, MaxMag](int32 i) { Dst[i] = FlowToColor(Dx[i], Dy[i], MaxMag); });
+    return FSensorPayload::MakeLdr(MoveTemp(Pixels));
 }
 
 // ============================================================================
@@ -531,7 +587,10 @@ void UOpticalFlowSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder)
 
 void UOpticalFlowSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, FSensorMetadataBuilder& Builder) const
 {
+    // The frame's own result, never LastMaxMagnitude (the last DELIVERED frame's).
+    checkf(DeliveringResult, TEXT("UOpticalFlowSensor::PopulateFrameMetadata outside a frame's delivery"));
+
     Super::PopulateFrameMetadata(TimingInfo, Builder);
 
-    Builder.AddCustomField(TEXT("max_flow_magnitude_px"), static_cast<double>(LastMaxMagnitude));
+    Builder.AddCustomField(TEXT("max_flow_magnitude_px"), static_cast<double>(DeliveringResult->MaxMagnitude));
 }

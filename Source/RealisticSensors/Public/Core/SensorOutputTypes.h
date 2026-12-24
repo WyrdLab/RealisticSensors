@@ -199,8 +199,8 @@ struct REALISTICSENSORS_API FDepthNormalizer
 
     /** A depth mapped onto 0..1 by ScaleMode, after clamping it to MinDepth..MaxDepth.
      *  With MinDepth above MaxDepth the result is flat — 0 everywhere (Linear, Logarithmic) or 1
-     *  everywhere (Inverse): UDepthSensor checks the range at each frame's export and skips its
-     *  normalized outputs for such a range, with an Error once per session (IsDepthRangeUsable).
+     *  everywhere (Inverse): UDepthSensor checks the range each frame was captured with and skips
+     *  its normalized outputs for such a range, with an Error once per session (IsDepthRangeUsable).
      *  @param Depth  The depth, cm. FMath::Clamp is Max(Min(X, hi), lo): with MinDepth <= MaxDepth a
      *                NaN clamps to MaxDepth and reads as the far end; with MinDepth above MaxDepth
      *                every depth, NaN included, clamps to MinDepth.

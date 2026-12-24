@@ -4,10 +4,11 @@
 // so the poll is the seam: these hand back a frame the test made up, stamped as another frame
 // than the one "current" when the export runs (RealisticSensors.Sink.LandedFrameCarriesItsOwnStamp,
 // .RecordsFromCubeFrame), or a frame whose decode state changed while it was in flight
-// (RealisticSensors.Segmentation.FrameTables.*). The RGB one and a second segmentation one also fake their
-// readback QUEUE, so the base's rendezvous decides when a frame exports
-// (RealisticSensors.CameraSensor.CaptureTimeSettings.*, RealisticSensors.Segmentation.CaptureTimeSettings.*), and
-// can lose a capture's settings copies, so its export refuses the frame (.RefusedFrameIsLost.*).
+// (RealisticSensors.Segmentation.FrameTables.*). The RGB one and a second one each for segmentation, depth and optical
+// flow also fake their readback QUEUE, so the base's rendezvous decides when a frame exports
+// (RealisticSensors.CameraSensor.CaptureTimeSettings.*, RealisticSensors.Segmentation.CaptureTimeSettings.*,
+// RealisticSensors.Depth.OnWorker.*, RealisticSensors.OpticalFlow.OnWorker.*), and can lose a capture's settings copies,
+// so its export refuses the frame (.RefusedFrameIsLost.*, .OnWorker.NoCopyIsLost).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -33,15 +34,8 @@ struct FTestPolledHdrFrame
      *  RGBA32f (Pixels exact: a test that pins arithmetic on values a half cannot hold). */
     ESensorReadbackFormat RawFormat = ESensorReadbackFormat::Hdr16f;
 
-    bool Poll(int64 InFrame, TArray<FLinearColor>& OutPixels, FSensorTimingInfo& OutTimingInfo) const
-    {
-        if (InFrame != Frame) { return false; }
-        OutPixels = Pixels;
-        OutTimingInfo = Timing;
-        return true;
-    }
-
-    /** Poll's frame as the raw poll hands it over: Pixels as Width x Height bytes of RawFormat. */
+    /** The frame as the raw poll hands it over: Pixels as Width x Height bytes of RawFormat; false for any other
+     *  frame. */
     bool PollRaw(int64 InFrame, int32 Width, int32 Height, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) const
     {
         if (InFrame != Frame) { return false; }
@@ -63,9 +57,9 @@ public:
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
 
 protected:
-    virtual bool PollAsyncPixelsHDRForFrame(int64 Frame, TArray<FLinearColor>& OutPixels, FSensorTimingInfo& OutTimingInfo) override
+    virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
     {
-        return Landed.Poll(Frame, OutPixels, OutTimingInfo);
+        return Landed.PollRaw(Frame, ImageWidth, ImageHeight, OutFrame, OutTimingInfo);
     }
 };
 
@@ -79,9 +73,9 @@ public:
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
 
 protected:
-    virtual bool PollAsyncPixelsHDRForFrame(int64 Frame, TArray<FLinearColor>& OutPixels, FSensorTimingInfo& OutTimingInfo) override
+    virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
     {
-        return Landed.Poll(Frame, OutPixels, OutTimingInfo);
+        return Landed.PollRaw(Frame, ImageWidth, ImageHeight, OutFrame, OutTimingInfo);
     }
 };
 
@@ -244,6 +238,171 @@ protected:
         OutFrame = RealisticSensorsTests::MakeHdr16ReadbackFrame(Pixels, Raster.X, Raster.Y);
         OutTimingInfo = *Own;
         return true;
+    }
+};
+
+/** What UTestQueuedDepthSensor and UTestQueuedFlowSensor share (UTestPolledRgbSensor's seams, for a sensor whose frame
+ *  is an RGBA16f picture the test makes per pixel): the fake readback queue the test lands frames in, the raw poll's
+ *  answer, the capture-time copies a capture may lose, and the gate that holds one frame's computing. A plain struct:
+ *  the two sensors have no common test base to put it in. */
+struct FTestQueuedCapture
+{
+    FTestFakeReadbackQueue FakeQueue;
+    /** The timing each frame was captured with, by frame. */
+    TMap<int64, FSensorTimingInfo> CapturedTimings;
+    /** Frame's landed pixel at index (row-major), before it is narrowed to the RGBA16f bytes the raw poll hands back.
+     *  Set by the test. */
+    TFunction<FLinearColor(int64 Frame, int32 Index)> PixelAt;
+    /** The raster the pixels land at, when it is not the one the frame's camera says (a size written directly on a
+     *  running sensor leaves its render target and its readback queue as they were). */
+    TOptional<FIntPoint> LandedRaster;
+    /** Frames whose capture records the base's copy but not the sensor's own: its gather refuses them. */
+    TSet<int64> LoseOwnCopyOf;
+    /** A synchronous capture's frame is enqueued landed: FlushManagedReadbacks cannot reach a fake queue. */
+    bool bSynchronousFlushLands = false;
+    /** The frames gathered for the frame worker, in order. */
+    TArray<int64> Gathered;
+    /** The frame whose computing is held: it opens HoldStarted, then waits for HoldRelease without a bound (the
+     *  test opens it). INDEX_NONE: none. */
+    int64 HoldFrame = INDEX_NONE;
+    FRSFrameWorkerGateRef HoldStarted = MakeShared<FRSFrameWorkerGate, ESPMode::ThreadSafe>();
+    FRSFrameWorkerGateRef HoldRelease = MakeShared<FRSFrameWorkerGate, ESPMode::ThreadSafe>();
+    /** The live-view payloads its deliveries uploaded, in order (UploadVisualizationPayload). */
+    TArray<FSensorPayloadRef> Uploaded;
+
+    /** Frame lands: the next capture's rendezvous exports it. */
+    void Land(int64 Frame)
+    {
+        for (FReadbackEntrySnapshot& Entry : FakeQueue.Entries)
+        {
+            if (Entry.Frame == Frame) { Entry.bComplete = true; }
+        }
+    }
+
+    /** CapturePasses: the frame in flight, its timing kept. */
+    void Enqueue(const FSensorTimingInfo& TimingInfo)
+    {
+        CapturedTimings.Add(TimingInfo.FrameNumber, TimingInfo);
+        FakeQueue.Add(TimingInfo.FrameNumber, /*bLanded*/ bSynchronousFlushLands && TimingInfo.bSynchronous);
+    }
+
+    /** PollAsyncRawFrameForFrame: PixelAt's picture at LandedRaster, or else at the raster the frame's camera says, with
+     *  its capture's timing. */
+    bool Poll(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) const
+    {
+        const FSensorTimingInfo* Own = CapturedTimings.Find(Frame);
+        if (!Own || !Own->CameraIntrinsics.IsSet() || !PixelAt) { return false; }
+        const int32 Width = LandedRaster ? LandedRaster->X : Own->CameraIntrinsics->ImageWidth;
+        const int32 Height = LandedRaster ? LandedRaster->Y : Own->CameraIntrinsics->ImageHeight;
+        TArray<FLinearColor> Pixels;
+        Pixels.SetNumUninitialized(Width * Height);
+        for (int32 i = 0; i < Pixels.Num(); ++i) { Pixels[i] = PixelAt(Frame, i); }
+        OutFrame = RealisticSensorsTests::MakeHdr16ReadbackFrame(Pixels, Width, Height);
+        OutTimingInfo = *Own;
+        return true;
+    }
+
+    /** After the sensor's own GatherFrame: Frame noted, and its computing held when it is HoldFrame. */
+    void NoteGathered(int64 Frame, FCameraFrameCompute& Compute)
+    {
+        Gathered.Add(Frame);
+        if (Compute && Frame == HoldFrame)
+        {
+            // Gates only: the computing still touches nothing of the sensor (the frame worker's rule).
+            Compute = [Inner = MoveTemp(Compute), Started = HoldStarted, Release = HoldRelease]() mutable
+            {
+                Started->Open();
+                Release->WaitUnbounded();
+                return Inner();
+            };
+        }
+    }
+};
+
+/** A depth sensor driven by the REAL capture, rendezvous, gather, frame worker and delivery, over FTestQueuedCapture's
+ *  fake readback queue ("image", required) and raw poll (RealisticSensors.Depth.OnWorker.*). */
+UCLASS()
+class UTestQueuedDepthSensor : public UDepthSensor
+{
+    GENERATED_BODY()
+
+public:
+    FTestQueuedCapture Queued;
+
+    virtual bool IsAsyncReadbackEnabled() const override { return true; }
+    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
+    bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
+
+protected:
+    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    {
+        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
+    }
+    virtual bool EnqueuesBaseReadback() const override { return false; }
+    virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override { Queued.Enqueue(TimingInfo); }
+    virtual void RecordFrameSettings(int64 Frame) override
+    {
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        Super::RecordFrameSettings(Frame);
+    }
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    {
+        const bool bGathered = Super::GatherFrame(Frame, OutCompute);
+        Queued.NoteGathered(Frame.Frame, OutCompute);
+        return bGathered;
+    }
+    virtual void UploadVisualizationPayload(const FSensorPayloadRef& Pixels) override
+    {
+        Queued.Uploaded.Add(Pixels);
+        Super::UploadVisualizationPayload(Pixels);
+    }
+    virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
+    {
+        return Queued.Poll(Frame, OutFrame, OutTimingInfo);
+    }
+};
+
+/** As UTestQueuedDepthSensor, an optical-flow sensor (RealisticSensors.OpticalFlow.OnWorker.*). */
+UCLASS()
+class UTestQueuedFlowSensor : public UOpticalFlowSensor
+{
+    GENERATED_BODY()
+
+public:
+    FTestQueuedCapture Queued;
+
+    virtual bool IsAsyncReadbackEnabled() const override { return true; }
+    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
+    bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
+
+protected:
+    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    {
+        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
+    }
+    virtual bool EnqueuesBaseReadback() const override { return false; }
+    virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override { Queued.Enqueue(TimingInfo); }
+    virtual void RecordFrameSettings(int64 Frame) override
+    {
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        Super::RecordFrameSettings(Frame);
+    }
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    {
+        const bool bGathered = Super::GatherFrame(Frame, OutCompute);
+        Queued.NoteGathered(Frame.Frame, OutCompute);
+        return bGathered;
+    }
+    virtual void UploadVisualizationPayload(const FSensorPayloadRef& Pixels) override
+    {
+        Queued.Uploaded.Add(Pixels);
+        Super::UploadVisualizationPayload(Pixels);
+    }
+    virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
+    {
+        return Queued.Poll(Frame, OutFrame, OutTimingInfo);
     }
 };
 

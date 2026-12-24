@@ -4,7 +4,7 @@
 //       With Config.MinDepth >= Config.MaxDepth, or either one not finite, the outputs that map depth
 //       through the range (16-bit, 8-bit and colorized PNG, and the visualization) are skipped, with
 //       ONE Error per session naming both values; the raw outputs (the EXR) are still written. The
-//       check runs at each frame's export, so it sees a range set at any time: here a sensor records a
+//       check runs for each frame, on the range it was captured with, so it sees a range set at any time: here a sensor records a
 //       session with a good range, gets its range inverted between sessions (it stays initialized:
 //       a session end does not shut it down, and the next session does not initialize it again),
 //       and the next session catches it. Before, FDepthNormalizer wrote every normalized output flat
@@ -16,6 +16,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
+#include "../TestPolledSensors.h"
 #include "CameraSensors/DepthSensor.h"
 #include "Control/SensorController.h"
 #include "Core/SensorExportUtils.h"
@@ -47,7 +48,7 @@ bool FRSDepthRangeDegenerateTest::RunTest(const FString& Parameters)
     AddExpectedErrorPlain(TEXT("Config.MinDepth = 0 and Config.MaxDepth = nan"), EAutomationExpectedErrorFlags::Contains, 1);
 
     constexpr int32 W = 6, H = 4;
-    UDepthSensor* Depth = NewObject<UDepthSensor>(Fx.HostActor, FName(TEXT("DepthRange")));
+    UTestPolledDepthSensor* Depth = NewObject<UTestPolledDepthSensor>(Fx.HostActor, FName(TEXT("DepthRange")));
     Depth->GetCommonSettings().ControlMode = ESensorControlMode::Group;
     Depth->GetCommonSettings().bExportFrameMetadata = false;
     Depth->bEnableVisualizationRT = false;
@@ -67,16 +68,17 @@ bool FRSDepthRangeDegenerateTest::RunTest(const FString& Parameters)
     Fx.Controller->OutputPath = DepthTestDir();
     Fx.Controller->TickPolicy = ESensorTickPolicy::Manual;
 
-    // One frame's export, as ExportReadbackFrame runs it after a readback (none under -nullrhi).
-    auto ExportFrame = [Depth](int64 Frame)
+    // One landed frame, flat at 400 cm, gathered with the settings as they are now, computed and delivered.
+    auto ExportFrame = [this, Depth](int64 Frame)
     {
-        Depth->CachedHDRPixels.Init(FLinearColor(0.1f, 0.2f, 0.3f, 400.0f), W * H);
-        Depth->CachedDepth.Init(400.0f, W * H);
-        FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(Frame, 1.0 + 0.1 * Frame, INDEX_NONE);
-        Timing.CameraIntrinsics = Depth->DescribeCamera();
-        // As the frame's capture records its settings and the rendezvous export takes them (the base's test seams).
-        Depth->RecordFrameSettingsForTest(Frame);
-        Depth->ExportCapturedFrameForTest(Frame, [Depth, &Timing]() { Depth->ExportOutputs(Timing); });
+        FReadbackFrame Tick;
+        Tick.Frame = Frame;
+        Tick.TimingInfo = FSensorTimingInfo::AtCapture(Frame, 1.0 + 0.1 * Frame, INDEX_NONE);
+        Tick.TimingInfo.CameraIntrinsics = Depth->DescribeCamera();
+        Depth->Landed.Frame = Frame;
+        Depth->Landed.Timing = Tick.TimingInfo;
+        Depth->Landed.Pixels.Init(FLinearColor(0.1f, 0.2f, 0.3f, 400.0f), W * H);
+        TestTrue(FString::Printf(TEXT("frame %lld was gathered"), Frame), RealisticSensorsTests::ExportThroughFrameWorker(*Depth, Tick));
     };
     auto OnDisk = [Depth](const TCHAR* Subfolder, int64 Frame, const TCHAR* Ext)
     {

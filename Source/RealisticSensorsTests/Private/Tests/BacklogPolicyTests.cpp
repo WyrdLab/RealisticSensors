@@ -2,7 +2,8 @@
 // "wait" (the default: a full stage makes the capture wait, nothing is lost) or "drop" (capture keeps its rate: where a
 // frame would wait, the WHOLE frame is dropped before it is computed, and counted). The capture driver hands it to
 // every sensor it records; every sensor_config.json states it; it governs the frame worker stage (RGB, segmentation,
-// the DVS) and the DVS's own full queues.
+// depth, optical flow, the DVS) and the DVS's own full queues. Depth's and optical flow's dropped frame:
+// Depth.OnWorker.DropReleasesTheCopy and OpticalFlow.OnWorker.DropReleasesTheCopy (DepthFlowOnWorkerTests.cpp).
 //
 // PURPOSE
 //

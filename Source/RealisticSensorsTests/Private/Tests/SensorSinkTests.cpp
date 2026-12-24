@@ -348,6 +348,31 @@ namespace
         });
     }
 
+    /** The `output_files` of the last frame metadata record in Records, relative to Sensor's export folder: what the
+     *  "files" sink took of that frame, in output order; one entry "<no metadata>" when there is none. */
+    TArray<FString> ManifestOf(const TArray<FSensorOutputRecord>& Records, ISensorInterface& Sensor)
+    {
+        TArray<FString> Out;
+        const int32 Meta = Records.FindLastByPredicate([](const FSensorOutputRecord& R)
+        {
+            return R.HasFrame() && R.Extension == TEXT("json") && R.GetKind() == ESensorRecordKind::Text;
+        });
+        TSharedPtr<FJsonObject> Root;
+        const TArray<TSharedPtr<FJsonValue>>* Files = nullptr;
+        if (Meta == INDEX_NONE || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Records[Meta].Payload->GetText()), Root)
+            || !Root.IsValid() || !Root->TryGetArrayField(TEXT("output_files"), Files))
+        {
+            return { TEXT("<no metadata>") };
+        }
+        for (const TSharedPtr<FJsonValue>& File : *Files)
+        {
+            FString Rel = File->AsString();
+            Rel.RemoveFromStart(Sensor.GetExportBasePath() + TEXT("/"));
+            Out.Add(Rel);
+        }
+        return Out;
+    }
+
     /**
      * A DVS generator for a test with no renderer: a frame's batch can be polled once Latency
      * later frames were submitted, and FlushAllPending hands over everything (as the GPU
@@ -1012,9 +1037,9 @@ bool FRSSinkSceneCaptureRecordsTest::RunTest(const FString& Parameters)
 //
 // The depth sensor wrote its five kinds of image itself (FSensorExportUtils), so they reached the
 // disk whatever the sink list said. Each is now an image record, and the "files" sink writes the
-// file the sensor wrote: the same folder, name, extension, raster and encoder settings. The export
-// stage is driven with seeded caches (under -nullrhi nothing renders), in two passes: the fake
-// sink alone — records, and NOTHING on disk — then fake + files.
+// file the sensor wrote: the same folder, name, extension, raster and encoder settings. The gather, the
+// frame worker and the delivery run on a landed frame the test made (under -nullrhi nothing renders), in two
+// passes: the fake sink alone — records, and NOTHING on disk — then fake + files.
 // The pixel values are computed here by hand, not through the sensor's normaliser:
 //   depth 250 and 500 cm in a 0..1000 cm linear range -> t = 0.25, 0.5
 //   16-bit: floor(t * 65535) = 16383 = 0x3FFF, 32767 = 0x7FFF  -> (R, G, B) = (0x3F, 0xFF, 0), (0x7F, 0xFF, 0)
@@ -1033,8 +1058,10 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_depth"));
 
     constexpr int32 W = 6, H = 4;   // not square: a swapped width/height shows
-    UDepthSensor* Depth = NewObject<UDepthSensor>(Fx.HostActor);
+    UTestPolledDepthSensor* Depth = NewObject<UTestPolledDepthSensor>(Fx.HostActor);
     Depth->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    Depth->GetCommonSettings().Sinks = { Fake.Name };
+    Depth->GetCommonSettings().bExportConfigMetadata = false;   // the frame's records only
     const FString OutDir = SinkTestDir() / TEXT("DepthFrame");
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
     Depth->GetCommonSettings().OutputPath = OutDir;   // absolute: used as-is
@@ -1070,14 +1097,21 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
         { TEXT("rgb_exr"),       TEXT("exr"), ESensorRecordKind::HdrImage, ESensorPixelEncoding::FloatRgba,       EImageExportFormat::EXR, 90 },
     };
 
-    // As a readback leaves the caches: scene colour in RGB, depth (cm) in alpha. Pixel 0 is at
-    // 250 cm, every other pixel at 500 cm.
-    auto Seed = [Depth, W, H]()
+    Depth->InitializeSensor();
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Depth->IsInitialized() && Depth->GetFrameWorkerForTest())) { return false; }
+
+    // As a readback lands: scene colour in RGB, depth (cm) in alpha. Pixel 0 is at 250 cm, every
+    // other pixel at 500 cm.
+    auto Export = [Depth, W, H](const FSensorTimingInfo& Timing)
     {
-        Depth->CachedHDRPixels.Init(FLinearColor(0.125f, 0.25f, 0.5f, 500.0f), W * H);
-        Depth->CachedHDRPixels[0].A = 250.0f;
-        Depth->CachedDepth.Init(500.0f, W * H);
-        Depth->CachedDepth[0] = 250.0f;
+        Depth->Landed.Frame = Timing.FrameNumber;
+        Depth->Landed.Timing = Timing;
+        Depth->Landed.Pixels.Init(FLinearColor(0.125f, 0.25f, 0.5f, 500.0f), W * H);
+        Depth->Landed.Pixels[0].A = 250.0f;
+        FReadbackFrame Frame;
+        Frame.Frame = Timing.FrameNumber;
+        Frame.TimingInfo = Timing;
+        return RealisticSensorsTests::ExportThroughFrameWorker(*Depth, Frame);
     };
     auto Stamped = [Depth](int64 Frame, int64 EndNs)
     {
@@ -1088,13 +1122,11 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
 
     // Pass 1: the fake alone. Every image is a record; nothing is written.
     {
-        Depth->GetCommonSettings().Sinks = { Fake.Name };
-        Seed();
         const FSensorTimingInfo Timing = Stamped(7, 7000000123);
-        TArray<FString> Manifest;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Depth, Timing.FrameNumber, [&]() { Manifest = Depth->ExportOutputs(Timing); });
+        TestTrue(TEXT("[fake] the frame was gathered"), Export(Timing));
+        const TArray<FString> Manifest = ManifestOf(Fake->Records, *Depth);
 
-        CheckImageRecords(*this, TEXT("fake"), *Depth, Fx.HostActor, Fake->Records, Want, Timing, W, H, /*bExpectCamera*/ true);
+        CheckImageRecords(*this, TEXT("fake"), *Depth, Fx.HostActor, ImagesOf(Fake->Records), Want, Timing, W, H, /*bExpectCamera*/ true);
         TestEqual(TEXT("[fake] no file sink listed: the file manifest is empty"), Manifest.Num(), 0);
         TestTrue(TEXT("[fake] the export queue is idle"), FSensorExportUtils::FlushPendingExports(10.0f));
         const TArray<FString> OnDisk = FilesUnder(OutDir);
@@ -1140,26 +1172,16 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
     {
         Fake->Records.Reset();
         Depth->GetCommonSettings().Sinks = { Fake.Name, FName(RS::FileSinkName) };
-        Seed();
         const FSensorTimingInfo Timing = Stamped(8, 8000000456);
-        TArray<FString> Manifest;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Depth, Timing.FrameNumber, [&]() { Manifest = Depth->ExportOutputs(Timing); });
+        TestTrue(TEXT("[fake+files] the frame was gathered"), Export(Timing));
 
-        CheckImageRecords(*this, TEXT("fake+files"), *Depth, Fx.HostActor, Fake->Records, Want, Timing, W, H, /*bExpectCamera*/ true);
+        CheckImageRecords(*this, TEXT("fake+files"), *Depth, Fx.HostActor, ImagesOf(Fake->Records), Want, Timing, W, H, /*bExpectCamera*/ true);
         TArray<FString> WantFiles;
         for (const FWantImage& Wn : Want)
         {
             WantFiles.Add(FString::Printf(TEXT("%s/000008.%s"), Wn.Channel, Wn.Extension));
         }
-        // The manifest's entries are relative to the export folder once written to the metadata
-        // (ExportFrameMetadata strips the folder from an absolute one): compare them that way.
-        TArray<FString> Relative;
-        for (const FString& Entry : Manifest)
-        {
-            FString Rel = Entry;
-            Rel.RemoveFromStart(Depth->GetExportBasePath() + TEXT("/"));
-            Relative.Add(Rel);
-        }
+        const TArray<FString> Relative = ManifestOf(Fake->Records, *Depth);
         TestTrue(FString::Printf(TEXT("[fake+files] the manifest lists the seven files, in output order (got: %s)"),
             *FString::Join(Relative, TEXT(", "))), Relative == WantFiles);
         TestTrue(TEXT("[fake+files] the queue drained"), FSensorExportUtils::FlushPendingExports(10.0f));
@@ -1167,7 +1189,7 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
         {
             TestTrue(FString::Printf(TEXT("[fake+files] %s is on disk"), *Rel), IFileManager::Get().FileSize(*(OutDir / Rel)) > 0);
         }
-        TestEqual(TEXT("[fake+files] and nothing else is"), FilesUnder(OutDir).Num(), WantFiles.Num());
+        TestEqual(TEXT("[fake+files] and nothing else is but the frame's metadata"), FilesUnder(OutDir).Num(), WantFiles.Num() + 1);
     }
 
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
@@ -1195,8 +1217,10 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_flow"));
 
     constexpr int32 W = 6, H = 4;
-    UOpticalFlowSensor* Flow = NewObject<UOpticalFlowSensor>(Fx.HostActor);
+    UTestPolledFlowSensor* Flow = NewObject<UTestPolledFlowSensor>(Fx.HostActor);
     Flow->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+    Flow->GetCommonSettings().Sinks = { Fake.Name };
+    Flow->GetCommonSettings().bExportConfigMetadata = false;   // the frame's records only
     const FString OutDir = SinkTestDir() / TEXT("FlowFrame");
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
     Flow->GetCommonSettings().OutputPath = OutDir;   // absolute: used as-is
@@ -1219,16 +1243,30 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
         { TEXT("raw_colorized"), TEXT("jpg"), ESensorRecordKind::LdrImage, ESensorPixelEncoding::Bgra8FalseColor, EImageExportFormat::JPG, 61 },
     };
 
-    // Decoded flow, as DecodeFlow leaves it: pixel 0 moved 3 px right and 1.5 px down, pixel 1
-    // 2 px left; the rest are at rest.
-    auto Seed = [Flow, W, H]()
+    Flow->Config.MaxFlow = 0.5f;
+    static_cast<UCameraSensorBase*>(Flow)->InitializeSensor();   // public on the base
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFrameWorkerForTest())) { return false; }
+
+    // Pixel 0 moved 3 px right and 1.5 px down, pixel 1 moved 1.5 px left; the rest are at rest.
+    TArray<float> FlowX, FlowY;
+    FlowX.Init(0.0f, W * H);
+    FlowY.Init(0.0f, W * H);
+    FlowX[0] = 3.0f;
+    FlowY[0] = 1.5f;
+    FlowX[1] = -1.5f;
+    // As a readback lands: the material's encoding of that flow at a MaxFlow of half the image, by hand:
+    // R = 0.5 + dx / 6 px, G = 0.5 - dy / 4 px.
+    auto Export = [Flow, W, H](const FSensorTimingInfo& Timing)
     {
-        Flow->CachedFlowX.Init(0.0f, W * H);
-        Flow->CachedFlowY.Init(0.0f, W * H);
-        Flow->CachedFlowX[0] = 3.0f;
-        Flow->CachedFlowY[0] = 1.5f;
-        Flow->CachedFlowX[1] = -2.0f;
-        Flow->LastMaxMagnitude = 3.3541019f;   // |(3, 1.5)|
+        Flow->Landed.Frame = Timing.FrameNumber;
+        Flow->Landed.Timing = Timing;
+        Flow->Landed.Pixels.Init(FLinearColor(0.5f, 0.5f, 0.0f, 1.0f), W * H);
+        Flow->Landed.Pixels[0] = FLinearColor(1.0f, 0.125f, 0.0f, 1.0f);
+        Flow->Landed.Pixels[1] = FLinearColor(0.25f, 0.5f, 0.0f, 1.0f);
+        FReadbackFrame Frame;
+        Frame.Frame = Timing.FrameNumber;
+        Frame.TimingInfo = Timing;
+        return RealisticSensorsTests::ExportThroughFrameWorker(*Flow, Frame);
     };
     auto Stamped = [Flow](int64 Frame, int64 EndNs)
     {
@@ -1239,13 +1277,11 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
 
     // Pass 1: the fake alone, and no .flo output. Both images are records; nothing is written.
     {
-        Flow->GetCommonSettings().Sinks = { Fake.Name };
-        Seed();
         const FSensorTimingInfo Timing = Stamped(7, 7000000123);
-        TArray<FString> Manifest;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Flow, Timing.FrameNumber, [&]() { Manifest = Flow->ExportOutputs(Timing); });
+        TestTrue(TEXT("[fake] the frame was gathered"), Export(Timing));
+        const TArray<FString> Manifest = ManifestOf(Fake->Records, *Flow);
 
-        CheckImageRecords(*this, TEXT("fake"), *Flow, Fx.HostActor, Fake->Records, Want, Timing, W, H, /*bExpectCamera*/ true);
+        CheckImageRecords(*this, TEXT("fake"), *Flow, Fx.HostActor, ImagesOf(Fake->Records), Want, Timing, W, H, /*bExpectCamera*/ true);
         TestEqual(TEXT("[fake] no file sink listed: the file manifest is empty"), Manifest.Num(), 0);
         TestTrue(TEXT("[fake] the export queue is idle"), FSensorExportUtils::FlushPendingExports(10.0f));
         const TArray<FString> OnDisk = FilesUnder(OutDir);
@@ -1256,7 +1292,7 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
         {
             const TArray<FLinearColor>& Px = R->Payload->GetHdr();
             TestTrue(TEXT("[fake] raw: R = dx, G = dy in pixels, B = 0, alpha 1"),
-                Px[0] == FLinearColor(3.0f, 1.5f, 0.0f, 1.0f) && Px[1] == FLinearColor(-2.0f, 0.0f, 0.0f, 1.0f)
+                Px[0] == FLinearColor(3.0f, 1.5f, 0.0f, 1.0f) && Px[1] == FLinearColor(-1.5f, 0.0f, 0.0f, 1.0f)
                 && Px[2] == FLinearColor(0.0f, 0.0f, 0.0f, 1.0f));
         }
         if (const FSensorOutputRecord* R = FindChannel(Fake->Records, TEXT("raw_colorized")); R && R->GetKind() == ESensorRecordKind::LdrImage)
@@ -1273,13 +1309,12 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
     {
         Fake->Records.Reset();
         Flow->Outputs.Add(FOpticalFlowOutputConfig(true, TEXT("flo"), EOpticalFlowOutputType::FlowFLO));
-        Seed();
         const FSensorTimingInfo Timing = Stamped(8, 8000000000);
-        TArray<FString> Manifest;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Flow, Timing.FrameNumber, [&]() { Manifest = Flow->ExportOutputs(Timing); });
+        TestTrue(TEXT("[fake, .flo on] the frame was gathered"), Export(Timing));
+        const TArray<FString> Manifest = ManifestOf(Fake->Records, *Flow);
 
         TestEqual(TEXT("[fake, .flo on] no file sink listed: the file manifest is empty"), Manifest.Num(), 0);
-        if (TestEqual(TEXT("[fake, .flo on] three records: the two images and the .flo"), Fake->Records.Num(), 3))
+        if (TestEqual(TEXT("[fake, .flo on] four records: the two images, the .flo and the metadata"), Fake->Records.Num(), 4))
         {
             const FSensorOutputRecord& R = Fake->Records[2];
             const FWantData WantFlo = { TEXT("flo"), TEXT("flo"), ESensorRecordKind::Binary, ESensorDataEncoding::FlowMiddleburyFlo, false };
@@ -1288,7 +1323,7 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
             {
                 const TArray<uint8>& Bytes = R.Payload->GetBinary();
                 TestTrue(TEXT("[fake, .flo on] the bytes are the encoder's"),
-                    Bytes == UOpticalFlowSensor::EncodeFlo(Flow->CachedFlowX, Flow->CachedFlowY, W, H));
+                    Bytes == UOpticalFlowSensor::EncodeFlo(FlowX, FlowY, W, H));
                 // By hand: "PIEH", width 6, height 4, then pixel 0 = (3.0, 1.5), little-endian.
                 const uint8 Head[] = { 'P', 'I', 'E', 'H', 6, 0, 0, 0, 4, 0, 0, 0, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0xC0, 0x3F };
                 TestTrue(FString::Printf(TEXT("[fake, .flo on] header and first pair, by hand (%d bytes)"), Bytes.Num()),
@@ -1307,20 +1342,12 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
         Fake->Records.Reset();
         IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
         Flow->GetCommonSettings().Sinks = { Fake.Name, FName(RS::FileSinkName) };
-        Seed();
         const FSensorTimingInfo Timing = Stamped(10, 10000000456);
-        TArray<FString> Manifest;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Flow, Timing.FrameNumber, [&]() { Manifest = Flow->ExportOutputs(Timing); });
+        TestTrue(TEXT("[fake+files] the frame was gathered"), Export(Timing));
 
         CheckImageRecords(*this, TEXT("fake+files"), *Flow, Fx.HostActor, ImagesOf(Fake->Records), Want, Timing, W, H, /*bExpectCamera*/ true);
         const TArray<FString> WantFiles = { TEXT("raw/000010.exr"), TEXT("raw_colorized/000010.jpg"), TEXT("flo/000010.flo") };
-        TArray<FString> Relative;
-        for (const FString& Entry : Manifest)
-        {
-            FString Rel = Entry;
-            Rel.RemoveFromStart(Flow->GetExportBasePath() + TEXT("/"));
-            Relative.Add(Rel);
-        }
+        const TArray<FString> Relative = ManifestOf(Fake->Records, *Flow);
         TestTrue(FString::Printf(TEXT("[fake+files] the manifest lists the three files, in output order (got: %s)"),
             *FString::Join(Relative, TEXT(", "))), Relative == WantFiles);
         TestTrue(TEXT("[fake+files] the queue drained"), FSensorExportUtils::FlushPendingExports(10.0f));
@@ -1328,7 +1355,7 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
         {
             TestTrue(FString::Printf(TEXT("[fake+files] %s is on disk"), *Rel), IFileManager::Get().FileSize(*(OutDir / Rel)) > 0);
         }
-        TestEqual(TEXT("[fake+files] and nothing else is"), FilesUnder(OutDir).Num(), WantFiles.Num());
+        TestEqual(TEXT("[fake+files] and nothing else is but the frame's metadata"), FilesUnder(OutDir).Num(), WantFiles.Num() + 1);
     }
 
     IFileManager::Get().DeleteDirectory(*OutDir, /*RequireExists*/ false, /*Tree*/ true);
@@ -2554,9 +2581,9 @@ bool FRSSinkCubeFrameRecordsTest::RunTest(const FString& Parameters)
 // (c3d2) A depth / optical-flow frame that lands later carries its own stamp
 // ----------------------------------------------------------------------------
 //
-// RecordsFromDepthFrame / RecordsFromFlowFrame drive the emit stage with a timing the test hands
-// it. What they cannot see is WHICH timing ExportReadbackFrame hands that stage: the one that
-// travelled with the landed pixels (the frame's own), or the fallback in FReadbackFrame — this
+// RecordsFromDepthFrame / RecordsFromFlowFrame hand the gather one timing, the frame's own. What they
+// cannot see is WHICH timing the frame's records take when there are two: the one that travelled with
+// the landed pixels (the frame's own), or the fallback in FReadbackFrame — this
 // tick's capture, another frame, another instant and, when the FOV changed in between, another
 // camera. Free-running sessions export every frame ticks after its capture, so the wrong one
 // would stamp every record of the session with a later frame's time. The poll is the seam
@@ -2580,11 +2607,13 @@ bool FRSSinkLandedFrameStampTest::RunTest(const FString& Parameters)
         Sensor->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
         Sensor->GetCommonSettings().OutputPath = OutDir;
         Sensor->GetCommonSettings().Sinks = { Fake.Name };
+        Sensor->GetCommonSettings().bExportConfigMetadata = false;   // the frame's records only
         Sensor->ImageWidth = W;
         Sensor->ImageHeight = H;
         Sensor->FOVAngle = 60.0f;
         Fx.HostActor->AddInstanceComponent(Sensor);
         Sensor->RegisterComponent();
+        Sensor->InitializeSensor();
     };
     // Frame 7 as its capture stamped it (FOV 60), and the tick that exports it: frame 9, a later
     // instant, the FOV changed to 100 in between.
@@ -2638,14 +2667,15 @@ bool FRSSinkLandedFrameStampTest::RunTest(const FString& Parameters)
         Depth->Landed.Pixels.Init(FLinearColor(0.125f, 0.25f, 0.5f, 500.0f), W * H);
         Depth->Landed.Timing = LandedTiming(Depth);
         const FReadbackFrame Tick = ExportingTick(Depth);
-        RealisticSensorsTests::ExportAsCapturedFrame(*Depth, Tick.Frame, [&]() { Depth->ExportReadbackFrame(Tick); });
+        TestTrue(TEXT("[depth] the frame was gathered"), RealisticSensorsTests::ExportThroughFrameWorker(*Depth, Tick));
         Check(TEXT("depth"), Depth->Landed.Timing, Tick, 3);
 
         Fake->Records.Reset();
         FReadbackFrame NotLanded = Tick;
         NotLanded.Frame = 8;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Depth, NotLanded.Frame, [&]() { Depth->ExportReadbackFrame(NotLanded); });
-        TestEqual(TEXT("[depth] a frame whose readback has not landed emits nothing (never the tick's timing)"), Fake->Records.Num(), 0);
+        TestTrue(TEXT("[depth] a frame whose readback has not landed is gathered (it counts as exported)"),
+            RealisticSensorsTests::ExportThroughFrameWorker(*Depth, NotLanded));
+        TestEqual(TEXT("[depth] ...and emits nothing (never the tick's timing)"), Fake->Records.Num(), 0);
     }
 
     // ---- optical flow ----
@@ -2661,14 +2691,15 @@ bool FRSSinkLandedFrameStampTest::RunTest(const FString& Parameters)
         Flow->Landed.Pixels.Init(FLinearColor(0.5f, 0.5f, 0.0f, 1.0f), W * H);   // encoded: at rest
         Flow->Landed.Timing = LandedTiming(Flow);
         const FReadbackFrame Tick = ExportingTick(Flow);
-        RealisticSensorsTests::ExportAsCapturedFrame(*Flow, Tick.Frame, [&]() { Flow->ExportReadbackFrame(Tick); });
+        TestTrue(TEXT("[flow] the frame was gathered"), RealisticSensorsTests::ExportThroughFrameWorker(*Flow, Tick));
         Check(TEXT("flow"), Flow->Landed.Timing, Tick, 2);
 
         Fake->Records.Reset();
         FReadbackFrame NotLanded = Tick;
         NotLanded.Frame = 8;
-        RealisticSensorsTests::ExportAsCapturedFrame(*Flow, NotLanded.Frame, [&]() { Flow->ExportReadbackFrame(NotLanded); });
-        TestEqual(TEXT("[flow] a frame whose readback has not landed emits nothing"), Fake->Records.Num(), 0);
+        TestTrue(TEXT("[flow] a frame whose readback has not landed is gathered (it counts as exported)"),
+            RealisticSensorsTests::ExportThroughFrameWorker(*Flow, NotLanded));
+        TestEqual(TEXT("[flow] ...and emits nothing"), Fake->Records.Num(), 0);
     }
 
     TestTrue(TEXT("the export queue is idle"), FSensorExportUtils::FlushPendingExports(10.0f));

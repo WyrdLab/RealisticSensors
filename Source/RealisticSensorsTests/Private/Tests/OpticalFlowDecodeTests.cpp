@@ -51,6 +51,8 @@
 
 #include "Misc/AutomationTest.h"
 #include "../TestWorldHelpers.h"
+#include "../TestSinkFakes.h"
+#include "../TestPolledSensors.h"
 #include "CameraSensors/OpticalFlowSensor.h"
 #include "Core/SensorMetadata.h"
 #include "Dom/JsonObject.h"
@@ -255,9 +257,10 @@ bool FRSFlowMaxFlowSanitizeTest::RunTest(const FString& Parameters)
 
 namespace
 {
-    UOpticalFlowSensor* MakeFlowSensor(RealisticSensorsTests::FControllerFixture& Fx)
+    template <typename T = UOpticalFlowSensor>
+    T* MakeFlowSensor(RealisticSensorsTests::FControllerFixture& Fx)
     {
-        UOpticalFlowSensor* S = NewObject<UOpticalFlowSensor>(Fx.HostActor);
+        T* S = NewObject<T>(Fx.HostActor);
         S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
         S->GetCommonSettings().bExportConfigMetadata = false;
         S->GetCommonSettings().bExportFrameMetadata = false;
@@ -287,33 +290,53 @@ bool FRSFlowDecodeUsesPushedScaleTest::RunTest(const FString& Parameters)
     AddExpectedErrorPlain(TEXT("is not a positive finite fraction of the image"), EAutomationExpectedErrorFlags::Contains, 2);
 
     RealisticSensorsTests::FControllerFixture Fx;
-    UOpticalFlowSensor* S = MakeFlowSensor(Fx);
+    UTestPolledFlowSensor* S = MakeFlowSensor<UTestPolledFlowSensor>(Fx);
     Fx.HostActor->AddInstanceComponent(S);
     S->RegisterComponent();
 
-    // The end of the encoding in x, the other end in y: +MaxFlow x (8, 4) px.
-    const TArray<FLinearColor> Ends = { FLinearColor(1.0f, 0.0f, 0.0f, 1.0f) };
+    // The end of the encoding in x, the other end in y: +MaxFlow x (8, 4) px. Every pixel of a frame that lands; the
+    // flow it is written with is pixel 0 of its raw EXR record.
+    RealisticSensorsTests::TScopedSink<RealisticSensorsTests::FRecordingSink> Fake(TEXT("rs_test_flow_pushed_scale"));
+    S->GetCommonSettings().Sinks = { Fake.Name };
+    S->Outputs = { FOpticalFlowOutputConfig(true, TEXT("raw"), EOpticalFlowOutputType::FlowRawEXR) };
+    int64 NextFrame = 0;
+    auto FlowWritten = [S, &Fake, &NextFrame]()
+    {
+        FReadbackFrame Tick;
+        Tick.Frame = NextFrame++;
+        Tick.TimingInfo = FSensorTimingInfo::AtCapture(Tick.Frame, 1.0 + 0.1 * Tick.Frame, INDEX_NONE);
+        Tick.TimingInfo.CameraIntrinsics = S->DescribeCamera();
+        S->Landed.Frame = Tick.Frame;
+        S->Landed.Timing = Tick.TimingInfo;
+        S->Landed.Pixels.Init(FLinearColor(1.0f, 0.0f, 0.0f, 1.0f), S->ImageWidth * S->ImageHeight);
+        Fake->Records.Reset();
+        RealisticSensorsTests::ExportThroughFrameWorker(*S, Tick);
+        const bool bRaw = Fake->Records.Num() == 1 && Fake->Records[0].GetKind() == ESensorRecordKind::HdrImage;
+        const FLinearColor Px = bRaw ? Fake->Records[0].Payload->GetHdr()[0] : FLinearColor(-999.0f, -999.0f, 0.0f);
+        return FVector2f(Px.R, Px.G);
+    };
     auto ScalePushed = [S]() { return S->FlowMID ? S->FlowMID->K2_GetScalarParameterValue(TEXT("MaxFlowScale")) : -1.0f; };
 
     // --- a quarter of the image ---
     S->Config.MaxFlow = 0.25f;
     S->InitializeSensor();
+    FVector2f Written;
     if (!TestNotNull(TEXT("the flow material instance exists after init"), S->FlowMID.Get()))
     {
         return false;
     }
     TestEqual(TEXT("init at 0.25: the material's MaxFlowScale"), ScalePushed(), 1.0f);
-    S->DecodeFlow(Ends);
-    TestEqual(TEXT("init at 0.25: dx at the end of the encoding"), S->CachedFlowX[0], 2.0f);
-    TestEqual(TEXT("init at 0.25: dy at the end of the encoding"), S->CachedFlowY[0], 1.0f);
+    Written = FlowWritten();
+    TestEqual(TEXT("init at 0.25: dx at the end of the encoding"), Written.X, 2.0f);
+    TestEqual(TEXT("init at 0.25: dy at the end of the encoding"), Written.Y, 1.0f);
 
     // --- the property changed mid-session: the material still has the old scale, so the decode
     //     must too (it read the live value: 4x the true flow here, with nothing said) ---
     S->Config.MaxFlow = 1.0f;
     TestEqual(TEXT("a changed property is not pushed until the next init"), ScalePushed(), 1.0f);
-    S->DecodeFlow(Ends);
-    TestEqual(TEXT("changed mid-session: dx is still decoded with what the material has"), S->CachedFlowX[0], 2.0f);
-    TestEqual(TEXT("changed mid-session: dy is still decoded with what the material has"), S->CachedFlowY[0], 1.0f);
+    Written = FlowWritten();
+    TestEqual(TEXT("changed mid-session: dx is still decoded with what the material has"), Written.X, 2.0f);
+    TestEqual(TEXT("changed mid-session: dy is still decoded with what the material has"), Written.Y, 1.0f);
     const TSharedPtr<FJsonObject> MidSession = FlowConfigOf(*S);
     TestEqual(TEXT("changed mid-session: the config states what the material has"),
         MidSession.IsValid() ? MidSession->GetNumberField(TEXT("max_flow_fraction_of_image")) : -1.0, 0.25);
@@ -322,9 +345,9 @@ bool FRSFlowDecodeUsesPushedScaleTest::RunTest(const FString& Parameters)
     S->ShutdownSensor();
     S->InitializeSensor();
     TestEqual(TEXT("re-init at 1.0: the material's MaxFlowScale"), ScalePushed(), 4.0f);
-    S->DecodeFlow(Ends);
-    TestEqual(TEXT("re-init at 1.0: dx at the end of the encoding"), S->CachedFlowX[0], 8.0f);
-    TestEqual(TEXT("re-init at 1.0: dy at the end of the encoding"), S->CachedFlowY[0], 4.0f);
+    Written = FlowWritten();
+    TestEqual(TEXT("re-init at 1.0: dx at the end of the encoding"), Written.X, 8.0f);
+    TestEqual(TEXT("re-init at 1.0: dy at the end of the encoding"), Written.Y, 4.0f);
 
     // --- unusable values (the RPC config does not apply ClampMin): an Error, and the default ---
     for (const float Unusable : { 0.0f, std::numeric_limits<float>::quiet_NaN() })
@@ -333,9 +356,9 @@ bool FRSFlowDecodeUsesPushedScaleTest::RunTest(const FString& Parameters)
         S->Config.MaxFlow = Unusable;
         S->InitializeSensor();
         TestEqual(FString::Printf(TEXT("init at %g: the material's MaxFlowScale is the default's"), Unusable), ScalePushed(), 2.0f);
-        S->DecodeFlow(Ends);
-        TestEqual(FString::Printf(TEXT("init at %g: dx is decoded with the default"), Unusable), S->CachedFlowX[0], 4.0f);
-        TestEqual(FString::Printf(TEXT("init at %g: dy is decoded with the default"), Unusable), S->CachedFlowY[0], 2.0f);
+        Written = FlowWritten();
+        TestEqual(FString::Printf(TEXT("init at %g: dx is decoded with the default"), Unusable), Written.X, 4.0f);
+        TestEqual(FString::Printf(TEXT("init at %g: dy is decoded with the default"), Unusable), Written.Y, 2.0f);
     }
     S->ShutdownSensor();
     return true;
