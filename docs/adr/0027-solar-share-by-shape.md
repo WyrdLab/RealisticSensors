@@ -8,7 +8,9 @@
 > AMENDED AGAIN 2026-09-20 (M1 r2 results §F1): decision 5's deferral is withdrawn — the material
 > PATTERN's gain is the ATMOSPHERIC half of this split, and the landscape's carries its α; see
 > decision 6, which also adds the amplitude referee that deferral left missing; decision 6b, from
-> the same day's review, then found that the gain must carry the key's own SunVis too.** Amends ADR-0026 decision 1 ("the level includes
+> the same day's review, then found that the gain must carry the key's own SunVis too.
+> AMENDED AGAIN 2026-12-24: an actor that cannot be measured owns its level too, solved as a ball; decision 2's
+> stated asymmetry is retired — see the last amendment under 2b.** Amends ADR-0026 decision 1 ("the level includes
 > the mean solar share") by saying WHICH mean. The mathematics of the equilibrium is not restated:
 > the thermal host project's `docs/references/RESEARCH_tier1_reference_model.md` §6 (`DeltaSolar_C`), golden
 > scenarios in `ThermalEquilibriumGoldenTests.cpp`. Origin: a witness entry of the thermal host project (found while diagnosing plan 11.0).
@@ -126,6 +128,35 @@ shaped — with both halves in place, a pixel's sunlight reduces to its own inci
      members; a pattern mean blended by the share of its sun rise the level holds, which needs the solver to
      track that share. Every measurable mesh owns a member level and has none of this. Tests:
      `RealisticSensors.Thermal.SolarShape.SharedSetPatternMean`, `.SharedSetNoSun`.
+     **Amendment (2026-12-24): an actor's level is its own: measured if it can be, a ball if it cannot.** Decision 2
+     states an asymmetry: a skeletal mesh takes a ball's share (0.25) when it carries a thermal component and a flat
+     sheet's (`sin(elev)`) when it takes its values by class or type, because 2b gave a member key only to an actor
+     that measures. That asymmetry is retired. An actor with no per-actor binding, one of whose slots resolves to a
+     pooled class, type or inline set, gets its member key and its own value set whether or not its shape can be
+     measured. When it cannot (a skeletal mesh, a static mesh with no sun table) `ComputeLevelSolarShapeFactor`
+     answers the isotropic 0.25 with `bShapeMeasured = false`, what an ActorOverride key already got, and the set
+     subtracts the same 0.25. The fall back to the flat share for such a key, and its once-per-key Warning, are gone.
+     A member key whose actor is not found (destroyed, streamed out, pinned ahead of its spawn) stays flat: there is
+     no body to be a ball.
+     Why: at a settled state the choice of `m` moves no pixel by more than the level's small non-linearity, but on a
+     level that is not in equilibrium with the present sun a body on the pooled key read too cold by
+     `alpha·SolarGain_C·(sin(elev) − its own mean)`, the cost the amendment above states. A ball's 0.25 is far nearer
+     a car's or a person's own mean than `sin(elev)` is by day.
+     The probe goes with the key: such an actor's level now reads the air, the weather and the climate at the actor,
+     not at the sensor.
+     An actor whose measurability changes while its key lives (its mesh swapped, its first instances added) takes the
+     share that fits it at the next capture: the push that asks for its mean tells the world
+     (`NoteActorMeasurability`), and the kept share is dropped only when the answer changed kind, never for a changed
+     mean.
+     **What the pooled class, type or inline key is left for:** the objects of a world packed by FastGeo, which have
+     no actor; an ordinary landscape's line of a shared set (its material's type or its class); and the slots of a
+     BOUND actor that take a library type or an inline set.
+     **Not covered:** those three, and the untagged surfaces on the ambient key, keep the flat share, so they keep the
+     cost stated above on a held or pinned level. A ball is an assumption, not a measurement: a long or flat skeletal
+     body is off by `alpha·SolarGain_C·(0.25 − its own mean)` on a held level, and a slot's own part of a body (tyres,
+     a windscreen) is still shaped by the whole actor. And for a ball as for any shape, a level held from a sunless
+     hour and drawn under a sun has its shaded side below the level by `alpha·SolarGain_C·0.25`.
+     Tests: `RealisticSensors.Thermal.SolarShape.MemberUnmeasurable`, `.MemberLevels`, `.MemberPinUnmeasurable`.
    - **ambient (the untagged fallback class)**: **flat, `bShapeMeasured = false`, by design.** Its
      members would be every untagged mesh in the world (the swap loop falls through to the ambient
      MID for all of them), and on M1 that is instanced foliage nearly throughout — a normal table per

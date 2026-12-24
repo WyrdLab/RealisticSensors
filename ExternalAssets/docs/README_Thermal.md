@@ -443,13 +443,16 @@ and a recompile of every edited material.
    `saturate(N·Sun)` is how squarely the pixel faces the sun. `ShadowVis` is 1 in the open and lower in a cast
    shadow when the sensor renders the depth picture from the sun. `PatternMean` is the mean of that sun term over the
    object's own shape. Where it is measured (an actor's own set, the landscape) the pattern averages to zero and
-   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). A shared set's level is solved for a flat
+   the level stays the surface's mean temperature (RS ADR-0026, ADR-0027). An actor whose shape cannot be measured
+   (a skeletal mesh, a mesh with no sun table) is taken for a ball, 0.25, in its level and its set alike.
+   A shared set's level is solved for a flat
    surface facing up, and the set subtracts that same value, `sin(elevation)` (with no directional source, 0.25,
    which then renders nothing: the term is multiplied by a sun visibility of 0). Once the level has settled under
    that sun, every pixel reads what it would on a measured set; a flat mesh facing up and unshadowed averages to
    its level, a mesh of another shape averages below it. While the level holds another hour's share (the hour
    changed under a frozen clock with no solve, or a pinned level), a mesh that is not flat reads too cold
-   (RS ADR-0027, the amendment of 2026-12-21). Small details are added on top:
+   (RS ADR-0027, the amendments of 2026-12-21 and 2026-12-24; "Known limits" says what still draws on a shared set).
+   Small details are added on top:
    creases and noise on every path, and the pattern of nearby heat sources on an actor's own set.
 5. **Output**, RGBA on a 16-bit float render target: **R = ε, G = T_surface (°C), B = the pixel's sky-view factor,
    A = validity**. B is `min(SkyOpenness, saturate((1 + N·up) / 2))`: how much sky a surface tilted like this pixel
@@ -503,9 +506,8 @@ go. Stencil mode reads no level.
 | Surface | Its level | Its environment is read at |
 |---|---|---|
 | An actor with an `RS_Thermal=` tag, with no thermal component and no `RS_ThermalTex=` texture that loads | its own | the actor |
-| An untagged actor whose slots take a palette class or a library type, when its shape can be measured (a static mesh with a sun-exposure table, RS ADR-0038) | its own, one for each class or type it shows (RS ADR-0027) | the actor |
-| The same, when its shape cannot be measured (a skeletal mesh, a mesh with no table); and a slot of a tagged actor that takes a library type | one per class, or one per library type, shared | the sensor |
-| A slot with an inline per-slot override | one per distinct set of values, shared | the sensor |
+| An actor with no thermal tag or component whose slots take a palette class, a library type or an inline per-slot override | its own, one for each class, type or set of values it shows (RS ADR-0027), solved with its measured shape (a static mesh with a sun-exposure table, RS ADR-0038) or, when that cannot be measured (a skeletal mesh, a mesh with no table), as a ball | the actor |
+| A slot of an actor with a thermal tag or component that takes a library type or an inline per-slot override; an object of a world packed by FastGeo, which has no actor | one per class, per library type or per distinct set of inline values, shared | the sensor |
 | An untagged mesh with no class from its tags (every untagged mesh under `UntaggedFallback = Ambient`) | one ambient level, shared | the sensor |
 | The landscape | one for the whole landscape; its material values are the sensor's `Config.LandscapeThermal` | the centre of the landscape's bounds |
 | A landscape whose ordinary material (not built on the plugin's landscape functions) the scene tool gave the switch | taken as a mesh slot's: its material's library type (shared), else its actor's `RS_Thermal=` value set (its own), else its actor's label class (shared), else the ambient one; never a level of the actor's measured shape. One for each material the landscape draws (its own, a per-LOD one, its hole material), whatever its paint: a value set per painted layer is not in this version. A streaming proxy of a partitioned landscape with no value set or label class of its own takes its main landscape actor's. On a shared set the landscape draws a line of its own that subtracts the level's own shape factor (the sun's height: the flat sheet the level is solved for), the same value the set's meshes subtract while a sun is up | as that level's |
@@ -534,7 +536,7 @@ equilibrium.
 - **Sun:** the level holds the mean share of the sun its surface gets:
   `SolarBulkGain · α · m · sin(elevation)^(k−1)`, where `m` is the mean of `saturate(N·Sun)` over the surface the
   level stands for: the landscape's terrain or one actor's shape, measured, or else `sin(elevation)`, the value
-  for a flat surface facing up, which is what every shared level gets (RS ADR-0027). A tagged actor's own level
+  for a flat surface facing up, which is what every shared level gets (RS ADR-0027). An actor's own level
   whose shape cannot be measured takes 0.25, the value for a sphere.
 - **Shade:** a level traces no shadow of its own. Shade enters per pixel, through `saturate(N·Sun)` and
   `ShadowVis` in the pattern, so a shaded pixel reads below its level. The landscape is the exception: its level
@@ -651,8 +653,12 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
   thermal type at a shared level, or in its own look when its material has no switch. The plugin's README, "Known
   limits", says what each sensor does with packed objects and how to launch a world unpacked.
 - **A shared level held from another hour, or pinned.** A shared set draws the sun pattern of the present hour
-  about a level that holds another hour's share of the sun: a mesh that is not flat reads too cold until the level
-  has settled ("How it works", step 4).
+  about a level that holds another hour's share of the sun: a surface that is not flat reads too cold until the level
+  has settled ("How it works", step 4). This stands for what draws on a shared level: the objects of a world packed by
+  FastGeo, untagged surfaces on the ambient level, the slots of an actor with a thermal tag or component that take a
+  library type or an inline override, and a landscape on a type's or a class's level. Every other actor has a level of its own ("Levels").
+  On that one, when it is held from an hour without sun, the mean is right for a measured shape and near it for one
+  taken for a ball; the ball's shaded side reads below the level by `α_s · SolarGain_C · 0.25`.
 - **A pause at every recording start and stop in a very large world.** Each start and stop of a recording hands out
   or takes back the world's instance numbers, and the thermal rows are then worked out again in full. In a large
   unpacked city of about 37,000 components that takes about one second, each time; in a small scene it is not felt.

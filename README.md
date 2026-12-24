@@ -40,8 +40,8 @@ their components, so they cannot name, label or reach packed objects:
   settled under that sun. A kind's shared level is solved for a flat sheet facing up, and the sun pattern drawn on
   it takes that same share back. If the hour is changed while the thermal clock stands still and nothing is solved
   again, or the kind's level is pinned, the level holds another share: a road or a roof still reads right, a wall
-  or a rounded object reads too cold until the level has settled (an unpacked mesh whose shape cannot be measured,
-  such as a skeletal one, does the same; one whose shape is measured does not).
+  or a rounded object reads too cold until the level has settled (an unpacked object of that kind does not: it has a
+  level of its own).
   A packed object whose material has no thermal switch is drawn in its own look, which reads as a temperature and is
   none, and nothing at run time can tell: in that city one such wall read 1 C among walls at 20 C. The check is in the
   editor: the scene tool's dry run (`Content/Python/thermal_scene_prepare.py`) lists every material a map draws with no

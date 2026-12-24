@@ -671,11 +671,12 @@ class ThermalOps:
         ``RS_Name:Foo``); ``class_id`` is required for ``class``; ``landscape`` is
         the one key and needs neither.
 
-        ``actor`` addresses a class/type **member** level (ADR-0027 2b): one actor
-        of that class or type whose geometry is measurable owns its own level, and
-        is named by the same rule as ``actor_override`` (its ``RS_Name:`` value,
+        ``actor`` addresses a class/type **member** level (ADR-0027 2b): each actor
+        of that class or type with no thermal tag or component owns its own level,
+        and is named by the same rule as ``actor_override`` (its ``RS_Name:`` value,
         else its FName). Omit it to address the *pooled* class/type level — the one
-        every member that could not be measured (skeletal, CPU-inaccessible) reads.
+        that what has no level of its own reads (a packed object, a landscape, a
+        slot of an actor with its own thermal tag or component).
         It is refused (``-32602``) for ``actor_override`` (there the actor **is**
         ``name``) and ``landscape``. A member level exists only after a capture has
         resolved that actor to that class/type; pinning ahead of that is legal, and
@@ -820,10 +821,10 @@ class ThermalOps:
 
         ``name`` is ``""`` for keys that carry none (class / landscape) and
         ``class_id`` is 0 for keys that carry no class. ``actor`` is non-empty only
-        on a class/type **member** level (ADR-0027 2b) — the one measurable actor
+        on a class/type **member** level (ADR-0027 2b) — the one actor
         whose surface that level is; it is ``""`` on the pooled class/type key and
         on every other scope. So a class or type can appear several times: once
-        pooled, once per measurable member. The registry is small by construction —
+        pooled, once per member. The registry is small by construction —
         types + classes + members + actor overrides + one landscape.
 
         Names match case-insensitively on the server (FName semantics), but
