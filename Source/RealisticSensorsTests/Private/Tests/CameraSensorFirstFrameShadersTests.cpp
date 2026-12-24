@@ -746,7 +746,7 @@ namespace
         FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(0, 1.0, INDEX_NONE);
         Timing.bSynchronous = true;
         Seg->PerformCapture(Timing);
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
 
         TArray<FColor> Class;
         for (const FSensorOutputRecord& R : Sink.Records)

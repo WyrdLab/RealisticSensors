@@ -231,7 +231,7 @@ namespace
 
     bool WaitComputed(const UCameraSensorBase* Sensor)
     {
-        const FSensorFrameWorker* Worker = Sensor->GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = Sensor->GetFramePipelineForTest().GetFrameWorkerForTest();
         return Worker && FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Worker, SafetySeconds);
     }
 
@@ -337,7 +337,7 @@ namespace
         for (int64 Frame = 0; Frame < 8; ++Frame) { Rgb->PerformCapture(Timing(Frame)); }
         for (int64 Frame = 0; Frame < 8; ++Frame) { Rgb->Land(Frame); }
         Rgb->PerformCapture(Timing(8));
-        return Rgb->GetFrameWorkerForTest() && Rgb->GetFrameWorkerForTest()->NumInFlight() == 8 && Rgb->Gathered.Num() == 8;
+        return Rgb->GetFramePipelineForTest().GetFrameWorkerForTest() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight() == 8 && Rgb->Gathered.Num() == 8;
     }
 
     /** The session_stats Rgb would write now (its config, emitted to its sinks). */
@@ -604,7 +604,7 @@ bool FRSBacklogPolicyWaitCountedTest::RunTest(const FString& Parameters)
 
     Rgb->Land(8);
     FRSFrameWorkerGateRef InCapture = MakeShared<FRSFrameWorkerGate, ESPMode::ThreadSafe>();
-    TFuture<bool> Opener = OpenWhenWaiting(Rgb->GetFrameWorkerForTest(), Rgb->HoldRelease, InCapture);
+    TFuture<bool> Opener = OpenWhenWaiting(Rgb->GetFramePipelineForTest().GetFrameWorkerForTest(), Rgb->HoldRelease, InCapture);
     InCapture->Open();
     Rgb->PerformCapture(Timing(9));
     TestTrue(TEXT("the gather waited for the oldest frame"), Opener.Get());
@@ -647,14 +647,14 @@ bool FRSBacklogPolicyDropRgbTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("frame 8 was not gathered (nothing of it polled or computed)"), Rgb->Gathered.Num(), 8);
     TestFalse(TEXT("...its landed readback was discarded with it"),
         Rgb->FakeQueue.Entries.ContainsByPredicate([](const FReadbackEntrySnapshot& E) { return E.Frame == 8; }));
-    TestEqual(TEXT("no cap wait was made"), Rgb->GetFrameWorkerWaitStats().Waits, int64(0));
+    TestEqual(TEXT("no cap wait was made"), Rgb->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(0));
     const FReadbackRendezvous::FStats& Stats = Rgb->GetRendezvous().GetStats();
     TestEqual(TEXT("counted as dropped by the policy"), Stats.FramesDroppedByPolicy, int64(1));
     TestEqual(TEXT("...not as a readback queue's drop"), Stats.FramesDroppedOverflow + Stats.FramesDroppedIncomplete, int64(0));
     TestEqual(TEXT("...not as refused"), Stats.FramesRefusedAtExport, int64(0));
     TestEqual(TEXT("...and not unaccounted"), Rgb->GetRendezvous().FramesUnaccounted(), int64(1));   // frame 9 is in flight
     TestEqual(TEXT("the interface reports it"), static_cast<ISensorInterface*>(Rgb)->GetFramesDroppedByBacklogPolicy(), int64(1));
-    TestFalse(TEXT("its base capture-time copy was released (ReleaseFrameSettings)"), Rgb->HoldsFrameSettings(8));
+    TestFalse(TEXT("its base capture-time copy was released (ReleaseFrame)"), Rgb->HoldsFrameSettings(8));
     TestFalse(TEXT("...and its Outputs copy (the RGB sensor's override)"), FRSBacklogPolicyTestAccess::HoldsOutputs(*Rgb, 8));
     TestTrue(TEXT("frame 9, captured and not decided, keeps both"),
         Rgb->HoldsFrameSettings(9) && FRSBacklogPolicyTestAccess::HoldsOutputs(*Rgb, 9));
@@ -696,7 +696,7 @@ bool FRSBacklogPolicySynchronousTest::RunTest(const FString& Parameters)
     Rgb->Land(8);
     Rgb->bSynchronousFlushLands = true;
     FRSFrameWorkerGateRef InCapture = MakeShared<FRSFrameWorkerGate, ESPMode::ThreadSafe>();
-    TFuture<bool> Opener = OpenWhenWaiting(Rgb->GetFrameWorkerForTest(), Rgb->HoldRelease, InCapture);
+    TFuture<bool> Opener = OpenWhenWaiting(Rgb->GetFramePipelineForTest().GetFrameWorkerForTest(), Rgb->HoldRelease, InCapture);
     InCapture->Open();
     Rgb->PerformCapture(Timing(9, /*bSynchronous*/ true));
     TestTrue(TEXT("the synchronous capture's gather waited"), Opener.Get());
@@ -742,7 +742,7 @@ bool FRSBacklogPolicyDropSegTest::RunTest(const FString& Parameters)
     for (int64 Frame = 0; Frame < 8; ++Frame) { Seg->PerformCapture(Timing(Frame)); }
     for (int64 Frame = 0; Frame < 8; ++Frame) { Seg->Land(Frame); Seg->LandInstance(Frame); }
     Seg->PerformCapture(Timing(8));
-    if (!TestEqual(TEXT("precondition: eight frames gathered, the worker full"), Seg->GetFrameWorkerForTest()->NumInFlight(), 8))
+    if (!TestEqual(TEXT("precondition: eight frames gathered, the worker full"), Seg->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 8))
     {
         return false;
     }
@@ -758,17 +758,17 @@ bool FRSBacklogPolicyDropSegTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("its second picture was discarded with it"),
         Seg->FakeInstanceQueue.Entries.ContainsByPredicate([](const FReadbackEntrySnapshot& E) { return E.Frame == 8; }));
     TestEqual(TEXT("counted as dropped by the policy"), Seg->GetRendezvous().GetStats().FramesDroppedByPolicy, int64(1));
-    TestFalse(TEXT("its base capture-time copy was released (ReleaseFrameSettings)"), Seg->HoldsCapturedFrameSettingsForTest(8));
+    TestFalse(TEXT("its base capture-time copy was released (ReleaseFrame)"), Seg->GetFramePipelineForTest().HoldsFrameSettingsForTest(8));
     TestFalse(TEXT("...and its tables and settings (segmentation's override)"), Seg->HoldsCapturedFrame(8));
     TestTrue(TEXT("frame 9, captured and not decided, keeps both"),
-        Seg->HoldsCapturedFrameSettingsForTest(9) && Seg->HoldsCapturedFrame(9));
+        Seg->GetFramePipelineForTest().HoldsFrameSettingsForTest(9) && Seg->HoldsCapturedFrame(9));
 
     Seg->HoldRelease->Open();
     if (!TestTrue(TEXT("the held frames finished"), WaitComputed(Seg))) { return false; }
     Seg->Land(9);
     Seg->LandInstance(9);
     Seg->PerformCapture(Timing(10));
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("class images of frames 0-7 and 9, in order; nothing of frame 8"), ImageFrames(*Fake, TEXT("raw")),
         FString(TEXT("0,1,2,3,4,5,6,7,9")));
     TestEqual(TEXT("no record of frame 8 reached the sink"), CountFrame(*Fake, 8), 0);
@@ -852,8 +852,8 @@ bool FRSBacklogPolicyDropDvsWorkerTest::RunTest(const FString& Parameters)
     Dvs->HoldFrame = 0;
     Dvs->HoldKind = FDVSFrameStep::EKind::SourceRgb;   // the worker cannot drain: nothing finished to collect
     Fake->Records.Reset();
-    if (!TestNotNull(TEXT("precondition: the DVS has its frame worker"), Dvs->GetFrameWorkerForTest())) { return false; }
-    FOpenIfGameThreadWaits Watchdog(Dvs->GetFrameWorkerForTest(), Release);   // a capture that waits fails, not hangs
+    if (!TestNotNull(TEXT("precondition: the DVS has its frame worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
+    FOpenIfGameThreadWaits Watchdog(Dvs->GetFramePipelineForTest().GetFrameWorkerForTest(), Release);   // a capture that waits fails, not hangs
 
     // Frames 0-3 taken, each source RGB landing right after its capture: frames 0-2's two steps and frame 3's source RGB
     // fill seven of the worker's eight places.
@@ -870,8 +870,8 @@ bool FRSBacklogPolicyDropDvsWorkerTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the generator never took frame 4"), Gen->LastSubmitted, int64(3));
     TestFalse(TEXT("frame 4's source RGB was not queued"), Dvs->QueuedRgb.Contains(4));
     TestEqual(TEXT("frame 3's source RGB and batch were handed over"), Dvs->Submitted.Num(), SubmittedBefore + 2);
-    TestEqual(TEXT("the worker is full"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 8);
-    TestEqual(TEXT("no cap wait"), Dvs->GetFrameWorkerWaitStats().Waits, int64(0));
+    TestEqual(TEXT("the worker is full"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 8);
+    TestEqual(TEXT("no cap wait"), Dvs->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(0));
     TestFalse(TEXT("no capture waited for the held step (the watchdog did not have to open it)"), Watchdog.Stop());
 
     Release->Open();
@@ -967,7 +967,7 @@ bool FRSBacklogPolicyDvsCollectsFirstTest::RunTest(const FString& Parameters)
     for (int64 Frame = 8; Frame < 13; ++Frame) { Capture(Frame, 5); }
     Capture(13, 7);
     if (!TestEqual(TEXT("precondition: frames 0-13 taken"), Gen->Taken.Num(), 14)
-        || !TestEqual(TEXT("precondition: the worker reads full"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 8)
+        || !TestEqual(TEXT("precondition: the worker reads full"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 8)
         || !TestEqual(TEXT("precondition: six source RGB in flight"), Dvs->NumRgbInFlight(), 6))
     {
         return false;
@@ -983,7 +983,7 @@ bool FRSBacklogPolicyDvsCollectsFirstTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("frame 14 taken, not dropped as \"source RGB at its limit\""), Gen->LastSubmitted, int64(14));
     TestEqual(TEXT("nothing dropped"), Dvs->SessionStats()->GetNumberField(TEXT("frames_dropped_by_policy")), 0.0);
     TestEqual(TEXT("its source RGB is the only one in flight"), Dvs->NumRgbInFlight(), 1);
-    TestEqual(TEXT("no cap wait"), Dvs->GetFrameWorkerWaitStats().Waits, int64(0));
+    TestEqual(TEXT("no cap wait"), Dvs->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(0));
 
     Gen->Clock = 100;
     Dvs->LandRgb(14, DvsPixels(14));
@@ -1139,8 +1139,8 @@ bool FRSBacklogPolicyDvsTakenOutlivesDropsTest::RunTest(const FString& Parameter
     Dvs->HoldFrame = 0;
     Dvs->HoldKind = FDVSFrameStep::EKind::SourceRgb;   // frame 0's source RGB never finishes: the worker cannot drain
     Fake->Records.Reset();
-    if (!TestNotNull(TEXT("precondition: the DVS has its frame worker"), Dvs->GetFrameWorkerForTest())) { return false; }
-    FOpenIfGameThreadWaits Watchdog(Dvs->GetFrameWorkerForTest(), Release);   // a capture that waits fails, not hangs
+    if (!TestNotNull(TEXT("precondition: the DVS has its frame worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
+    FOpenIfGameThreadWaits Watchdog(Dvs->GetFramePipelineForTest().GetFrameWorkerForTest(), Release);   // a capture that waits fails, not hangs
 
     // Frames 0-2 handed over whole (six steps, the first held); frames 3 and 4 TAKEN, their source RGB still in flight.
     for (int64 Frame = 0; Frame < 3; ++Frame)
@@ -1162,9 +1162,9 @@ bool FRSBacklogPolicyDvsTakenOutlivesDropsTest::RunTest(const FString& Parameter
         Dvs->PerformCapture(Timing(Frame));
     }
     TestEqual(TEXT("no capture was taken while the worker was full"), Gen->Taken.Num(), 5);
-    TestTrue(TEXT("frame 3's copy is still held"), Dvs->HoldsCapturedFrameSettingsForTest(3));
-    TestTrue(TEXT("frame 4's copy is still held"), Dvs->HoldsCapturedFrameSettingsForTest(4));
-    TestFalse(TEXT("a dropped frame's copy was released"), Dvs->HoldsCapturedFrameSettingsForTest(10));
+    TestTrue(TEXT("frame 3's copy is still held"), Dvs->GetFramePipelineForTest().HoldsFrameSettingsForTest(3));
+    TestTrue(TEXT("frame 4's copy is still held"), Dvs->GetFramePipelineForTest().HoldsFrameSettingsForTest(4));
+    TestFalse(TEXT("a dropped frame's copy was released"), Dvs->GetFramePipelineForTest().HoldsFrameSettingsForTest(10));
     TestFalse(TEXT("no capture waited for the held step (the watchdog did not have to open it)"), Watchdog.Stop());
 
     Release->Open();
@@ -1356,7 +1356,7 @@ bool FRSBacklogPolicyCollectsFirstTest::RunTest(const FString& Parameters)
     for (int64 Frame = 0; Frame < 8; ++Frame) { Rgb->PerformCapture(Timing(Frame)); }
     for (int64 Frame = 0; Frame < 8; ++Frame) { Rgb->Land(Frame); }
     Rgb->PerformCapture(Timing(8));
-    if (!TestEqual(TEXT("precondition: the worker reads full"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 8)
+    if (!TestEqual(TEXT("precondition: the worker reads full"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 8)
         || !TestTrue(TEXT("precondition: every frame in it finished"), WaitComputed(Rgb)))
     {
         return false;
@@ -1369,7 +1369,7 @@ bool FRSBacklogPolicyCollectsFirstTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("frame 8 was gathered"), Rgb->Gathered.Contains(8));
     TestEqual(TEXT("nothing dropped"), Rgb->GetRendezvous().GetStats().FramesDroppedByPolicy, int64(0));
     TestEqual(TEXT("the finished frames were delivered first"), ImageFrames(*Fake), FString(TEXT("0,1,2,3,4,5,6,7")));
-    Rgb->FlushFrameWorkerForTest();
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("then frame 8"), ImageFrames(*Fake), FString(TEXT("0,1,2,3,4,5,6,7,8")));
     return true;
 }

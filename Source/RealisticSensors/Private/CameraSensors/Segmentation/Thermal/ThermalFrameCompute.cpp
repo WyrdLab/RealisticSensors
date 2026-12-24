@@ -635,7 +635,7 @@ class FThermalEncoder
 {
 public:
     FThermalEncoder(const FThermalFrameSettings& InFrame, const FThermalPicture& InPicture, FIntPoint InRaster,
-        FCameraFrameOutput& InOut, RS::Thermal::FStageClock& InStages)
+        FSensorFrameOutput& InOut, RS::Thermal::FStageClock& InStages)
         : Frame(InFrame), Picture(InPicture), Raster(InRaster), Out(InOut), Stages(InStages)
     {
     }
@@ -739,7 +739,7 @@ private:
     void Emit(const FThermalOutputConfig& Cfg, const FString& Extension, ESensorPixelEncoding Encoding,
         EImageExportFormat Format, int32 Quality)
     {
-        FCameraFrameRecord& Record = Out.Records.Emplace_GetRef(ImageOf(Cfg.DebugChannel, Cfg.OutputType));
+        FSensorFrameRecord& Record = Out.Records.Emplace_GetRef(ImageOf(Cfg.DebugChannel, Cfg.OutputType));
         Record.Channel = Cfg.Subfolder;
         Record.Extension = Extension;
         Record.Encoding = Encoding;
@@ -752,7 +752,7 @@ private:
     const FThermalFrameSettings& Frame;
     const FThermalPicture& Picture;
     const FIntPoint Raster;
-    FCameraFrameOutput& Out;
+    FSensorFrameOutput& Out;
     RS::Thermal::FStageClock& Stages;
     TMap<EThermalDebugChannel, FWindow> Windows;
     TMap<TPair<EThermalDebugChannel, EThermalOutputType>, FImage> Images;
@@ -806,12 +806,12 @@ void AddOutputs(const FThermalFrameSettings& Frame, FThermalEncoder& Encoder)
 
 // Every thermal output is an image record (RS ADR-0040) the base's delivery emits, in the order they are added here: the
 // sinks the frame was captured under take it, and the "files" sink writes the file. Nothing here writes a file.
-FCameraFrameOutput RS::Thermal::ComputeFrame(FFrameInput&& In)
+FSensorFrameOutput RS::Thermal::ComputeFrame(FFrameInput&& In)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ComputeThermalFrame);
     FFrameMemory& Memory = *In.Memory;
     const TSharedRef<FFrameResult, ESPMode::ThreadSafe> Result = MakeShared<FFrameResult, ESPMode::ThreadSafe>();
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = MoveTemp(In.Timing);
     Out.Extension = Result;
 

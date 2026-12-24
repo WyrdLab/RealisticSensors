@@ -291,7 +291,7 @@ const TArray<FName>& FSensorOutput::ResolveSinks(ISensorInterface& Sensor, const
     // FIXME: so part of the TAIL of a sensor detached mid-session goes to the wrong list. What it
     // captured in the session and exports after its mode was written is drained AFTER the change.
     // Every record of a camera frame carries the list it was captured under (UCameraSensorBase's
-    // per-frame settings, FCameraFrameSettings: the images and metadata of RGB, depth, optical flow
+    // per-frame settings, FSensorFrameSettings: the images and metadata of RGB, depth, optical flow
     // with its .flo, segmentation and thermal, and the DVS's source RGB, event files, visualization
     // and metadata), so those go to the session's list. Still resolved HERE, after the change, and
     // handed to the sensor's own list — "files" by default, though the session's list may not hold

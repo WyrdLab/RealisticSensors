@@ -6,9 +6,9 @@
 #include "Core/SensorOutputTypes.h"
 #include "DepthSensor.generated.h"
 
-/** What a depth frame's computing found besides its records, for the frame's delivery (FCameraFrameOutput::Extension,
+/** What a depth frame's computing found besides its records, for the frame's delivery (FSensorFrameOutput::Extension,
  *  UDepthSensor::DeliverFrameMetadata and OnFrameDelivered). Plain values. */
-struct FDepthFrameResult : FCameraFrameExtension
+struct FDepthFrameResult : FSensorFrameExtension
 {
     /** The frame's `depth_stats`, cm: its nearest and farthest depth, or an earlier frame's (FDepthRangeMemory). */
     float DetectedMinDepth = 0.0f;
@@ -45,9 +45,9 @@ struct FDepthRangeMemory
  *    metadata/        # Per-frame JSON
  *    sensor_config.json
  *
- * Its frames are computed on the camera base's frame worker (RS ADR-0049): the game thread polls the readback
+ * Its frames are computed on the frame worker (RS ADR-0049): the game thread polls the readback
  * (GatherFrame), a pool thread makes the images, the detected range and the live view's pixels (ComputeFrame), and the
- * game thread hands them to the sinks one capture later (UCameraSensorBase::ComputesFramesOnWorker).
+ * game thread hands them to the sinks one capture later (FSensorFramePipeline).
  */
 UCLASS(ClassGroup = "RealisticSensors", meta = (BlueprintSpawnableComponent))
 class REALISTICSENSORS_API UDepthSensor : public UCameraSensorBase
@@ -146,15 +146,13 @@ protected:
     /** The base's, and the frame's own `depth_stats` (DeliveringResult): only inside a frame's delivery. */
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, FSensorMetadataBuilder& Builder) const override;
 
-    /** Depth frames are computed on the frame worker. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
     /** Poll the frame's readback raw (PollAsyncRawFrameForFrame: the bytes handed over, nothing converted here), take
      *  its capture-time copy, and hand back ComputeFrame over them. A frame with no copy is refused (an Error). */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
     /** The base's metadata step, with the frame's own FDepthFrameResult for PopulateFrameMetadata. */
-    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
     /** The Blueprint counters from the delivered frame, and the once-per-session Error of a range that is not usable. */
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override;
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override;
 
     /** What a frame's computing reads of the sensor, copied at the frame's capture. */
     struct FDepthFrameSettings
@@ -165,7 +163,7 @@ protected:
     };
 
     /** Each frame captured and not yet exported, with its settings (RecordFrameSettings), as the base keeps its own
-     *  (UCameraSensorBase::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
+     *  (FSensorFramePipeline::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
      *  round again after a readback reset is re-captured, which replaces its entry. */
     TCapturedFrameStore<FDepthFrameSettings> CapturedFrames{2 * FSensorAsyncReadback::MaxPendingRequests};
 
@@ -194,7 +192,7 @@ private:
      *  image record per output of the frame's settings, in their order, and the live view's pixels when In.bVisualize.
      *  Outputs that need the same pixels share one payload (two RGB outputs their tonemap; the colorized output and
      *  the live view). A range that is not usable skips the outputs that need it: FDepthFrameResult::bRangeNotUsable. */
-    static FCameraFrameOutput ComputeFrame(FDepthFrameInput&& In);
+    static FSensorFrameOutput ComputeFrame(FDepthFrameInput&& In);
 
     /** Whether Range can normalize depth: MinDepth < MaxDepth, both finite. Checked for each frame, on the values it was
      *  captured with, so it sees a range set at any time (configure_sensor, Blueprint), not only the one at the first

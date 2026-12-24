@@ -44,7 +44,7 @@
 //       computing finishes on its own once released.
 //   CameraSensor.RgbOnWorker.LiveViewSamePixels
 //       An HDR capture written as EXR with the live view on: the live view gets the frame's tonemap
-//       (FPixelProcessingUtils::ExtractRGBFromHDR at auto exposure, what GenerateVisualizationPixels uploaded), the
+//       (FPixelProcessingUtils::ExtractRGBFromHDR at auto exposure), the
 //       image the HDR pixels (the landed RGBA16f bytes, widened on the worker). With the live view switched off between gather and delivery, nothing is uploaded.
 //   CameraSensor.RgbOnWorker.HdrToneMapOnce
 //       An HDR capture written as PNG with the live view on: the image and the live view are ONE payload (one
@@ -145,7 +145,7 @@ namespace
     /** Wait until every frame in Rgb's worker has finished computing (not delivered). */
     bool WaitComputed(UTestPolledRgbSensor* Rgb)
     {
-        const FSensorFrameWorker* Worker = Rgb->GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = Rgb->GetFramePipelineForTest().GetFrameWorkerForTest();
         return Worker && FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Worker, SafetySeconds);
     }
 
@@ -242,7 +242,7 @@ bool FRSRgbOnWorkerOrderTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_order"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("Order")));
     if (!TestTrue(TEXT("precondition: initialized, HDR, with a frame worker"),
-        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->GetFrameWorkerForTest())) { return false; }
+        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     ON_SCOPE_EXIT { Rgb->HoldRelease->Open(); };
 
     for (int64 Frame = 0; Frame < 3; ++Frame) { Rgb->PerformCapture(WorkerTiming(Frame)); }
@@ -281,7 +281,7 @@ bool FRSRgbOnWorkerSynchronousTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_sync"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("Synchronous")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Rgb->bSynchronousFlushLands = true;
 
     FSensorTimingInfo Timing = WorkerTiming(0);
@@ -289,7 +289,7 @@ bool FRSRgbOnWorkerSynchronousTest::RunTest(const FString& Parameters)
     Rgb->PerformCapture(Timing);
     TestNotNull(TEXT("the synchronous frame's image is out when the capture returns"), FindImage(*Fake, 0));
     TestNotNull(TEXT("...and its metadata"), FindMetadata(*Fake, 0));
-    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -308,7 +308,7 @@ bool FRSRgbOnWorkerSessionEndTest::RunTest(const FString& Parameters)
     Fx.Controller->RegisterSensor(TScriptInterface<ISensorInterface>(Rgb));
     Fx.Controller->StartCapturing();
     if (!TestTrue(TEXT("precondition: the session initialized the sensor, with a frame worker"),
-        Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest() && Fake->Started.Num() == 1)) { return false; }
+        Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest() && Fake->Started.Num() == 1)) { return false; }
     const uint64 SessionKey = Fake->Started[0].SessionKey;
 
     Fx.Controller->CaptureNow();
@@ -380,7 +380,7 @@ bool FRSRgbOnWorkerPathChangeTest::RunTest(const FString& Parameters)
     const FString P1 = WorkerTestFolder(TEXT("PathBefore"));
     const FString P2 = WorkerTestFolder(TEXT("PathAfter"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, P1);
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     Rgb->PerformCapture(WorkerTiming(0));
     Rgb->Land(0);
@@ -395,7 +395,7 @@ bool FRSRgbOnWorkerPathChangeTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("...stamped with the folder it was captured under"), Image->ExportBasePath, P1);
     }
     TestNotNull(TEXT("...with its metadata"), FindMetadata(*Fake, 0));
-    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -409,7 +409,7 @@ bool FRSRgbOnWorkerFrameCounterTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_counter"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("FrameCounter")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     Rgb->PerformCapture(WorkerTiming(5));
     Rgb->Land(5);
@@ -419,7 +419,7 @@ bool FRSRgbOnWorkerFrameCounterTest::RunTest(const FString& Parameters)
     Rgb->SetFrameCounter(0);
     TestNotNull(TEXT("SetFrameCounter emitted frame 5 first, under its own number"), FindImage(*Fake, 5));
     TestNotNull(TEXT("...with its metadata"), FindMetadata(*Fake, 5));
-    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -433,7 +433,7 @@ bool FRSRgbOnWorkerTeardownTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_teardown"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("Teardown")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     Rgb->PerformCapture(WorkerTiming(0));
     Rgb->Land(0);
@@ -444,7 +444,7 @@ bool FRSRgbOnWorkerTeardownTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("the sensor shut down"), Rgb->IsInitialized());
     TestNotNull(TEXT("its shutdown emitted frame 0"), FindImage(*Fake, 0));
     TestNotNull(TEXT("...with its metadata"), FindMetadata(*Fake, 0));
-    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -458,7 +458,7 @@ bool FRSRgbOnWorkerSessionStartTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_session_start"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("SessionStart")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Rgb->GetCommonSettings().bExportConfigMetadata = true;   // the session start restates sensor_config.json
 
     Rgb->PerformCapture(WorkerTiming(0));
@@ -473,7 +473,7 @@ bool FRSRgbOnWorkerSessionStartTest::RunTest(const FString& Parameters)
     const int32 Config = Fake->Records.IndexOfByPredicate([](const FSensorOutputRecord& R) { return !R.HasFrame() && R.FileStem == TEXT("sensor_config"); });
     TestTrue(TEXT("the session start emitted frame 0's image and metadata"), Image != INDEX_NONE && Meta != INDEX_NONE);
     TestTrue(TEXT("...before the session's sensor_config.json"), Config != INDEX_NONE && Config > Image && Config > Meta);
-    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     TestEqual(TEXT("the new session's account starts at zero"), Rgb->GetRendezvous().GetStats().FramesExported, int64(0));
     return true;
 }
@@ -488,15 +488,15 @@ bool FRSRgbOnWorkerNothingLandedTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_nothing_landed"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("NothingLanded")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Rgb->NotLanded = { 0 };
 
     Rgb->PerformCapture(WorkerTiming(0));
     Rgb->Land(0);   // the rendezvous decides it; its poll finds nothing
     Rgb->PerformCapture(WorkerTiming(1));
     TestEqual(TEXT("frame 0 was gathered"), Rgb->Gathered.Num(), 1);
-    TestEqual(TEXT("...with nothing to compute: nothing submitted"), Rgb->GetFrameWorkerForTest()->NumInFlight(), 0);
-    Rgb->FlushFrameWorkerForTest();
+    TestEqual(TEXT("...with nothing to compute: nothing submitted"), Rgb->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("nothing of frame 0 was emitted"), CountFrame(*Fake, 0), 0);
     const FReadbackRendezvous::FStats& Stats = Rgb->GetRendezvous().GetStats();
     TestEqual(TEXT("it counts as exported, as an export that found no data did"), Stats.FramesExported, int64(1));
@@ -514,8 +514,8 @@ bool FRSRgbOnWorkerCapTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_cap"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("Cap")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
-    const FSensorFrameWorker* Worker = Rgb->GetFrameWorkerForTest();
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
+    const FSensorFrameWorker* Worker = Rgb->GetFramePipelineForTest().GetFrameWorkerForTest();
     TestEqual(TEXT("precondition: the worker's cap is the readback queues' depth"), Worker->GetMaxInFlight(), FSensorAsyncReadback::MaxPendingRequests);
     ON_SCOPE_EXIT { Rgb->HoldRelease->Open(); };
 
@@ -528,7 +528,7 @@ bool FRSRgbOnWorkerCapTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("eight frames gathered"), Rgb->Gathered.Num(), 8);
     TestEqual(TEXT("the worker is full"), Worker->NumInFlight(), 8);
     TestEqual(TEXT("nothing emitted yet"), Fake->Records.Num(), 0);
-    TestEqual(TEXT("no wait so far"), Rgb->GetFrameWorkerWaitStats().Waits, int64(0));
+    TestEqual(TEXT("no wait so far"), Rgb->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(0));
 
     // Frame 8's gather finds the worker full: the game thread waits for frame 0, which a helper lets go only once it
     // sees the wait.
@@ -538,7 +538,7 @@ bool FRSRgbOnWorkerCapTest::RunTest(const FString& Parameters)
     InCapture->Open();
     Rgb->PerformCapture(WorkerTiming(9));
     TestTrue(TEXT("the gather waited for the oldest frame"), Opener.Get());
-    TestEqual(TEXT("one wait counted"), Rgb->GetFrameWorkerWaitStats().Waits, int64(1));
+    TestEqual(TEXT("one wait counted"), Rgb->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(1));
     TestNotNull(TEXT("the wait delivered frame 0"), FindImage(*Fake, 0));
     TestEqual(TEXT("frame 8 was taken after it"), Rgb->Gathered.Num(), 9);
 
@@ -565,7 +565,7 @@ bool FRSRgbOnWorkerSettingAfterGatherTest::RunTest(const FString& Parameters)
     const FString P1 = WorkerTestFolder(TEXT("AfterGatherAtCapture"));
     const FString P2 = WorkerTestFolder(TEXT("AfterGatherChanged"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { SinkA.Name }, P1);
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Rgb->Outputs.Subfolder = TEXT("rgb_at_capture");
     Rgb->GetCommonSettings().MetadataSubfolder = TEXT("meta_at_capture");
 
@@ -608,7 +608,7 @@ bool FRSRgbOnWorkerDestroyedTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_rgb_worker_destroyed"));
     UTestPolledRgbSensor* Rgb = MakeWorkerRgb(Fx, { Fake.Name }, WorkerTestFolder(TEXT("Destroyed")));
     if (!TestTrue(TEXT("precondition: initialized, with a frame worker, not begun play (no EndPlay at destruction)"),
-        Rgb->IsInitialized() && Rgb->GetFrameWorkerForTest() && !Rgb->HasBegunPlay())) { return false; }
+        Rgb->IsInitialized() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest() && !Rgb->HasBegunPlay())) { return false; }
     const FRSFrameWorkerGateRef Release = Rgb->HoldRelease;
     const FRSFrameWorkerGateRef Started = Rgb->HoldStarted;
     const FRSFrameWorkerGateRef Finished = Rgb->HoldFinished;
@@ -659,17 +659,17 @@ bool FRSRgbOnWorkerLiveViewTest::RunTest(const FString& Parameters)
     Rgb->RegisterComponent();
     Rgb->InitializeSensor();
     if (!TestTrue(TEXT("precondition: initialized, HDR, with a live view target and a frame worker"),
-        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->IsVisualizationEnabled() && Rgb->GetFrameWorkerForTest())) { return false; }
+        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->IsVisualizationEnabled() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     Rgb->PerformCapture(WorkerTiming(0));
     Rgb->Land(0);
     Rgb->PerformCapture(WorkerTiming(1));
-    Rgb->FlushFrameWorkerForTest();
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();
     const FLinearColor Landed = RealisticSensorsTests::AsLandedHdr16(Rgb->HdrPixel);   // the RGBA16f bytes, widened
     const TArray<FColor> Expected = ToneMapped(Landed);
     if (TestEqual(TEXT("frame 0's delivery uploaded the live view once"), Rgb->Uploaded.Num(), 1))
     {
-        TestTrue(TEXT("...with the frame's tonemap, the pixels GenerateVisualizationPixels uploaded"),
+        TestTrue(TEXT("...with the frame's tonemap"),
             Rgb->Uploaded[0]->GetKind() == ESensorRecordKind::LdrImage && Rgb->Uploaded[0]->GetLdr() == Expected);
     }
     if (const FSensorOutputRecord* Image = FindImage(*Fake, 0); TestNotNull(TEXT("frame 0's image"), Image))
@@ -683,7 +683,7 @@ bool FRSRgbOnWorkerLiveViewTest::RunTest(const FString& Parameters)
     Rgb->Land(1);
     Rgb->PerformCapture(WorkerTiming(2));   // gathers frame 1 with the live view on
     Rgb->bEnableVisualizationRT = false;
-    Rgb->FlushFrameWorkerForTest();
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();
     TestNotNull(TEXT("frame 1 was delivered"), FindImage(*Fake, 1));
     TestEqual(TEXT("...and uploaded nothing: the live view was off at its delivery"), Rgb->Uploaded.Num(), 1);
     return true;
@@ -714,12 +714,12 @@ bool FRSRgbOnWorkerHdrToneMapOnceTest::RunTest(const FString& Parameters)
     Rgb->RegisterComponent();
     Rgb->InitializeSensor();
     if (!TestTrue(TEXT("precondition: initialized, HDR, with a live view target and a frame worker"),
-        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->IsVisualizationEnabled() && Rgb->GetFrameWorkerForTest())) { return false; }
+        Rgb->IsInitialized() && Rgb->IsHDR() && Rgb->IsVisualizationEnabled() && Rgb->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     Rgb->PerformCapture(WorkerTiming(0));
     Rgb->Land(0);
     Rgb->PerformCapture(WorkerTiming(1));
-    Rgb->FlushFrameWorkerForTest();
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();
 
     const FSensorOutputRecord* Image = FindImage(*Fake, 0);
     if (!TestNotNull(TEXT("frame 0's image"), Image) || !TestEqual(TEXT("one live-view upload"), Rgb->Uploaded.Num(), 1))
@@ -763,10 +763,10 @@ bool FRSRgbOnWorkerComputeLdrTest::RunTest(const FString& Parameters)
     };
 
     {
-        const FCameraFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(true, true));
+        const FSensorFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(true, true));
         if (TestEqual(TEXT("[output, live view] one image"), Out.Records.Num(), 1))
         {
-            const FCameraFrameRecord& Image = Out.Records[0];
+            const FSensorFrameRecord& Image = Out.Records[0];
             TestTrue(TEXT("[output, live view] the image is the pixels as they came back"), Image.Payload->GetLdr() == Pixels);
             TestTrue(TEXT("[output, live view] the live view shares its payload (no copy)"), Out.Visualization.Get() == &Image.Payload.Get());
             TestTrue(TEXT("[output, live view] channel, extension, encoding, format and quality of the Outputs"),
@@ -778,12 +778,12 @@ bool FRSRgbOnWorkerComputeLdrTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("[output, live view] the frame's own timing"), Out.Timing.FrameNumber, int64(4));
     }
     {
-        const FCameraFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(true, false));
+        const FSensorFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(true, false));
         TestEqual(TEXT("[output, no live view] one image"), Out.Records.Num(), 1);
         TestFalse(TEXT("[output, no live view] no live-view pixels"), Out.Visualization.IsValid());
     }
     {
-        const FCameraFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(false, true));
+        const FSensorFrameOutput Out = USceneCaptureSensor::ComputeFrame(Input(false, true));
         TestEqual(TEXT("[no output, live view] no image"), Out.Records.Num(), 0);
         TestTrue(TEXT("[no output, live view] the live view gets the pixels"), Out.Visualization.IsValid() && Out.Visualization->GetLdr() == Pixels);
     }
@@ -793,7 +793,7 @@ bool FRSRgbOnWorkerComputeLdrTest::RunTest(const FString& Parameters)
         TArray<FLinearColor> Hdr;
         Hdr.Init(FLinearColor(0.2f, 0.9f, 0.4f, 1.0f), W * H);
         In.Pixels = RealisticSensorsTests::MakeHdr32ReadbackFrame(Hdr, W, H);   // exact floats: the tonemap's input as given
-        const FCameraFrameOutput Out = USceneCaptureSensor::ComputeFrame(MoveTemp(In));
+        const FSensorFrameOutput Out = USceneCaptureSensor::ComputeFrame(MoveTemp(In));
         TestEqual(TEXT("[HDR, no output, live view] no image"), Out.Records.Num(), 0);
         TestTrue(TEXT("[HDR, no output, live view] the live view gets the tonemap"), Out.Visualization.IsValid()
             && Out.Visualization->GetLdr() == ToneMapped(FLinearColor(0.2f, 0.9f, 0.4f, 1.0f)));
@@ -856,7 +856,7 @@ bool FRSRgbOnWorkerUnderPoisonTest::RunTest(const FString& Parameters)
             + RS::RecycledArrays::GetKeyStats<float>(Num).TakesReused;
     };
     /** Each record's payload bytes, then the live view's, as one byte string per payload. */
-    auto Bytes = [](const FCameraFrameOutput& Out)
+    auto Bytes = [](const FSensorFrameOutput& Out)
     {
         TArray<TArray<uint8>> All;
         auto Add = [&All](const FSensorPayload& P)
@@ -871,7 +871,7 @@ bool FRSRgbOnWorkerUnderPoisonTest::RunTest(const FString& Parameters)
                 B.Append(reinterpret_cast<const uint8*>(P.GetHdr().GetData()), P.GetHdr().Num() * sizeof(FLinearColor));
             }
         };
-        for (const FCameraFrameRecord& R : Out.Records) { Add(R.Payload.Get()); }
+        for (const FSensorFrameRecord& R : Out.Records) { Add(R.Payload.Get()); }
         if (Out.Visualization.IsValid()) { Add(*Out.Visualization); }
         return All;
     };
@@ -889,7 +889,7 @@ bool FRSRgbOnWorkerUnderPoisonTest::RunTest(const FString& Parameters)
             RealisticSensorsTests::PreloadRecyclerZeroed<FColor>(N, 2);
             RealisticSensorsTests::PreloadRecyclerZeroed<FLinearColor>(N, 2);
             RealisticSensorsTests::PreloadRecyclerZeroed<float>(N, 2);
-            const FCameraFrameOutput Got = USceneCaptureSensor::ComputeFrame(Input(C));
+            const FSensorFrameOutput Got = USceneCaptureSensor::ComputeFrame(Input(C));
             const int64 Reused = TakesReused(N);
             Want = Bytes(Got);
             TestEqual(FString::Printf(TEXT("[%s, recycler zeroed] an image when written, and the live view"), C.Name), Want.Num(),
@@ -908,7 +908,7 @@ bool FRSRgbOnWorkerUnderPoisonTest::RunTest(const FString& Parameters)
             RealisticSensorsTests::PreloadRecycler<FColor>(N, 2);         // the LDR copy, the tonemap
             RealisticSensorsTests::PreloadRecycler<FLinearColor>(N, 2);   // the widen
             RealisticSensorsTests::PreloadRecycler<float>(N, 2);          // the auto-exposure's logs
-            const FCameraFrameOutput Got = USceneCaptureSensor::ComputeFrame(Input(C));
+            const FSensorFrameOutput Got = USceneCaptureSensor::ComputeFrame(Input(C));
             const int64 Reused = TakesReused(N);
             TestTrue(FString::Printf(TEXT("[%s, recycler poisoned] every record's and the live view's bytes as with it zeroed"), C.Name),
                 Bytes(Got) == Want);

@@ -122,7 +122,7 @@ struct FSegFrameTables
 
 /**
  * What one segmentation frame's export reads of the sensor's settings, besides its tables and the base's
- * FCameraFrameSettings (record identity, sink list, raster, metadata switch), as they were when the frame
+ * FSensorFrameSettings (record identity, sink list, raster, metadata switch), as they were when the frame
  * was CAPTURED: a setting changed while the frame is in flight applies from the frame captured after it
  * (testbed perf 3d, decision 3). Plain values. Test: RealisticSensors.Segmentation.CaptureTimeSettings.*.
  */
@@ -258,7 +258,7 @@ struct REALISTICSENSORS_API FSemanticSegConfig
  * GATHERS it on the game thread (GatherFrame: the class pass polled raw, the second draw polled for a frame drawn
  * twice, the frame's capture-time tables and settings taken out of their store), a pool thread COMPUTES its images
  * (ComputeFrame: class-id resolve or lookup, colorize, instance image, packing), and the game thread DELIVERS them
- * one capture later (UCameraSensorBase::ComputesFramesOnWorker). Every write of instance_map.json first delivers what the worker
+ * one capture later (FSensorFramePipeline). Every write of instance_map.json first delivers what the worker
  * holds, so the map comes out between the same frames as before.
  */
 UCLASS(ClassGroup = "RealisticSensors", meta = (BlueprintSpawnableComponent))
@@ -417,7 +417,7 @@ public:
      *  @param Out        Receives the computed output, for DeliverCapturedFrameForTest.
      *  @return false (an Error logged, Out untouched) when no capture recorded Frame's tables and settings. */
     bool ComputeCapturedFrameForTest(int64 Frame, const FSensorTimingInfo& Timing, FSensorReadbackFrame&& ClassPass,
-                                     FCameraFrameOutput& Out);
+                                     FSensorFrameOutput& Out);
 
     /** The live actors this sensor has registered and whose record is active — the actors
      *  instance_map.json names by `actor_name` right now — appended to OutActors; none when the
@@ -520,20 +520,17 @@ protected:
 
     bool bInstanceOutputWarningLogged = false;
 
-    /** Segmentation frames are computed on the frame worker. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
-
     /** Gather one decided frame on the game thread, inside its export: poll the class pass raw; take the frame's
      *  capture-time tables and settings out of CapturedFrames (a frame with none is refused, an Error logged); when
      *  the frame was drawn twice, poll its second picture (a required part: the rendezvous decided the frame only with
      *  it landed; a frame without it is refused, an Error logged: half a number names another mesh); note whether the
      *  live view needs the colorized image; and hand back ComputeFrame over all of it, by value. */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
 
     /** A delivered frame is counted (FramesExported), after its images and its metadata went out; a frame whose two draws
      *  were checked (its timing's InstanceMismatchPixels 0 or more) is added to the session's mismatch account, and the
      *  first one with a pixel the draws disagree on is named in one Warning per session (RS ADR-0052 decision 15). */
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override;
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override;
 
     /** The base's session_stats; when the session delivered at least one frame whose two draws were checked, also
      *  `instance_mismatch_pixels` (the pixels such frames wrote unlabelled) and `instance_mismatch_frames` (the frames
@@ -588,7 +585,7 @@ protected:
 
     /** The class pass is the frame; with instances in a world that draws twice, the second draw is its "instance"
      *  part, required for a frame drawn twice and no part of one drawn once (MakeSecondDrawSlot). */
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override;
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override;
 
     /** Is this sensor one of its world's instance readers, in a world that draws twice (RS ADR-0052)? Its frames
      *  captured with instances on then record two draws (FrameDrawsTwice). NOTE: while the sensor lives it goes back
@@ -609,7 +606,7 @@ protected:
      *  whole and are not counted as missing it (RS ADR-0052).
      *  @param Queue  The second draw's readback queue.
      *  @return The slot. */
-    FCameraReadbackSlot MakeSecondDrawSlot(IReadbackRendezvousQueue* Queue) const;
+    FReadbackQueueSlot MakeSecondDrawSlot(IReadbackRendezvousQueue* Queue) const;
 
     virtual void OnRecordingSessionStarted() override;
     virtual void OnRecordingSessionEnded() override;
@@ -853,7 +850,7 @@ private:
      *  type, shared by every output of that type and by the live view).
      *  The arithmetic of the in-tick export, moved: Test: RealisticSensors.Segmentation.PixelResolve.*,
      *  RealisticSensors.Segmentation.OnWorker.*. */
-    static FCameraFrameOutput ComputeFrame(FSegFrameInput&& In);
+    static FSensorFrameOutput ComputeFrame(FSegFrameInput&& In);
 
     /** One walk of the class pass, read from the landed bytes where they are (no widened copy), that makes every
      *  image of the frame the class pass alone decides: each pixel's raw stencil s = RoundToInt(Clamp(R * 255, 0,

@@ -12,38 +12,26 @@
 
 namespace RealisticSensorsTests
 {
-    /** Run Export as frame Frame's export by Sensor, with the sensor's settings as they are now recorded as that
-     *  frame's capture-time copies: what a capture records (UCameraSensorBase::RecordFrameSettingsForTest), then
-     *  what the rendezvous export takes (ExportCapturedFrameForTest). For a test that drives a sensor's export
-     *  or emit stage without a capture: under -nullrhi nothing renders or reads back, and outside a frame
-     *  export a camera sensor emits nothing.
-     *  @return Whether Export ran. */
-    inline bool ExportAsCapturedFrame(UCameraSensorBase& Sensor, int64 Frame, TFunctionRef<void()> Export)
-    {
-        Sensor.RecordFrameSettingsForTest(Frame);
-        return Sensor.ExportCapturedFrameForTest(Frame, Export);
-    }
-
     /** Deliver Output as frame Frame of Sensor is delivered from its frame worker, with the sensor's settings as they
-     *  are now recorded as that frame's capture-time copies (RecordFrameSettingsForTest, then
+     *  are now recorded as that frame's capture-time copies (RecordFrame, then
      *  DeliverCapturedFrameForTest): for a test that runs a sensor's frame computing itself.
      *  @return Whether the frame was delivered. */
-    inline bool DeliverAsCapturedFrame(UCameraSensorBase& Sensor, int64 Frame, FCameraFrameOutput&& Output)
+    inline bool DeliverAsCapturedFrame(UCameraSensorBase& Sensor, int64 Frame, FSensorFrameOutput&& Output)
     {
-        Sensor.RecordFrameSettingsForTest(Frame);
-        return Sensor.DeliverCapturedFrameForTest(Frame, MoveTemp(Output));
+        Sensor.GetFramePipelineForTest().RecordFrame(Frame);
+        return Sensor.GetFramePipelineForTest().DeliverCapturedFrameForTest(Frame, MoveTemp(Output));
     }
 
     /** Gather Frame as the rendezvous's export gathers it, with the sensor's settings as they are now recorded as its
-     *  capture-time copies (RecordFrameSettingsForTest, then GatherAndSubmitFrameForTest), and deliver it at once, as the
-     *  next capture would (FlushFrameWorkerForTest). For an initialized sensor on the frame worker whose poll is the
+     *  capture-time copies (RecordFrame, then GatherAndSubmitFrame), and deliver it at once, as the
+     *  next capture would (FlushFrameWorker). For an initialized sensor on the frame worker whose poll is the
      *  test's: under -nullrhi no readback lands.
      *  @return Whether the frame was gathered (true too when nothing had landed for it). */
     inline bool ExportThroughFrameWorker(UCameraSensorBase& Sensor, const FReadbackFrame& Frame)
     {
-        Sensor.RecordFrameSettingsForTest(Frame.Frame);
-        const bool bGathered = Sensor.GatherAndSubmitFrameForTest(Frame);
-        Sensor.FlushFrameWorkerForTest();
+        Sensor.GetFramePipelineForTest().RecordFrame(Frame.Frame);
+        const bool bGathered = Sensor.GetFramePipelineForTest().GatherAndSubmitFrame(Frame);
+        Sensor.GetFramePipelineForTest().FlushFrameWorker();
         return bGathered;
     }
 
@@ -126,17 +114,19 @@ public:
     FTestFakeReadbackQueue FakeCompanion;
     bool bWithCompanion = false;
 
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
 
     /** The sensor's OWN frame counter (the one SetFrameCounter sets). */
     int64 GetOwnFrameCounter() const { return CurrentFrameNumber; }
 
     /** An "environment" a sensor keeps live: set by PrepareCapture for the frame being captured, overwritten by an
-     *  export with the exported frame's (as the thermal sensor's was, until its frames moved to the frame worker). */
+     *  export's gather with the exported frame's (as the thermal sensor's was, until its frames moved to the frame worker). */
     int64 Environment = INDEX_NONE;
     /** Environment the passes rendered with, per captured frame. */
     TMap<int64, int64> RenderedWithEnvironment;
-    /** Frames exported, in order. */
+    /** Frames gathered for the frame worker, in order: at the tick the rendezvous decided them. */
+    TArray<int64> Gathered;
+    /** Frames exported (delivered), in order. */
     TArray<int64> Exported;
     /** The landscape-grass record of the last frame captured (RS ADR-0036). */
     FRSLandscapeGrassFrame LastGrass;
@@ -148,9 +138,9 @@ public:
     /** Each exported frame also EMITS one queued text record ("data/NNNNNN.txt") to the sensor's
      *  sinks: a file the export queue can refuse or make wait (RealisticSensors.Export.Queue.*). */
     bool bEmitOnExport = false;
-    /** Each exported frame also EMITS one image channel ("rgb") through the base's
-     *  EmitImageChannel, with the timing its capture was given — what a real readback queue hands
-     *  back with the pixels (FSensorAsyncReadback::PollResultForFrame). */
+    /** Each exported frame also EMITS one image channel ("rgb") as its computing's
+     *  record, with the timing its capture was given — what a real readback queue hands
+     *  back with the pixels (FSensorAsyncReadback::PollRawForFrame). */
     bool bEmitImageOnExport = false;
     /** The timing each frame was captured with, by frame: the fake queue's half of "the timing
      *  travels with the pixel data". */
@@ -187,12 +177,12 @@ protected:
         Super::TeardownSensor();
     }
 
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("image"), true});
         if (bWithCompanion)
         {
-            Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeCompanion), TEXT("channel"), false});
+            Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&FakeCompanion), TEXT("channel"), false});
         }
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
@@ -210,35 +200,47 @@ protected:
         FakeQueue.Add(TimingInfo.FrameNumber, bLanded);
         if (bWithCompanion) { FakeCompanion.Add(TimingInfo.FrameNumber, bLanded); }
     }
-    virtual bool ExportReadbackFrame(const FReadbackFrame& Frame) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         if (bExportNeedsCapturedTiming && !CapturedTimings.Contains(Frame.Frame))
         {
             return true;   // its capture state is gone: nothing to export it from, and counted exported
         }
         Environment = Frame.Frame;
-        Exported.Add(Frame.Frame);
-        if (bEmitOnExport)
+        Gathered.Add(Frame.Frame);
+        const FSensorTimingInfo* Own = CapturedTimings.Find(Frame.Frame);
+        FSensorTimingInfo Timing = Own ? *Own : Frame.TimingInfo;   // a frame no capture made: the test landed it
+        Timing.FrameNumber = Frame.Frame;
+        // The pixel count the frame was captured at, as a readback returns it.
+        const FIntPoint Raster = GetFrameRaster(Timing);
+        OutCompute = [Timing, Raster, bText = bEmitOnExport, bImage = bEmitImageOnExport && Own]()
         {
-            FSensorTimingInfo Timing = Frame.TimingInfo;
-            Timing.FrameNumber = Frame.Frame;
-            FSensorOutput::Emit(*this, FSensorOutput::MakeFrameRecord(*this, Timing, TEXT("data"), TEXT("txt"),
-                FSensorPayload::MakeText(FString::Printf(TEXT("frame %lld"), Frame.Frame))));
-        }
-        if (bEmitImageOnExport)
-        {
-            if (const FSensorTimingInfo* Own = CapturedTimings.Find(Frame.Frame))
+            FSensorFrameOutput Out;
+            Out.Timing = Timing;
+            if (bText)
             {
-                // The pixel count the frame was captured at, as a readback returns it.
-                const FIntPoint Raster = GetFrameRaster(*Own);
+                FSensorFrameRecord& Text = Out.Records.Emplace_GetRef(
+                    FSensorPayload::MakeText(FString::Printf(TEXT("frame %lld"), Timing.FrameNumber)));
+                Text.Channel = TEXT("data");
+                Text.Extension = TEXT("txt");
+                Text.DataEncoding = ESensorDataEncoding::LidarPointsCsv;   // any encoding whose payload is text
+            }
+            if (bImage)
+            {
                 TArray<FColor> Pixels;
                 Pixels.Init(FColor::Black, Raster.X * Raster.Y);
-                EmitImageChannel(*Own, TEXT("rgb"), TEXT("png"), MoveTemp(Pixels), ESensorPixelEncoding::Bgra8Color,
-                    EImageExportFormat::PNG, 90);
+                FSensorFrameRecord& Image = Out.Records.Emplace_GetRef(FSensorPayload::MakeLdr(MoveTemp(Pixels)));
+                Image.Channel = TEXT("rgb");
+                Image.Extension = TEXT("png");
+                Image.Encoding = ESensorPixelEncoding::Bgra8Color;
+                Image.Raster = Raster;
+                Image.Camera = Timing.CameraIntrinsics;
             }
-        }
+            return Out;
+        };
         return true;
     }
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override { Exported.Add(Output.Timing.FrameNumber); }
 };
 
 #if WITH_EDITOR
@@ -347,7 +349,7 @@ class UTestPlainCameraSensor : public UCameraSensorBase
 public:
     bool bReadsOwnPasses = false;
 
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
 
     /** Releases the render target's resource, so GameThread_GetRenderTargetResource() is null from here on, as it always
      *  is under NullRHI: on a GPU too every readback enqueue is then refused (FSensorAsyncReadback::EnqueueReadback) and
@@ -359,9 +361,9 @@ public:
         if (RenderTarget) { RenderTarget->ReleaseResource(); }
     }
 
-    TArray<FCameraReadbackSlot> ReadbackSlots() const
+    TArray<FReadbackQueueSlot> ReadbackSlots() const
     {
-        TArray<FCameraReadbackSlot> Out;
+        TArray<FReadbackQueueSlot> Out;
         GatherReadbackSlots(Out);
         return Out;
     }
@@ -370,5 +372,5 @@ public:
 
 protected:
     virtual bool EnqueuesBaseReadback() const override { return !bReadsOwnPasses; }
-    virtual bool ExportReadbackFrame(const FReadbackFrame& Frame) override { return true; }
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override { return true; }
 };

@@ -56,7 +56,7 @@ void USceneCaptureSensor::TeardownSensor()
     Super::TeardownSensor();
 }
 
-bool USceneCaptureSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool USceneCaptureSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     // What the frame was captured with: its Outputs (RecordFrameSettings) and its HDR-ness (the base's settings).
     // A frame with no Outputs copy is not exported, as one with no base copy (the base's rendezvous export):
@@ -101,16 +101,16 @@ bool USceneCaptureSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameC
     return true;
 }
 
-FCameraFrameOutput USceneCaptureSensor::ComputeFrame(FRgbFrameInput&& In)
+FSensorFrameOutput USceneCaptureSensor::ComputeFrame(FRgbFrameInput&& In)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ComputeRgbFrame);
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = MoveTemp(In.Timing);
     const bool bWrite = In.Outputs.IsValid();
     auto AddImage = [&Out, &In](FSensorPayloadRef Payload, FString Extension, ESensorPixelEncoding Encoding,
         EImageExportFormat Format, int32 Quality)
     {
-        FCameraFrameRecord& Image = Out.Records.Emplace_GetRef(MoveTemp(Payload));
+        FSensorFrameRecord& Image = Out.Records.Emplace_GetRef(MoveTemp(Payload));
         Image.Channel = In.Outputs.Subfolder;
         Image.Extension = MoveTemp(Extension);
         Image.Encoding = Encoding;
@@ -146,7 +146,7 @@ FCameraFrameOutput USceneCaptureSensor::ComputeFrame(FRgbFrameInput&& In)
         {
             // The HDR pixels as they came back (moved: the tonemap above has read them already).
             AddImage(FSensorPayload::MakeHdr(MoveTemp(HDRPixels)), TEXT("exr"), ESensorPixelEncoding::FloatRgba,
-                EImageExportFormat::EXR, /*Quality, as EmitHdrChannel passes it*/ 90);
+                EImageExportFormat::EXR, /*Quality: an EXR has none, the record's default*/ 90);
         }
         else if (bWrite)
         {

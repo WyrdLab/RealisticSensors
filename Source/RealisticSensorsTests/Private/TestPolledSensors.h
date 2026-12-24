@@ -141,10 +141,10 @@ public:
     FTestFakeReadbackQueue FakeQueue;
     /** The timing each frame was captured with, by frame. */
     TMap<int64, FSensorTimingInfo> CapturedTimings;
-    /** Frames whose capture records NO settings copy (neither the base's nor the RGB Outputs): the base's export
+    /** Frames whose capture leaves NO settings copy (neither the pipeline's nor the RGB Outputs): the pipeline
      *  refuses them. */
     TSet<int64> LoseAllCopiesOf;
-    /** Frames whose capture records the base's copy but not the RGB Outputs: the RGB sensor's export refuses them. */
+    /** Frames whose capture records the pipeline's copy but not the RGB Outputs: the RGB sensor's export refuses them. */
     TSet<int64> LoseOutputsCopyOf;
     /** Every pixel of a polled frame, before it is narrowed to the RGBA16f bytes the raw poll hands back (what a
      *  convert gives back: RealisticSensorsTests::AsLandedHdr16(HdrPixel)). */
@@ -167,7 +167,7 @@ public:
 
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
 
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
 
     /** Frame lands: the next capture's rendezvous exports it. */
     void Land(int64 Frame)
@@ -179,20 +179,20 @@ public:
     }
 
     /** The rendezvous's export of what has landed, as a capture runs it, WITHOUT the delivery of finished frames a
-     *  capture makes first (PerformCapture's CollectFinishedFrames): the account's tick and ProcessCapturedData. */
+     *  capture makes first (FSensorFramePipeline::CollectFinishedFrames): the account's tick and ProcessCapturedData. */
     void DecideWithoutCollect(const FSensorTimingInfo& TimingInfo)
     {
-        Rendezvous.BeginTick();
+        Pipeline.GetRendezvous().BeginTick();
         ProcessCapturedData(TimingInfo);
     }
 
     /** @return Whether the base store still holds Frame's capture-time copy. */
-    bool HoldsFrameSettings(int64 Frame) const { return HoldsCapturedFrameSettingsForTest(Frame); }
+    bool HoldsFrameSettings(int64 Frame) const { return Pipeline.HoldsFrameSettingsForTest(Frame); }
 
 protected:
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("image"), true});
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
     virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override
@@ -202,11 +202,11 @@ protected:
     }
     virtual void RecordFrameSettings(int64 Frame) override
     {
-        if (LoseAllCopiesOf.Contains(Frame)) { return; }
-        if (LoseOutputsCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        if (LoseAllCopiesOf.Contains(Frame)) { Pipeline.ReleaseFrame(Frame); return; }   // the pipeline's was made just before
+        if (LoseOutputsCopyOf.Contains(Frame)) { return; }
         Super::RecordFrameSettings(Frame);
     }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         Gathered.Add(Frame.Frame);
         const bool bGathered = Super::GatherFrame(Frame, OutCompute);
@@ -218,7 +218,7 @@ protected:
             {
                 Started->Open();
                 Release->WaitUnbounded();
-                FCameraFrameOutput Output = Inner();
+                FSensorFrameOutput Output = Inner();
                 Finished->Open();
                 return Output;
             };
@@ -256,7 +256,7 @@ struct FTestQueuedCapture
      *  Set by the test. */
     TFunction<FLinearColor(int64 Frame, int32 Index)> PixelAt;
     /** The raster the pixels land at, when it is not the one the frame's camera says (a size written directly on a
-     *  running sensor leaves its render target and its readback queue as they were). */
+     *  running sensor leaves its render target and its readback queue as they were), or when the sensor is no camera. */
     TOptional<FIntPoint> LandedRaster;
     /** Frames whose capture records the base's copy but not the sensor's own: its gather refuses them. */
     TSet<int64> LoseOwnCopyOf;
@@ -293,7 +293,7 @@ struct FTestQueuedCapture
     bool Poll(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) const
     {
         const FSensorTimingInfo* Own = CapturedTimings.Find(Frame);
-        if (!Own || !Own->CameraIntrinsics.IsSet() || !PixelAt) { return false; }
+        if (!Own || (!LandedRaster && !Own->CameraIntrinsics.IsSet()) || !PixelAt) { return false; }
         const int32 Width = LandedRaster ? LandedRaster->X : Own->CameraIntrinsics->ImageWidth;
         const int32 Height = LandedRaster ? LandedRaster->Y : Own->CameraIntrinsics->ImageHeight;
         TArray<FLinearColor> Pixels;
@@ -305,7 +305,7 @@ struct FTestQueuedCapture
     }
 
     /** After the sensor's own GatherFrame: Frame noted, and its computing held when it is HoldFrame. */
-    void NoteGathered(int64 Frame, FCameraFrameCompute& Compute)
+    void NoteGathered(int64 Frame, FSensorFrameCompute& Compute)
     {
         Gathered.Add(Frame);
         if (Compute && Frame == HoldFrame)
@@ -332,23 +332,23 @@ public:
     FTestQueuedCapture Queued;
 
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
     /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
     bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
 
 protected:
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
     virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override { Queued.Enqueue(TimingInfo); }
     virtual void RecordFrameSettings(int64 Frame) override
     {
-        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { return; }
         Super::RecordFrameSettings(Frame);
     }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         const bool bGathered = Super::GatherFrame(Frame, OutCompute);
         Queued.NoteGathered(Frame.Frame, OutCompute);
@@ -375,23 +375,23 @@ public:
     FTestQueuedCapture Queued;
 
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
     /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
     bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
 
 protected:
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), TEXT("image"), true});
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
     virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override { Queued.Enqueue(TimingInfo); }
     virtual void RecordFrameSettings(int64 Frame) override
     {
-        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { return; }
         Super::RecordFrameSettings(Frame);
     }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         const bool bGathered = Super::GatherFrame(Frame, OutCompute);
         Queued.NoteGathered(Frame.Frame, OutCompute);
@@ -429,7 +429,7 @@ public:
     TMap<int64, double> ThermalSecondsOf;
 
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
     /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
     bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
     /** Change Frame's capture-time copy, captured and not gathered yet. */
@@ -450,13 +450,13 @@ public:
 protected:
     FTestFakeReadbackQueue FakeIdQueue;
 
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
         const bool bMaterial = Config.SourceMode == EThermalSourceMode::Material;
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), bMaterial ? TEXT("thermal") : TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), bMaterial ? TEXT("thermal") : TEXT("image"), true});
         if (HasIdPass())
         {
-            Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeIdQueue), TEXT("material_type"), false});
+            Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&FakeIdQueue), TEXT("material_type"), false});
         }
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
@@ -467,7 +467,7 @@ protected:
     }
     virtual void RecordFrameSettings(int64 Frame) override
     {
-        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { return; }
         Super::RecordFrameSettings(Frame);
     }
     virtual void PrepareCapture(const FSensorTimingInfo& TimingInfo) override
@@ -478,7 +478,7 @@ protected:
             EditCapturedFrame(TimingInfo.FrameNumber, [Seconds](FThermalFrameSettings& Copy) { Copy.ThermalSeconds = *Seconds; });
         }
     }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         const bool bGathered = Super::GatherFrame(Frame, OutCompute);
         Queued.NoteGathered(Frame.Frame, OutCompute);
@@ -608,7 +608,7 @@ protected:
         if (bLanded) { LandedSecond.Add(Frame, OutFrame); }
         return bLanded;
     }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         FSegCapturedFrame Entry;
         if (JoinUncheckedFrames.Contains(Frame.Frame) && CapturedFrames.Take(Frame.Frame, Entry))
@@ -618,7 +618,7 @@ protected:
         }
         return Super::GatherFrame(Frame, OutCompute);
     }
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override
     {
         DeliveredMismatch.Add(Output.Timing.FrameNumber, Output.Timing.InstanceMismatchPixels);
         Super::OnFrameDelivered(Output);
@@ -698,7 +698,7 @@ public:
 
     virtual bool IsAsyncReadbackEnabled() const override { return true; }
 
-    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    const FReadbackRendezvous& GetRendezvous() const { return Pipeline.GetRendezvous(); }
 
     /** The raw stencil pixel i of a landed class pass holds. */
     uint8 StencilAt(int32 i) const { return StencilPattern.Num() > 0 ? StencilPattern[i % StencilPattern.Num()] : ClassStencil; }
@@ -780,19 +780,19 @@ public:
 protected:
     virtual void RecordFrameSettings(int64 Frame) override
     {
-        if (LoseTablesCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        if (LoseTablesCopyOf.Contains(Frame)) { return; }
         Super::RecordFrameSettings(Frame);
     }
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override
     {
-        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("class"), true});
+        Out.Add(FReadbackQueueSlot{const_cast<FTestFakeReadbackQueue*>(&FakeQueue), TEXT("class"), true});
         if (bFakeInstancePass && DrawsTwiceNow())
         {
             Out.Add(MakeSecondDrawSlot(const_cast<FTestFakeReadbackQueue*>(&FakeInstanceQueue)));
         }
     }
     virtual bool EnqueuesBaseReadback() const override { return false; }
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override
     {
         Gathered.Add(Frame.Frame);
         bInGather = true;
@@ -805,7 +805,7 @@ protected:
             {
                 Started->Open();
                 Release->WaitUnbounded();
-                FCameraFrameOutput Output = Inner();
+                FSensorFrameOutput Output = Inner();
                 Finished->Open();
                 return Output;
             };
@@ -853,7 +853,7 @@ protected:
         OutTimingInfo = *Own;
         return true;
     }
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override
     {
         DeliveredMismatch.Add(Output.Timing.FrameNumber, Output.Timing.InstanceMismatchPixels);
         Super::OnFrameDelivered(Output);

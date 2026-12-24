@@ -6978,7 +6978,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
 // Capture Processing
 // ============================================================================
 
-void UThermalSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
+void UThermalSensor::GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const
 {
     if (!RS::Thermal::UsesPassInstances(Config.SourceMode))
     {
@@ -6987,12 +6987,12 @@ void UThermalSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
     }
     if (ThermalDataAsyncReadback && ThermalDataAsyncReadback->IsInitialized())
     {
-        Out.Add(FCameraReadbackSlot{ThermalDataAsyncReadback.Get(), TEXT("thermal"), true});
+        Out.Add(FReadbackQueueSlot{ThermalDataAsyncReadback.Get(), TEXT("thermal"), true});
     }
     // The same gate CaptureBranchPass enqueues the id pass under.
     if (ThermalIdRT && ThermalIdAsyncReadback && ThermalIdAsyncReadback->IsInitialized() && WantsMaterialIdPass())
     {
-        Out.Add(FCameraReadbackSlot{ThermalIdAsyncReadback.Get(), TEXT("material_type"), false});
+        Out.Add(FReadbackQueueSlot{ThermalIdAsyncReadback.Get(), TEXT("material_type"), false});
     }
 }
 
@@ -7043,7 +7043,7 @@ bool UThermalSensor::PollMaterialIdPassForFrame(int64 Frame, FSensorReadbackFram
         FSensorAsyncReadback::EFramePollVerdict::Matched;
 }
 
-bool UThermalSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool UThermalSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     // What the frame was captured with (RecordFrameSettings, PrepareCapture, CapturePasses). A frame with no copy is not
     // exported, as one with no base copy: decoded with the values now, it could take another frame's environment, labels
@@ -7128,7 +7128,7 @@ bool UThermalSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameComput
 // Delivery (game thread, a capture later)
 // ============================================================================
 
-void UThermalSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+void UThermalSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
 {
     RS_THERMAL_STAGE_SCOPE(StageClock, Metadata);
     DeliveringResult = static_cast<const RS::Thermal::FFrameResult*>(Output.Extension.Get());
@@ -7136,7 +7136,7 @@ void UThermalSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArr
     DeliveringResult = nullptr;
 }
 
-void UThermalSensor::OnFrameDelivered(const FCameraFrameOutput& Output)
+void UThermalSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
 {
     const RS::Thermal::FFrameResult* Result = static_cast<const RS::Thermal::FFrameResult*>(Output.Extension.Get());
     checkf(Result, TEXT("UThermalSensor: a delivered frame without its result"));

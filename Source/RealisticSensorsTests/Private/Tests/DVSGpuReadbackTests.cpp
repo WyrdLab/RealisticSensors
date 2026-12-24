@@ -80,7 +80,7 @@
 /** UDVSSensor's automation fence for these tests (its friend). */
 struct FRSDVSGpuReadbackTestAccess
 {
-    static FReadbackRendezvous& Rendezvous(UDVSSensor* Dvs) { return Dvs->Rendezvous; }
+    static FReadbackRendezvous& Rendezvous(UDVSSensor* Dvs) { return Dvs->Pipeline.GetRendezvous(); }
     /** The generator the sensor holds: "GPU", "CPU", or "none". */
     static FString GeneratorKind(const UDVSSensor* Dvs)
     {
@@ -322,7 +322,7 @@ namespace
                 FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(F, 1.0 + 0.1 * static_cast<double>(F), INDEX_NONE);
                 Timing.bSynchronous = Capture == ECaptureKind::Synchronous;
                 FRSDVSGpuReadbackTestAccess::Rendezvous(Dvs).BeginTick();
-                Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+                Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
                 Dvs->ProcessCapturedData(Timing);
                 if (Capture == ECaptureKind::Asynchronous)
                 {
@@ -627,7 +627,7 @@ namespace
             FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(F, 1.0 + 0.1 * static_cast<double>(F), INDEX_NONE);
             Timing.bSynchronous = Capture == ECaptureKind::Synchronous;
             FRSDVSGpuReadbackTestAccess::Rendezvous(Dvs).BeginTick();
-            Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+            Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
             Dvs->ProcessCapturedData(Timing);
             if (Capture == ECaptureKind::Asynchronous && bSettleBetweenFrames)
             {
@@ -815,7 +815,7 @@ bool FRSDVSSourceRgbHeldThenGivenUpTest::RunTest(const FString& Parameters)
         WritePinTarget(Dvs->GetRenderTarget(), Stimulus);
         FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(F, 1.0 + 0.1 * static_cast<double>(F), INDEX_NONE);
         FRSDVSGpuReadbackTestAccess::Rendezvous(Dvs).BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
         Dvs->ProcessCapturedData(Timing);
         if (F == 3 || F == 5)
         {
@@ -931,7 +931,7 @@ bool FRSDVSSourceRgbLagTest::RunTest(const FString& Parameters)
         WritePinTarget(Dvs->GetRenderTarget(), Stimulus);
         FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(3 * F, 1.0 + 0.1 * static_cast<double>(F), INDEX_NONE);
         FRSDVSGpuReadbackTestAccess::Rendezvous(Dvs).BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
         Dvs->ProcessCapturedData(Timing);
     }
     Fx.Controller->StopCapturing();

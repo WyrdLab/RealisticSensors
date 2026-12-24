@@ -4,14 +4,12 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Core/SensorInterface.h"
 #include "Core/SensorAsyncReadback.h"
-#include "Core/CapturedFrameStore.h"
 #include "Core/SensorMetadata.h"
-#include "Core/ReadbackRendezvous.h"
 #include "Core/SensorOutputTypes.h"
 #include "Core/SensorSink.h"
 #include "Core/SensorOutput.h"
 #include "Core/SensorInterfaceUtils.h"
-#include "Core/SensorFrameWorker.h"
+#include "Core/SensorFramePipeline.h"
 #include "Core/PackedWorld.h"
 #include "CameraSensors/CameraSensorTypes.h"
 #include "CameraSensors/FirstFrameShaders.h"
@@ -20,127 +18,12 @@
 
 class USensorController;
 
-/** A frame the readback rendezvous decided to export. */
-struct FReadbackFrame
-{
-    /** The frame to export — every required queue has it landed. */
-    int64 Frame = INDEX_NONE;
-    /** This tick's capture timing: a fallback only; the export uses the readback's own. */
-    FSensorTimingInfo TimingInfo;
-    /** Per slot, in UCameraSensorBase::GatherReadbackSlots order: its name and its state. */
-    TArray<FString, TInlineAllocator<8>> SlotNames;
-    TArray<FReadbackRendezvous::ECompanion, TInlineAllocator<8>> PerSlot;
-
-    /** The named slot's entry for Frame landed and can be polled (required slots always).
-     *  @param SlotName  The slot's name (FCameraReadbackSlot::Name), matched ignoring case
-     *                   (FString's == with a TCHAR*).
-     *  @return true when SlotNames holds the name and its PerSlot state is Matched; false for a
-     *          name it does not hold, and for a slot that Missed, failed its copy or timed out. */
-    bool Has(const TCHAR* SlotName) const
-    {
-        const int32 i = SlotNames.IndexOfByKey(SlotName);
-        return i != INDEX_NONE && PerSlot.IsValidIndex(i) && PerSlot[i] == FReadbackRendezvous::ECompanion::Matched;
-    }
-};
-
-/** One readback queue of a camera sensor's frame set. */
-struct FCameraReadbackSlot
-{
-    IReadbackRendezvousQueue* Queue = nullptr;   // an FSensorAsyncReadback (a fake in the tests)
-    FString Name;
-    bool bRequired = true;
-    /** Unset: part of every frame. Set: whether the frame of that number was captured with this queue's pass, as
-     *  the frame recorded it at its capture (FReadbackQueueSlot::IsPartOfFrame, RS ADR-0052). */
-    TFunction<bool(int64 Frame)> IsPartOfFrame;
-};
-
-/** What a camera frame's export reads of the sensor besides its pixels and its timing, copied when the
- *  frame is captured (UCameraSensorBase::PerformCapture) and taken out by its export, ticks later: a
- *  setting changed while the frame is in flight applies from the frame captured after the change
- *  (testbed perf 3d, decision 3). Plain values, no pointer into the sensor or the world. The pose and
- *  the camera travel in the frame's FSensorTimingInfo instead. */
-struct FCameraFrameSettings
-{
-    /** The identity the frame's records carry (FSensorOutput::ResolveIdentity). */
-    FSensorRecordIdentity Identity;
-    /** The sink list the frame's records go to (FSensorOutput::ResolveEmitTarget). */
-    FSensorEmitTarget Target;
-    /** ImageWidth x ImageHeight. */
-    FIntPoint Raster = FIntPoint::ZeroValue;
-    /** bIsHDR: which of the readback's formats the frame's pixels are. */
-    bool bIsHDR = false;
-    /** CommonSettings.bExportFrameMetadata. */
-    bool bExportFrameMetadata = false;
-    /** CommonSettings.MetadataSubfolder. */
-    FString MetadataSubfolder;
-};
-
-/** One record a camera frame emits, built by the frame's computing on the frame worker and handed to the sinks when
- *  the frame is delivered: an image (FSensorOutput::EmitFrameImage) or, with a DataEncoding, a data file
- *  (FSensorOutput::EmitFrameData: the DVS's event files). Every field of that call but the record identity and the
- *  sink list, which are the frame's capture-time settings (FCameraFrameOutput::Settings). Plain values and a
- *  thread-safe payload: made on any thread, emitted on the game thread. */
-struct FCameraFrameRecord
-{
-    explicit FCameraFrameRecord(FSensorPayloadRef InPayload) : Payload(MoveTemp(InPayload)) {}
-
-    /** The channel (the file sink's subfolder). */
-    FString Channel;
-    /** The file extension, without the dot. */
-    FString Extension;
-    /** An image: the pixels, an LdrImage or HdrImage payload. A data record: its Binary or Text bytes (may be
-     *  deferred, FSensorPayload::MakeDeferredBinary / MakeDeferredText). */
-    FSensorPayloadRef Payload;
-    /** None: an image, and the fields below say how. Anything else: a data record of that encoding, and the fields
-     *  below are not read. */
-    ESensorDataEncoding DataEncoding = ESensorDataEncoding::None;
-    /** What the pixels mean; of Payload's kind. */
-    ESensorPixelEncoding Encoding = ESensorPixelEncoding::None;
-    /** The file sink's encoding. */
-    EImageExportFormat Format = EImageExportFormat::PNG;
-    /** JPG quality. */
-    int32 Quality = 90;
-    /** The raster the frame was captured at (UCameraSensorBase::GetFrameRaster at its gather). */
-    FIntPoint Raster = FIntPoint::ZeroValue;
-    /** The camera at capture (FSensorTimingInfo::CameraIntrinsics); unset for none. */
-    TOptional<FSensorCameraIntrinsics> Camera;
-};
-
-/** A sensor's own part of a frame computed on the frame worker: what the frame's computing found that only that
- *  sensor's delivery reads (UCameraSensorBase::DeliverFrameMetadata). A sensor derives its own; plain values, safe to
- *  make and destroy on any thread. */
-struct FCameraFrameExtension
-{
-    virtual ~FCameraFrameExtension() = default;
-};
-
-/** One camera frame computed on the sensor's frame worker (UCameraSensorBase::ComputesFramesOnWorker): what the
- *  game thread hands to the sinks, the live view and the frame metadata when the frame is delivered. Safe to make
- *  and destroy on any thread (the frame worker's rule): no UObject, no pointer into the sensor. */
-struct FCameraFrameOutput
-{
-    /** The frame's own timing: its readback's, as its capture stamped it. */
-    FSensorTimingInfo Timing;
-    /** The frame's capture-time settings, taken out of the store at its gather (the base fills it). */
-    FCameraFrameSettings Settings;
-    /** The records to emit, in the order they are emitted. */
-    TArray<FCameraFrameRecord, TInlineAllocator<2>> Records;
-    /** The live view's pixels (an LdrImage payload at the frame's raster), when the live view was on at the gather;
-     *  may be one of Records' payloads, shared. */
-    TSharedPtr<const FSensorPayload, ESPMode::ThreadSafe> Visualization;
-    /** The sensor's own part (FCameraFrameExtension), for its DeliverFrameMetadata; null for none. */
-    TSharedPtr<const FCameraFrameExtension, ESPMode::ThreadSafe> Extension;
-};
-
-/** A camera frame's computing (TSensorFrameWorker's FCompute): runs on a pool thread, obeys the frame worker's rule
- *  (SensorFrameWorker.h), and returns the frame's finished output. */
-using FCameraFrameCompute = TUniqueFunction<FCameraFrameOutput()>;
-
 /** The base of RS's camera sensors (RGB, depth, optical flow, DVS, segmentation, thermal): a scene
  *  capture that renders ImageWidth x ImageHeight at each capture, reads the frame back from the GPU
- *  a few frames later and exports it through the sensor's sinks. Abstract. */
+ *  a few frames later and exports it through the sensor's sinks. What happens to a frame between its capture and the
+ *  sinks is its FSensorFramePipeline's; the camera's own (targets, passes, live view, config) is here. Abstract. */
 UCLASS(Abstract, ClassGroup = "RealisticSensors", meta = (BlueprintSpawnableComponent))
-class REALISTICSENSORS_API UCameraSensorBase : public USceneCaptureComponent2D, public ISensorInterface
+class REALISTICSENSORS_API UCameraSensorBase : public USceneCaptureComponent2D, public ISensorInterface, public ISensorFrameSource
 {
     GENERATED_BODY()
 
@@ -200,12 +83,12 @@ public:
 
     virtual FOnSensorCaptureComplete& OnCaptureCompleteDelegate() override { return OnCaptureComplete; }
 
-    virtual void SetSessionBacklogPolicy(ESensorBacklogPolicy Policy) override { SessionBacklogPolicy = Policy; }
-    virtual ESensorBacklogPolicy GetSessionBacklogPolicy() const override { return SessionBacklogPolicy; }
+    virtual void SetSessionBacklogPolicy(ESensorBacklogPolicy Policy) override { Pipeline.SetBacklogPolicy(Policy); }
+    virtual ESensorBacklogPolicy GetSessionBacklogPolicy() const override { return Pipeline.GetBacklogPolicy(); }
     /** The frames the rendezvous's gather (or the DVS at its capture) dropped whole under the session's Drop policy
      *  (FReadbackRendezvous::FStats::FramesDroppedByPolicy).
-     *  @return That count, this session's; 0 for a sensor not on the frame worker. */
-    virtual int64 GetFramesDroppedByBacklogPolicy() const override { return Rendezvous.GetStats().FramesDroppedByPolicy; }
+     *  @return That count, this session's. */
+    virtual int64 GetFramesDroppedByBacklogPolicy() const override { return Pipeline.GetFramesDroppedByPolicy(); }
 
     // ========================================================================
     // Control Mode
@@ -501,9 +384,7 @@ public:
 
     /**
      * What the sensor does after this tick's passes are enqueued. The base exports the ready
-     * readback frames through the rendezvous: up to FReadbackRendezvous::CatchUpFramesPerTick, every
-     * frame under pressure, and everything when TimingInfo.bSynchronous (the queues were flushed).
-     * Each frame is ExportReadbackFrame's, or, for a sensor that ComputesFramesOnWorker, gathered for
+     * readback frames through the rendezvous (FSensorFramePipeline::ExportReady): each is gathered for
      * the frame worker (GatherFrame; RS ADR-0049). DVS, which reads no readback queue, overrides it to
      * submit the frame to its generator and hand the finished steps to the frame worker — and, when
      * TimingInfo.bSynchronous, to collect and export what the generator holds.
@@ -513,65 +394,41 @@ public:
     virtual void ProcessCapturedData(const FSensorTimingInfo& TimingInfo);
 
     /**
-     * Export ONE frame the rendezvous decided on, inside the tick, for a sensor that does NOT
-     * ComputesFramesOnWorker (depth, optical flow, thermal): poll each slot the frame Has() for exactly
-     * Frame.Frame (PollAsyncPixelsHDRForFrame / PollResultForFrame), and export without the
-     * others. Whatever it leaves in a queue for that frame is discarded after it returns. A sensor on
-     * the frame worker writes GatherFrame instead and never reaches it.
-     * @param Frame  The decided frame: its number, a fallback timing, and each slot's state.
-     * @return false when the export REFUSED the frame (a capture-time copy of the sensor's own was
-     *         missing, an Error logged): the rendezvous then does not count it as exported, and it
-     *         shows as lost (frames_unaccounted). true otherwise, a poll that found no data included.
-     */
-    virtual bool ExportReadbackFrame(const FReadbackFrame& Frame)
-        PURE_VIRTUAL(UCameraSensorBase::ExportReadbackFrame, return false;);
-
-    /**
-     * Whether this sensor's frames are computed on its frame worker (perf 3d): a class decision, read at init. When
-     * true, the rendezvous's export of a frame GATHERS it (GatherFrame) instead of ExportReadbackFrame, the worker
-     * computes it, and the game thread delivers it at the start of the sensor's next capture (or where the worker
-     * is flushed: a synchronous capture, a session end or start, a path change, SetFrameCounter, teardown). A sensor
-     * whose frames do not go through the rendezvous (the DVS) submits its own computings (SubmitFrameCompute).
-     * @return false in the base; the RGB, segmentation and DVS sensors say true.
-     */
-    virtual bool ComputesFramesOnWorker() const { return false; }
-
-    /**
-     * Gather ONE frame the rendezvous decided on, for the frame worker (a sensor that ComputesFramesOnWorker), on
+     * Gather ONE frame the rendezvous decided on, for the frame worker, on
      * the game thread and inside the frame's export (GetFrameSettings, IsFrameHDR and GetFrameRaster read the
      * frame's capture-time settings): poll each slot the frame Has() for exactly Frame.Frame (a poll issues render
      * commands: it stays here), take the sensor's own capture-time copies out of its stores, and hand back the
      * frame's computing, which owns everything it reads by value (the polled pixels, the copies) and touches
-     * nothing of the sensor. The base adds the frame's FCameraFrameSettings to its output.
+     * nothing of the sensor. The pipeline adds the frame's FSensorFrameSettings to its output.
      * @param Frame       The decided frame: its number, a fallback timing, and each slot's state.
      * @param OutCompute  Receives the computing; left unset when the poll found no data (nothing is submitted, and
      *                    the frame counts as exported, as an export that found none always did).
      * @return false when the frame is REFUSED (a capture-time copy of the sensor's own missing; an Error logged):
-     *         it is not exported and counts as lost. The base refuses every frame (an Error): a sensor that
-     *         ComputesFramesOnWorker overrides it.
+     *         it is not exported and counts as lost. The base refuses every frame (an Error): a sensor whose frames come
+     *         back through readback queues overrides it.
      */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute);
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
 
     /**
-     * One frame of a sensor that ComputesFramesOnWorker was delivered: called on the game thread by the delivery,
+     * One frame was delivered: called on the game thread by the delivery,
      * after the frame's images, its live view and its metadata went out, inside its export scope (GetFrameSettings
      * reads its capture-time settings), in frame order. For what a sensor does per delivered frame that the in-tick
      * export did after its emits (segmentation's FramesExported). Must not flush or collect the frame worker (it is
      * handing frames out: a nested delivery is refused). The base does nothing.
      * @param Output  The delivered frame (its images already handed to the sinks).
      */
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) {}
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override {}
 
     /**
-     * The metadata step of a delivered frame (a sensor that ComputesFramesOnWorker): called on the game thread by
+     * The metadata step of a delivered frame: called on the game thread by
      * the delivery after the frame's records and its live view went out, before OnFrameDelivered, inside its export
      * scope. The base writes the frame's metadata (ExportFrameMetadata) with OutputFiles. A sensor whose frame is
      * delivered in steps overrides it (the DVS: its source RGB step keeps OutputFiles for its batch, and its batch
-     * step writes the metadata with them, from its FCameraFrameOutput::Extension).
+     * step writes the metadata with them, from its FSensorFrameOutput::Extension).
      * @param Output       The delivered frame.
      * @param OutputFiles  The output_files entries of its records the file sink took, in emit order.
      */
-    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles);
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
 
     /** The format of the sensor's render target, read each time the target is created; an RGBA16f,
      *  RGBA32f, R16f or R32f one makes the sensor HDR (bIsHDR).
@@ -596,14 +453,6 @@ public:
      *  bEnableVisualizationRT are both true.
      *  @return false in the base. */
     virtual bool SupportsVisualization() const { return false; }
-    /** Fill the preview image from the sensor's latest data; the base writes nothing. A subclass
-     *  calls it itself, for the visualization target and for its own colorized exports (depth, optical
-     *  flow, thermal: the sensors not on the frame worker; one on it hands its live view over as
-     *  FCameraFrameOutput::Visualization).
-     *  @param OutPixels  Receives the image, ImageWidth x ImageHeight row-major for an upload to the
-     *                    visualization target (any other size is not uploaded). The base leaves it
-     *                    unchanged. */
-    virtual void GenerateVisualizationPixels(TArray<FColor>& OutPixels) {}
 
     //~ ========================================================================
     //~ Delegates
@@ -697,18 +546,24 @@ protected:
      *  the capture was not synchronous. The thermal stage report books it. */
     double LastReadbackFlushMs = 0.0;
 
+    // ISensorFrameSource: what the pipeline asks of the sensor. The base's log lines name every camera sensor so.
+    virtual const TCHAR* GetFrameSourceClass() const override { return TEXT("CameraSensorBase"); }
+    virtual FString GetFrameSourceName() const override { return GetSensorName(); }
+    /** Uploads a delivered frame's live view (UploadVisualizationPayload), while bEnableVisualizationRT is set. */
+    virtual void ShowLiveView(const FSensorPayloadRef& Pixels) override;
+
     /**
      * The queues one frame of this sensor is made of, primary first. The
      * base: its own AsyncReadback ("image") when it enqueues one. A sensor with companion
      * passes lists them with bRequired = false, under the channel name its warm-up and
      * session_stats use; the list must match what CapturePasses enqueues this tick.
      */
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const;
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override;
 
     /**
      * Enqueue one pass's readback into Queue, a queue of this sensor's readback slots. A refused
      * enqueue (FSensorAsyncReadback::EnqueueReadback false: no render-target resource) is told to
-     * the rendezvous under that slot's name and role (FReadbackRendezvous::NoteEnqueueRefused), so
+     * the pipeline (FSensorFramePipeline::NoteEnqueueRefused), so
      * the frame is a named drop (a required part) or exports without the channel as `missed` (a
      * companion) — never `frames_unaccounted`. Every pass of every camera sensor enqueues here.
      */
@@ -741,30 +596,21 @@ protected:
     virtual void PrepareCapture(const FSensorTimingInfo& CaptureTimingInfo) {}
 
     /**
-     * Record what this frame's export will read of the sensor, keyed by Frame: the base's copy
-     * (FCameraFrameSettings, MakeFrameSettings, into CapturedFrameSettings). PerformCapture calls it for
-     * every capture, after the room-making export and before PrepareCapture. A sensor that keeps a
-     * per-frame copy of its own (the RGB sensor's Outputs, segmentation's tables and settings) records it
-     * here, after Super's; the DVS records its own in ProcessCapturedData (it carries the capture's camera,
+     * Record what this frame's export will read of the sensor beyond the pipeline's own copy
+     * (FSensorFrameSettings, MakeFrameSettings), keyed by Frame. FSensorFramePipeline::RecordFrame calls it for
+     * every capture, after the room-making export and before PrepareCapture. The base has nothing to add. A sensor that
+     * keeps a per-frame copy of its own (the RGB sensor's Outputs, segmentation's tables and settings) records it
+     * here; the DVS records its own in ProcessCapturedData (it carries the capture's camera,
      * from the capture's timing).
      * @param Frame  The captured frame's number (FSensorTimingInfo::FrameNumber), the key its export takes
      *               the copies by.
      */
-    virtual void RecordFrameSettings(int64 Frame);
+    virtual void RecordFrameSettings(int64 Frame) override {}
 
-    /**
-     * Run Export as Frame's export: its capture-time settings taken out of CapturedFrameSettings into
-     * ExportFrameSettings for the length of the call (GetFrameSettings reads them), unset after. A frame with
-     * none is NOT exported: Export does not run, and one Error names the sensor and the frame. The rendezvous
-     * export runs every frame through it; the DVS, whose frames do not go through the rendezvous, runs its
-     * own two steps through it (the source RGB keeping the copy, then the batch taking it).
-     * @param Frame          The frame being exported.
-     * @param Export         The export.
-     * @param bKeepSettings  false: the copy is taken out of the store (the frame's last export step). true: it is
-     *                       copied and left there, for a later step of the same frame's export.
-     * @return Whether Export ran: false when no capture-time settings were held for Frame.
-     */
-    bool ExportWithCapturedSettings(int64 Frame, TFunctionRef<void()> Export, bool bKeepSettings = false);
+    /** Release the sensor's own copies of Frame, for a frame the session's Drop policy dropped
+     *  (FSensorFramePipeline::ReleaseFrame, which releases the pipeline's itself). The base has none.
+     *  @param Frame  The dropped frame. */
+    virtual void ReleaseFrameSettings(int64 Frame) override {}
 
     /**
      * Export every frame still in flight at session end. Runs after FlushManagedReadbacks,
@@ -774,8 +620,8 @@ protected:
      */
     virtual void DrainCapturedData();
 
-    /** Per-session rendezvous state and stats (sensor_config.json `session_stats`). */
-    FReadbackRendezvous Rendezvous;
+    /** The sensor's frames from capture to delivery, with the session's account of them. */
+    FSensorFramePipeline Pipeline{*this};
 
     /**
      * This sensor's start-of-session warm-up, written to sensor_config.json as
@@ -792,29 +638,21 @@ protected:
     /** The open session's declaration (see ComputeWarmup). */
     FSensorWarmup SessionWarmup;
 
-    /** The base AsyncReadback's result for exactly Frame, as HDR pixels; false unless it has landed.
-     *  For a sensor not on the frame worker (depth, optical flow, thermal): the conversion runs here, on the game
-     *  thread.
-     *  NOTE: virtual (as IsAsyncReadbackEnabled) for the tests alone: no readback lands under -nullrhi, so a
-     *  test sensor hands back a frame it made up — stamped as another frame than the current one — to hold
-     *  that an export carries the LANDED frame's number, times and camera.
-     *  Test: RealisticSensors.Sink.LandedFrameCarriesItsOwnStamp. */
-    virtual bool PollAsyncPixelsHDRForFrame(int64 Frame, TArray<FLinearColor>& OutPixels, FSensorTimingInfo& OutTimingInfo);
-
     /**
      * The base AsyncReadback's result for exactly Frame, UNCONVERTED (FSensorAsyncReadback::PollRawForFrame): the
-     * poll of a sensor whose frames are computed on the frame worker. Its GatherFrame hands the bytes to the
+     * poll of every sensor that reads the base image. Its GatherFrame hands the bytes to the
      * frame's computing, which converts them there (FSensorAsyncReadback::ConvertToColor / ConvertToLinear): the
      * game thread copies no pixel.
-     * NOTE: virtual for the tests alone, as PollAsyncPixelsHDRForFrame (under -nullrhi a test sensor makes the
-     * landed bytes up). Test: RealisticSensors.CameraSensor.RgbOnWorker.*.
+     * NOTE: virtual (as IsAsyncReadbackEnabled) for the tests alone: no readback lands under -nullrhi, so a
+     * test sensor hands back a frame it made up — stamped as another frame than the current one — to hold
+     * that an export carries the LANDED frame's number, times and camera.
+     * Tests: RealisticSensors.CameraSensor.RgbOnWorker.*, RealisticSensors.Sink.LandedFrameCarriesItsOwnStamp.
      * @param Frame          The frame sought.
      * @param OutFrame       On a match, the frame's bytes, format and raster.
      * @param OutTimingInfo  On a match, the timing its capture stamped.
      * @return true when the frame landed and was handed over; false otherwise (no queue, not landed, missed).
      */
     virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo);
-    void UploadVisualizationPixels(const TArray<FColor>& Pixels);
 
     /**
      * Upload a delivered frame's live-view pixels to the visualization target, with no copy: the render command
@@ -822,24 +660,11 @@ protected:
      * is not an LdrImage of ImageWidth x ImageHeight pixels (a frame of another raster).
      * NOTE: virtual for the tests alone (under -nullrhi the target is never drawn): a test sensor sees what its
      * delivery uploads. Test: RealisticSensors.CameraSensor.RgbOnWorker.LiveViewSamePixels.
-     * @param Pixels  The frame's FCameraFrameOutput::Visualization.
+     * @param Pixels  The frame's FSensorFrameOutput::Visualization.
      */
     virtual void UploadVisualizationPayload(const FSensorPayloadRef& Pixels);
 
-    /**
-     * Emit one per-frame image channel through the sink seam (FSensorOutput::EmitFrameImage, the
-     * record builder both sensor bases share), the pixels
-     * MOVED into its payload. The record's raster and camera are the frame's at CAPTURE
-     * (TimingInfo.CameraIntrinsics, stamped by PerformCapture); a timing no capture stamped gives
-     * ImageWidth x ImageHeight and no camera. Returns the channel's file relative to the export
-     * folder when the file sink took it — the frame's output_files entry, a file-mode notion —
-     * else empty.
-     */
-    FString EmitImageChannel(const FSensorTimingInfo& TimingInfo, const FString& Channel, const FString& Extension,
-                             TArray<FColor>&& Pixels, ESensorPixelEncoding Encoding, EImageExportFormat Format, int32 Quality);
-    FString EmitHdrChannel(const FSensorTimingInfo& TimingInfo, const FString& Channel, TArray<FLinearColor>&& Pixels,
-                           ESensorPixelEncoding Encoding);
-    /** The raster of the frame TimingInfo belongs to (see EmitImageChannel): its capture's camera; for a timing
+    /** The raster of the frame TimingInfo belongs to: its capture's camera; for a timing
      *  no capture stamped, the raster the frame being exported was captured at (GetFrameSettings).
      *  @param TimingInfo  The frame's timing.
      *  @return That raster; (0, 0) for a timing no capture stamped outside a frame export, where nothing is
@@ -850,78 +675,32 @@ protected:
      *  @param TimingInfo  The frame's timing.
      *  @param Settings    The frame's capture-time settings (its raster, for a timing no capture stamped).
      *  @return Its capture's camera raster; Settings.Raster for a timing no capture stamped. */
-    static FIntPoint GetFrameRaster(const FSensorTimingInfo& TimingInfo, const FCameraFrameSettings& Settings);
-
-    /** Frame's capture-time settings out of the store (CapturedFrameSettings): taken, or with bKeepSettings copied and
-     *  left there. A frame with none: one Error naming the sensor and the frame.
-     *  @param Frame          The frame.
-     *  @param Out            Receives the settings; untouched when there are none.
-     *  @param bKeepSettings  false: taken out (the frame's last step). true: copied and left, for a later step.
-     *  @return false when no capture-time settings were held for Frame. */
-    bool TakeFrameSettings(int64 Frame, FCameraFrameSettings& Out, bool bKeepSettings);
-
-    /**
-     * Hand one computing to the frame worker, for a sensor that ComputesFramesOnWorker: the rendezvous's gathered
-     * frames go through it, and so does a sensor that gathers its own (the DVS). At the worker's cap it first waits
-     * for the oldest frame and delivers it ("wait", testbed perf 3d decision 4: nothing is lost; counted,
-     * GetFrameWorkerWaitStats). The computing runs after every one submitted before it, and its output is delivered
-     * in that order (DeliverFrame), with Settings as its capture-time settings. The worker is made here when the
-     * sensor has none yet (a sensor driven before its first init: the tests).
-     * @param Frame     The frame's number: the worker's key.
-     * @param Settings  The frame's capture-time settings, taken (TakeFrameSettings) or copied: the delivery's export
-     *                  scope.
-     * @param Compute   The frame's computing; obeys the frame worker's rule (SensorFrameWorker.h).
-     * @return false (an Error) when the worker refused it; a sensor that does not ComputesFramesOnWorker refuses
-     *         every computing.
-     */
-    bool SubmitFrameCompute(int64 Frame, FCameraFrameSettings&& Settings, FCameraFrameCompute&& Compute);
+    static FIntPoint GetFrameRaster(const FSensorTimingInfo& TimingInfo, const FSensorFrameSettings& Settings);
 
     /** Whether the frame being exported is HDR: its capture-time bIsHDR (GetFrameSettings). Only inside a
-     *  frame export (ExportReadbackFrame, a gather, a delivery), which always has its copy: anywhere else is a
+     *  frame export (a gather, a delivery), which always has its copy: anywhere else is a
      *  programming error (checkf).
      *  @return The frame's bIsHDR. */
     bool IsFrameHDR() const
     {
-        checkf(ExportFrameSettings.IsSet(), TEXT("IsFrameHDR outside a frame export"));
-        return ExportFrameSettings->bIsHDR;
+        checkf(Pipeline.IsInFrameExport(), TEXT("IsFrameHDR outside a frame export"));
+        return Pipeline.GetFrameSettings()->bIsHDR;
     }
 
-    /**
-     * The settings of the frame being exported: the copy its capture made (FCameraFrameSettings), which
-     * ExportWithCapturedSettings sets for the length of the frame's export (the rendezvous's ExportReadbackFrame or
-     * gather, the DVS's source RGB and batch gathers, a frame worker delivery). Every per-frame emit reads them
-     * (EmitImageChannel, EmitHdrChannel, ExportFrameMetadata, a delivered frame's records, and a sensor's own emits:
-     * optical flow's .flo). Outside such an export there are none, nothing may be emitted, and one Error says so.
-     * @return The frame's copy; null (Error logged) outside a frame export.
-     */
-    const FCameraFrameSettings* GetFrameSettings() const;
+    /** The settings of the frame being gathered or delivered (FSensorFramePipeline::GetFrameSettings).
+     *  @return The frame's copy; null (Error logged) outside a frame export. */
+    const FSensorFrameSettings* GetFrameSettings() const { return Pipeline.GetFrameSettings(); }
 
-    /** The sensor's settings now, as one frame's export reads them (FCameraFrameSettings). PerformCapture
+    /** The sensor's settings now, as one frame's export reads them (FSensorFrameSettings). The pipeline
      *  records them for each capture. Outside a running session the host name is asked of the host
      *  actor, and recorded in the name ledger (FSensorOutput::ResolveIdentity).
      *  @return The settings. */
-    FCameraFrameSettings MakeFrameSettings();
+    virtual FSensorFrameSettings MakeFrameSettings() override;
 
-    /** Wait for and deliver every frame in the frame worker, in frame order, under this sensor's export account
-     *  (FScopedExportAccount): the base's flush points (a synchronous capture, a session start or end, a path change,
-     *  SetFrameCounter, teardown) and a sensor's own, before it emits something that must follow the frames already
-     *  gathered (segmentation's instance_map.json). Nothing in flight, or no worker: does nothing. Never from inside
-     *  a delivery (OnFrameDelivered): refused there, with an Error.
-     *  @param bRoomPerFrame  Empty the export queue before each frame, as the session-end drain does. */
-    void FlushFrameWorker(bool bRoomPerFrame = false);
-
-    /** For a session's Drop backlog policy: whether the frame worker can take Computings more without a cap wait, once
-     *  the frames that have FINISHED computing are delivered (CollectFinishedFrames, when it reads fuller; it never waits).
-     *  So "drop" drops only where "wait" would have blocked. Never called under Wait.
-     *  @param Computings  The computings about to be handed over (the DVS: two for a frame with a source RGB output).
-     *  @return true when that many fit; true for a sensor with no worker. */
-    bool MakeFrameWorkerRoom(int32 Computings);
-
-    /** Release Frame's capture-time copies, for a frame the session's Drop policy dropped: the base's
-     *  (CapturedFrameSettings); a sensor with copies of its own releases them too and calls Super. A dropped frame's
-     *  copy then never pushes a frame still in flight out of a store of fixed capacity.
-     *  @param Frame  The dropped frame. */
-    virtual void ReleaseFrameSettings(int64 Frame);
+    /** Wait for and deliver every frame in the frame worker (FSensorFramePipeline::FlushFrameWorker): a sensor's own flush
+     *  point, before it emits something that must follow the frames already gathered (segmentation's
+     *  instance_map.json). Never from inside a delivery (OnFrameDelivered): refused there, with an Error. */
+    void FlushFrameWorker() { Pipeline.FlushFrameWorker(); }
 
     /** The render target the sensor captures into: ImageWidth x ImageHeight in
      *  GetRenderTargetFormat's format, made at init, released at shutdown. */
@@ -972,9 +751,8 @@ protected:
     /** A new session's account begins: a subclass zeroes per-session counts of its own. */
     virtual void OnSessionStatsReset() {}
 
-    /** The `session_stats` object written to sensor_config.json: the rendezvous's account
-     *  (FReadbackRendezvous::StatsToJson) and, for a sensor that ComputesFramesOnWorker, the frame worker's:
-     *  `frame_worker_waits`, `frame_worker_wait_ms` (wall time) and `frames_dropped_by_policy`. A sensor whose frames
+    /** The `session_stats` object written to sensor_config.json: the pipeline's account
+     *  (FSensorFramePipeline::SessionStatsToJson). A sensor whose frames
      *  do not go through readback queues adds what its own pipeline lost or waited for under keys of its own (the DVS:
      *  its generator's and its source RGB's). */
     virtual TSharedRef<FJsonObject> SessionStatsToJson(bool bFinal) const;
@@ -994,74 +772,18 @@ public:
      *          CapturePasses); 0 before the first capture. */
     int32 GetRenderCountOfLastCapture() const { return RendersThisCapture; }
 
-    /** Does this sensor hold a frame captured and not yet delivered? Such a frame is in one of two places: an entry in a
-     *  readback queue its rendezvous lists now (landed or not; the rendezvous removes it when it exports, drops or
-     *  loses the frame), or a frame its frame worker took and has not delivered. A session's end lands its own tail,
-     *  so after it only a capture outside a session, or a session whose driver was destroyed before it ended, can leave
-     *  one (this check covers both). The world asks its instance readers at a session
-     *  start (USensorWorldSubsystem::NumberInstancesAgainAtSessionStart, RS ADR-0052 decision 12).
-     *  NOTE: not const: a queue's snapshot refreshes its entries' readiness, as each tick's rendezvous does.
-     *  @return true when either holds a frame. */
-    bool HoldsUndeliveredFrame();
+    /** Does this sensor hold a frame captured and not yet delivered (FSensorFramePipeline::HoldsUndeliveredFrame)?
+     *  @return true when a readback queue or the frame worker holds one. */
+    bool HoldsUndeliveredFrame() { return Pipeline.HoldsUndeliveredFrame(); }
 
-    /** Test seam: record Frame's capture-time copies from the sensor as it is now (RecordFrameSettings), as
-     *  a capture records them, for a test that exports a frame no capture made (under -nullrhi nothing
-     *  renders or reads back). Never called by RS itself.
-     *  @param Frame  The frame number the copies are kept under. */
-    void RecordFrameSettingsForTest(int64 Frame) { RecordFrameSettings(Frame); }
+    /** Test seam: the sensor's pipeline, for a test that decides, records or delivers a frame itself (under -nullrhi
+     *  nothing renders or reads back), or that looks at the frame worker. Never called by RS itself.
+     *  @return The pipeline. */
+    FSensorFramePipeline& GetFramePipelineForTest() { return Pipeline; }
 
-    /** Test seam: whether the base store holds Frame's capture-time copy (CapturedFrameSettings). Never called by RS
-     *  itself.
-     *  @param Frame  The frame.
-     *  @return true when its copy is held. */
-    bool HoldsCapturedFrameSettingsForTest(int64 Frame) const { return CapturedFrameSettings.Contains(Frame); }
-
-    /** The cap waits of this sensor's frame worker since its session began (FSensorFrameWorkerWaitStats: a hand-over
-     *  that found the worker full waited for its oldest frame), written as session_stats `frame_worker_waits` /
-     *  `frame_worker_wait_ms` (SessionStatsToJson).
-     *  @return The waits and their time; zeros for a sensor that does not ComputesFramesOnWorker. */
-    FSensorFrameWorkerWaitStats GetFrameWorkerWaitStats() const
-    {
-        return FrameWorker ? FrameWorker->GetWaitStats() : FSensorFrameWorkerWaitStats();
-    }
-
-    /** Test seam: this sensor's frame worker, to see whether its frames have finished computing
-     *  (FRSFrameWorkerTestAccess). Never called by RS itself.
-     *  @return The worker; null for a sensor that does not ComputesFramesOnWorker, or before its first init. */
-    const FSensorFrameWorker* GetFrameWorkerForTest() const { return FrameWorker.Get(); }
-
-    /** Test seam: wait for and deliver every frame in the frame worker now, as a flush point does, for a test that
-     *  checks what a capture's export emitted without capturing again (the delivery a later capture would make).
-     *  Never called by RS itself. */
-    void FlushFrameWorkerForTest() { FlushFrameWorker(); }
-
-    /** Test seam: gather Frame and hand its computing to the frame worker, as the rendezvous export of a sensor that
-     *  ComputesFramesOnWorker does (its capture-time settings taken, GatherFrame, Submit): for a test that decides
-     *  a frame itself (under -nullrhi no readback lands). Delivered by a later capture or FlushFrameWorkerForTest.
-     *  Never called by RS itself.
-     *  @param Frame  The decided frame: its number, a fallback timing, and each slot's state.
-     *  @return false when the frame was refused (an Error logged), or the sensor has no frame worker. */
-    bool GatherAndSubmitFrameForTest(const FReadbackFrame& Frame) { return FrameWorker && GatherAndSubmitFrame(Frame); }
-
-    /** Test seam: deliver Output as the frame worker's delivery does, with Frame's capture-time settings taken out of
-     *  the store into it (what the gather takes), for a test that drives a sensor's computing itself. Never called by
-     *  RS itself.
-     *  @param Frame   The frame being delivered.
-     *  @param Output  Its computed output; its Settings are replaced.
-     *  @return false (an Error logged, nothing emitted) when no capture-time settings were held for Frame. */
-    bool DeliverCapturedFrameForTest(int64 Frame, FCameraFrameOutput&& Output);
-
-    /** Test seam: run Export as the readback rendezvous runs a frame's export (ExportWithCapturedSettings),
-     *  for a test that drives ExportReadbackFrame, or a sensor's emit stage, itself. Never called by RS
-     *  itself.
-     *  @param Frame   The frame being exported: its capture-time settings are taken out of the store.
-     *  @param Export  The export (an ExportReadbackFrame call, or a sensor's emit stage).
-     *  @return Whether Export ran: false (an Error logged, as the rendezvous export) when no capture-time
-     *          settings were held for Frame. */
-    bool ExportCapturedFrameForTest(int64 Frame, TFunctionRef<void()> Export)
-    {
-        return ExportWithCapturedSettings(Frame, Export);
-    }
+    /** Test seam: the sensor's pipeline, read only.
+     *  @return The pipeline. */
+    const FSensorFramePipeline& GetFramePipelineForTest() const { return Pipeline; }
 
 private:
 #if WITH_EDITOR
@@ -1073,10 +795,6 @@ private:
 #endif
 
     bool bFirstCapture = true;
-
-    /** The backlog policy of the session that records the sensor (SetSessionBacklogPolicy, from its capture driver);
-     *  Wait outside a session. */
-    ESensorBacklogPolicy SessionBacklogPolicy = ESensorBacklogPolicy::Wait;
 
     /** Renders of the capture in progress so far (RenderCapturePass); PerformCapture resets it. Read by
      *  GetRenderCountOfLastCapture (the tests), nothing else. */
@@ -1097,56 +815,10 @@ private:
     void RefreshParentCache() const;
     USceneComponent* GetParentGroupComponent() const;
 
-    /** Build this tick's rendezvous slots (GatherReadbackSlots behind adapters) and run Fn. */
-    void WithReadbackSlots(TFunctionRef<void(TArrayView<const FReadbackQueueSlot>)> Fn);
-    /** Each frame captured and not yet exported, with its settings (MakeFrameSettings), oldest first: the
-     *  readback queues hold at most FSensorAsyncReadback::MaxPendingRequests frames, and twice that leaves
-     *  room for frames that were dropped and never exported (as segmentation's tables). Emptied wherever
-     *  the queues are reset: teardown, a path change, a frame counter set. */
-    TCapturedFrameStore<FCameraFrameSettings> CapturedFrameSettings{2 * FSensorAsyncReadback::MaxPendingRequests};
-    /** The settings of the frame ExportReadbackFrame is exporting (GetFrameSettings); unset outside it. */
-    TOptional<FCameraFrameSettings> ExportFrameSettings;
-
-    /** Run Export as a frame's export: Settings are the frame's capture-time settings (GetFrameSettings) for the
-     *  length of the call, moved in and moved back out after, unchanged; whatever was set before (an outer
-     *  frame's) is put back after. */
-    void ExportWithFrameSettings(FCameraFrameSettings& Settings, TFunctionRef<void()> Export);
-
-    /** The frame worker of a sensor that ComputesFramesOnWorker, made at its first init (or its first submitted
-     *  computing, EnsureFrameWorker) with the readback queues' depth as its cap
-     *  (FSensorAsyncReadback::MaxPendingRequests); null for every other sensor. Destroyed with the
-     *  sensor: that cancels what it holds (a frame mid-run finishes and is dropped), the one place a gathered frame
-     *  is not delivered. */
-    TUniquePtr<TSensorFrameWorker<FCameraFrameOutput>> FrameWorker;
-    /** Make FrameWorker when the sensor ComputesFramesOnWorker and has none yet. Returns whether it has one. */
-    bool EnsureFrameWorker();
-
-    /** A frame the rendezvous decided, for a sensor on the frame worker: its settings taken, GatherFrame, then the
-     *  computing submitted under the frame's number (after waiting for room when the worker is full: the oldest
-     *  frame is delivered, nothing is lost). Returns false when the frame is refused. */
-    bool GatherAndSubmitFrame(const FReadbackFrame& Frame);
-    /** One finished frame on the game thread, inside its own export scope (its Settings): its images emitted in
-     *  order, the live view uploaded, its frame metadata with the files the emits returned. */
-    void DeliverFrame(FCameraFrameOutput&& Output);
-    /** Deliver the frames the worker has finished, in frame order, without waiting (a capture's start). */
-    void CollectFinishedFrames();
-    /** Emit one record of a delivered frame (an image, or a data file), with the frame's capture-time identity and
-     *  sinks (GetFrameSettings). Returns its output_files entry when the file sink took it, else empty. */
-    FString EmitFrameRecord(const FSensorTimingInfo& TimingInfo, const FCameraFrameRecord& Record);
-
-    /** The rendezvous export callback: one ExportReadbackFrame, with the frame's capture-time settings
-     *  (ExportWithCapturedSettings), or for a sensor on the frame worker its gather. Returns Refused when the frame
-     *  was refused (no capture-time settings, or ExportReadbackFrame / the gather refused it): the rendezvous counts
-     *  it as lost, not exported; DroppedByPolicy when the session's backlog policy is Drop, the capture is not
-     *  synchronous and the frame worker has no room: the frame is dropped whole, before its gather. */
-    FReadbackRendezvous::EExportResult ExportDecidedFrame(int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion> PerSlot,
-                            const FSensorTimingInfo& TimingInfo);
     /** Write sensor_config.json from a built description. */
     void EmitConfig(const FSensorMetadataBuilder& Builder);
     /** True from the session-end drain to the next session start: session_stats are final. */
     bool bSessionStatsFinal = false;
-    /** The slot names of the last WithReadbackSlots, for FReadbackFrame::Has(Name). */
-    TArray<FString, TInlineAllocator<8>> CurrentSlotNames;
     /** The session-end rewrite: the last-written description plus the final session_stats. */
     void ExportSessionEndConfig();
     FSensorMetadataBuilder LastConfigBuilder;

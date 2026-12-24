@@ -209,7 +209,7 @@ bool FRSDVSSourceRgbReadInPlaceTest::RunTest(const FString& Parameters)
     Timing.FrameNumber = 3;
 
     /** Got's records are the two SourceRGB outputs', one payload, whose pixels are Want. */
-    auto SameRecords = [this, &Outputs](const FString& Case, const FCameraFrameOutput& Got, const TArray<FColor>& Want)
+    auto SameRecords = [this, &Outputs](const FString& Case, const FSensorFrameOutput& Got, const TArray<FColor>& Want)
     {
         if (!TestEqual(FString::Printf(TEXT("[%s] one record per SourceRGB output"), *Case), Got.Records.Num(), Outputs.Num()))
         {
@@ -297,7 +297,7 @@ bool FRSDVSSourceRgbUnderPoisonTest::RunTest(const FString& Parameters)
         TArray<FColor> Want;
         {
             RealisticSensorsTests::FScopedRecycler Empty;
-            const FCameraFrameOutput Got = FRSDVSWorkerTestAccess::ComputeSourceRgb(Timing, &Landed, {}, Outputs, Raster);
+            const FSensorFrameOutput Got = FRSDVSWorkerTestAccess::ComputeSourceRgb(Timing, &Landed, {}, Outputs, Raster);
             if (TestEqual(FString::Printf(TEXT("[%s, recycler empty] one record"), *Case), Got.Records.Num(), 1))
             {
                 Want = Got.Records[0].Payload->GetLdr();
@@ -315,7 +315,7 @@ bool FRSDVSSourceRgbUnderPoisonTest::RunTest(const FString& Parameters)
             RealisticSensorsTests::PreloadRecycler<FColor>(N, 2);         // the tonemap's output
             RealisticSensorsTests::PreloadRecycler<float>(N, 2);          // the auto-exposure's logs
             RealisticSensorsTests::PreloadRecycler<FLinearColor>(N, 2);   // an RGBA16f frame's widen
-            const FCameraFrameOutput Got = FRSDVSWorkerTestAccess::ComputeSourceRgb(Timing, &Landed, {}, Outputs, Raster);
+            const FSensorFrameOutput Got = FRSDVSWorkerTestAccess::ComputeSourceRgb(Timing, &Landed, {}, Outputs, Raster);
             const int64 Reused = RS::RecycledArrays::GetStats().TakesReused;
             TestTrue(FString::Printf(TEXT("[%s, recycler poisoned] the bytes with the recycler empty"), *Case),
                 Got.Records.Num() == 1 && Got.Records[0].Payload->GetLdr() == Want);

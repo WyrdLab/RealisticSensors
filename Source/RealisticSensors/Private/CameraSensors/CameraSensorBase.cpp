@@ -248,10 +248,6 @@ void UCameraSensorBase::InitializeSensor()
     // EnqueuesBaseReadback().
     InitializeAsyncReadback();
 
-    // A class decision: the sensor's frames are computed off the game thread (perf 3d). One worker for the life of
-    // the component (EnsureFrameWorker says why its cap is what it is).
-    EnsureFrameWorker();
-
     bFirstCapture = true;   // a re-initialized sensor starts a new session: frame 0 again
     bIsInitialized = true;
     SessionWarmup = ComputeWarmup();
@@ -385,7 +381,7 @@ void UCameraSensorBase::TeardownSensor()
     // end of a session — StopRecording, StopCapturing, an unregister — closes it too. What is
     // discarded here was captured outside any session (a Manual sensor driven directly).
     ShutdownAsyncReadback();
-    CapturedFrameSettings.Empty();   // their frames went with the queues
+    Pipeline.OnQueuesReset();   // the captured frames went with the queues
 
     if (RenderTarget)
     {
@@ -455,12 +451,12 @@ bool UCameraSensorBase::PerformCapture(const FSensorTimingInfo& TimingInfo)
     // Every file this capture submits — a room-making export, the frames exported below, written
     // by the file sink from this sensor's records — is this sensor's in the session's account
     // (session_stats `files_skipped`, RS ADR-0041).
-    FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());
+    FScopedExportAccount ExportScope(Pipeline.GetRendezvous().GetExportAccount());
 
     // The frames the worker finished since this sensor's last capture go to the sinks first, in frame order, before
     // this tick's rendezvous gathers more: a frame computed off the game thread reaches the sinks one capture after
     // its gather (testbed perf 3d, decision 6). Test: RealisticSensors.CameraSensor.RgbOnWorker.DeliveredInOrder.
-    CollectFinishedFrames();
+    Pipeline.CollectFinishedFrames();
 
     LastTimingInfo = TimingInfo;
     CurrentFrameNumber = TimingInfo.FrameNumber;
@@ -474,26 +470,17 @@ bool UCameraSensorBase::PerformCapture(const FSensorTimingInfo& TimingInfo)
 
     // Room for this frame in every queue first: a full queue exports what is ready, then
     // loses a WHOLE frame rather than let the enqueue drop one part of it.
-    Rendezvous.BeginTick();
-    WithReadbackSlots([this, &CaptureTimingInfo](TArrayView<const FReadbackQueueSlot> Slots)
-    {
-        TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_MakeRoomForEnqueue);
-        Rendezvous.MakeRoomForEnqueue(Slots,
-            [this, &CaptureTimingInfo](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion> PerSlot)
-            {
-                return ExportDecidedFrame(Frame, PerSlot, CaptureTimingInfo);
-            });
-    });
+    Pipeline.MakeRoomForCapture(CaptureTimingInfo);
 
     // This frame's capture-time state, snapshotted AFTER the room-making export above (which
-    // may restore an older frame's state) — see PrepareCapture. RecordFrameSettings first: what the
+    // may restore an older frame's state) — see PrepareCapture. RecordFrame first: what the
     // frame's export reads of the sensor (its record identity, sink list, raster, metadata switch, and a
     // sensor's own: the RGB Outputs, segmentation's tables and settings), so a setting changed while the
     // frame is in flight reaches only the frames captured after it.
     // Tests: RealisticSensors.CameraSensor.CaptureTimeSettings.*.
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_PrepareCapture);
-        RecordFrameSettings(CaptureTimingInfo.FrameNumber);
+        Pipeline.RecordFrame(CaptureTimingInfo.FrameNumber);
         PrepareCapture(CaptureTimingInfo);
     }
 
@@ -652,163 +639,19 @@ void UCameraSensorBase::FlushManagedReadbacks()
     }
 }
 
-void UCameraSensorBase::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
+void UCameraSensorBase::GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const
 {
     if (EnqueuesBaseReadback() && AsyncReadback && AsyncReadback->IsInitialized())
     {
-        Out.Add(FCameraReadbackSlot{AsyncReadback.Get(), TEXT("image"), true});
+        Out.Add(FReadbackQueueSlot{AsyncReadback.Get(), TEXT("image"), true});
     }
-}
-
-bool UCameraSensorBase::HoldsUndeliveredFrame()
-{
-    if (FrameWorker && FrameWorker->NumInFlight() > 0)
-    {
-        return true;
-    }
-    TArray<FCameraReadbackSlot> Slots;
-    GatherReadbackSlots(Slots);
-    TArray<FReadbackEntrySnapshot> Entries;
-    for (const FCameraReadbackSlot& Slot : Slots)
-    {
-        if (Slot.Queue)
-        {
-            Slot.Queue->Snapshot(Entries);
-            if (Entries.Num() > 0)
-            {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void UCameraSensorBase::WithReadbackSlots(TFunctionRef<void(TArrayView<const FReadbackQueueSlot>)> Fn)
-{
-    TArray<FCameraReadbackSlot> Cam;
-    GatherReadbackSlots(Cam);
-    TArray<FReadbackQueueSlot, TInlineAllocator<8>> Slots;
-    for (const FCameraReadbackSlot& C : Cam)
-    {
-        if (C.Queue)
-        {
-            Slots.Add(FReadbackQueueSlot{C.Queue, C.Name, C.bRequired, C.IsPartOfFrame});
-        }
-    }
-    CurrentSlotNames.Reset();
-    for (const FReadbackQueueSlot& S : Slots) { CurrentSlotNames.Add(S.Name); }
-    Fn(Slots);
-}
-
-FReadbackRendezvous::EExportResult UCameraSensorBase::ExportDecidedFrame(int64 Frame,
-    TArrayView<const FReadbackRendezvous::ECompanion> PerSlot, const FSensorTimingInfo& TimingInfo)
-{
-    using EExportResult = FReadbackRendezvous::EExportResult;
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ExportReadbackFrame);
-    FReadbackFrame F;
-    F.Frame = Frame;
-    F.TimingInfo = TimingInfo;
-    // NOTE: CurrentSlotNames is the rendezvous's slot list of THIS tick (WithReadbackSlots), read on the
-    // game thread with the queues it names.
-    F.SlotNames.Append(CurrentSlotNames);
-    F.PerSlot.Append(PerSlot.GetData(), PerSlot.Num());
-
-    if (FrameWorker)
-    {
-        // The session's backlog policy "drop" (testbed perf 3d decision 4, RS ADR-0049 decision 6;
-        // ESensorBacklogPolicy): a worker with no room would make this gather WAIT (SubmitFrameCompute). Instead the
-        // WHOLE frame is dropped here, before anything of it is polled or computed: its landed readbacks, the required
-        // ones (segmentation's second draw among them) and every companion (thermal's material-id pass), are discarded by the rendezvous right after this
-        // returns, as it discards a frame it drops whole (RS ADR-0035), and the frame is counted as dropped by the
-        // policy, never as exported, refused or lost. Its number is not reused, and its capture-time copies are
-        // released now (ReleaseFrameSettings), so drops never push another frame's copy out of a store. "Full" is
-        // judged after the frames that have FINISHED are delivered (MakeFrameWorkerRoom): a drop only where "wait"
-        // would have blocked. A synchronous capture, the session-end drain (bSynchronous) and a capture outside a
-        // session (Wait) never drop. The DVS, whose frames are not the rendezvous's, decides at its capture instead
-        // (UDVSSensor::DropsFrameByPolicy), with the same room test and release. Tests:
-        // RealisticSensors.BacklogPolicy.Drop.*.
-        if (SessionBacklogPolicy == ESensorBacklogPolicy::Drop && !TimingInfo.bSynchronous && !MakeFrameWorkerRoom(1))
-        {
-            ReleaseFrameSettings(Frame);
-            UE_LOG(LogRealisticSensors, Verbose,
-                TEXT("CameraSensorBase %s: frame %lld dropped whole by the session's backlog policy \"drop\" (its frame "
-                     "worker holds %d frame(s), its cap)"), *GetSensorName(), Frame, FrameWorker->NumInFlight());
-            return EExportResult::DroppedByPolicy;
-        }
-        // NOTE: the frame is counted as exported here, at its gather, as it was when it was written in this tick:
-        // every gathered frame is delivered before the session's stats are final (OnRecordingSessionEnded), so the
-        // session's numbers are the in-tick export's.
-        return GatherAndSubmitFrame(F) ? EExportResult::Exported : EExportResult::Refused;
-    }
-
-    // A refused frame (no capture-time settings, or the sensor's own copy missing) is lost, not exported: the
-    // rendezvous counts it so (frames_unaccounted, the LOST DATA line). It once counted as exported and complete.
-    // Test: RealisticSensors.CameraSensor.RefusedFrameIsLost.*.
-    bool bExported = false;
-    const bool bHadSettings = ExportWithCapturedSettings(Frame, [this, &F, &bExported]() { bExported = ExportReadbackFrame(F); });
-    return bHadSettings && bExported ? EExportResult::Exported : EExportResult::Refused;
-}
-
-bool UCameraSensorBase::ExportWithCapturedSettings(int64 Frame, TFunctionRef<void()> Export, bool bKeepSettings)
-{
-    // The frame's capture-time settings, for the length of its export (GetFrameSettings). A frame with none is
-    // not exported: built from the sensor now, its records could go to another sink list, folder or outputs
-    // than it was captured under, without a word — and once the per-pixel work runs on a worker, that read of
-    // the live sensor is a data race. Tests: RealisticSensors.CameraSensor.CaptureTimeSettings.NoCopyRefused,
-    // RealisticSensors.DVS.CaptureTimeSettings.NoCopyRefused.
-    // NOTE: production can reach it. The store keeps the latest 2 x MaxPendingRequests captures (every
-    // capture records, even one whose enqueue was refused), so a frame still queued after that many later
-    // captures has lost its entry. A Manual caller that repeats a frame number while the earlier capture of
-    // it is queued replaces the entry instead: that frame exports with the later capture's settings.
-    FCameraFrameSettings Settings;
-    if (!TakeFrameSettings(Frame, Settings, bKeepSettings))
-    {
-        return false;
-    }
-    ExportWithFrameSettings(Settings, Export);
-    return true;
-}
-
-bool UCameraSensorBase::TakeFrameSettings(int64 Frame, FCameraFrameSettings& Out, bool bKeepSettings)
-{
-    bool bHeld = false;
-    if (bKeepSettings)
-    {
-        const FCameraFrameSettings* Kept = CapturedFrameSettings.Find(Frame);
-        bHeld = Kept != nullptr;
-        if (Kept)
-        {
-            Out = *Kept;   // a copy: the entry stays for the frame's later export step
-        }
-    }
-    else
-    {
-        bHeld = CapturedFrameSettings.Take(Frame, Out);
-    }
-    if (!bHeld)
-    {
-        UE_LOG(LogRealisticSensors, Error,
-            TEXT("CameraSensorBase %s: frame %lld has no capture-time settings; not exported "
-                 "(exported with the settings now, it could go to another frame's sinks, folder or outputs)"),
-            *GetSensorName(), Frame);
-    }
-    return bHeld;
-}
-
-void UCameraSensorBase::ExportWithFrameSettings(FCameraFrameSettings& Settings, TFunctionRef<void()> Export)
-{
-    TOptional<FCameraFrameSettings> Outer = MoveTemp(ExportFrameSettings);
-    ExportFrameSettings.Emplace(MoveTemp(Settings));
-    Export();
-    Settings = MoveTemp(ExportFrameSettings.GetValue());
-    ExportFrameSettings = MoveTemp(Outer);
 }
 
 // ============================================================================
-// The frame worker (perf 3d, RS ADR-0049): gather on the game thread, compute off it, deliver on it a capture later
+// ISensorFrameSource: what the pipeline asks of a camera sensor
 // ============================================================================
 
-bool UCameraSensorBase::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool UCameraSensorBase::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     UE_LOG(LogRealisticSensors, Error,
         TEXT("CameraSensorBase %s: computes its frames on the frame worker but gathers none (GatherFrame not "
@@ -816,218 +659,26 @@ bool UCameraSensorBase::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCom
     return false;
 }
 
-bool UCameraSensorBase::GatherAndSubmitFrame(const FReadbackFrame& Frame)
+void UCameraSensorBase::ShowLiveView(const FSensorPayloadRef& Pixels)
 {
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_GatherFrame);
-    // NOTE: the collect step of the one pipeline every sensor on the frame worker shares (RS ADR-0049 decision 1): on
-    // the game thread, the frame's capture-time settings taken (a frame with none is refused: decision 3), the
-    // sensor's own gather (its raw polls and copies), then the computing handed over. A new sensor writes GatherFrame
-    // and its computing, never its own threading.
-    FCameraFrameSettings Settings;
-    if (!TakeFrameSettings(Frame.Frame, Settings, /*bKeepSettings*/ false))
+    // NOTE: the live view as it is now (the switch, the target): cleared since the gather, it stops updating.
+    if (bEnableVisualizationRT)
     {
-        return false;
+        UploadVisualizationPayload(Pixels);
     }
-
-    // The gather reads the frame's settings as its in-tick export did (IsFrameHDR, GetFrameRaster); the settings
-    // then travel with the frame, so its delivery emits with them and never with the sensor's now.
-    FCameraFrameCompute Compute;
-    bool bGathered = false;
-    ExportWithFrameSettings(Settings, [this, &Frame, &Compute, &bGathered]() { bGathered = GatherFrame(Frame, Compute); });
-    if (!bGathered)
-    {
-        return false;   // refused: the sensor logged why
-    }
-    if (!Compute)
-    {
-        return true;    // nothing landed for it: nothing to compute, counted as exported as it always was
-    }
-    return SubmitFrameCompute(Frame.Frame, MoveTemp(Settings), MoveTemp(Compute));
 }
 
-bool UCameraSensorBase::EnsureFrameWorker()
-{
-    // A class decision: the sensor's frames are computed off the game thread (perf 3d). One worker for the life of
-    // the component, its cap the readback queues' depth (FSensorAsyncReadback::MaxPendingRequests, 8 computings): a
-    // sensor whose frames come through the rendezvous hands over one computing per frame, so the worker holds no more
-    // frames than its readback queues did. The DVS hands over two per frame (its source RGB, then its batch), so for it
-    // the cap is four frames' steps. NOTE: chosen, not measured: a cap that bounds memory as the queues did.
-    if (!FrameWorker && ComputesFramesOnWorker())
-    {
-        FrameWorker = MakeUnique<TSensorFrameWorker<FCameraFrameOutput>>(FSensorAsyncReadback::MaxPendingRequests);
-    }
-    return FrameWorker.IsValid();
-}
-
-bool UCameraSensorBase::SubmitFrameCompute(int64 Frame, FCameraFrameSettings&& Settings, FCameraFrameCompute&& Compute)
-{
-    if (!EnsureFrameWorker())
-    {
-        UE_LOG(LogRealisticSensors, Error,
-            TEXT("CameraSensorBase %s: frame %lld was handed to a frame worker, but the sensor computes its frames on the "
-                 "game thread; not exported"), *GetSensorName(), Frame);
-        return false;
-    }
-
-    // At the cap: wait. The oldest frame is delivered, the capture slows, nothing is lost; counted (GetFrameWorkerWaitStats,
-    // session_stats frame_worker_waits / frame_worker_wait_ms). It waits under either backlog policy: a computing that
-    // reaches here belongs to a frame already taken, and "drop" drops a frame whole BEFORE it is taken (the
-    // rendezvous's gather, ExportDecidedFrame; the DVS at its capture), never a part of one.
-    // Test: RealisticSensors.CameraSensor.RgbOnWorker.CapWaitLosesNothing.
-    if (!FrameWorker->HasRoom())
-    {
-        FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());
-        FrameWorker->WaitForOldest([this](int64, FCameraFrameOutput&& Output) { DeliverFrame(MoveTemp(Output)); });
-    }
-    return FrameWorker->Submit(Frame,
-        [Compute = MoveTemp(Compute), Settings = MoveTemp(Settings)]() mutable
-        {
-            FCameraFrameOutput Output = Compute();
-            Output.Settings = MoveTemp(Settings);
-            return Output;
-        });
-}
-
-bool UCameraSensorBase::MakeFrameWorkerRoom(int32 Computings)
-{
-    if (!FrameWorker)
-    {
-        return true;
-    }
-    auto HasRoomFor = [this, Computings]() { return FrameWorker->GetMaxInFlight() - FrameWorker->NumInFlight() >= Computings; };
-    if (!HasRoomFor())
-    {
-        CollectFinishedFrames();   // never waits: only what has finished is delivered
-    }
-    return HasRoomFor();
-}
-
-void UCameraSensorBase::ReleaseFrameSettings(int64 Frame)
-{
-    FCameraFrameSettings Released;
-    CapturedFrameSettings.Take(Frame, Released);
-}
-
-void UCameraSensorBase::DeliverFrame(FCameraFrameOutput&& Output)
-{
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_DeliverFrame);
-    // NOTE: the emits (the sinks, FSensorOutput's session counts), the live view and the metadata are game-thread
-    // state: they run here, never on the worker (RS ADR-0049 decision 1: the ROS sink is game-thread only, and an
-    // export submitted off the game thread to a full queue is skipped at once, ADR-0041). In the order the in-tick
-    // export ran them: records, live view, metadata (DeliverFrameMetadata), then what the sensor did after them
-    // (OnFrameDelivered).
-    ExportWithFrameSettings(Output.Settings, [this, &Output]()
-    {
-        TArray<FString> OutputFiles;
-        for (const FCameraFrameRecord& Record : Output.Records)
-        {
-            FString File = EmitFrameRecord(Output.Timing, Record);
-            if (!File.IsEmpty())
-            {
-                OutputFiles.Add(MoveTemp(File));
-            }
-        }
-        // NOTE: the live view as it is now (the switch, the target): cleared since the gather, it stops updating.
-        if (Output.Visualization.IsValid() && bEnableVisualizationRT)
-        {
-            UploadVisualizationPayload(Output.Visualization.ToSharedRef());
-        }
-        DeliverFrameMetadata(Output, MoveTemp(OutputFiles));
-        OnFrameDelivered(Output);
-    });
-}
-
-void UCameraSensorBase::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+void UCameraSensorBase::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
 {
     ExportFrameMetadata(Output.Timing, OutputFiles);
 }
 
-void UCameraSensorBase::CollectFinishedFrames()
+FSensorFrameSettings UCameraSensorBase::MakeFrameSettings()
 {
-    if (!FrameWorker || FrameWorker->NumInFlight() == 0)
-    {
-        return;
-    }
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_CollectFrames);
-    FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());   // the frames' files are this sensor's
-    FrameWorker->Collect([this](int64, FCameraFrameOutput&& Output) { DeliverFrame(MoveTemp(Output)); });
-}
-
-void UCameraSensorBase::FlushFrameWorker(bool bRoomPerFrame)
-{
-    if (!FrameWorker || FrameWorker->NumInFlight() == 0)
-    {
-        return;
-    }
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_FlushFrameWorker);
-    FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());   // the frames' files are this sensor's
-    FrameWorker->Flush([this, bRoomPerFrame](int64, FCameraFrameOutput&& Output)
-    {
-        if (bRoomPerFrame)
-        {
-            FSensorExportUtils::FlushPendingExports(5.0f);   // room for this frame (the drain's NOTE)
-        }
-        DeliverFrame(MoveTemp(Output));
-    });
-}
-
-FString UCameraSensorBase::EmitFrameRecord(const FSensorTimingInfo& TimingInfo, const FCameraFrameRecord& Record)
-{
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_EmitImage);
-    const FCameraFrameSettings* Settings = GetFrameSettings();
-    if (!Settings)
-    {
-        return FString();
-    }
-    if (Record.DataEncoding != ESensorDataEncoding::None)
-    {
-        // A data file (the DVS's event files): the call their in-tick export made, with the capture-time identity.
-        return FSensorOutput::EmitFrameData(Settings->Identity, Settings->Target, TimingInfo, Record.Channel,
-            Record.Extension, Record.Payload, Record.DataEncoding);
-    }
-    // The call EmitImageChannel / EmitHdrChannel make, with the fields the frame's computing filled from the same
-    // inputs (the capture-time raster and camera, the capture-time outputs).
-    return FSensorOutput::EmitFrameImage(Settings->Identity, Settings->Target, TimingInfo, Record.Channel, Record.Extension,
-        Record.Payload, Record.Raster.X, Record.Raster.Y, Record.Encoding, Record.Camera, Record.Format, Record.Quality);
-}
-
-bool UCameraSensorBase::DeliverCapturedFrameForTest(int64 Frame, FCameraFrameOutput&& Output)
-{
-    if (!TakeFrameSettings(Frame, Output.Settings, /*bKeepSettings*/ false))
-    {
-        return false;
-    }
-    DeliverFrame(MoveTemp(Output));
-    return true;
-}
-
-void UCameraSensorBase::RecordFrameSettings(int64 Frame)
-{
-    CapturedFrameSettings.Capture(Frame) = MakeFrameSettings();
-}
-
-FCameraFrameSettings UCameraSensorBase::MakeFrameSettings()
-{
-    FCameraFrameSettings Settings;
-    Settings.Identity = FSensorOutput::ResolveIdentity(*this);
-    Settings.Target = FSensorOutput::ResolveEmitTarget(*this);
+    FSensorFrameSettings Settings = FSensorFrameSettings::FromSensor(*this);
     Settings.Raster = FIntPoint(ImageWidth, ImageHeight);
     Settings.bIsHDR = bIsHDR;
-    Settings.bExportFrameMetadata = CommonSettings.bExportFrameMetadata;
-    Settings.MetadataSubfolder = CommonSettings.MetadataSubfolder;
     return Settings;
-}
-
-const FCameraFrameSettings* UCameraSensorBase::GetFrameSettings() const
-{
-    if (ExportFrameSettings)
-    {
-        return &*ExportFrameSettings;
-    }
-    UE_LOG(LogRealisticSensors, Error,
-        TEXT("CameraSensorBase %s: a frame emit outside a frame export has no capture-time settings; not emitted"),
-        *GetSensorName());
-    return nullptr;
 }
 
 void UCameraSensorBase::ResetRendezvousSession()
@@ -1038,42 +689,19 @@ void UCameraSensorBase::ResetRendezvousSession()
     // the shader rounds (MakeFirstFrameShaderRoundsIfPending; RS ADR-0053).
     bShadersBeforeFirstFramePending = true;
 #endif
-    WithReadbackSlots([this](TArrayView<const FReadbackQueueSlot> Slots) { Rendezvous.ResetSession(Slots); });
-    if (FrameWorker)
-    {
-        FrameWorker->ResetWaitStats();
-    }
+    Pipeline.ResetSession();
     OnSessionStatsReset();
 }
 
 TSharedRef<FJsonObject> UCameraSensorBase::SessionStatsToJson(bool bFinal) const
 {
-    TSharedRef<FJsonObject> Root = Rendezvous.StatsToJson(bFinal);
-    if (ComputesFramesOnWorker())
-    {
-        // The frame worker's account (testbed perf 3d step 7), written always for a sensor that has the stage, 0 when
-        // nothing happened: the cap waits (WaitForOldest calls that blocked) and their wall time, and the frames the
-        // session's Drop policy dropped whole. NOTE: the waits are timing-dependent: how often the worker is full
-        // depends on the machine's load, not on the scene.
-        const FSensorFrameWorkerWaitStats Waits = GetFrameWorkerWaitStats();
-        Root->SetNumberField(TEXT("frame_worker_waits"), static_cast<double>(Waits.Waits));
-        Root->SetNumberField(TEXT("frame_worker_wait_ms"), Waits.WaitSeconds * 1000.0);
-        Root->SetNumberField(TEXT("frames_dropped_by_policy"), static_cast<double>(Rendezvous.GetStats().FramesDroppedByPolicy));
-    }
-    return Root;
+    return Pipeline.SessionStatsToJson(bFinal);
 }
 
 void UCameraSensorBase::ProcessCapturedData(const FSensorTimingInfo& TimingInfo)
 {
     // bSynchronous: PerformCapture flushed every queue, so nothing pending will still arrive.
-    WithReadbackSlots([this, &TimingInfo](TArrayView<const FReadbackQueueSlot> Slots)
-    {
-        Rendezvous.ExportReady(Slots, TimingInfo.bSynchronous,
-            [this, &TimingInfo](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion> PerSlot)
-            {
-                return ExportDecidedFrame(Frame, PerSlot, TimingInfo);
-            });
-    });
+    Pipeline.ExportReady(TimingInfo);
 }
 
 void UCameraSensorBase::OnRecordingSessionStarted()
@@ -1105,7 +733,7 @@ void UCameraSensorBase::OnRecordingSessionEnded()
     // land them now, while the path and counter are still its own.
     FlushManagedReadbacks();
     {
-        FScopedExportAccount ExportScope(Rendezvous.GetExportAccount());   // the tail's files are this sensor's too
+        FScopedExportAccount ExportScope(Pipeline.GetRendezvous().GetExportAccount());   // the tail's files are this sensor's too
         DrainCapturedData();
         // The drain GATHERED the tail; with what earlier ticks gathered, it is computed and emitted now, in frame
         // order, the export queue emptied before each frame as the drain does. Here, before the stats are final and
@@ -1113,29 +741,12 @@ void UCameraSensorBase::OnRecordingSessionEnded()
         // this before it flushes the exports, tells the sinks the session ended and drops the session's names
         // (FSensorCaptureDriver::EndSession), and each frame carries the identity its capture recorded. Test:
         // RealisticSensors.CameraSensor.RgbOnWorker.SessionEndDeliversEverything.
-        FlushFrameWorker(/*bRoomPerFrame*/ true);
+        Pipeline.FlushFrameWorker(/*bRoomPerFrame*/ true);
     }
     bSessionStatsFinal = true;
 
-    // The session's readback account: one line, and the config's session_stats.
-    if (Rendezvous.LostAnything())
-    {
-        UE_LOG(LogRealisticSensors, Warning, TEXT("ReadbackRendezvous: '%s' LOST DATA this session: %s"),
-            *GetSensorName(), *Rendezvous.SummaryLine());
-    }
-    else
-    {
-        UE_LOG(LogRealisticSensors, Log, TEXT("ReadbackRendezvous: '%s' session: %s"),
-            *GetSensorName(), *Rendezvous.SummaryLine());
-    }
-    // Frames the session's backlog policy dropped: asked for, so a Warning, not the LOST DATA line (LostAnything does
-    // not count them), once per sensor per session.
-    if (const int64 DroppedByPolicy = Rendezvous.GetStats().FramesDroppedByPolicy; DroppedByPolicy > 0)
-    {
-        UE_LOG(LogRealisticSensors, Warning,
-            TEXT("CameraSensorBase: '%s' dropped %lld whole frame(s) this session under its backlog policy \"drop\" "
-                 "(capture kept its rate; session_stats frames_dropped_by_policy)"), *GetSensorName(), DroppedByPolicy);
-    }
+    // The session's readback account: its log lines, and the config's session_stats.
+    Pipeline.LogSessionEnd();
     if (CommonSettings.bExportConfigMetadata)
     {
         ExportSessionEndConfig();
@@ -1144,24 +755,7 @@ void UCameraSensorBase::OnRecordingSessionEnded()
 
 void UCameraSensorBase::DrainCapturedData()
 {
-    // NOTE: empty the export queue before EVERY drained frame. The tail arrives all at once,
-    // and one drained frame of a thermal sensor alone queues ~16 files. With the queue empty
-    // before each frame, a frame's own exports always fit. Blocking is acceptable here: the
-    // session is over. The DVS and cube drains do the same.
-    // (This flush is no longer what keeps the files: the game thread now WAITS for a slot in
-    // a full queue instead of skipping the export, and a skip is counted — RS ADR-0041. The
-    // flush keeps that wait out of the middle of a frame.)
-    FSensorTimingInfo DrainTimingInfo = LastTimingInfo;
-    DrainTimingInfo.bSynchronous = true;   // every managed queue was flushed before this
-    WithReadbackSlots([this, &DrainTimingInfo](TArrayView<const FReadbackQueueSlot> Slots)
-    {
-        Rendezvous.DrainAtSessionEnd(Slots,
-            [this, &DrainTimingInfo](int64 Frame, TArrayView<const FReadbackRendezvous::ECompanion> PerSlot)
-            {
-                FSensorExportUtils::FlushPendingExports(5.0f);
-                return ExportDecidedFrame(Frame, PerSlot, DrainTimingInfo);
-            });
-    });
+    Pipeline.DrainReadbacks(LastTimingInfo);   // every managed queue was flushed before this
 }
 
 // ============================================================================
@@ -1360,7 +954,7 @@ void UCameraSensorBase::OnExportPathChanged()
             Readback->Reset();
         }
     }
-    CapturedFrameSettings.Empty();   // the frames they belonged to were just dropped
+    Pipeline.OnQueuesReset();   // the settings of the frames just dropped
 
     // A reroute opens the next session's folder: its declaration is the next session's, and so
     // is its readback account — the config written there must never restate the previous
@@ -1398,8 +992,7 @@ void UCameraSensorBase::SetFrameCounter(int64 NewValue)
         }
     }
     // ...and their companion deadlines and settings: numbering restarts, so a frame number comes round again.
-    Rendezvous.OnQueuesReset();
-    CapturedFrameSettings.Empty();
+    Pipeline.OnQueuesReset();
     bFirstCapture = true;
 }
 
@@ -1455,60 +1048,8 @@ void UCameraSensorBase::EmitConfig(const FSensorMetadataBuilder& Builder)
 
 void UCameraSensorBase::ExportFrameMetadata(const FSensorTimingInfo& TimingInfo, const TArray<FString>& OutputFiles)
 {
-    // The switch the frame was captured with (GetFrameSettings).
-    const FCameraFrameSettings* FrameSettings = GetFrameSettings();
-    if (!FrameSettings || !FrameSettings->bExportFrameMetadata)
-    {
-        return;
-    }
-    const FCameraFrameSettings& Settings = *FrameSettings;
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_FrameMetadata);
-
-    FSensorMetadataBuilder Builder;
-    PopulateFrameMetadata(TimingInfo, Builder);
-
-    // Entries are relative to the export folder: each is what an emitted record's
-    // GetRelativeFilePath said (every image and data file is a record: RS ADR-0040).
-    for (const FString& RelativePath : OutputFiles)
-    {
-        Builder.AddOutputFile(RelativePath);
-    }
-
-    // NOTE: the emit (the sinks themselves, FSensorOutput's session counts) is game-thread state: it stays here.
-    FSensorOutput::Emit(Settings.Target, FSensorOutput::MakeFrameRecord(
-        Settings.Identity, TimingInfo, Settings.MetadataSubfolder, TEXT("json"),
-        FSensorPayload::MakeText(Builder.ToJSON(true))));
-}
-
-FString UCameraSensorBase::EmitImageChannel(const FSensorTimingInfo& TimingInfo, const FString& Channel,
-    const FString& Extension, TArray<FColor>&& Pixels, ESensorPixelEncoding Encoding, EImageExportFormat Format, int32 Quality)
-{
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_EmitImage);
-    const FCameraFrameSettings* Settings = GetFrameSettings();
-    if (!Settings)
-    {
-        return FString();
-    }
-    const FIntPoint Raster = GetFrameRaster(TimingInfo);
-    // NOTE: the emit (the sinks themselves, FSensorOutput's session counts) is game-thread state: it stays here.
-    return FSensorOutput::EmitFrameImage(Settings->Identity, Settings->Target, TimingInfo, Channel, Extension,
-        FSensorPayload::MakeLdr(MoveTemp(Pixels)), Raster.X, Raster.Y, Encoding, TimingInfo.CameraIntrinsics, Format, Quality);
-}
-
-FString UCameraSensorBase::EmitHdrChannel(const FSensorTimingInfo& TimingInfo, const FString& Channel,
-    TArray<FLinearColor>&& Pixels, ESensorPixelEncoding Encoding)
-{
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_EmitHdrImage);
-    const FCameraFrameSettings* Settings = GetFrameSettings();
-    if (!Settings)
-    {
-        return FString();
-    }
-    const FIntPoint Raster = GetFrameRaster(TimingInfo);
-    // NOTE: the emit (the sinks themselves, FSensorOutput's session counts) is game-thread state: it stays here.
-    return FSensorOutput::EmitFrameImage(Settings->Identity, Settings->Target, TimingInfo, Channel, TEXT("exr"),
-        FSensorPayload::MakeHdr(MoveTemp(Pixels)), Raster.X, Raster.Y, Encoding, TimingInfo.CameraIntrinsics,
-        EImageExportFormat::EXR);
+    Pipeline.EmitFrameMetadata(TimingInfo, OutputFiles,
+        [this, &TimingInfo](FSensorMetadataBuilder& Builder) { PopulateFrameMetadata(TimingInfo, Builder); });
 }
 
 FIntPoint UCameraSensorBase::GetFrameRaster(const FSensorTimingInfo& TimingInfo) const
@@ -1516,14 +1057,14 @@ FIntPoint UCameraSensorBase::GetFrameRaster(const FSensorTimingInfo& TimingInfo)
     // The raster the frame was CAPTURED at (its pixels are that many), which is the raster of the
     // camera its record carries; for a timing no capture stamped, the exported frame's capture-time
     // raster. Outside a frame export nothing is emitted (GetFrameSettings): no raster.
-    if (TimingInfo.CameraIntrinsics.IsSet() || !ExportFrameSettings)
+    if (TimingInfo.CameraIntrinsics.IsSet() || !Pipeline.IsInFrameExport())
     {
-        return GetFrameRaster(TimingInfo, FCameraFrameSettings());
+        return GetFrameRaster(TimingInfo, FSensorFrameSettings());
     }
-    return GetFrameRaster(TimingInfo, *ExportFrameSettings);
+    return GetFrameRaster(TimingInfo, *Pipeline.GetFrameSettings());
 }
 
-FIntPoint UCameraSensorBase::GetFrameRaster(const FSensorTimingInfo& TimingInfo, const FCameraFrameSettings& Settings)
+FIntPoint UCameraSensorBase::GetFrameRaster(const FSensorTimingInfo& TimingInfo, const FSensorFrameSettings& Settings)
 {
     if (TimingInfo.CameraIntrinsics.IsSet())
     {
@@ -1583,13 +1124,6 @@ bool UCameraSensorBase::PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFr
 {
     return AsyncReadback && AsyncReadback->IsInitialized() &&
         AsyncReadback->PollRawForFrame(Frame, OutFrame, OutTimingInfo) ==
-            FSensorAsyncReadback::EFramePollVerdict::Matched;
-}
-
-bool UCameraSensorBase::PollAsyncPixelsHDRForFrame(int64 Frame, TArray<FLinearColor>& OutPixels, FSensorTimingInfo& OutTimingInfo)
-{
-    return AsyncReadback && AsyncReadback->IsInitialized() &&
-        AsyncReadback->PollResultForFrameHDR(Frame, OutPixels, OutTimingInfo) ==
             FSensorAsyncReadback::EFramePollVerdict::Matched;
 }
 
@@ -1935,14 +1469,7 @@ void UCameraSensorBase::EnqueueSlotReadback(FSensorAsyncReadback& Queue, UTextur
     {
         return;
     }
-    TArray<FCameraReadbackSlot> Slots;
-    GatherReadbackSlots(Slots);
-    if (const FCameraReadbackSlot* Slot = Slots.FindByPredicate([&Queue](const FCameraReadbackSlot& S) { return S.Queue == &Queue; }))
-    {
-        Rendezvous.NoteEnqueueRefused(TimingInfo.FrameNumber, Slot->Name, Slot->bRequired);
-    }
-    // NOTE: a queue that is not one of the slots is not in the rendezvous's frame set: nothing of
-    // its frame is counted there, so there is nothing to account for.
+    Pipeline.NoteEnqueueRefused(Queue, TimingInfo.FrameNumber);
 }
 
 // ============================================================================
@@ -1975,9 +1502,10 @@ void UCameraSensorBase::ReleaseVisualizationRT()
 void UCameraSensorBase::UploadVisualizationPayload(const FSensorPayloadRef& Pixels)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_UploadVisualization);
-    // NOTE: the live view, read on the game thread, as UploadVisualizationPixels. The render command holds the
-    // payload (shared, never changed; the file sink may be encoding the same pixels on the export pool) instead of a
-    // copy of the pixels.
+    // NOTE: the LIVE view, read on the game thread: the visualization target and its raster (it was made at
+    // ImageWidth x ImageHeight at init), and a render command enqueued from here; a frame of another raster is not
+    // uploaded. The render command holds the payload (shared, never changed; the file sink may be encoding the same
+    // pixels on the export pool) instead of a copy of the pixels.
     if (!VisualizationRT || Pixels->GetKind() != ESensorRecordKind::LdrImage || Pixels->Num() != ImageWidth * ImageHeight)
     {
         return;
@@ -2000,47 +1528,6 @@ void UCameraSensorBase::UploadVisualizationPayload(const FSensorPayloadRef& Pixe
             FUpdateTextureRegion2D Region(0, 0, 0, 0, Width, Height);
             RHICmdList.UpdateTexture2D(Tex, 0, Region, Width * sizeof(FColor),
                 reinterpret_cast<const uint8*>(Pixels->GetLdr().GetData()));
-        });
-}
-
-void UCameraSensorBase::UploadVisualizationPixels(const TArray<FColor>& Pixels)
-{
-    TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_UploadVisualization);
-    // NOTE: the LIVE view, read on the game thread: the visualization target and its raster (it was made at
-    // ImageWidth x ImageHeight at init), and a render command enqueued from here. It stays on the game thread
-    // when the per-pixel work moves to a worker; a frame of another raster is not uploaded.
-    if (!VisualizationRT || Pixels.Num() != ImageWidth * ImageHeight)
-    {
-        return;
-    }
-
-    FTextureRenderTargetResource* Resource = VisualizationRT->GameThread_GetRenderTargetResource();
-    if (!Resource)
-    {
-        return;
-    }
-
-    int32 Width = ImageWidth;
-    int32 Height = ImageHeight;
-
-    ENQUEUE_RENDER_COMMAND(UploadVisualizationPixels)(
-        [Resource, PixelsCopy = Pixels, Width, Height](FRHICommandListImmediate& RHICmdList)
-        {
-            FTextureRHIRef Tex = Resource->GetRenderTargetTexture();
-            if (!Tex.IsValid())
-            {
-                return;
-            }
-
-            FUpdateTextureRegion2D Region(0, 0, 0, 0, Width, Height);
-
-            RHICmdList.UpdateTexture2D(
-                Tex,
-                0,
-                Region,
-                Width * sizeof(FColor),
-                reinterpret_cast<const uint8*>(PixelsCopy.GetData())
-            );
         });
 }
 

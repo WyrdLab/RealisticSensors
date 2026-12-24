@@ -25,7 +25,7 @@
 //
 // WHAT IS DRIVEN
 // The real capture (PerformCapture on an initialized sensor, which runs RecordFrameSettings and the passes)
-// and the real export (the gather, run through the base's test seam GatherAndSubmitFrameForTest, which takes the
+// and the real export (the gather, run through the base's test seam GatherAndSubmitFrame, which takes the
 // frame's capture-time settings as the rendezvous export does, then the frame worker and the delivery). The one seam is the class pass's POLL
 // (UTestPolledSegSensor, TestPolledSensors.h): under -nullrhi no readback lands, so the test hands back frame
 // 0's pixels itself, after the change. The release and the spawn go through RescanActor, the path the world
@@ -154,8 +154,8 @@ namespace
         Tick.Frame = 0;
         Tick.TimingInfo = FSensorTimingInfo::AtCapture(3, 1.1, CaptureTiming.CaptureEndNs);
         // With the settings its capture recorded, as the rendezvous export takes them (the base's test seam).
-        Seg->GatherAndSubmitFrameForTest(Tick);
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().GatherAndSubmitFrame(Tick);
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
         // Nothing else may land frame 0 again (a real readback on a GPU, a drain at shutdown).
         Seg->Landed.Frame = INDEX_NONE;
     }

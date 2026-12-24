@@ -48,7 +48,7 @@
 // WHAT IS DRIVEN
 // No renderer under -nullrhi: the generator is a fake that holds every frame until the flush (as the GPU
 // generator's FlushAllPending), and a capture is what UCameraSensorBase::PerformCapture runs for a DVS after the
-// scene capture: the base's per-frame copy (RecordFrameSettingsForTest), then ProcessCapturedData. The render
+// scene capture: the base's per-frame copy (RecordFrame), then ProcessCapturedData. The render
 // target is never read, so the capture itself emits no source RGB; the source RGB is then emitted with hand-fed
 // HDR pixels through EmitCaptureOutputs, what a source RGB that lands later goes through (LandSourceRgb). The
 // batches come back through ExportFlushedBatches (a synchronous capture's delivery and the session-end drain,
@@ -97,13 +97,13 @@ struct FRSDVSCaptureTimeTestAccess
      *  per-frame copy unless bRecordBaseCopy is false, then ProcessCapturedData. */
     static void Capture(UDVSSensor* Dvs, const FSensorTimingInfo& Timing, bool bRecordBaseCopy = true)
     {
-        Dvs->Rendezvous.BeginTick();
+        Dvs->Pipeline.GetRendezvous().BeginTick();
         if (bRecordBaseCopy)
         {
-            Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);
+            Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);
         }
         Dvs->ProcessCapturedData(Timing);
-        Dvs->FlushFrameWorkerForTest();   // its delivery: the next capture's, made now (DVS on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery: the next capture's, made now (DVS on the frame worker)
     }
 
     /** Frame's source RGB emitted from Hdr, as when its readback lands (LandSourceRgb); its window starts at
@@ -112,11 +112,11 @@ struct FRSDVSCaptureTimeTestAccess
     {
         TArray<FLinearColor> Pixels = Hdr;   // the capture's read: the source RGB takes it
         Dvs->EmitCaptureOutputs(Capture, WindowStartNs, &Pixels);
-        Dvs->FlushFrameWorkerForTest();   // its delivery: the next capture's, made now (DVS on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery: the next capture's, made now (DVS on the frame worker)
     }
 
     /** Every batch the generator holds, exported in frame order. */
-    static void ExportHeld(UDVSSensor* Dvs) { Dvs->ExportFlushedBatches(/*bAtSessionEnd*/ false); Dvs->FlushFrameWorkerForTest(); }
+    static void ExportHeld(UDVSSensor* Dvs) { Dvs->ExportFlushedBatches(/*bAtSessionEnd*/ false); Dvs->GetFramePipelineForTest().FlushFrameWorker(); }
 
     /** Drop the generator, as TeardownSensor does (the sensor was never initialized here). */
     static void RemoveGenerator(UDVSSensor* Dvs) { Dvs->Generator.Reset(); }
@@ -137,8 +137,8 @@ struct FRSDVSCaptureTimeTestAccess
     static void CaptureFrameInFlight(UDVSSensor* Dvs, FDVSEventGenerator_CPU& Gen, const FSensorTimingInfo& Timing,
         int64 WindowStartNs)
     {
-        Dvs->Rendezvous.BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);
+        Dvs->Pipeline.GetRendezvous().BeginTick();
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);
         Dvs->RecordDvsFrameSettings(Timing);
         FDVSEventGenerator_CPU::FQueuedFrame Q;
         Q.FrameNumber = Timing.FrameNumber;

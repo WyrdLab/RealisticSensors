@@ -178,7 +178,7 @@ FSensorWarmup UOpticalFlowSensor::ComputeWarmup() const
     return Warmup;
 }
 
-bool UOpticalFlowSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool UOpticalFlowSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     // What the frame was captured with (RecordFrameSettings). A frame with no copy is not exported, as one with no
     // base copy: written with the settings now, it could take another frame's channels or be decoded with another
@@ -226,14 +226,14 @@ bool UOpticalFlowSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCo
     return true;
 }
 
-void UOpticalFlowSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+void UOpticalFlowSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
 {
     DeliveringResult = static_cast<const FOpticalFlowFrameResult*>(Output.Extension.Get());
     Super::DeliverFrameMetadata(Output, MoveTemp(OutputFiles));
     DeliveringResult = nullptr;
 }
 
-void UOpticalFlowSensor::OnFrameDelivered(const FCameraFrameOutput& Output)
+void UOpticalFlowSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
 {
     const FOpticalFlowFrameResult* Result = static_cast<const FOpticalFlowFrameResult*>(Output.Extension.Get());
     checkf(Result, TEXT("UOpticalFlowSensor: a delivered frame without its result"));
@@ -350,10 +350,10 @@ namespace FlowFrameImages
 // the raw EXR and the colorized image are image records, the Middlebury .flo a data record. The sinks the frame was
 // captured under take them, and the "files" sink writes the files. Nothing here writes a file.
 // Test: RealisticSensors.Sink.RecordsFromFlowFrame.
-FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
+FSensorFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ComputeFlowFrame);
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = MoveTemp(In.Timing);
     const TSharedRef<FOpticalFlowFrameResult, ESPMode::ThreadSafe> Result = MakeShared<FOpticalFlowFrameResult, ESPMode::ThreadSafe>();
     Out.Extension = Result;
@@ -383,9 +383,9 @@ FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
         return Payload.ToSharedRef();
     };
     auto MakeColorized = [&FlowX, &FlowY, &Result]() { return ColorizeFlow(FlowX, FlowY, Result->MaxMagnitude); };
-    auto AddRecord = [&Out, &In](const FString& Channel, const FString& Extension, FSensorPayloadRef Payload) -> FCameraFrameRecord&
+    auto AddRecord = [&Out, &In](const FString& Channel, const FString& Extension, FSensorPayloadRef Payload) -> FSensorFrameRecord&
     {
-        FCameraFrameRecord& Record = Out.Records.Emplace_GetRef(MoveTemp(Payload));
+        FSensorFrameRecord& Record = Out.Records.Emplace_GetRef(MoveTemp(Payload));
         Record.Channel = Channel;
         Record.Extension = Extension;
         Record.Raster = In.Raster;
@@ -404,7 +404,7 @@ FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
         {
             case EOpticalFlowOutputType::FlowRawEXR:
             {
-                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("exr"),
+                FSensorFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("exr"),
                     Once(RawFlow, [&]() { return FlowFrameImages::MakeRawFlow(FlowX, FlowY); }));
                 // NOTE: a tag of its own, not FloatScalar ("one float in R"): the data is TWO floats a pixel,
                 // and a sink that re-encodes by tag would drop dy.
@@ -415,7 +415,7 @@ FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
 
             case EOpticalFlowOutputType::FlowFLO:
             {
-                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("flo"),
+                FSensorFrameRecord& Record = AddRecord(Output.Subfolder, TEXT("flo"),
                     Once(Flo, [&]() { return FSensorPayload::MakeBinary(EncodeFlo(FlowX, FlowY, In.Raster.X, In.Raster.Y)); }));
                 Record.DataEncoding = ESensorDataEncoding::FlowMiddleburyFlo;
                 break;
@@ -423,7 +423,7 @@ FCameraFrameOutput UOpticalFlowSensor::ComputeFrame(FFlowFrameInput&& In)
 
             case EOpticalFlowOutputType::FlowColorized:
             {
-                FCameraFrameRecord& Record = AddRecord(Output.Subfolder, Output.GetExtension(), Once(Colorized, MakeColorized));
+                FSensorFrameRecord& Record = AddRecord(Output.Subfolder, Output.GetExtension(), Once(Colorized, MakeColorized));
                 Record.Encoding = ESensorPixelEncoding::Bgra8FalseColor;
                 Record.Format = Output.ImageFormat;
                 Record.Quality = Output.Quality;

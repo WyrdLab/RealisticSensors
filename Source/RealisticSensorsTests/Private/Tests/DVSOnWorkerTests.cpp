@@ -176,7 +176,7 @@ namespace
 
     bool WaitComputed(const UCameraSensorBase* Sensor)
     {
-        const FSensorFrameWorker* Worker = Sensor->GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = Sensor->GetFramePipelineForTest().GetFrameWorkerForTest();
         return Worker && FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Worker, SafetySeconds);
     }
 
@@ -364,7 +364,7 @@ bool FRSDVSOnWorkerOrderTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("computed"), WaitComputed(Dvs));
         Dvs->PerformCapture(DvsTiming(Frame + 1));   // delivers what earlier captures gathered, gathers this frame's
     }
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
 
     // Frame 0's window is empty ([this render, this render]): no events, so no event file.
     TestEqual(TEXT("frames 0, 1, 2 delivered in order, each wholly before the next"), FrameSequence(*Fake),
@@ -417,7 +417,7 @@ bool FRSDVSOnWorkerOrderTest::RunTest(const FString& Parameters)
     Dvs->SetVisualizationBufferNum(W * H + 1);
     TestTrue(TEXT("frame 3's source RGB lands"), Dvs->LandRgb(3, RgbPixels(3, W * H)));
     Dvs->PerformCapture(DvsTiming(4));
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
     const FSensorOutputRecord* Viz2 = FindRecord(*Fake, TEXT("viz"), 2);
     const FSensorOutputRecord* Viz3 = FindRecord(*Fake, TEXT("viz"), 3);
     TestTrue(TEXT("frame 3, not painted, emits frame 2's painting"), Viz2 && Viz3 && Viz3->Payload.Get() == Viz2->Payload.Get());
@@ -444,7 +444,7 @@ bool FRSDVSOnWorkerHeldTest::RunTest(const FString& Parameters)
     Dvs->PerformCapture(DvsTiming(1));   // frame 0's batch comes back; its source RGB has not landed
     TestEqual(TEXT("frame 0's batch is held for its source RGB"), Dvs->NumHeldBatches(), 1);
     TestEqual(TEXT("...and nothing of it was handed to the worker"), Dvs->Submitted.Num(), 0);
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("...so nothing of it is emitted"), CountFrame(*Fake, 0), 0);
 
     TestTrue(TEXT("frame 0's source RGB lands"), Dvs->LandRgb(0, RgbPixels(0, W * H)));
@@ -452,7 +452,7 @@ bool FRSDVSOnWorkerHeldTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("then its source RGB and its held batch are handed over, in that order; frame 1's batch is held"),
         FString::Join(Dvs->Submitted, TEXT(",")), FString(TEXT("rgb 0,batch 0")));
     TestEqual(TEXT("frame 1's batch is held"), Dvs->NumHeldBatches(), 1);
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("frame 0 (an empty window): source RGB, visualization, metadata"), RecordOrder(*Fake, 0), FString(TEXT("rgb,viz,metadata")));
     TestEqual(TEXT("frame 0's metadata lists its source RGB"), OutputFilesOf(*Fake, 0), FString(TEXT("rgb/000000.png,viz/000000.png")));
     TestEqual(TEXT("frame 1 waits"), CountFrame(*Fake, 1), 0);
@@ -498,7 +498,7 @@ bool FRSDVSOnWorkerNamesKeptTest::RunTest(const FString& Parameters)
     Dvs->PerformCapture(DvsTiming(2));   // delivers frame 0's source RGB only; the generator then holds nothing older than 2
     TestEqual(TEXT("frame 0's source RGB was delivered, its batch not"), RecordOrder(*Fake, 0), FString(TEXT("rgb")));
     Release->Open();
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
     TestEqual(TEXT("frame 0's batch, delivered later, lists its source RGB"), OutputFilesOf(*Fake, 0),
         FString(TEXT("rgb/000000.png,viz/000000.png")));
     TestEqual(TEXT("...and frame 1's"), OutputFilesOf(*Fake, 1), FString(TEXT("rgb/000001.png,raw/000001.csv,viz/000001.png")));
@@ -610,7 +610,7 @@ bool FRSDVSOnWorkerRgbCapWaitNamesTest::RunTest(const FString& Parameters)
         Dvs->CaptureWithoutDelivery(Timing);
         TestTrue(FString::Printf(TEXT("frame %lld's source RGB lands"), Frame), Dvs->LandRgb(Frame, RgbPixels(Frame, W * H)));
     }
-    TestEqual(TEXT("precondition: the worker is full"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 8);
+    TestEqual(TEXT("precondition: the worker is full"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 8);
     TestEqual(TEXT("precondition: nothing delivered yet"), CountFrame(*Fake, 0), 0);
 
     // Frame 6's capture gathers frame 5's source RGB OUTSIDE a batch gather (LandSourceRgb): the worker is full, so
@@ -657,14 +657,14 @@ bool FRSDVSOnWorkerFlushPendingTest::RunTest(const FString& Parameters)
     Dvs->LandRgb(0, RgbPixels(0, W * H));
     Dvs->CaptureWithoutDelivery(DvsTiming(1));
     Dvs->CaptureWithoutDelivery(DvsTiming(2));
-    TestEqual(TEXT("precondition: frame 0's steps are in the worker"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 2);
+    TestEqual(TEXT("precondition: frame 0's steps are in the worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 2);
     TestEqual(TEXT("precondition: frame 1's batch is held"), Dvs->NumHeldBatches(), 1);
     const double LostBefore = Dvs->SessionStats()->GetNumberField(TEXT("generator_frames_dropped_incomplete"));
 
     Dvs->FlushPendingEvents();
     TestEqual(TEXT("frame 0, in the worker, was delivered whole first"), RecordOrder(*Fake, 0), FString(TEXT("rgb,viz,metadata")));
     TestEqual(TEXT("...its metadata lists its source RGB"), OutputFilesOf(*Fake, 0), FString(TEXT("rgb/000000.png,viz/000000.png")));
-    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     TestEqual(TEXT("the held batch and the generator's frame are discarded"), CountFrame(*Fake, 1) + CountFrame(*Fake, 2), 0);
     TestEqual(TEXT("...and counted as the generator's loss"),
         Dvs->SessionStats()->GetNumberField(TEXT("generator_frames_dropped_incomplete")) - LostBefore, 2.0);
@@ -695,7 +695,7 @@ bool FRSDVSOnWorkerTeardownNamesTest::RunTest(const FString& Parameters)
     Dvs->CaptureWithoutDelivery(DvsTiming(1));
     Dvs->LandRgb(1, RgbPixels(1, W * H));
     Dvs->CaptureWithoutDelivery(DvsTiming(2));
-    TestEqual(TEXT("precondition: four steps in the worker"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 4);
+    TestEqual(TEXT("precondition: four steps in the worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 4);
 
     static_cast<ISensorInterface*>(Dvs)->ShutdownSensor();
     TestEqual(TEXT("frame 0's metadata, written at teardown, lists its source RGB"), OutputFilesOf(*Fake, 0),
@@ -771,7 +771,7 @@ bool FRSDVSOnWorkerSynchronousTest::RunTest(const FString& Parameters)
     Dvs->PerformCapture(DvsTiming(2, /*bSynchronous*/ true));
     TestEqual(TEXT("a synchronous capture emits its frame and the two in flight before it returns"), FrameSequence(*Fake),
         FString(TEXT("0,0,1,1,1,2,2,2")));
-    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     TestEqual(TEXT("its own frame: latency 0"), DvsStat(*Fake, 2, TEXT("pipeline_latency_frames")), 0.0);
     static_cast<ISensorInterface*>(Dvs)->ShutdownSensor();
     return true;
@@ -800,7 +800,7 @@ bool FRSDVSOnWorkerFlushPointsTest::RunTest(const FString& Parameters)
         Fake->Records.Reset();
         Dvs->PerformCapture(DvsTiming(Frame));
         return TestTrue(FString::Printf(TEXT("precondition: frame %lld computed, not delivered"), Frame),
-            WaitComputed(Dvs) && Dvs->GetFrameWorkerForTest()->NumInFlight() == 1 && CountFrame(*Fake, Frame) == 0);
+            WaitComputed(Dvs) && Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight() == 1 && CountFrame(*Fake, Frame) == 0);
     };
 
     if (!InWorker()) { return false; }
@@ -836,7 +836,7 @@ bool FRSDVSOnWorkerFlushPointsTest::RunTest(const FString& Parameters)
     if (!InWorker()) { return false; }
     Sensor->ShutdownSensor();
     TestNotNull(TEXT("teardown delivers the frame first"), FindRecord(*Fake, TEXT("metadata"), Frame));
-    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Dvs->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -877,7 +877,7 @@ bool FRSDVSOnWorkerSettingsTest::RunTest(const FString& Parameters)
     Dvs->PerformCapture(DvsTiming(3));   // delivers frame 1; gathers frame 2 (captured before the change)
     Dvs->LandRgb(3, RgbPixels(3, W * H));
     Dvs->PerformCapture(DvsTiming(4));   // gathers frame 3, the first captured after the change
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
 
     TestEqual(TEXT("frame 1: its capture's sinks, outputs and metadata folder"), RecordOrder(*Before, 1), FString(TEXT("rgb,raw,viz,metadata")));
     TestTrue(TEXT("frame 1: its capture's palette"), SamePixels(FindRecord(*Before, TEXT("viz"), 1),

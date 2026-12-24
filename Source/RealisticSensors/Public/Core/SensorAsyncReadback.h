@@ -107,8 +107,9 @@
 //   memory; taking the lock on both sides of that boundary deadlocks.
 //
 // USAGE: a UCameraSensorBase subclass does not poll by itself. It lists its queues
-//   (GatherReadbackSlots), enqueues in CapturePasses, and exports in ExportReadbackFrame the
-//   frame the base's FReadbackRendezvous decided, with PollResultForFrame(Frame.Frame).
+//   (GatherReadbackSlots), enqueues in CapturePasses, and polls in GatherFrame the
+//   frame its FReadbackRendezvous decided, with PollRawForFrame(Frame.Frame); the frame's
+//   computing converts the bytes on the frame worker (ConvertToColor, ConvertToLinear).
 //
 // RELATED FILES:
 //   - CameraSensorBase.h: Primary consumer of this class

@@ -307,11 +307,11 @@ bool USemanticSegmentationSensor::JoinWorldLabels()
     return true;
 }
 
-void USemanticSegmentationSensor::GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const
+void USemanticSegmentationSensor::GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const
 {
     if (IsAsyncReadbackEnabled())
     {
-        Out.Add(FCameraReadbackSlot{AsyncReadback.Get(), TEXT("class"), true});
+        Out.Add(FReadbackQueueSlot{AsyncReadback.Get(), TEXT("class"), true});
     }
     // The second draw's queue, listed only while the world draws twice for this sensor (RS ADR-0052): in a world drawn
     // once the sensor's session_stats has no "instance" queue block (only listed slots get one). Each frame says
@@ -340,12 +340,12 @@ bool USemanticSegmentationSensor::FrameDrawsTwice(int64 Frame) const
     return Entry && Entry->Settings.InstanceDraws == 2;
 }
 
-FCameraReadbackSlot USemanticSegmentationSensor::MakeSecondDrawSlot(IReadbackRendezvousQueue* Queue) const
+FReadbackQueueSlot USemanticSegmentationSensor::MakeSecondDrawSlot(IReadbackRendezvousQueue* Queue) const
 {
     // C1 of the stage 2 design: a frame knows which pictures it expects. A frame drawn once has no second picture, and
     // the rendezvous neither waits for it nor counts it missed (no LOST DATA line for data that was not lost).
     // Test: RealisticSensors.Segmentation.Lookup.OneDrawFrameInFlightAtTheSwitchIsExported.
-    FCameraReadbackSlot Slot{Queue, TEXT("instance"), /*bRequired*/ true};
+    FReadbackQueueSlot Slot{Queue, TEXT("instance"), /*bRequired*/ true};
     Slot.IsPartOfFrame = [this](int64 Frame) { return FrameDrawsTwice(Frame); };
     return Slot;
 }

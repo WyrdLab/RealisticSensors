@@ -34,9 +34,9 @@ struct REALISTICSENSORS_API FOpticalFlowConfig
     float MaxFlow = 0.5f;
 };
 
-/** What a flow frame's computing found besides its records, for the frame's delivery (FCameraFrameOutput::Extension,
+/** What a flow frame's computing found besides its records, for the frame's delivery (FSensorFrameOutput::Extension,
  *  UOpticalFlowSensor::DeliverFrameMetadata and OnFrameDelivered). Plain values. */
-struct FOpticalFlowFrameResult : FCameraFrameExtension
+struct FOpticalFlowFrameResult : FSensorFrameExtension
 {
     /** The largest finite flow magnitude in the frame, pixels (NaN pixels left out); 0 when there is none. */
     float MaxMagnitude = 0.0f;
@@ -53,11 +53,11 @@ struct FOpticalFlowFrameResult : FCameraFrameExtension
  *   signed XY flow into [0,1] range via bias+scale. The sensor captures
  *   via SCS_FinalColorHDR preserving float precision. C++ decodes back
  *   to signed pixel displacements and exports in standard ML formats.
- *   Frames are computed on the camera base's frame worker (RS ADR-0049): the
+ *   Frames are computed on the frame worker (RS ADR-0049): the
  *   game thread polls the readback (GatherFrame), a pool thread decodes the
  *   flow and makes the outputs and the live view's pixels (ComputeFrame), and
  *   the game thread hands them to the sinks one capture later
- *   (UCameraSensorBase::ComputesFramesOnWorker).
+ *   (FSensorFramePipeline).
  *
  * UNITS AND SIGNS (every output):
  *   flow = (pixel position now) - (pixel position in the previous frame) of the
@@ -168,15 +168,13 @@ protected:
     /** The base's, and the frame's own `max_flow_magnitude_px` (DeliveringResult): only inside a frame's delivery. */
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, FSensorMetadataBuilder& Builder) const override;
 
-    /** Flow frames are computed on the frame worker. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
     /** Poll the frame's readback raw (PollAsyncRawFrameForFrame: the bytes handed over, nothing converted here), take
      *  its capture-time copy, and hand back ComputeFrame over them. A frame with no copy is refused (an Error). */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
     /** The base's metadata step, with the frame's own FOpticalFlowFrameResult for PopulateFrameMetadata. */
-    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
     /** The Blueprint counters, from the delivered frame. */
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override;
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override;
 
     /** What a frame's computing reads of the sensor, copied at the frame's capture. */
     struct FFlowFrameSettings
@@ -187,7 +185,7 @@ protected:
     };
 
     /** Each frame captured and not yet exported, with its settings (RecordFrameSettings), as the base keeps its own
-     *  (UCameraSensorBase::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
+     *  (FSensorFramePipeline::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
      *  round again after a readback reset is re-captured, which replaces its entry. */
     TCapturedFrameStore<FFlowFrameSettings> CapturedFrames{2 * FSensorAsyncReadback::MaxPendingRequests};
 
@@ -213,7 +211,7 @@ private:
      *  decoded (DecodeFlowPixels), the largest magnitude, then one record per output of the frame's settings, in their
      *  order, and the live view's pixels when In.bVisualize. Outputs that need the same pixels share one payload
      *  (the colorized output and the live view). */
-    static FCameraFrameOutput ComputeFrame(FFlowFrameInput&& In);
+    static FSensorFrameOutput ComputeFrame(FFlowFrameInput&& In);
 
     /** The frame whose metadata is being written (DeliverFrameMetadata); null outside it. */
     const FOpticalFlowFrameResult* DeliveringResult = nullptr;

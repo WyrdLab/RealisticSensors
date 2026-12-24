@@ -190,7 +190,7 @@ namespace
         Seg->Land(Frame);
         if (bSecond) { Seg->LandInstance(Frame); }
         Seg->PerformCapture(LookupTiming(Next));
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
     }
 
     const FSensorOutputRecord* FindImage(const FRecordingSink& Sink, const TCHAR* Channel, int64 Frame)
@@ -471,7 +471,7 @@ bool FRSSegLookupOwnTablesTest::RunTest(const FString& Parameters)
     Seg->Land(1);
     Seg->PerformCapture(LookupTiming(2));
     Seg->PerformCapture(LookupTiming(3));
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     ExpectFrame(*this, *Fake, Seg, 0, A, TEXT("frame 0 with its capture's tables"));
     ExpectFrame(*this, *Fake, Seg, 1, B, TEXT("frame 1 with its capture's tables"));
     static_cast<ISensorInterface*>(Seg)->ShutdownSensor();
@@ -592,7 +592,7 @@ bool FRSSegLookupSecondPictureRequiredTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("frame 0 waits for its second picture past a companion's tick bound"), Seg->Gathered.Contains(0));
     Seg->LandInstance(0);
     Seg->PerformCapture(LookupTiming(Ticks + 1));
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     TestTrue(TEXT("once it landed, frame 0 was gathered"), Seg->Gathered.Contains(0));
     ExpectFrame(*this, *Fake, Seg, 0, Model, TEXT("frame 0, whole"));
     TestNull(TEXT("no channel counts the second picture"), Seg->GetRendezvous().GetStats().Channels.Find(TEXT("instance")));
@@ -671,7 +671,7 @@ bool FRSSegLookupMetadataTest::RunTest(const FString& Parameters)
     Seg->LandInstance(1);
     Seg->Land(2);
     for (int64 Next = 3; Next < 6; ++Next) { Seg->PerformCapture(LookupTiming(Next)); }
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
 
     const int64 Want[3] = { 1, 2, 0 };
     for (int64 Frame = 0; Frame < 3; ++Frame)
@@ -1070,7 +1070,7 @@ bool FRSSegLookupMismatchKeyTest::RunTest(const FString& Parameters)
     Seg->LandInstance(1);
     Seg->Land(2);
     for (int64 Next = 3; Next < 6; ++Next) { Seg->PerformCapture(LookupTiming(Next)); }
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
 
     const TCHAR* Kind[3] = { TEXT("drawn once"), TEXT("drawn twice, tokens agree"), TEXT("drawn at rest") };
     const int32 Want[3] = { -1, 0, -1 };
@@ -1163,7 +1163,7 @@ bool FRSSegLookupSessionMismatchStatsTest::RunTest(const FString& Parameters)
     Seg->HighTokenPattern = TokensWith(Seg, { { 0, GreenDiffers }, { 5, BlueDiffers }, { 11, GreenDiffers } });
     const int64 A = CaptureAndLand(Fx, Seg, /*bSecond*/ true);
     const int64 B = CaptureAndLand(Fx, Seg, /*bSecond*/ true);   // its rendezvous gathers A with the tokens above
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     TestTrue(TEXT("precondition: frame A was gathered before the tokens are made to agree"), Seg->Gathered.Contains(A));
     Seg->HighTokenPattern.Reset();
     Fx.Controller->StopCapturing();   // the drain gathers B, tokens agreeing
@@ -1283,7 +1283,7 @@ bool FRSSegLookupUncheckedMaterialTest::RunTest(const FString& Parameters)
     Seg->Land(1);
     Seg->LandInstance(1);
     for (int64 Next = 2; Next < 5; ++Next) { Seg->PerformCapture(LookupTiming(Next)); }
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     for (int64 Frame = 0; Frame < 2; ++Frame)
     {
         // The join as before: the disagreeing pixels keep the class and instance of their bytes.
@@ -1338,7 +1338,7 @@ bool FRSSegLookupSceneColourMaterialTest::RunTest(const FString& Parameters)
     Seg->Land(1);
     Seg->LandInstance(1);
     for (int64 Next = 2; Next < 5; ++Next) { Seg->PerformCapture(LookupTiming(Next)); }
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
     for (int64 Frame = 0; Frame < 2; ++Frame)
     {
         ExpectFrame(*this, *Fake, Seg, Frame, Model, FString::Printf(TEXT("debug-view frame %lld"), Frame), /*bChecked*/ false);

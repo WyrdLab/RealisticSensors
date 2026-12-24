@@ -112,7 +112,7 @@ struct FRSDVSWorkerTestAccess
 
     /** UDVSSensor::ComputeSourceRgb, the source RGB step's computing, on a landed frame (Landed not null) or on
      *  pixels read in the capture (Read) (RealisticSensors.DVS.SourceRgb.ReadInPlaceMatchesCopy). */
-    static FCameraFrameOutput ComputeSourceRgb(const FSensorTimingInfo& Timing, const FSensorReadbackFrame* Landed,
+    static FSensorFrameOutput ComputeSourceRgb(const FSensorTimingInfo& Timing, const FSensorReadbackFrame* Landed,
         const TArray<FLinearColor>& Read, const TArray<FDVSOutputConfig>& Outputs, FIntPoint Raster)
     {
         UDVSSensor::FSourceRgbPixels Pixels;
@@ -216,8 +216,8 @@ public:
      *  tick, the base's per-frame copy, then ProcessCapturedData (as the GPU output-pin tests drive it). */
     void CaptureWithoutDelivery(const FSensorTimingInfo& Timing)
     {
-        Rendezvous.BeginTick();
-        RecordFrameSettingsForTest(Timing.FrameNumber);
+        Pipeline.GetRendezvous().BeginTick();
+        Pipeline.RecordFrame(Timing.FrameNumber);
         ProcessCapturedData(Timing);
     }
     /** @return The session's account (session_stats). */
@@ -230,12 +230,12 @@ protected:
         QueuedRgb.Add(TimingInfo.FrameNumber, TimingInfo);
         return true;
     }
-    virtual bool SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FCameraFrameSettings&& Settings,
-        FCameraFrameCompute&& Compute) override
+    virtual bool SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FSensorFrameSettings&& Settings,
+        FSensorFrameCompute&& Compute) override
     {
-        if (bSettleBeforeSubmit && GetFrameWorkerForTest())
+        if (bSettleBeforeSubmit && Pipeline.GetFrameWorkerForTest())
         {
-            FRSFrameWorkerTestAccess::WaitUntilAllFinished(*GetFrameWorkerForTest(), 10.0);
+            FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Pipeline.GetFrameWorkerForTest(), 10.0);
         }
         Submitted.Add(FString::Printf(TEXT("%s %lld"), Kind == FDVSFrameStep::EKind::SourceRgb ? TEXT("rgb") : TEXT("batch"), Frame));
         if (bMeterSteps)
@@ -246,7 +246,7 @@ protected:
                 {
                     FPlatformProcess::Sleep(0.0002f);   // polls the test's meter; the meter is the mechanism
                 }
-                FCameraFrameOutput Output = Inner();
+                FSensorFrameOutput Output = Inner();
                 ++*Finished;
                 return Output;
             };
@@ -257,7 +257,7 @@ protected:
             {
                 Started->Open();
                 Release->WaitUnbounded();
-                FCameraFrameOutput Output = Inner();
+                FSensorFrameOutput Output = Inner();
                 Finished->Open();
                 return Output;
             };

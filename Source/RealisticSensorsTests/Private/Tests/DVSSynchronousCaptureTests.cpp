@@ -103,7 +103,7 @@ struct FRSDVSSensorTestAccess
     static void RemoveGenerator(UDVSSensor* Dvs) { Dvs->Generator.Reset(); }
     /** The generator's in-flight limit; -1 when the sensor holds no generator. */
     static int32 GeneratorRequestLimit(const UDVSSensor* Dvs) { return Dvs->Generator ? Dvs->Generator->GetMaxRequestsInFlight() : -1; }
-    static FReadbackRendezvous& Rendezvous(UDVSSensor* Dvs) { return Dvs->Rendezvous; }
+    static FReadbackRendezvous& Rendezvous(UDVSSensor* Dvs) { return Dvs->Pipeline.GetRendezvous(); }
     /** A new session's account, as the sensor itself starts one (session start, init, reroute). */
     static void ResetSessionStats(UDVSSensor* Dvs) { Dvs->ResetRendezvousSession(); }
     /** The `session_stats` object the sensor writes into sensor_config.json. */
@@ -135,7 +135,7 @@ struct FRSDVSSensorTestAccess
     }
     /** The session-end drain (DrainCapturedData), then the frame worker's flush, as OnRecordingSessionEnded runs
      *  them. */
-    static void Drain(UDVSSensor* Dvs) { Dvs->DrainCapturedData(); Dvs->FlushFrameWorkerForTest(); }
+    static void Drain(UDVSSensor* Dvs) { Dvs->DrainCapturedData(); Dvs->GetFramePipelineForTest().FlushFrameWorker(); }
     /** A batch held for its frame's source RGB, as ExportOrHoldBatch holds one. */
     static void HoldBatch(UDVSSensor* Dvs, int64 Frame)
     {
@@ -275,9 +275,9 @@ namespace
         FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(Frame, WorldSeconds, INDEX_NONE);
         Timing.bSynchronous = bSynchronous;
         FRSDVSSensorTestAccess::Rendezvous(Dvs).BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
         Dvs->ProcessCapturedData(Timing);
-        Dvs->FlushFrameWorkerForTest();
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();
     }
 
     bool OnDisk(const UDVSSensor* Dvs, const FString& Subfolder, int64 Frame, const TCHAR* Extension)
@@ -646,9 +646,9 @@ bool FRSDVSFrameStateForgottenTest::RunTest(const FString& Parameters)
         Timing.CameraIntrinsics = Dvs->DescribeCamera();
         FRSDVSSensorTestAccess::KeepSourceRgbFiles(Dvs, Frame);   // as a capture with a SourceRGB output does
         FRSDVSSensorTestAccess::Rendezvous(Dvs).BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
         Dvs->ProcessCapturedData(Timing);
-        Dvs->FlushFrameWorkerForTest();   // its delivery: the next capture's, made now (DVS on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery: the next capture's, made now (DVS on the frame worker)
     };
     auto Pending = [Dvs]()
     {
@@ -753,9 +753,9 @@ bool FRSDVSFrameStateLateFrameTest::RunTest(const FString& Parameters)
         Timing.CameraIntrinsics = Dvs->DescribeCamera();
         FRSDVSSensorTestAccess::KeepSourceRgbFiles(Dvs, Frame);
         FRSDVSSensorTestAccess::Rendezvous(Dvs).BeginTick();
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records
         Dvs->ProcessCapturedData(Timing);
-        Dvs->FlushFrameWorkerForTest();   // its delivery: the next capture's, made now (DVS on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery: the next capture's, made now (DVS on the frame worker)
     };
     auto Pending = [Dvs]()
     {

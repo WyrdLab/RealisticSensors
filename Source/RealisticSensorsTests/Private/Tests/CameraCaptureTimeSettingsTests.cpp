@@ -33,10 +33,10 @@
 // WHAT IS DRIVEN
 // The real capture (PerformCapture: the base's per-frame copy, the rendezvous) and the real export (the
 // rendezvous's ExportDecidedFrame -> USceneCaptureSensor::GatherFrame, the frame worker, the delivery; the test
-// delivers at once, FlushFrameWorkerForTest, as the next capture would). The seams are the readback
+// delivers at once, FlushFrameWorker, as the next capture would). The seams are the readback
 // QUEUE and its HDR POLL (UTestPolledRgbSensor, TestPolledSensors.h): under -nullrhi no readback lands, so the
 // test says when a frame has landed. FlowFlo records and exports through the base's test seams instead
-// (RecordFrameSettingsForTest: what PerformCapture records; GatherAndSubmitFrameForTest: what the rendezvous
+// (RecordFrame: what PerformCapture records; GatherAndSubmitFrame: what the rendezvous
 // export runs) and the flow sensor's poll (UTestPolledFlowSensor). Every sink is a recording fake: nothing is
 // written to disk.
 //
@@ -101,12 +101,12 @@ namespace
     }
 
     /** Land Frame, then capture Next: the capture's rendezvous exports Frame. It is computed on the sensor's frame
-     *  worker and delivered at once (FlushFrameWorkerForTest), as the capture after Next would deliver it. */
+     *  worker and delivered at once (FlushFrameWorker), as the capture after Next would deliver it. */
     void LandAndCapture(UTestPolledRgbSensor* Rgb, int64 Frame, int64 Next)
     {
         Rgb->Land(Frame);
         Rgb->PerformCapture(Timing(Next));
-        Rgb->FlushFrameWorkerForTest();
+        Rgb->GetFramePipelineForTest().FlushFrameWorker();
     }
 
     /** Frame's image record in Sink (any channel), or null. */
@@ -301,9 +301,9 @@ bool FRSCaptureTimeSettingsFlowFloTest::RunTest(const FString& Parameters)
     Fx.HostActor->AddInstanceComponent(Flow);
     Flow->RegisterComponent();
     static_cast<UCameraSensorBase*>(Flow)->InitializeSensor();   // public on the base
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
-    Flow->RecordFrameSettingsForTest(0);   // what frame 0's capture records (PerformCapture -> RecordFrameSettings)
+    Flow->GetFramePipelineForTest().RecordFrame(0);   // what frame 0's capture records (PerformCapture -> RecordFrameSettings)
 
     // Changed while frame 0 is in flight: both by a direct write (no readback reset).
     Common.Sinks = { SinkB.Name };
@@ -315,8 +315,8 @@ bool FRSCaptureTimeSettingsFlowFloTest::RunTest(const FString& Parameters)
     FReadbackFrame Tick;
     Tick.Frame = 0;
     Tick.TimingInfo = Timing(3);
-    TestTrue(TEXT("frame 0 was gathered"), Flow->GatherAndSubmitFrameForTest(Tick));
-    Flow->FlushFrameWorkerForTest();
+    TestTrue(TEXT("frame 0 was gathered"), Flow->GetFramePipelineForTest().GatherAndSubmitFrame(Tick));
+    Flow->GetFramePipelineForTest().FlushFrameWorker();
 
     const FSensorOutputRecord* Flo = SinkA->Records.FindByPredicate([](const FSensorOutputRecord& R)
     {
@@ -353,7 +353,7 @@ bool FRSCaptureTimeSettingsNoCopyRefusedTest::RunTest(const FString& Parameters)
     Rgb->CapturedTimings.Add(5, Timing(5));
     AddExpectedError(TEXT("frame 5 has no capture-time settings; not exported"), EAutomationExpectedErrorFlags::Contains, 1);
     Rgb->PerformCapture(Timing(6));   // the rendezvous decides frame 5
-    Rgb->FlushFrameWorkerForTest();   // whatever it gathered is delivered
+    Rgb->GetFramePipelineForTest().FlushFrameWorker();   // whatever it gathered is delivered
 
     TestEqual(TEXT("no record of frame 5 was emitted"), CountFrame(*Fake, 5), 0);
     TestFalse(TEXT("frame 5 left the queue all the same"),

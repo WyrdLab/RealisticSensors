@@ -96,7 +96,7 @@ void UDepthSensor::TeardownSensor()
 // Gather (game thread)
 // ============================================================================
 
-bool UDepthSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool UDepthSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     // What the frame was captured with (RecordFrameSettings). A frame with no copy is not exported, as one with no
     // base copy: written with the settings now, it could take another frame's channels, range or exposure.
@@ -144,14 +144,14 @@ bool UDepthSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute&
 // Delivery (game thread, a capture later)
 // ============================================================================
 
-void UDepthSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+void UDepthSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
 {
     DeliveringResult = static_cast<const FDepthFrameResult*>(Output.Extension.Get());
     Super::DeliverFrameMetadata(Output, MoveTemp(OutputFiles));
     DeliveringResult = nullptr;
 }
 
-void UDepthSensor::OnFrameDelivered(const FCameraFrameOutput& Output)
+void UDepthSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
 {
     const FDepthFrameResult* Result = static_cast<const FDepthFrameResult*>(Output.Extension.Get());
     checkf(Result, TEXT("UDepthSensor: a delivered frame without its result"));
@@ -372,7 +372,7 @@ namespace DepthFrameImages
 // Every depth output is an image record (RS ADR-0040 step 2) the base's delivery emits, in the order of the frame's
 // Outputs: the sinks the frame was captured under take it, and the "files" sink writes the file: an output's Subfolder
 // is its record's channel. Nothing here writes a file. Test: RealisticSensors.Sink.RecordsFromDepthFrame.
-FCameraFrameOutput UDepthSensor::ComputeFrame(FDepthFrameInput&& In)
+FSensorFrameOutput UDepthSensor::ComputeFrame(FDepthFrameInput&& In)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Camera_ComputeDepthFrame);
     const FDepthConfig& Range = In.Settings.Config;
@@ -390,7 +390,7 @@ FCameraFrameOutput UDepthSensor::ComputeFrame(FDepthFrameInput&& In)
         DepthFrameImages::DetectDepthRange(Depth, *In.RangeMemory);
     }
 
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = MoveTemp(In.Timing);
     const TSharedRef<FDepthFrameResult, ESPMode::ThreadSafe> Result = MakeShared<FDepthFrameResult, ESPMode::ThreadSafe>();
     Result->DetectedMinDepth = In.RangeMemory->MinDepth;
@@ -415,7 +415,7 @@ FCameraFrameOutput UDepthSensor::ComputeFrame(FDepthFrameInput&& In)
     auto AddImage = [&Out, &In](const FString& Channel, FSensorPayloadRef Payload, const FString& Extension,
         ESensorPixelEncoding Encoding, EImageExportFormat Format, int32 Quality)
     {
-        FCameraFrameRecord& Image = Out.Records.Emplace_GetRef(MoveTemp(Payload));
+        FSensorFrameRecord& Image = Out.Records.Emplace_GetRef(MoveTemp(Payload));
         Image.Channel = Channel;
         Image.Extension = Extension;
         Image.Encoding = Encoding;

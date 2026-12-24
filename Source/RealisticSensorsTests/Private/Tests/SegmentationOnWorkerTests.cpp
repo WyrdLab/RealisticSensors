@@ -138,7 +138,7 @@ namespace
 
     bool WaitComputed(const UCameraSensorBase* Sensor)
     {
-        const FSensorFrameWorker* Worker = Sensor->GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = Sensor->GetFramePipelineForTest().GetFrameWorkerForTest();
         return Worker && FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Worker, SafetySeconds);
     }
 
@@ -319,7 +319,7 @@ bool FRSSegOnWorkerSameImagesTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_seg_worker_same"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, OnWorkerFolder(TEXT("Same")), /*bFakeSecondDraw*/ false, /*bLiveView*/ true);
     if (!TestTrue(TEXT("precondition: initialized, with a frame worker and a live view target"),
-        Seg->IsInitialized() && Seg->GetFrameWorkerForTest() && Seg->IsVisualizationEnabled())) { return false; }
+        Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest() && Seg->IsVisualizationEnabled())) { return false; }
     ON_SCOPE_EXIT { Seg->HoldRelease->Open(); };
     const FSegReference Ref = InstancesReference();
     Ref.SetAsTheWorlds(*Fx.World->GetSubsystem<USensorWorldSubsystem>());
@@ -376,7 +376,7 @@ bool FRSSegOnWorkerSameImagesTest::RunTest(const FString& Parameters)
         TScopedSink<FRecordingSink> BigFake(TEXT("rs_test_seg_worker_two_chunks"));
         UTestQueuedSegSensor* Big = MakeWorkerSeg(Fx, { BigFake.Name }, OnWorkerFolder(TEXT("TwoChunks")), /*bFakeSecondDraw*/ false,
             /*bLiveView*/ false, ESensorControlMode::Manual, FIntPoint(BigW, BigH));
-        if (!TestTrue(TEXT("[two chunks] precondition: initialized, with a frame worker"), Big->IsInitialized() && Big->GetFrameWorkerForTest()))
+        if (!TestTrue(TEXT("[two chunks] precondition: initialized, with a frame worker"), Big->IsInitialized() && Big->GetFramePipelineForTest().GetFrameWorkerForTest()))
         {
             return false;
         }
@@ -387,7 +387,7 @@ bool FRSSegOnWorkerSameImagesTest::RunTest(const FString& Parameters)
         Big->PerformCapture(SegWorkerTiming(1));   // gathers frame 0
         TestEqual(TEXT("[two chunks] frame 0 was gathered"), Big->Gathered.Num(), 1);
         BigFake->Records.Reset();
-        Big->FlushFrameWorkerForTest();
+        Big->GetFramePipelineForTest().FlushFrameWorker();
         const FString What = TEXT("[two chunks] frame 0");
         ExpectImage(*this, *BigFake, TEXT("raw"), 0, [&Ref](uint8 S, int32) { return Ref.ClassId(S); }, What, BigW * BigH);
         ExpectImage(*this, *BigFake, TEXT("raw_colorized"), 0, [&Ref](uint8 S, int32) { return Ref.Colorized(S); }, What, BigW * BigH);
@@ -408,7 +408,7 @@ bool FRSSegOnWorkerTablesAfterGatherTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> SinkA(TEXT("rs_test_seg_worker_after_a"));
     TScopedSink<FRecordingSink> SinkB(TEXT("rs_test_seg_worker_after_b"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { SinkA.Name }, OnWorkerFolder(TEXT("AfterGather")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     ON_SCOPE_EXIT { Seg->HoldRelease->Open(); };
     const FSegReference Ref = InstancesReference();
     Ref.SetAsTheWorlds(*Fx.World->GetSubsystem<USensorWorldSubsystem>());
@@ -472,7 +472,7 @@ bool FRSSegOnWorkerReleaseBetweenFramesTest::RunTest(const FString& Parameters)
     Seg->RegisterComponent();
     ISensorInterface* Lifecycle = Seg;
     Lifecycle->InitializeSensor();
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     USensorWorldSubsystem* Recorder = Fx.World->GetSubsystem<USensorWorldSubsystem>();
     const uint32 FirstNumber = Recorder->InstanceIDOfMesh(First->GetStaticMeshComponent());
     if (!TestTrue(FString::Printf(TEXT("precondition: the first subject is numbered below 256 (got %u), one draw"), FirstNumber),
@@ -529,11 +529,11 @@ bool FRSSegOnWorkerReleaseBetweenFramesTest::RunTest(const FString& Parameters)
         FReadbackFrame Tick;
         Tick.Frame = Frame;
         Tick.TimingInfo = Seg->Landed.Timing;
-        TestTrue(FString::Printf(TEXT("frame %lld gathered"), Frame), Seg->GatherAndSubmitFrameForTest(Tick));
+        TestTrue(FString::Printf(TEXT("frame %lld gathered"), Frame), Seg->GetFramePipelineForTest().GatherAndSubmitFrame(Tick));
     }
     Seg->Landed.Frame = INDEX_NONE;
     TestEqual(TEXT("precondition: both frames in the worker, nothing emitted"), Fake->Records.Num(), 0);
-    Seg->FlushFrameWorkerForTest();
+    Seg->GetFramePipelineForTest().FlushFrameWorker();
 
     for (int64 Frame = 0; Frame < 2; ++Frame)
     {
@@ -567,7 +567,7 @@ bool FRSSegOnWorkerMapOrderTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_seg_worker_map_order"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, OnWorkerFolder(TEXT("MapOrder")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Fake->Records.Reset();
 
     Seg->PerformCapture(SegWorkerTiming(0));
@@ -585,7 +585,7 @@ bool FRSSegOnWorkerMapOrderTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("precondition: the event wrote instance_map.json"), Map != INDEX_NONE);
     TestEqual(TEXT("frame 0's four records were emitted"), CountFrame(*Fake, 0), 4);
     TestTrue(TEXT("...before the map, as the in-tick export had emitted them at the gather"), LastFrame0 != INDEX_NONE && LastFrame0 < Map);
-    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     static_cast<ISensorInterface*>(Seg)->ShutdownSensor();
     return true;
 }
@@ -600,7 +600,7 @@ bool FRSSegOnWorkerTeardownTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_seg_worker_teardown"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, OnWorkerFolder(TEXT("Teardown")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Fake->Records.Reset();
 
     Seg->PerformCapture(SegWorkerTiming(0));
@@ -613,7 +613,7 @@ bool FRSSegOnWorkerTeardownTest::RunTest(const FString& Parameters)
     const int32 Map = LastSidecar(*Fake, TEXT("instance_map"));
     TestEqual(TEXT("its shutdown emitted frame 0's four records"), CountFrame(*Fake, 0), 4);
     TestTrue(TEXT("...before the final instance_map.json"), Map != INDEX_NONE && LastFrameRecord(*Fake, 0) < Map);
-    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     return true;
 }
 
@@ -632,7 +632,7 @@ bool FRSSegOnWorkerSessionEndTest::RunTest(const FString& Parameters)
     Fx.Controller->RegisterSensor(TScriptInterface<ISensorInterface>(Seg));
     Fx.Controller->StartCapturing();
     if (!TestTrue(TEXT("precondition: the session initialized the sensor, with a frame worker"),
-        Seg->IsInitialized() && Seg->GetFrameWorkerForTest() && Fake->Started.Num() == 1)) { return false; }
+        Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest() && Fake->Started.Num() == 1)) { return false; }
     const uint64 SessionKey = Fake->Started[0].SessionKey;
 
     Fx.Controller->CaptureNow();
@@ -702,7 +702,7 @@ bool FRSSegOnWorkerSynchronousTest::RunTest(const FString& Parameters)
     RealisticSensorsTests::FControllerFixture Fx;
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_seg_worker_sync"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, OnWorkerFolder(TEXT("Synchronous")));
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Seg->bSynchronousFlushLands = true;
     Fake->Records.Reset();
 
@@ -710,7 +710,7 @@ bool FRSSegOnWorkerSynchronousTest::RunTest(const FString& Parameters)
     Timing.bSynchronous = true;
     Seg->PerformCapture(Timing);
     TestEqual(TEXT("the synchronous frame's four records are out when the capture returns"), CountFrame(*Fake, 0), 4);
-    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     static_cast<ISensorInterface*>(Seg)->ShutdownSensor();
     return true;
 }
@@ -727,7 +727,7 @@ bool FRSSegOnWorkerPathChangeTest::RunTest(const FString& Parameters)
     const FString P1 = OnWorkerFolder(TEXT("PathBefore"));
     const FString P2 = OnWorkerFolder(TEXT("PathAfter"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, P1);
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
     Fake->Records.Reset();
 
     Seg->PerformCapture(SegWorkerTiming(0));
@@ -746,7 +746,7 @@ bool FRSSegOnWorkerPathChangeTest::RunTest(const FString& Parameters)
                 R.ExportBasePath, P1);
         }
     }
-    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFrameWorkerForTest()->NumInFlight(), 0);
+    TestEqual(TEXT("nothing is left in the worker"), Seg->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
     static_cast<ISensorInterface*>(Seg)->ShutdownSensor();
     return true;
 }
@@ -762,7 +762,7 @@ bool FRSSegOnWorkerDestroyedTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_seg_worker_destroyed"));
     UTestQueuedSegSensor* Seg = MakeWorkerSeg(Fx, { Fake.Name }, OnWorkerFolder(TEXT("Destroyed")));
     if (!TestTrue(TEXT("precondition: initialized, with a frame worker, not begun play (no EndPlay at destruction)"),
-        Seg->IsInitialized() && Seg->GetFrameWorkerForTest() && !Seg->HasBegunPlay())) { return false; }
+        Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest() && !Seg->HasBegunPlay())) { return false; }
     const FRSFrameWorkerGateRef Release = Seg->HoldRelease;
     const FRSFrameWorkerGateRef Started = Seg->HoldStarted;
     const FRSFrameWorkerGateRef Finished = Seg->HoldFinished;

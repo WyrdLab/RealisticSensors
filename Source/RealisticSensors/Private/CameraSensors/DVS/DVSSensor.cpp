@@ -449,10 +449,10 @@ void UDVSSensor::ProcessCapturedData(const FSensorTimingInfo& TimingInfo)
         UE_LOG(LogRealisticSensors, Verbose,
             TEXT("DVSSensor %s: frame %lld dropped whole by the session's backlog policy \"drop\" (%s)"),
             *GetSensorName(), TimingInfo.FrameNumber, DropReason);
-        Rendezvous.NoteDroppedByPolicy(1);
+        Pipeline.GetRendezvous().NoteDroppedByPolicy(1);
         // Its copy (recorded by PerformCapture) goes now: a store keeps 16 entries, and a drop must never push out the
         // copy of a frame taken and still waiting (it would be refused at its export, its events in no later window).
-        ReleaseFrameSettings(TimingInfo.FrameNumber);
+        Pipeline.ReleaseFrame(TimingInfo.FrameNumber);
         // A capture all the same: a batch handed over from here on counts it in its pipeline_latency_frames.
         LastSubmittedFrameNumber = TimingInfo.FrameNumber;
         LandSourceRgb(/*bWait*/ false, /*bStopAtCap*/ true);
@@ -462,7 +462,7 @@ void UDVSSensor::ProcessCapturedData(const FSensorTimingInfo& TimingInfo)
     }
 
     // What the frame's export reads of the sensor, copied now: its source RGB and its batch are exported
-    // captures later (testbed perf 3d step 2c). The base recorded its own copy (RecordFrameSettings) earlier
+    // captures later (testbed perf 3d step 2c). The pipeline recorded its own copy (RecordFrame) earlier
     // in this capture.
     RecordDvsFrameSettings(TimingInfo);
 
@@ -562,10 +562,10 @@ int32 UDVSSensor::CountFramesTakenAhead() const
 
 const TCHAR* UDVSSensor::DropsFrameByPolicy(const FSensorTimingInfo& TimingInfo, int64 WindowStartNs)
 {
-    // NOTE: the DVS's own drop decision, beside the camera base's (UCameraSensorBase::ExportDecidedFrame), because a
+    // NOTE: the DVS's own drop decision, beside the pipeline's (FSensorFramePipeline::ExportDecidedFrame), because a
     // DVS frame must be dropped BEFORE its generator takes it (a taken frame is always delivered whole), at its
-    // capture, not at a gather. It shares the base's room test (MakeFrameWorkerRoom), copy release
-    // (ReleaseFrameSettings) and account (FReadbackRendezvous::NoteDroppedByPolicy). RS ADR-0049 decision 6.
+    // capture, not at a gather. It shares the pipeline's room test (MakeFrameWorkerRoom), copy release
+    // (ReleaseFrame) and account (FReadbackRendezvous::NoteDroppedByPolicy). RS ADR-0049 decision 6.
     // FIRST, and with no side effect before it: "wait" and a synchronous capture never drop (the latter is delivered
     // inside the call), so the default path is today's.
     if (GetSessionBacklogPolicy() != ESensorBacklogPolicy::Drop || TimingInfo.bSynchronous)
@@ -583,7 +583,7 @@ const TCHAR* UDVSSensor::DropsFrameByPolicy(const FSensorTimingInfo& TimingInfo,
         LandSourceRgb(/*bWait*/ false, /*bStopAtCap*/ true);
     }
     // Room for every step of this frame (two with a source RGB output), once finished steps are delivered.
-    if (!MakeFrameWorkerRoom(HasSourceRgbOutput(Outputs) ? 2 : 1))
+    if (!Pipeline.MakeFrameWorkerRoom(HasSourceRgbOutput(Outputs) ? 2 : 1))
     {
         return TEXT("its frame worker has no room for the frame's steps");
     }
@@ -692,8 +692,8 @@ void UDVSSensor::GatherSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSour
         }
     }
 
-    FCameraFrameSettings Settings;
-    if (!TakeFrameSettings(Frame, Settings, /*bKeepSettings*/ true))
+    FSensorFrameSettings Settings;
+    if (!Pipeline.TakeFrameSettings(Frame, Settings, /*bKeepSettings*/ true))
     {
         return;   // an Error logged; its batch's step logs another
     }
@@ -718,11 +718,11 @@ void UDVSSensor::GatherSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSour
         });
 }
 
-FCameraFrameOutput UDVSSensor::ComputeSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSourceRgbPixels&& Pixels,
+FSensorFrameOutput UDVSSensor::ComputeSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSourceRgbPixels&& Pixels,
     const TArray<FDVSOutputConfig>& SourceOutputs, FIntPoint Raster)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_DVS_ComputeSourceRgb);
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = FrameTimingInfo;
     TSharedRef<FDVSFrameStep, ESPMode::ThreadSafe> Step = MakeShared<FDVSFrameStep, ESPMode::ThreadSafe>();
     Step->Kind = FDVSFrameStep::EKind::SourceRgb;
@@ -753,7 +753,7 @@ FCameraFrameOutput UDVSSensor::ComputeSourceRgb(const FSensorTimingInfo& FrameTi
     const FSensorPayloadRef Payload = FSensorPayload::MakeLdr(MoveTemp(Ldr));
     for (const FDVSOutputConfig& OutputConfig : SourceOutputs)
     {
-        FCameraFrameRecord& Record = Out.Records.Emplace_GetRef(Payload);
+        FSensorFrameRecord& Record = Out.Records.Emplace_GetRef(Payload);
         Record.Channel = OutputConfig.Subfolder;
         Record.Extension = OutputConfig.GetExtension();
         Record.Encoding = ESensorPixelEncoding::Bgra8Color;
@@ -765,23 +765,23 @@ FCameraFrameOutput UDVSSensor::ComputeSourceRgb(const FSensorTimingInfo& FrameTi
     return Out;
 }
 
-bool UDVSSensor::SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FCameraFrameSettings&& Settings,
-    FCameraFrameCompute&& Compute)
+bool UDVSSensor::SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FSensorFrameSettings&& Settings,
+    FSensorFrameCompute&& Compute)
 {
     // NOTE: the DVS hands a frame to the shared pipeline in TWO steps (its source RGB when it lands, then its batch
-    // when the generator hands it back), through the base's SubmitFrameCompute, not the rendezvous's gather
+    // when the generator hands it back), through the pipeline's SubmitFrameCompute, not the rendezvous's gather
     // (RS ADR-0049 decision 2): a DVS frame is completed by its event generator, not by readback queues the rendezvous
     // could pair, and its batch's metadata lists the source RGB's files, so the source RGB goes first. The hold and
     // order logic that decides when each step goes (LandSourceRgb, ExportOrHoldBatch) is the DVS's own, on the game
-    // thread; the computing, the delivery, the flush points and the accounting are the base's.
-    return SubmitFrameCompute(Frame, MoveTemp(Settings), MoveTemp(Compute));
+    // thread; the computing, the delivery, the flush points and the accounting are the shared pipeline's.
+    return Pipeline.SubmitFrameCompute(Frame, MoveTemp(Settings), MoveTemp(Compute));
 }
 
 bool UDVSSensor::HasRoomForStep(bool bStopAtCap)
 {
     // MakeFrameWorkerRoom delivers the finished steps only when the worker reads full, and never waits: a step is held
     // back only where "wait" would have blocked in SubmitFrameCompute's cap wait.
-    return !bStopAtCap || MakeFrameWorkerRoom(1);
+    return !bStopAtCap || Pipeline.MakeFrameWorkerRoom(1);
 }
 
 bool UDVSSensor::QueueSourceRgbReadback(const FSensorTimingInfo& TimingInfo)
@@ -908,7 +908,7 @@ void UDVSSensor::ExportOrHoldBatch(FDVSEventBatch&& Batch)
     }
     if (ExportBatch(MoveTemp(Batch)))
     {
-        Rendezvous.NoteExportedWithoutQueues(1, /*bAtSessionEnd*/ false);   // session_stats
+        Pipeline.GetRendezvous().NoteExportedWithoutQueues(1, /*bAtSessionEnd*/ false);   // session_stats
     }
 }
 
@@ -932,7 +932,7 @@ int32 UDVSSensor::ExportBatchesAwaitingSourceRgb(bool bAtSessionEnd, bool bStopA
         // base's session-end flush of the frame worker empties the export queue before each delivered step.
         if (ExportBatch(MoveTemp(Batch)))
         {
-            Rendezvous.NoteExportedWithoutQueues(1, bAtSessionEnd);
+            Pipeline.GetRendezvous().NoteExportedWithoutQueues(1, bAtSessionEnd);
             ++Exported;
         }
     }
@@ -948,7 +948,7 @@ void UDVSSensor::NoteDiscardedFrames(int32 Count)
     if (Count > 0)
     {
         SessionGeneratorDroppedIncomplete += Count;
-        Rendezvous.NoteLostWithoutQueues(Count);
+        Pipeline.GetRendezvous().NoteLostWithoutQueues(Count);
         UE_LOG(LogRealisticSensors, Warning, TEXT("DVSSensor: '%s' discarded %d frame(s) whose events were not exported"),
             *GetSensorName(), Count);
     }
@@ -1337,7 +1337,7 @@ int32 UDVSSensor::ExportFlushedBatches(bool bAtSessionEnd)
         // base's session-end flush of the frame worker empties the export queue before each delivered step.
         if (ExportBatch(MoveTemp(Batch)))
         {
-            Rendezvous.NoteExportedWithoutQueues(1, bAtSessionEnd);
+            Pipeline.GetRendezvous().NoteExportedWithoutQueues(1, bAtSessionEnd);
             ++Exported;
         }
     }
@@ -1355,7 +1355,7 @@ void UDVSSensor::NoteGeneratorLosses()
     const FDVSPipelineStats Now = Generator->GetStats();
     const int32 Incomplete = Now.FailedBatches - NotedFailedBatches;
     SessionGeneratorDroppedIncomplete += Incomplete;
-    Rendezvous.NoteLostWithoutQueues(Incomplete);
+    Pipeline.GetRendezvous().NoteLostWithoutQueues(Incomplete);
     NotedFailedBatches = Now.FailedBatches;
 }
 
@@ -1425,8 +1425,8 @@ bool UDVSSensor::ExportBatch(FDVSEventBatch&& InBatch)
     // go to another frame's sinks, folder or outputs. Tests: RealisticSensors.DVS.CaptureTimeSettings.*.
     FDVSFrameSettings FrameSettings;
     const bool bHaveDvsCopy = CapturedDvsFrameSettings.Take(Frame, FrameSettings);
-    FCameraFrameSettings Settings;
-    const bool bHaveBaseCopy = TakeFrameSettings(Frame, Settings, /*bKeepSettings*/ false);
+    FSensorFrameSettings Settings;
+    const bool bHaveBaseCopy = Pipeline.TakeFrameSettings(Frame, Settings, /*bKeepSettings*/ false);
     if (bHaveBaseCopy && !bHaveDvsCopy)
     {
         UE_LOG(LogRealisticSensors, Error,
@@ -1497,16 +1497,16 @@ bool UDVSSensor::ExportBatch(FDVSEventBatch&& InBatch)
     // A frame exported without its source RGB: counted here, once (a frame never exported is the generator's loss).
     if (bSourceRgbLost)
     {
-        Rendezvous.NoteExportedWithoutChannel(SourceRgbChannel, RgbLoss);
+        Pipeline.GetRendezvous().NoteExportedWithoutChannel(SourceRgbChannel, RgbLoss);
     }
     return true;
 }
 
-FCameraFrameOutput UDVSSensor::ComputeBatch(FBatchJob&& Job)
+FSensorFrameOutput UDVSSensor::ComputeBatch(FBatchJob&& Job)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_DVS_ComputeBatch);
     const FDVSEventBatch& Batch = *Job.Batch;
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = Job.Timing;
 
     // The frame's metadata counts (dvs_stats), the batch's own functions, here rather than at the delivery.
@@ -1567,7 +1567,7 @@ FCameraFrameOutput UDVSSensor::ComputeBatch(FBatchJob&& Job)
                 {
                     // NOTE: the three configured colours (background, positive, negative): a palette. Its alpha
                     // is whatever those colours carry; the file sink writes an LDR image opaque.
-                    FCameraFrameRecord& Record = Out.Records.Emplace_GetRef(Visualization.ToSharedRef());
+                    FSensorFrameRecord& Record = Out.Records.Emplace_GetRef(Visualization.ToSharedRef());
                     Record.Channel = OutputConfig.Subfolder;
                     Record.Extension = OutputConfig.GetExtension();
                     Record.Encoding = ESensorPixelEncoding::Bgra8FalseColor;
@@ -1587,7 +1587,7 @@ FCameraFrameOutput UDVSSensor::ComputeBatch(FBatchJob&& Job)
     return Out;
 }
 
-void UDVSSensor::DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles)
+void UDVSSensor::DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles)
 {
     const FDVSFrameStep* Step = static_cast<const FDVSFrameStep*>(Output.Extension.Get());
     checkf(Step, TEXT("UDVSSensor: a delivered frame without its step"));
@@ -1699,7 +1699,7 @@ bool UDVSSensor::ReadHDRPixels(TArray<FLinearColor>& OutPixels)
 // the same as before; a record the file sink refuses returns no path, so the frame's output_files does not list it.
 // Tests: RealisticSensors.Sink.RecordsFromDVSFrame, RealisticSensors.Export.Queue.DVSEventFilesAreQueued,
 // .DVSEventFileSkipIsCounted.
-FCameraFrameRecord UDVSSensor::MakeEventFileRecord(EDVSOutputType Type, const FString& Subfolder,
+FSensorFrameRecord UDVSSensor::MakeEventFileRecord(EDVSOutputType Type, const FString& Subfolder,
     const TSharedRef<const FDVSEventBatch, ESPMode::ThreadSafe>& Batch)
 {
     FSensorPayloadRef Payload = [&Type, &Batch]() -> FSensorPayloadRef
@@ -1733,7 +1733,7 @@ FCameraFrameRecord UDVSSensor::MakeEventFileRecord(EDVSOutputType Type, const FS
         }
     }();
 
-    FCameraFrameRecord Record(MoveTemp(Payload));
+    FSensorFrameRecord Record(MoveTemp(Payload));
     Record.Channel = Subfolder;
     switch (Type)
     {

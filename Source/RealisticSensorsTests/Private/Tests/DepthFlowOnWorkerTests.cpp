@@ -218,8 +218,8 @@ namespace DepthFlowOnWorker
         FReadbackFrame Tick;
         Tick.Frame = 3;
         Tick.TimingInfo = Timing(4);
-        Test.TestTrue(TEXT("frame 3 was gathered"), S->GatherAndSubmitFrameForTest(Tick));
-        S->FlushFrameWorkerForTest();
+        Test.TestTrue(TEXT("frame 3 was gathered"), S->GetFramePipelineForTest().GatherAndSubmitFrame(Tick));
+        S->GetFramePipelineForTest().FlushFrameWorker();
         S->ImageWidth = W;
         S->ImageHeight = H;
         const FSensorOutputRecord* Flo = Find(*Fake, 3, TEXT("flo"));
@@ -242,8 +242,8 @@ namespace DepthFlowOnWorker
         S->PerformCapture(Timing(4));
         Tick.Frame = 4;
         Tick.TimingInfo = Timing(5);
-        Test.TestTrue(TEXT("frame 4 was gathered"), S->GatherAndSubmitFrameForTest(Tick));
-        S->FlushFrameWorkerForTest();
+        Test.TestTrue(TEXT("frame 4 was gathered"), S->GetFramePipelineForTest().GatherAndSubmitFrame(Tick));
+        S->GetFramePipelineForTest().FlushFrameWorker();
         S->ImageWidth = W;
         S->ImageHeight = H;
         const FSensorOutputRecord* Landed = Find(*Fake, 4, TEXT("flo"));
@@ -294,11 +294,11 @@ namespace DepthFlowOnWorker
         for (int64 Frame = 0; Frame < 4; ++Frame) { S->Queued.Land(Frame); }
         S->Queued.HoldFrame = 0;
         for (int64 Frame = 4; S->Queued.Gathered.Num() < 4 && Frame < 8; ++Frame) { S->PerformCapture(Timing(Frame)); }
-        if (!Test.TestEqual(TEXT("precondition: four frames in the worker, the first held"), S->GetFrameWorkerForTest()->NumInFlight(), 4)) { return false; }
+        if (!Test.TestEqual(TEXT("precondition: four frames in the worker, the first held"), S->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 4)) { return false; }
         S->Queued.HoldRelease->Open();
         if (!Test.TestTrue(TEXT("the frames finished computing"), WaitComputed(*S))) { return false; }
         Test.TestTrue(TEXT("the Blueprint values do not move before the delivery"), S->LastDetectedMinDepth == 0.0f && S->LastDetectedMaxDepth == 0.0f);
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
 
         Test.TestEqual(TEXT("frame 0: its own range"), DepthStatsOf(*Fake, 0), FString(TEXT("200..400")));
         Test.TestEqual(TEXT("frame 1, flat: frame 0's range"), DepthStatsOf(*Fake, 1), FString(TEXT("200..400")));
@@ -314,7 +314,7 @@ namespace DepthFlowOnWorker
         S->PerformCapture(Timing(20));
         S->Queued.Land(20);
         S->PerformCapture(Timing(21));
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         Test.TestEqual(TEXT("a flat first frame after a new initialization: still frame 2's range"), DepthStatsOf(*Fake, 20), FString(TEXT("100..900")));
         return true;
     }

@@ -676,9 +676,9 @@ bool FRSCaptureTimeDVSWindowTest::RunTest(const FString& Parameters)
     {
         const FSensorTimingInfo Timing = FSensorTimingInfo::AtCapture(i, Renders[i], SourcePrev);
         SourcePrev = Timing.CaptureEndNs;
-        Dvs->RecordFrameSettingsForTest(Timing.FrameNumber);   // what PerformCapture records before it
+        Dvs->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what PerformCapture records before it
         Dvs->ProcessCapturedData(Timing);
-        Dvs->FlushFrameWorkerForTest();   // its delivery (the DVS's frames are computed on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery (the DVS's frames are computed on the frame worker)
     }
 
     if (!TestEqual(TEXT("the generator saw every render"), Gen->Calls.Num(), N))
@@ -834,9 +834,9 @@ bool FRSCaptureTimeDVSWindowResetsTest::RunTest(const FString& Parameters)
     };
     auto Render = [Dvs](int64 Frame, double At)
     {
-        Dvs->RecordFrameSettingsForTest(Frame);   // what PerformCapture records before it
+        Dvs->GetFramePipelineForTest().RecordFrame(Frame);   // what PerformCapture records before it
         Dvs->ProcessCapturedData(FSensorTimingInfo::AtCapture(Frame, At, INDEX_NONE));
-        Dvs->FlushFrameWorkerForTest();   // its delivery (the DVS's frames are computed on the frame worker)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();   // its delivery (the DVS's frames are computed on the frame worker)
     };
 
     // (a) A render the generator did NOT consume is no reference: the window start stays put.

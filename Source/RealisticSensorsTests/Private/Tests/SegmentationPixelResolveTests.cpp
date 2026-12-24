@@ -21,7 +21,7 @@
 //       the model, and so does the frame's copy of the tables for every stencil.
 //
 // WHAT IS DRIVEN
-// The real gather, frame worker and delivery (GatherAndSubmitFrameForTest, then FlushFrameWorkerForTest). The seams
+// The real gather, frame worker and delivery (GatherAndSubmitFrame, then FlushFrameWorker). The seams
 // are the two passes' polls (UTestPolledSegSensor, TestPolledSensors.h): under -nullrhi no readback lands.
 //
 // HOW TO RUN
@@ -143,9 +143,9 @@ namespace
         Tick.SlotNames = { TEXT("class"), TEXT("instance") };
         Tick.PerSlot = { FReadbackRendezvous::ECompanion::Matched,
             bInstancePaired ? FReadbackRendezvous::ECompanion::Matched : FReadbackRendezvous::ECompanion::Missed };
-        Seg->RecordFrameSettingsForTest(Timing.FrameNumber);   // what the frame's capture records (RecordFrameSettings)
-        const bool bGathered = Seg->GatherAndSubmitFrameForTest(Tick);   // ...and what the rendezvous export gathers
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);   // what the frame's capture records (RecordFrameSettings)
+        const bool bGathered = Seg->GetFramePipelineForTest().GatherAndSubmitFrame(Tick);   // ...and what the rendezvous export gathers
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
         Seg->Landed.Frame = INDEX_NONE;
         Seg->LandedInstance.Frame = INDEX_NONE;
         return bGathered;
@@ -188,7 +188,7 @@ bool FRSSegPixelResolveEveryStencilTest::RunTest(const FString& Parameters)
     {
         UTestPolledSegSensor* Seg = MakePinSensor(Fx, Fake.Name);
         if (!TestTrue(FString::Printf(TEXT("[%s] precondition: initialized, with a frame worker"), C.Name),
-            Seg->IsInitialized() && Seg->GetFrameWorkerForTest())) { continue; }
+            Seg->IsInitialized() && Seg->GetFramePipelineForTest().GetFrameWorkerForTest())) { continue; }
         Fake->Records.Reset();
         const TArray<AActor*> Holders = C.Model.HandOut(Fx.World, *Subsystem);
         for (int32 i = 0; i < 256; ++i) { Seg->ClassColorLUT[i] = PinLutColor(i); }

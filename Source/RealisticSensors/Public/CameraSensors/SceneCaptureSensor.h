@@ -15,9 +15,9 @@
  * Default: SCS_FinalColorLDR (fully tonemapped, exposure-adjusted output)
  * For raw HDR data, change CaptureSource to SCS_SceneColorHDR.
  *
- * Its frames are computed on the camera base's frame worker (perf 3d step 4): the game thread polls the readback
+ * Its frames are computed on the frame worker (perf 3d step 4): the game thread polls the readback
  * (GatherFrame), a pool thread makes the image and the live view's pixels (ComputeFrame), and the game thread hands
- * them to the sinks one capture later (UCameraSensorBase::ComputesFramesOnWorker).
+ * them to the sinks one capture later (FSensorFramePipeline).
  */
 UCLASS(ClassGroup = "RealisticSensors", meta = (BlueprintSpawnableComponent))
 class REALISTICSENSORS_API USceneCaptureSensor : public UCameraSensorBase
@@ -62,12 +62,10 @@ protected:
     // Visualization (pass-through of captured image)
     virtual bool SupportsVisualization() const override { return true; }
 
-    /** RGB frames are computed on the frame worker. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
     /** Poll the frame's readback raw (PollAsyncRawFrameForFrame: the bytes handed over, nothing converted here),
      *  take its Outputs copy, and hand back ComputeFrame over them. A frame with no Outputs copy is refused (an
      *  Error). */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
 
 private:
     /** Automation fence for the sink seam (RealisticSensors.Sink.RecordsFromSceneCapture): the test
@@ -110,10 +108,10 @@ private:
      *  (the LDR pixels, or that tonemap). The tonemap is computed ONCE and its payload shared by the image and the
      *  live view.
      *  Test: RealisticSensors.CameraSensor.RgbOnWorker.HdrToneMapOnce. */
-    static FCameraFrameOutput ComputeFrame(FRgbFrameInput&& In);
+    static FSensorFrameOutput ComputeFrame(FRgbFrameInput&& In);
 
     /** Each frame captured and not yet exported, with its Outputs (RecordFrameSettings), as the base keeps its
-     *  settings (UCameraSensorBase::CapturedFrameSettings, the same capacity). A store of its own rather than
+     *  settings (FSensorFramePipeline::CapturedFrameSettings, the same capacity). A store of its own rather than
      *  a field of the base's settings: the base stays free of one sensor's output config. Emptied at teardown;
      *  a frame number that comes round again after a readback reset is re-captured, which replaces its entry. */
     TCapturedFrameStore<FImageOutputConfig> CapturedOutputs{2 * FSensorAsyncReadback::MaxPendingRequests};

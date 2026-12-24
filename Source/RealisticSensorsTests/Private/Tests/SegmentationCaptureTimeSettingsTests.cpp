@@ -8,7 +8,7 @@
 // emitted its images to the sinks resolved at export, while its metadata went through the base's per-frame
 // copy (RS 949ad407): a change in flight split one frame across two settings. Each frame now carries a copy
 // taken at its capture (USemanticSegmentationSensor's FSegCapturedFrame beside the base's
-// FCameraFrameSettings).
+// FSensorFrameSettings).
 //
 //   Segmentation.CaptureTimeSettings.Outputs
 //       Frame 0 is captured with the class output "raw" (PNG) and the colorized output on; the class output is
@@ -108,7 +108,7 @@ namespace
     {
         Seg->Land(Frame);
         Seg->PerformCapture(SegTiming(Next));
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
     }
 
     /** Frame's LDR image record on Channel in Sink, or null. */

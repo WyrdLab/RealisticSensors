@@ -364,9 +364,9 @@ namespace ThermalOnWorker
         for (int64 Frame = 0; Frame < 3; ++Frame) { S->Queued.Land(Frame); }
         S->Queued.HoldFrame = 0;
         for (int64 Frame = 3; S->Queued.Gathered.Num() < 3 && Frame < 7; ++Frame) { S->PerformCapture(Timing(Frame)); }
-        Test.TestEqual(TEXT("precondition: three frames in the worker, the first held"), S->GetFrameWorkerForTest()->NumInFlight(), 3);
+        Test.TestEqual(TEXT("precondition: three frames in the worker, the first held"), S->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 3);
         S->Queued.HoldRelease->Open();
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
 
         const auto AllNaN = [](const TArray<float>& Rate)
         {
@@ -421,9 +421,9 @@ namespace ThermalOnWorker
         for (int64 Frame = 0; Frame < 3; ++Frame) { S->Queued.Land(Frame); }
         S->Queued.HoldFrame = 0;
         for (int64 Frame = 3; S->Queued.Gathered.Num() < 3 && Frame < 7; ++Frame) { S->PerformCapture(Timing(Frame)); }
-        Test.TestEqual(TEXT("precondition: three frames in the worker, the first held"), S->GetFrameWorkerForTest()->NumInFlight(), 3);
+        Test.TestEqual(TEXT("precondition: three frames in the worker, the first held"), S->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 3);
         S->Queued.HoldRelease->Open();
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         static_cast<ISensorInterface*>(S)->ShutdownSensor();
         static_cast<UCameraSensorBase*>(S)->InitializeSensor();
         if (!Ready(Test, *S)) { return false; }

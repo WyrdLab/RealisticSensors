@@ -303,7 +303,7 @@ namespace
             PreviousNs = Timing.CaptureEndNs;
             Timing.bSynchronous = true;
             Seg->PerformCapture(Timing);
-            Seg->FlushFrameWorkerForTest();
+            Seg->GetFramePipelineForTest().FlushFrameWorker();
         }
     };
 

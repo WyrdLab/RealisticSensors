@@ -10,7 +10,7 @@
 //   thread COLLECTS the finished results, in submission order, and does what must happen on the
 //   game thread with them (hand them to the sinks, update the live view, count).
 //
-//   A sensor owns one worker (a member). Its frames are computed ONE AT A TIME, in submission
+//   A sensor owns one worker (its FSensorFramePipeline's). Its frames are computed ONE AT A TIME, in submission
 //   order, so state a sensor carries from one frame to the next stays safe; different sensors'
 //   frames run in parallel. When one frame finishes, the owner's next queued frame is handed to
 //   the pool: no pool thread is ever parked waiting for an owner's previous frame.
@@ -37,7 +37,7 @@
 //
 //   The waits are counted (GetWaitStats). The worker itself only waits: a session whose backlog
 //   policy is "drop" (ESensorBacklogPolicy) drops a whole frame BEFORE it is taken, where the
-//   owner sees HasRoom false (UCameraSensorBase::ExportDecidedFrame; the DVS at its capture),
+//   owner sees HasRoom false (FSensorFramePipeline::ExportDecidedFrame; the DVS at its capture),
 //   never a computing at Submit.
 //
 // THE POOL:

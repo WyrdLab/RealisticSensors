@@ -662,12 +662,12 @@ bool FRSSinkSegFrameRecordsTest::RunTest(const FString& Parameters)
     {
         TArray<FLinearColor> ClassPass;
         ClassPass.Init(FLinearColor(7.0f / 255.0f, 0.0f, 0.0f, 1.0f), W * H);
-        Seg->RecordFrameSettingsForTest(Timing.FrameNumber);
-        FCameraFrameOutput Output;
+        Seg->GetFramePipelineForTest().RecordFrame(Timing.FrameNumber);
+        FSensorFrameOutput Output;
         if (TestTrue(TEXT("the frame was computed"), Seg->ComputeCapturedFrameForTest(Timing.FrameNumber, Timing,
             RealisticSensorsTests::MakeHdr16ReadbackFrame(ClassPass, W, H), Output)))
         {
-            Seg->DeliverCapturedFrameForTest(Timing.FrameNumber, MoveTemp(Output));
+            Seg->GetFramePipelineForTest().DeliverCapturedFrameForTest(Timing.FrameNumber, MoveTemp(Output));
         }
     };
     // The frame's file manifest: its metadata record's output_files.
@@ -915,7 +915,7 @@ bool FRSSinkThermalPixelLoopsPartialChunkTest::RunTest(const FString& Parameters
     RS::Thermal::FFrameInput In = RealisticSensorsTests::MakeThermalFrame(*Thermal, MakeTiming(7, 7000000123), Pixels, W, H);
     In.bVisualize = true;
     const FThermalFrameSettings Settings = In.Settings;
-    FCameraFrameOutput Computed = RS::Thermal::ComputeFrame(MoveTemp(In));
+    FSensorFrameOutput Computed = RS::Thermal::ComputeFrame(MoveTemp(In));
     const TSharedPtr<const FSensorPayload, ESPMode::ThreadSafe> LiveView = Computed.Visualization;
     RealisticSensorsTests::DeliverAsCapturedFrame(*Thermal, 7, MoveTemp(Computed));
 
@@ -1121,7 +1121,7 @@ bool FRSSinkDepthFrameRecordsTest::RunTest(const FString& Parameters)
     };
 
     Depth->InitializeSensor();
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Depth->IsInitialized() && Depth->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Depth->IsInitialized() && Depth->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     // As a readback lands: scene colour in RGB, depth (cm) in alpha. Pixel 0 is at 250 cm, every
     // other pixel at 500 cm.
@@ -1268,7 +1268,7 @@ bool FRSSinkFlowFrameRecordsTest::RunTest(const FString& Parameters)
 
     Flow->Config.MaxFlow = 0.5f;
     static_cast<UCameraSensorBase*>(Flow)->InitializeSensor();   // public on the base
-    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFrameWorkerForTest())) { return false; }
+    if (!TestTrue(TEXT("precondition: initialized, with a frame worker"), Flow->IsInitialized() && Flow->GetFramePipelineForTest().GetFrameWorkerForTest())) { return false; }
 
     // Pixel 0 moved 3 px right and 1.5 px down, pixel 1 moved 1.5 px left; the rest are at rest.
     TArray<float> FlowX, FlowY;
@@ -2933,11 +2933,11 @@ bool FRSSinkDVSFrameRecordsTest::RunTest(const FString& Parameters)
         const FSensorTimingInfo Capture = Stamped(5, 5000000000);
         constexpr int64 WindowStartNs = 4500000000;
         // What the frame's capture copies first (PerformCapture: the base's copy; ProcessCapturedData: the DVS's).
-        Dvs->RecordFrameSettingsForTest(5);
+        Dvs->GetFramePipelineForTest().RecordFrame(5);
         Dvs->RecordDvsFrameSettings(Capture);
         TArray<FLinearColor> Pixels = Hdr;   // the capture's read: the source RGB takes it
         Dvs->EmitCaptureOutputs(Capture, WindowStartNs, &Pixels);
-        Dvs->FlushFrameWorkerForTest();      // its delivery (a capture later, or a flush point)
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();      // its delivery (a capture later, or a flush point)
 
         FSensorTimingInfo Timing = Capture;
         Timing.CaptureStartNs = WindowStartNs;
@@ -2966,18 +2966,18 @@ bool FRSSinkDVSFrameRecordsTest::RunTest(const FString& Parameters)
     // ---- the visualization, when the batch comes back ----
     // Frame 0 is captured at FOV 65; the FOV changes; frame 1's capture hands frame 0's batch back.
     const FSensorTimingInfo Capture0 = Stamped(0, 1000000000);
-    Dvs->RecordFrameSettingsForTest(0);   // what PerformCapture records before it
+    Dvs->GetFramePipelineForTest().RecordFrame(0);   // what PerformCapture records before it
     Dvs->ProcessCapturedData(Capture0);
-    Dvs->FlushFrameWorkerForTest();       // the delivery of what it handed to the frame worker (nothing yet)
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();       // the delivery of what it handed to the frame worker (nothing yet)
     TestEqual(TEXT("[vis] frame 0 is still in the generator: nothing emitted yet"), Fake->Records.Num(), 0);
 
     Dvs->FOVAngle = 100.0f;
     const FSensorTimingInfo Capture1 = Stamped(1, 1500000000);
     TestTrue(TEXT("precondition: the two captures have different cameras"),
         Capture0.CameraIntrinsics->Fx != Capture1.CameraIntrinsics->Fx);
-    Dvs->RecordFrameSettingsForTest(1);
+    Dvs->GetFramePipelineForTest().RecordFrame(1);
     Dvs->ProcessCapturedData(Capture1);
-    Dvs->FlushFrameWorkerForTest();       // the delivery of frame 0's batch
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();       // the delivery of frame 0's batch
     {
         // Frame 0: the session's first window is [this, this], with no events.
         FSensorTimingInfo Frame0 = Capture0;
@@ -2994,7 +2994,7 @@ bool FRSSinkDVSFrameRecordsTest::RunTest(const FString& Parameters)
 
     // Frame 1 comes back at the session-end flush: its window starts at frame 0's render.
     Dvs->ExportFlushedBatches(/*bAtSessionEnd*/ false);
-    Dvs->FlushFrameWorkerForTest();
+    Dvs->GetFramePipelineForTest().FlushFrameWorker();
     {
         FSensorTimingInfo Frame1 = Capture1;
         Frame1.CaptureStartNs = Capture0.CaptureEndNs;
@@ -3033,13 +3033,13 @@ bool FRSSinkDVSFrameRecordsTest::RunTest(const FString& Parameters)
         const FSensorTimingInfo Capture2 = Stamped(2, 2000000000);
         // What ProcessCapturedData does with the source RGB it exported at the capture: under
         // -nullrhi its own readback of the render target yields nothing.
-        Dvs->RecordFrameSettingsForTest(2);
+        Dvs->GetFramePipelineForTest().RecordFrame(2);
         Dvs->RecordDvsFrameSettings(Capture2);
         TArray<FLinearColor> Pixels = Hdr;
         Dvs->EmitCaptureOutputs(Capture2, Dvs->PreviousRenderNs, &Pixels);
         Dvs->ProcessCapturedData(Capture2);
         Dvs->ExportFlushedBatches(/*bAtSessionEnd*/ false);
-        Dvs->FlushFrameWorkerForTest();
+        Dvs->GetFramePipelineForTest().FlushFrameWorker();
 
         TestEqual(TEXT("[fake+files] three image records: two source RGB, one visualization"), ImagesOf(Fake->Records).Num(), 3);
         const FSensorOutputRecord* Meta = FindChannel(Fake->Records, *Dvs->GetCommonSettings().MetadataSubfolder);
@@ -3288,12 +3288,12 @@ bool FRSSinkImageRecordsCarryIntrinsicsTest::RunTest(const FString& Parameters)
         TArray<FLinearColor> ClassPass;
         ClassPass.Init(FLinearColor(7.0f / 255.0f, 0.0f, 0.0f, 1.0f), W * H);
         const FSensorTimingInfo Timing = Stamped(Seg, 1, 1000);
-        Seg->RecordFrameSettingsForTest(1);   // what the frame's capture records
-        FCameraFrameOutput Output;
+        Seg->GetFramePipelineForTest().RecordFrame(1);   // what the frame's capture records
+        FSensorFrameOutput Output;
         if (TestTrue(TEXT("[seg] the frame was computed"),
             Seg->ComputeCapturedFrameForTest(1, Timing, RealisticSensorsTests::MakeHdr16ReadbackFrame(ClassPass, W, H), Output)))
         {
-            Seg->DeliverCapturedFrameForTest(1, MoveTemp(Output));
+            Seg->GetFramePipelineForTest().DeliverCapturedFrameForTest(1, MoveTemp(Output));
         }
         TestEqual(TEXT("[seg] three image records"), Fake->Records.Num(), 3);
         Check(TEXT("seg"), Seg, W, H, /*bExpectPinhole*/ true);
@@ -3356,6 +3356,7 @@ bool FRSCameraRecordCaptureTimeIntrinsicsTest::RunTest(const FString& Parameters
     S->FOVAngle = 90.0f;
     S->FakeQueue.Entries[0].bComplete = true;   // frame 0 lands
     S->PerformCapture(MakeTiming(1, 2000));     // captures frame 1 at 90 degrees, exports frame 0
+    S->GetFramePipelineForTest().FlushFrameWorker();   // delivered now, as the next capture would
 
     const FSensorOutputRecord* Zero = ImageOfFrame(0);
     if (TestNotNull(TEXT("frame 0 was exported after the change"), Zero)
@@ -3370,6 +3371,7 @@ bool FRSCameraRecordCaptureTimeIntrinsicsTest::RunTest(const FString& Parameters
     S->ProjectionType = ECameraProjectionMode::Orthographic;
     S->FakeQueue.Entries.Last().bComplete = true;   // frame 1 lands
     S->PerformCapture(MakeTiming(2, 3000));         // captures frame 2 orthographic, exports frame 1
+    S->GetFramePipelineForTest().FlushFrameWorker();
 
     const FSensorOutputRecord* One = ImageOfFrame(1);
     if (TestNotNull(TEXT("frame 1 was exported after the projection change"), One)
@@ -3382,6 +3384,7 @@ bool FRSCameraRecordCaptureTimeIntrinsicsTest::RunTest(const FString& Parameters
     // ...and frame 2, captured after it, is orthographic.
     S->FakeQueue.Entries.Last().bComplete = true;   // frame 2 lands
     S->PerformCapture(MakeTiming(3, 4000));
+    S->GetFramePipelineForTest().FlushFrameWorker();
     const FSensorOutputRecord* Two = ImageOfFrame(2);
     TestTrue(TEXT("frame 2, captured orthographic, says so"), Two && Two->CameraIntrinsics.IsSet()
         && Two->CameraIntrinsics->Projection == ESensorCameraProjection::Orthographic && !Two->CameraIntrinsics->IsPinhole());

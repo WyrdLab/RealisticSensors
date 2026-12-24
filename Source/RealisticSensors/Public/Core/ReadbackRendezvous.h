@@ -142,7 +142,7 @@ public:
     {
         /** Exported (counted in FramesExported and FramesComplete, its channels' misses counted). */
         Exported,
-        /** REFUSED (UCameraSensorBase: no capture-time settings held for it; or, for a sensor on the frame worker, the
+        /** REFUSED (FSensorFramePipeline: no capture-time settings held for it, the sensor's own copy missing, or the
          *  frame not computed: a gather not overridden, a submit refused): not counted as exported
          *  (FStats::FramesRefusedAtExport), so it shows as `frames_unaccounted` and in LostAnything, like any lost
          *  frame. */
@@ -198,8 +198,8 @@ public:
         int64 FramesRefusedAtExport = 0;
         /** Frames dropped whole by the session's Drop backlog policy (ESensorBacklogPolicy) before they were computed:
          *  a frame its export answered DroppedByPolicy, or NoteDroppedByPolicy. Not a readback queue's drop, not a
-         *  loss: not in FramesUnaccounted, not in LostAnything. Not a key of StatsToJson: the camera base writes it as
-         *  `frames_dropped_by_policy` for a sensor on the frame worker (UCameraSensorBase::SessionStatsToJson). */
+         *  loss: not in FramesUnaccounted, not in LostAnything. Not a key of StatsToJson: the pipeline writes it as
+         *  `frames_dropped_by_policy` (FSensorFramePipeline::SessionStatsToJson). */
         int64 FramesDroppedByPolicy = 0;
         int32 MaxFramesExportedInOneTick = 0;
         /** What the export queue did to the files this sensor submitted (RS ADR-0041): a frame

@@ -56,7 +56,7 @@
 /** Calls the sensor's private ComputeFrame on an input built from public pieces. */
 struct FRSSegInPlaceTestAccess
 {
-    static FCameraFrameOutput Compute(const FSegCapturedFrame& Captured, bool bVisualize, FIntPoint Raster,
+    static FSensorFrameOutput Compute(const FSegCapturedFrame& Captured, bool bVisualize, FIntPoint Raster,
         const FSensorReadbackFrame& ClassPass, const FSensorReadbackFrame* InstancePass)
     {
         USemanticSegmentationSensor::FSegFrameInput In;
@@ -238,7 +238,7 @@ namespace
 
     /** Whether Got equals Want: the records' count, order, channels, encodings and pixels, and the live view. Each
      *  difference is an error naming Case; the first differing pixel of a record is named. */
-    bool SameAsReference(FAutomationTestBase& T, const FString& Case, const FCameraFrameOutput& Got, const FRefOutput& Want)
+    bool SameAsReference(FAutomationTestBase& T, const FString& Case, const FSensorFrameOutput& Got, const FRefOutput& Want)
     {
         bool bSame = true;
         if (Got.Records.Num() != Want.Records.Num())
@@ -248,7 +248,7 @@ namespace
         }
         for (int32 r = 0; r < FMath::Min(Got.Records.Num(), Want.Records.Num()); ++r)
         {
-            const FCameraFrameRecord& G = Got.Records[r];
+            const FSensorFrameRecord& G = Got.Records[r];
             const FRefRecord& W = Want.Records[r];
             if (G.Channel != W.Channel || G.Encoding != W.Encoding || G.Payload->GetKind() != ESensorRecordKind::LdrImage)
             {
@@ -428,7 +428,7 @@ bool FRSSegInPlaceEveryHalfTest::RunTest(const FString& Parameters)
         Rgba[1] = static_cast<uint16>(Mix(i));
         Rgba[2] = static_cast<uint16>(Mix(i) >> 16);
     });
-    const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, false, FIntPoint(256, 256), ClassPass, nullptr);
+    const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, false, FIntPoint(256, 256), ClassPass, nullptr);
     const FRefOutput Want = RefCompute(Captured, false, ClassPass, nullptr);
     TestEqual(TEXT("precondition: the reference makes the class-id image"), Want.Records.Num(), 1);
 
@@ -467,7 +467,7 @@ bool FRSSegInPlaceHdr32fEdgesTest::RunTest(const FString& Parameters)
     {
         return FLinearColor(Edges[i], 0.25f, 0.5f, 1.0f);
     });
-    const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, false, FIntPoint(Edges.Num(), 1), ClassPass, nullptr);
+    const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, false, FIntPoint(Edges.Num(), 1), ClassPass, nullptr);
     const FRefOutput Want = RefCompute(Captured, false, ClassPass, nullptr);
     TestEqual(TEXT("precondition: the reference makes the class-id image"), Want.Records.Num(), 1);
     if (Got.Records.Num() == 1 && Got.Records[0].Payload->GetLdr().Num() == Edges.Num())
@@ -568,7 +568,7 @@ bool FRSSegInPlaceWholeFrameTest::RunTest(const FString& Parameters)
                         const FString Case = FString::Printf(TEXT("%dx%d, class %s, colorized %d, class id %d, instance %d"),
                             Raster.X, Raster.Y, ClassPass == &Class16 ? TEXT("16f") : TEXT("32f"), static_cast<int32>(Colorized),
                             bClassId ? 1 : 0, static_cast<int32>(Instance));
-                        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
+                        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
                         const FRefOutput Want = RefCompute(Captured, bVisualize, *ClassPass, InstancePass);
                         ++Cases;
                         Failed += SameAsReference(*this, Case, Got, Want) ? 0 : 1;
@@ -579,7 +579,7 @@ bool FRSSegInPlaceWholeFrameTest::RunTest(const FString& Parameters)
                         }
                         if (Got.Visualization.IsValid())
                         {
-                            const FCameraFrameRecord* ColorRec = Got.Records.FindByPredicate([](const FCameraFrameRecord& R)
+                            const FSensorFrameRecord* ColorRec = Got.Records.FindByPredicate([](const FSensorFrameRecord& R)
                                 { return R.Channel == TEXT("raw_colorized"); });
                             TestTrue(FString::Printf(TEXT("[%s] the live view shares the colorized output's payload"), *Case),
                                 !ColorRec || Got.Visualization.Get() == &ColorRec->Payload.Get());
@@ -672,7 +672,7 @@ bool FRSSegInPlaceUnderPoisonTest::RunTest(const FString& Parameters)
                     ++Cases;
                     {
                         RealisticSensorsTests::FScopedRecycler Empty;
-                        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
+                        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
                         Failed += SameAsReference(*this, Case + TEXT(", recycler empty"), Got, Want) ? 0 : 1;
                     }
                     {
@@ -680,7 +680,7 @@ bool FRSSegInPlaceUnderPoisonTest::RunTest(const FString& Parameters)
                         if (!TestTrue(TEXT("precondition: rs.Debug.PoisonRecycledArrays exists"), Poisoned.bPoisonFound)) { return false; }
                         RealisticSensorsTests::PreloadRecycler<FColor>(N, 4);   // every image
                         RealisticSensorsTests::PreloadRecycler<uint8>(N, 2);    // byte arrays (no image of this frame takes one)
-                        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
+                        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, bVisualize, Raster, *ClassPass, InstancePass);
                         const int64 CaseReused = RS::RecycledArrays::GetStats().TakesReused;
                         Failed += SameAsReference(*this, Case + TEXT(", recycler poisoned"), Got, Want) ? 0 : 1;
                         if ((Want.Records.Num() > 0 || Want.bVisualization) && CaseReused == 0)
@@ -756,7 +756,7 @@ bool FRSSegInPlaceRefusedInputsTest::RunTest(const FString& Parameters)
                 const FString Case = FString::Printf(TEXT("class pass %s, draws %d, live view %d"), C.Name,
                     Frame->Settings.InstanceDraws, bVisualize ? 1 : 0);
                 const FSensorReadbackFrame* Second = Frame->Settings.InstanceDraws == 2 ? &GoodInstance : nullptr;
-                const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(*Frame, bVisualize,
+                const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(*Frame, bVisualize,
                     FIntPoint(C.Frame.Width, C.Frame.Height), C.Frame, Second);
                 const FRefOutput Want = RefCompute(*Frame, bVisualize, C.Frame, Second);
                 TestTrue(FString::Printf(TEXT("[%s] precondition: the reference makes nothing"), *Case), Want.Records.Num() == 0 && !Want.bVisualization);
@@ -769,7 +769,7 @@ bool FRSSegInPlaceRefusedInputsTest::RunTest(const FString& Parameters)
     for (const FSegCapturedFrame* Frame : { &Captured, &AtRest })
     {
         const FSensorReadbackFrame* Second = Frame->Settings.InstanceDraws == 2 ? &GoodInstance : nullptr;
-        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(*Frame, true, FIntPoint(8, 4), Good, Second);
+        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(*Frame, true, FIntPoint(8, 4), Good, Second);
         TestTrue(FString::Printf(TEXT("[a good class pass, draws %d] images made"), Frame->Settings.InstanceDraws), Got.Records.Num() > 0);
         SameAsReference(*this, FString::Printf(TEXT("a good class pass, draws %d"), Frame->Settings.InstanceDraws), Got,
             RefCompute(*Frame, true, Good, Second));
@@ -780,7 +780,7 @@ bool FRSSegInPlaceRefusedInputsTest::RunTest(const FString& Parameters)
     for (const FRefusedCase& C : Refused)
     {
         const FString Case = FString::Printf(TEXT("second picture %s"), C.Name);
-        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, true, FIntPoint(8, 4), Good, &C.Frame);
+        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, true, FIntPoint(8, 4), Good, &C.Frame);
         const FRefOutput Want = RefCompute(Captured, true, Good, &C.Frame);
         TestTrue(FString::Printf(TEXT("[%s] precondition: the reference makes nothing"), *Case), Want.Records.Num() == 0 && !Want.bVisualization);
         TestTrue(FString::Printf(TEXT("[%s] nothing made"), *Case), Got.Records.Num() == 0 && !Got.Visualization.IsValid());
@@ -788,7 +788,7 @@ bool FRSSegInPlaceRefusedInputsTest::RunTest(const FString& Parameters)
     }
     // ...and the good second picture beside it makes every image (the check above is not vacuous).
     {
-        const FCameraFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, true, FIntPoint(8, 4), Good, &GoodInstance);
+        const FSensorFrameOutput Got = FRSSegInPlaceTestAccess::Compute(Captured, true, FIntPoint(8, 4), Good, &GoodInstance);
         const FRefOutput Want = RefCompute(Captured, true, Good, &GoodInstance);
         TestEqual(TEXT("[a good second picture] the reference makes the three images"), Want.Records.Num(), 3);
         SameAsReference(*this, TEXT("a good second picture"), Got, Want);

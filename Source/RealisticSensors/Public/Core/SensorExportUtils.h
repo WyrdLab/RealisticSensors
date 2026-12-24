@@ -51,10 +51,12 @@
 //
 // USAGE EXAMPLES:
 //   // An image is not written from here by a sensor: the sensor emits a record and the file
-//   // sink writes it (FSensorOutput::EmitFrameImage; UCameraSensorBase::EmitImageChannel):
-//   TArray<FColor> Pixels = ...;
-//   EmitImageChannel(TimingInfo, "rgb", "png", MoveTemp(Pixels), ESensorPixelEncoding::Bgra8Color,
-//       EImageExportFormat::PNG, 90);
+//   // sink writes it (a frame's computing fills an FSensorFrameRecord, which FSensorFramePipeline
+//   // hands to FSensorOutput::EmitFrameImage at the frame's delivery):
+//   FSensorFrameRecord& Image = Output.Records.Emplace_GetRef(FSensorPayload::MakeLdr(MoveTemp(Pixels)));
+//   Image.Channel = "rgb";
+//   Image.Extension = "png";
+//   Image.Encoding = ESensorPixelEncoding::Bgra8Color;
 //   
 //   // JSON metadata is a record too (the bases emit it: ISensorInterface::ExportFrameMetadata):
 //   FSensorOutput::Emit(*this, FSensorOutput::MakeFrameRecord(*this, TimingInfo, "metadata", "json",

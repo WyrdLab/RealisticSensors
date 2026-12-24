@@ -126,9 +126,9 @@ struct FRSExportQueueTestAccess
     }
     static FString DvsEventFile(UDVSSensor* Dvs, EDVSOutputType Type, const TCHAR* Subfolder, const FDVSEventBatch& Batch)
     {
-        const FCameraFrameRecord Record = UDVSSensor::MakeEventFileRecord(Type, Subfolder,
+        const FSensorFrameRecord Record = UDVSSensor::MakeEventFileRecord(Type, Subfolder,
             MakeShared<const FDVSEventBatch, ESPMode::ThreadSafe>(Batch));
-        const FCameraFrameSettings Settings = Dvs->MakeFrameSettings();
+        const FSensorFrameSettings Settings = Dvs->MakeFrameSettings();
         return FSensorOutput::EmitFrameData(Settings.Identity, Settings.Target, BatchTiming(Batch), Record.Channel,
             Record.Extension, Record.Payload, Record.DataEncoding);
     }

@@ -1,18 +1,22 @@
-// The checks every camera sensor on the frame worker passes the same way (RS ADR-0049): its frames computed by a pool
+// The checks every sensor on the shared frame pipeline passes the same way (RS ADR-0049): its frames computed by a pool
 // thread and delivered at its next capture change nothing but WHEN a frame's records reach the sinks. Each is a template
 // over a KIT, what differs between the sensors, and is run as one automation test per sensor
-// (Tests/DepthFlowOnWorkerTests.cpp, Tests/ThermalOnWorkerTests.cpp, whose headers say what each check pins).
+// (Tests/DepthFlowOnWorkerTests.cpp, Tests/ThermalOnWorkerTests.cpp, Tests/FramePipelineTests.cpp, whose headers say what
+// each check pins).
 //
 // A kit gives:
-//   FSensor          the sensor, with FTestQueuedCapture's seams as `Queued` (TestPolledSensors.h), GetRendezvous() and
-//                    HoldsOwnCopy(Frame)
+//   FSensor          the sensor, with FTestQueuedCapture's seams as `Queued` (TestPolledSensors.h), GetRendezvous(),
+//                    GetFramePipelineForTest() and HoldsOwnCopy(Frame). A camera sensor, or a USensorBase
 //   Name()           its folder; NoCopyError() what its gather logs for frame 1 without the sensor's own copy
-//   Configure(S)     its settings before the initialization: at least the outputs "raw_colorized" (first; the live
-//                    view's very pixels, with pixel 0 apart from the rest) and "raw"; DropColorized(S) removes the first
+//   Configure(S)     its settings before the initialization (a sensor that is no camera: its raster too)
+// and for LiveViewSamePixels and UnderPoisonedRecycler, which are a camera sensor's alone:
+//   Configure(S)     at least the outputs "raw_colorized" (first; the live view's very pixels, with pixel 0 apart from
+//                    the rest) and "raw"; DropColorized(S) removes the first
 //   AllOutputs(S)    every output type, for the recycler check, and how many whole-picture arrays of each type that
 //                    frame takes at most (LdrArrays, HdrArrays, FloatArrays)
 #pragma once
 
+#include <type_traits>
 #include "CoreMinimal.h"
 #include "Async/Async.h"
 #include "Core/SensorAsyncReadback.h"
@@ -70,27 +74,32 @@ namespace OnWorkerChecks
         Common.bExportConfigMetadata = false;
         Common.bExportFrameMetadata = true;
         Common.MetadataSubfolder = TEXT("metadata");
-        S->ImageWidth = Width;
-        S->ImageHeight = Height;
-        S->bEnableVisualizationRT = bLiveView;
+        if constexpr (std::is_base_of_v<UCameraSensorBase, typename Kit::FSensor>)
+        {
+            S->ImageWidth = Width;
+            S->ImageHeight = Height;
+            S->bEnableVisualizationRT = bLiveView;
+        }
         Kit::Configure(*S);
         Fx.HostActor->AddInstanceComponent(S);
         S->RegisterComponent();
         if (Mode == ESensorControlMode::Manual)
         {
-            static_cast<UCameraSensorBase*>(S)->InitializeSensor();   // public on the base; the flow sensor's is not
+            static_cast<ISensorInterface*>(S)->InitializeSensor();   // public there; the flow sensor's is not
         }
         return S;
     }
 
-    inline bool Ready(FAutomationTestBase& Test, const UCameraSensorBase& S)
+    template <typename SensorType>
+    bool Ready(FAutomationTestBase& Test, const SensorType& S)
     {
-        return Test.TestTrue(TEXT("precondition: initialized, with a frame worker"), S.IsInitialized() && S.GetFrameWorkerForTest());
+        return Test.TestTrue(TEXT("precondition: initialized, with a frame worker"), S.IsInitialized() && S.GetFramePipelineForTest().GetFrameWorkerForTest());
     }
 
-    inline bool WaitComputed(const UCameraSensorBase& S)
+    template <typename SensorType>
+    bool WaitComputed(const SensorType& S)
     {
-        const FSensorFrameWorker* Worker = S.GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = S.GetFramePipelineForTest().GetFrameWorkerForTest();
         return Worker && FRSFrameWorkerTestAccess::WaitUntilAllFinished(*Worker, SafetySeconds);
     }
 
@@ -165,7 +174,7 @@ namespace OnWorkerChecks
         for (int64 Frame = 0; Frame < 8; ++Frame) { S.PerformCapture(Timing(Frame)); }
         for (int64 Frame = 0; Frame < 8; ++Frame) { S.Queued.Land(Frame); }
         S.PerformCapture(Timing(8));
-        return S.GetFrameWorkerForTest()->NumInFlight() == 8 && S.Queued.Gathered.Num() == 8;
+        return S.GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight() == 8 && S.Queued.Gathered.Num() == 8;
     }
 
     template <typename Kit>
@@ -208,7 +217,7 @@ namespace OnWorkerChecks
         S->Queued.bSynchronousFlushLands = true;
         S->PerformCapture(Timing(0, /*bSynchronous*/ true));
         Test.TestEqual(TEXT("the synchronous frame is out, whole, when the capture returns"), FrameRecords(*Fake), WholeFrames(*S, { 0 }));
-        Test.TestEqual(TEXT("nothing is left in the worker"), S->GetFrameWorkerForTest()->NumInFlight(), 0);
+        Test.TestEqual(TEXT("nothing is left in the worker"), S->GetFramePipelineForTest().GetFrameWorkerForTest()->NumInFlight(), 0);
         return true;
     }
 
@@ -285,7 +294,7 @@ namespace OnWorkerChecks
         // Frame 8's gather finds the worker full: the game thread waits for frame 0, which a helper lets go once it sees
         // the wait, or after SafetySeconds, so a broken run fails instead of hanging.
         S->Queued.Land(8);
-        const FSensorFrameWorker* Worker = S->GetFrameWorkerForTest();
+        const FSensorFrameWorker* Worker = S->GetFramePipelineForTest().GetFrameWorkerForTest();
         FRSFrameWorkerGateRef InCapture = MakeShared<FRSFrameWorkerGate, ESPMode::ThreadSafe>();
         TFuture<bool> Opener = Async(EAsyncExecution::Thread, [Worker, Gate = S->Queued.HoldRelease, InCapture]()
         {
@@ -302,7 +311,7 @@ namespace OnWorkerChecks
         InCapture->Open();
         S->PerformCapture(Timing(9));
         Test.TestTrue(TEXT("the gather waited for the oldest frame"), Opener.Get());
-        Test.TestEqual(TEXT("one wait counted"), S->GetFrameWorkerWaitStats().Waits, int64(1));
+        Test.TestEqual(TEXT("one wait counted"), S->GetFramePipelineForTest().GetFrameWorkerWaitStats().Waits, int64(1));
 
         S->Queued.Land(9);
         S->OnRecordingSessionEnded();
@@ -331,9 +340,9 @@ namespace OnWorkerChecks
         S->PerformCapture(Timing(9));   // decides frame 8 while the worker is full
         Test.TestEqual(TEXT("frame 8 was not gathered"), S->Queued.Gathered.Num(), 8);
         Test.TestEqual(TEXT("counted as dropped by the policy"), S->GetRendezvous().GetStats().FramesDroppedByPolicy, int64(1));
-        Test.TestFalse(TEXT("the base's capture-time copy of frame 8 is released"), S->HoldsCapturedFrameSettingsForTest(8));
+        Test.TestFalse(TEXT("the pipeline's capture-time copy of frame 8 is released"), S->GetFramePipelineForTest().HoldsFrameSettingsForTest(8));
         Test.TestFalse(TEXT("...and the sensor's own"), S->HoldsOwnCopy(8));
-        Test.TestTrue(TEXT("frame 9, captured and not decided, keeps both"), S->HoldsCapturedFrameSettingsForTest(9) && S->HoldsOwnCopy(9));
+        Test.TestTrue(TEXT("frame 9, captured and not decided, keeps both"), S->GetFramePipelineForTest().HoldsFrameSettingsForTest(9) && S->HoldsOwnCopy(9));
 
         S->Queued.HoldRelease->Open();
         if (!Test.TestTrue(TEXT("the held frames finished"), WaitComputed(*S))) { return false; }
@@ -391,7 +400,7 @@ namespace OnWorkerChecks
         S->PerformCapture(Timing(0));
         S->Queued.Land(0);
         S->PerformCapture(Timing(1));   // gathers frame 0
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         const FSensorOutputRecord* Colorized = Find(*Fake, 0, TEXT("raw_colorized"));
         if (!Test.TestNotNull(TEXT("frame 0's colorized image"), Colorized)
             || !Test.TestEqual(TEXT("frame 0's delivery uploaded the live view once"), S->Queued.Uploaded.Num(), 1)) { return false; }
@@ -404,9 +413,9 @@ namespace OnWorkerChecks
         S->Queued.Land(1);
         S->Queued.Land(2);
         S->PerformCapture(Timing(3));
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         S->PerformCapture(Timing(4));
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         Test.TestNull(TEXT("precondition: frame 2 has no colorized image"), Find(*Fake, 2, TEXT("raw_colorized")));
         Test.TestNotNull(TEXT("precondition: frame 2 was delivered"), Find(*Fake, 2, TEXT("raw")));
         if (Test.TestEqual(TEXT("frames 1 and 2 uploaded the live view too"), S->Queued.Uploaded.Num(), 3))
@@ -417,7 +426,7 @@ namespace OnWorkerChecks
         S->bEnableVisualizationRT = false;
         S->Queued.Land(3);
         S->PerformCapture(Timing(5));
-        S->FlushFrameWorkerForTest();
+        S->GetFramePipelineForTest().FlushFrameWorker();
         Test.TestNotNull(TEXT("frame 3 was delivered"), Find(*Fake, 3, TEXT("raw")));
         Test.TestEqual(TEXT("...and uploaded nothing: the live view is off"), S->Queued.Uploaded.Num(), 3);
         return true;

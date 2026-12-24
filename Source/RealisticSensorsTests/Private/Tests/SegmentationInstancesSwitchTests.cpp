@@ -93,7 +93,7 @@ namespace
     {
         Seg->Land(Frame);
         Seg->PerformCapture(SwitchTiming(Next));
-        Seg->FlushFrameWorkerForTest();
+        Seg->GetFramePipelineForTest().FlushFrameWorker();
     }
 
     /** The sidecar records named Stem (instance_map, sensor_config) in Sink, in arrival order. */

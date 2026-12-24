@@ -1103,7 +1103,7 @@ protected:
 
     /** Material mode: the (eps, T) pass is the frame, the id pass its "material_type"
      *  companion. Stencil mode: the base image. */
-    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override;
+    virtual void GatherReadbackSlots(TArray<FReadbackQueueSlot>& Out) const override;
     virtual bool EnqueuesBaseReadback() const override;
     virtual bool DrawsPostProcessMaterialData() const override;
     /** True in both modes: neither image carries anything from an earlier frame (the definition
@@ -1125,8 +1125,6 @@ protected:
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo,
         FSensorMetadataBuilder& Builder) const override;
 
-    /** Thermal frames are computed on the frame worker, in both source modes. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
     /** Record the sensor's settings for this frame (CapturedFrames), after the base's. PrepareCapture and CapturePasses
      *  write the world's part into the same entry. */
     virtual void RecordFrameSettings(int64 Frame) override;
@@ -1134,7 +1132,7 @@ protected:
     virtual void ReleaseFrameSettings(int64 Frame) override;
     /** Take the frame's capture-time copy, poll its passes raw (the bytes handed over, nothing converted here), and hand
      *  back RS::Thermal::ComputeFrame over them. A frame with no copy is refused (an Error). */
-    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute) override;
     /** Material mode: the thermal pass's landed bytes for exactly this frame. Virtual for the tests alone, as
      *  PollAsyncRawFrameForFrame, which stencil mode polls (under -nullrhi a test sensor makes the pixels).
      *  @param Frame          The frame number.
@@ -1153,12 +1151,12 @@ protected:
      *  @return true when the frame's pass was there. */
     virtual bool PollMaterialIdPassForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo);
     /** The base's metadata step, with the frame's own RS::Thermal::FFrameResult for PopulateFrameMetadata. */
-    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
     /** The Blueprint statistics and the stage times of the delivered frame. */
-    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override;
+    virtual void OnFrameDelivered(const FSensorFrameOutput& Output) override;
 
     /** Each frame captured and not yet gathered, with its copy, as the base keeps its own
-     *  (UCameraSensorBase::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
+     *  (FSensorFramePipeline::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
      *  round again after a readback reset is re-captured, which replaces its entry. */
     TCapturedFrameStore<FThermalFrameSettings> CapturedFrames{2 * FSensorAsyncReadback::MaxPendingRequests};
 

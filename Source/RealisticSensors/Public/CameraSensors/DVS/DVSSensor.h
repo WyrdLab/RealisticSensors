@@ -9,7 +9,7 @@
 
 class UDVSSensorPreset;
 
-/** What a DVS frame's export reads of the sensor beyond the base's FCameraFrameSettings, copied when the frame is
+/** What a DVS frame's export reads of the sensor beyond the base's FSensorFrameSettings, copied when the frame is
  *  captured (UDVSSensor::ProcessCapturedData) and read by the frame's two export steps, captures later: its source
  *  RGB when the readback lands (Find), then its batch when the generator hands it back (Take). A setting changed
  *  while the frame is in flight applies from the frame captured after the change (testbed perf 3d, decision 3).
@@ -30,9 +30,9 @@ struct FDVSFrameSettings
 };
 
 /** One step of a DVS frame computed on the frame worker (testbed perf 3d step 6), as its delivery reads it
- *  (FCameraFrameOutput::Extension, UDVSSensor::DeliverFrameMetadata): the frame's source RGB, or its batch. A frame's
+ *  (FSensorFrameOutput::Extension, UDVSSensor::DeliverFrameMetadata): the frame's source RGB, or its batch. A frame's
  *  source RGB step is submitted before its batch step, so it is delivered before it. Plain values. */
-struct FDVSFrameStep : FCameraFrameExtension
+struct FDVSFrameStep : FSensorFrameExtension
 {
     enum class EKind : uint8
     {
@@ -89,11 +89,6 @@ public:
     // ========================================================================
 
     virtual ESensorType GetSensorType() const override { return ESensorType::DVSCamera; }
-    /** The DVS's per-pixel work runs on the camera base's frame worker (testbed perf 3d step 6): the source RGB's
-     *  read (an RGBA32f frame where it landed, an RGBA16f one widened), auto-exposure and tonemap, the event
-     *  visualization, the batch's counts and records.
-     *  @return true. */
-    virtual bool ComputesFramesOnWorker() const override { return true; }
     virtual void ProcessCapturedData(const FSensorTimingInfo& TimingInfo) override;
     virtual void OnRenderTargetCreated() override;
     virtual ETextureRenderTargetFormat GetRenderTargetFormat() const override;
@@ -288,7 +283,7 @@ protected:
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, FSensorMetadataBuilder& Builder) const override;
     /** A delivered step of a frame (FDVSFrameStep): its source RGB's output_files entries are kept for its batch; its
      *  batch writes the frame's metadata, those entries first. */
-    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    virtual void DeliverFrameMetadata(const FSensorFrameOutput& Output, TArray<FString>&& OutputFiles) override;
 
     /**
      * Queue this capture's source RGB readback (ProcessCapturedData, an asynchronous one). A target with no RHI
@@ -310,8 +305,8 @@ protected:
      * @param Compute   The step's computing; it owns everything it reads.
      * @return false (an Error) when the worker refused it.
      */
-    virtual bool SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FCameraFrameSettings&& Settings,
-        FCameraFrameCompute&& Compute);
+    virtual bool SubmitFrameStep(int64 Frame, FDVSFrameStep::EKind Kind, FSensorFrameSettings&& Settings,
+        FSensorFrameCompute&& Compute);
 
     // State
     TUniquePtr<IDVSEventGenerator> Generator;
@@ -354,7 +349,7 @@ protected:
     TMap<int64, TArray<FString>> PendingSourceRGBFilePaths;
 
     /** Each frame captured and not yet exported, with its DVS settings (FDVSFrameSettings; the base keeps its own
-     *  FCameraFrameSettings beside them), recorded by ProcessCapturedData. Read by the frame's source RGB
+     *  FSensorFrameSettings beside them), recorded by ProcessCapturedData. Read by the frame's source RGB
      *  (GatherSourceRgb), taken by its batch's export (ExportBatch). The capacity of the base's store (16). The
      *  frames that need an entry are the ones captured and not yet exported, well under 16: a capture waits (up to
      *  5 s, then gives up what has not landed) when SourceRgbMaxInFlight (7) source RGB are in flight, when the
@@ -449,7 +444,7 @@ private:
     /** The source RGB step's computing (a pool thread): the landed pixels read in place (RGBA32f,
      *  FPixelProcessingUtils::ViewHdr32f) or widened (RGBA16f), auto-exposure and tonemap, then one image record per
      *  SourceRGB output, sharing one payload. */
-    static FCameraFrameOutput ComputeSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSourceRgbPixels&& Pixels,
+    static FSensorFrameOutput ComputeSourceRgb(const FSensorTimingInfo& FrameTimingInfo, FSourceRgbPixels&& Pixels,
         const TArray<FDVSOutputConfig>& SourceOutputs, FIntPoint Raster);
     /** What a batch step's computing needs, gathered on the game thread (ExportBatch). */
     struct FBatchJob
@@ -477,7 +472,7 @@ private:
     };
     /** The batch step's computing (a pool thread): the visualization painted, the batch's counts, and its records in
      *  the order of its outputs (event files as deferred data records, the visualization as an image record). */
-    static FCameraFrameOutput ComputeBatch(FBatchJob&& Job);
+    static FSensorFrameOutput ComputeBatch(FBatchJob&& Job);
     /** Record what the frame's export will read of the DVS (CapturedDvsFrameSettings), from the sensor now and
      *  the capture's timing (its camera). */
     void RecordDvsFrameSettings(const FSensorTimingInfo& TimingInfo);
@@ -494,7 +489,7 @@ public:
      * @param Batch      The batch, shared read-only with the encode.
      * @return The record (DataEncoding set).
      */
-    static FCameraFrameRecord MakeEventFileRecord(EDVSOutputType Type, const FString& Subfolder,
+    static FSensorFrameRecord MakeEventFileRecord(EDVSOutputType Type, const FString& Subfolder,
         const TSharedRef<const FDVSEventBatch, ESPMode::ThreadSafe>& Batch);
 
     /**
@@ -648,7 +643,7 @@ public:
      * Under a session's Drop backlog policy, the most frames the generator may have taken whose batch is not yet handed
      * to the frame worker (CountFramesTakenAhead), the frame about to be taken included: a capture that would exceed it
      * is dropped before the generator takes it. Why 8, the readback queues' depth: each such frame holds an entry in
-     * two stores of 16 (the base's CapturedFrameSettings, CapturedDvsFrameSettings), and a dropped capture's entry is
+     * two stores of 16 (the pipeline's CapturedFrameSettings, CapturedDvsFrameSettings), and a dropped capture's entry is
      * released at its drop, so the stores hold at most these 8 plus the frames the generator lost (each kept until it
      * is the oldest of more than 16): a taken frame's copy is pushed out only after 8 or more lost frames newer than
      * it. It counts READY batches too, which both generators' own limits leave uncapped (GPU: requests not yet

@@ -60,14 +60,14 @@ bool FRSCameraSensorPrepareAfterRoomTest::RunTest(const FString& Parameters)
     for (int64 F = 0; F < N; ++F)
     {
         S->FakeQueue.Add(F, /*bLanded*/ true);
-        S->RecordFrameSettingsForTest(F);
+        S->GetFramePipelineForTest().RecordFrame(F);
     }
 
     FSensorTimingInfo Timing;
     Timing.FrameNumber = N;
     S->PerformCapture(Timing);
 
-    TestTrue(TEXT("room-making exported the older frames first"), S->Exported.Num() > 0 && S->Exported[0] == 0);
+    TestTrue(TEXT("room-making exported the older frames first"), S->Gathered.Num() > 0 && S->Gathered[0] == 0);
     TestEqual(TEXT("frame N's passes rendered with frame N's state, not an exported frame's"),
               S->RenderedWithEnvironment.FindRef(N), N);
     return true;
@@ -97,7 +97,7 @@ bool FRSCameraSensorBaseReadbackSlotTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("before init: no slot (no queue yet)"), Plain->ReadbackSlots().Num(), 0);
     Plain->InitializeSensor();
     if (!Plain->IsInitialized()) { AddError(TEXT("the plain camera sensor did not initialize")); return false; }
-    const TArray<FCameraReadbackSlot> Slots = Plain->ReadbackSlots();
+    const TArray<FReadbackQueueSlot> Slots = Plain->ReadbackSlots();
     if (TestEqual(TEXT("an initialized camera sensor has exactly its base readback slot"), Slots.Num(), 1))
     {
         TestNotNull(TEXT("...backed by a queue"), Slots[0].Queue);

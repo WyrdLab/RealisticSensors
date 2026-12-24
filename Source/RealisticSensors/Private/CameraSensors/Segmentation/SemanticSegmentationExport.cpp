@@ -526,7 +526,7 @@ bool USemanticSegmentationSensor::PollInstancePassForFrame(int64 Frame, FSensorR
         FSensorAsyncReadback::EFramePollVerdict::Matched;
 }
 
-bool USemanticSegmentationSensor::GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute)
+bool USemanticSegmentationSensor::GatherFrame(const FReadbackFrame& Frame, FSensorFrameCompute& OutCompute)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Seg_GatherFrame);
     FSegFrameInput In;
@@ -597,10 +597,10 @@ bool USemanticSegmentationSensor::GatherFrame(const FReadbackFrame& Frame, FCame
     return true;
 }
 
-FCameraFrameOutput USemanticSegmentationSensor::ComputeFrame(FSegFrameInput&& In)
+FSensorFrameOutput USemanticSegmentationSensor::ComputeFrame(FSegFrameInput&& In)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Seg_ComputeFrame);
-    FCameraFrameOutput Out;
+    FSensorFrameOutput Out;
     Out.Timing = MoveTemp(In.Timing);
     const FSegFrameTables& Tables = In.Captured.Tables;
     const FSegFrameSettings& FrameSettings = In.Captured.Settings;
@@ -682,7 +682,7 @@ FCameraFrameOutput USemanticSegmentationSensor::ComputeFrame(FSegFrameInput&& In
     }
 
     // The frame's images in the order of its capture-time outputs, each emitted at delivery with the frame's
-    // capture-time identity and sink list (the base's FCameraFrameSettings): a frame goes wholly to the list it was
+    // capture-time identity and sink list (the base's FSensorFrameSettings): a frame goes wholly to the list it was
     // captured under, images and metadata alike. One payload per output TYPE, made at the first output of that type
     // and shared by every other (a payload is immutable; the sinks share it), and by the live view.
     TRACE_CPUPROFILER_EVENT_SCOPE(RS_Seg_PackOutputs);
@@ -732,7 +732,7 @@ FCameraFrameOutput USemanticSegmentationSensor::ComputeFrame(FSegFrameInput&& In
             Payload = &Payloads.Add(OutputConfig.OutputType, FSensorPayload::MakeLdr(MoveTemp(*SourcePixels)));
         }
 
-        FCameraFrameRecord& Image = Out.Records.Emplace_GetRef(*Payload);
+        FSensorFrameRecord& Image = Out.Records.Emplace_GetRef(*Payload);
         Image.Channel = OutputConfig.Subfolder;
         Image.Extension = OutputConfig.GetExtension();
         Image.Encoding = Encoding;
@@ -757,7 +757,7 @@ FCameraFrameOutput USemanticSegmentationSensor::ComputeFrame(FSegFrameInput&& In
     return Out;
 }
 
-void USemanticSegmentationSensor::OnFrameDelivered(const FCameraFrameOutput& Output)
+void USemanticSegmentationSensor::OnFrameDelivered(const FSensorFrameOutput& Output)
 {
     // NOTE: a counter of the sensor's (Blueprint reads it), on the game thread, after the frame's emits.
     FramesExported++;
@@ -854,7 +854,7 @@ ESegStencilShaders USemanticSegmentationSensor::StencilMaterialShaders() const
 }
 
 bool USemanticSegmentationSensor::ComputeCapturedFrameForTest(int64 Frame, const FSensorTimingInfo& Timing,
-    FSensorReadbackFrame&& ClassPass, FCameraFrameOutput& Out)
+    FSensorReadbackFrame&& ClassPass, FSensorFrameOutput& Out)
 {
     FSegFrameInput In;
     if (!CapturedFrames.Take(Frame, In.Captured))

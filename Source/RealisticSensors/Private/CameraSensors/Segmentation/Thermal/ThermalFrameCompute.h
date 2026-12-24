@@ -66,7 +66,7 @@ namespace RS::Thermal
 
     /** What a frame's computing found that its delivery reads: the frame metadata's `thermal_stats`, the Blueprint values
      *  and the stage times. */
-    struct FFrameResult : FCameraFrameExtension
+    struct FFrameResult : FSensorFrameExtension
     {
         /** The frame's capture-time copy, handed on by its computing. */
         FThermalFrameSettings Settings;
@@ -93,7 +93,7 @@ namespace RS::Thermal
      * @param In  The frame; consumed.
      * @return The frame's records and live view, with an FFrameResult as its Extension.
      */
-    REALISTICSENSORS_API FCameraFrameOutput ComputeFrame(FFrameInput&& In);
+    REALISTICSENSORS_API FSensorFrameOutput ComputeFrame(FFrameInput&& In);
 
     // ---- The steps the automation tests also call ----------------------------------------------------------------
 
