@@ -3877,7 +3877,20 @@ void UThermalWorldSubsystem::RegisterLevel(const FThermalLevelKey& Key,
     // between two live actors keeps the same key while the actor behind it changes, and a kept
     // pointer would answer for the old one. Removing the whole entry is the only invalidation that
     // covers the resolved actor too.
-    if (bExisted) { LevelShapeCache.Remove(Key); }
+    //
+    // KEPT for a member whose actor could not be measured and still carries the key's name: its share is the
+    // isotropic 0.25 in every pose, and a moving member is registered again every metre or so. Dropped, each move
+    // cost a walk over every actor of the world: 7.2 ms a capture for 100 moving bodies among 1,800 actors
+    // (measured 2026-12-24). One that BECOMES measurable clears its entry through NoteActorMeasurability.
+    if (bExisted)
+    {
+        const FLevelShapeCache* Kept = Key.Actor.IsNone() ? nullptr : LevelShapeCache.Find(Key);
+        const AActor* KeptActor = Kept && !Kept->bMeasured ? Kept->ResolvedActor.Get() : nullptr;
+        if (!KeptActor || RS::Thermal::MakeActorKeyNameSilent(KeptActor) != Key.Actor)
+        {
+            LevelShapeCache.Remove(Key);
+        }
+    }
 }
 
 bool UThermalWorldSubsystem::RemoveLevel(const FThermalLevelKey& Key)

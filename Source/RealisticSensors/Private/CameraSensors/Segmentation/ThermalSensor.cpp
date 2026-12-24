@@ -3993,12 +3993,12 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
         // at mint, so a vehicle that drove a kilometre would keep sampling the weather, air and
         // sky openness of its SPAWN point for the rest of the run (zone-aware env fields make that
         // a real difference, not a rounding one). Re-stamped only past a threshold because
-        // RegisterLevel drops the key's LevelShapeCache entry, and doing that every capture would
+        // RegisterLevel drops a measured key's LevelShapeCache entry, and doing that every capture would
         // cost every member an O(actors) name lookup and a re-measure per frame for nothing.
         //
-        // DEBT(perf/accuracy): a member that moves more than the threshold EVERY capture — any
-        // driving vehicle, any walking person — drops its shape-cache entry every capture and pays that O(actors)
-        // lookup plus a re-measure per frame. And the drop is also papering over a gap: the
+        // DEBT(perf/accuracy): a MEASURED member that moves more than the threshold EVERY capture — any
+        // driving vehicle — drops its shape-cache entry every capture and pays that O(actors) lookup plus a
+        // re-measure per frame (one that cannot be measured, a walking person, keeps it: RegisterLevel). And the drop is also papering over a gap: the
         // cache's signature is the SUN alone (ThermalWorldSubsystem.cpp, ComputeLevelSolarShapeFactor),
         // so a member that ROTATES IN PLACE — turning, not travelling — moves no further than the
         // threshold, keeps its entry, and keeps a stale level `m` while the MID's PatternMean is

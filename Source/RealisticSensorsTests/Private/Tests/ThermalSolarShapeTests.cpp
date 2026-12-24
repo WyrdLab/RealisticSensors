@@ -1104,6 +1104,39 @@ bool FRSThermalSolarShapeMemberUnmeasurableTest::RunTest(const FString& Paramete
     Subsys->ComputeLevelSolarShapeFactor(PlaneKey);
     TestEqual(TEXT("another actor's measurability leaves the key's kept share alone (no new measurement)"),
               Subsys->ConsumePatternMeanCost().Calls, 0);
+
+    // A member that cannot be measured keeps its share while it moves, and its probe follows it.
+    AActor* Walker = Fx.World->SpawnActor<AActor>();
+    if (!Walker) { AddError(TEXT("could not spawn the tagged body")); return false; }
+    Walker->SetRootComponent(AddSkeletal(Walker));
+    Walker->Tags.Add(FName(TEXT("RS_Name:ShapeTest_Walker")));
+    const FThermalLevelKey WalkerKey = RS::Thermal::MakeMemberKey(Pooled.Key, Walker);
+    Sensor->EnsureMemberMID(Pooled, Walker, PooledMID, FVector::UpVector, false);
+    Subsys->ComputeLevelSolarShapeFactor(WalkerKey);
+    Walker->SetActorLocation(FVector(0.0f, 5000.0f, 0.0f));
+    Sensor->FollowBranchMembers();
+    {
+        bool bMeasured = true;
+        const float M = Subsys->ComputeLevelSolarShapeFactor(WalkerKey, &bMeasured);
+        const FThermalLevel* Level = Subsys->GetLevel(WalkerKey);
+        TestTrue(TEXT("moved: a ball's 0.25 still, unmeasured"), M == RS::Thermal::IsotropicPatternMean && !bMeasured);
+        TestTrue(TEXT("moved: the level's environment probe went along"),
+                 Level && Level->EnvProbeLocation.Equals(Walker->GetActorLocation(), 1.0));
+    }
+    // Its RS_Name moves to an actor that can be measured: the kept share answered for the old actor and goes.
+    // RED (2026-12-24, RegisterLevel's name check taken out): 0.25, unmeasured, was still the answer.
+    AStaticMeshActor* Heir = SpawnMesh(Fx.World, TEXT("/Engine/BasicShapes/Plane.Plane"), FVector(1.0f),
+                                       FVector(0.0f, 9000.0f, 0.0f));
+    if (!Heir) { AddError(TEXT("could not spawn the heir")); return false; }
+    Heir->Tags = Walker->Tags;
+    Walker->Tags.Reset();
+    Subsys->RegisterLevel(WalkerKey, Mat, Heir->GetActorLocation());
+    {
+        bool bMeasured = false;
+        const float M = Subsys->ComputeLevelSolarShapeFactor(WalkerKey, &bMeasured);
+        TestTrue(FString::Printf(TEXT("the name moved to a measurable actor: its own share answers (%.4f)"), M),
+                 bMeasured && FMath::IsNearlyEqual(M, 1.0f, 1.e-3f));
+    }
     return true;
 }
 
