@@ -61,7 +61,7 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
     const float Fsv = Arrays.SkyView.IsValidIndex(i) ? Arrays.SkyView[i] : Setup.FallbackSkyView;
 
     // RadianceModel: (T_surf, ε, F_sky, env) → radiance L → apparent T (the radiance balance).
-    // This is the CLEAN apparent-T — NO detector effects (those go to CachedMeasured, after this loop).
+    // This is the CLEAN apparent-T — NO detector effects (those go to the measured channel, after this loop).
     //
     // ADR-0032 decision 1 — THE TILT RECOVERY, and it runs on EVERY pixel with an F_sky,
     // deliberately without a landscape or a stencil special case:
@@ -72,11 +72,11 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
     //     `SkyOpenness`. Every outdoor climate preset authors that at 1.0, so terrain lands on
     //     `cos β = 1`, beta = 0, the hemispherical row — unchanged, for free, with no gate to
     //     get wrong. Terrain is face-up to first order, so that is also the right answer.
-    //   * STENCIL mode fills `CachedSkyView` uniformly with the same `SkyOpenness`, so a
+    //   * STENCIL mode fills the sky-view channel uniformly with the same `SkyOpenness`, so a
     //     stencil frame is one uniform beta — again 0 under any outdoor profile.
     //
     // A GATE WAS CONSIDERED AND REJECTED: there is no reliable per-pixel landscape
-    // discriminator on the CPU. `CachedMaterialType` is a material-TYPE id from the GATED id
+    // discriminator on the CPU. The material-type channel is a material-TYPE id from the GATED id
     // pass and is emptied on any frame that pass did not pair, so a gate keyed on it would
     // silently change behaviour depending on whether a debug channel happened to be on.
     //

@@ -1,6 +1,6 @@
 // ThermalPixelDecode.h — the per-pixel material-pass decode rule, as a pure function.
 //
-// One rule, one place: `UThermalSensor::DecodeMaterialPassPixels` walks the readback
+// One rule, one place: `RS::Thermal::DecodeMaterialPassPicture` walks the readback
 // with it, and the automation tests call the same function on synthetic pixels. If the
 // G-buffer layout or the background sentinel changes, it changes HERE.
 #pragma once

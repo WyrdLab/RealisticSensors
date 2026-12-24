@@ -79,6 +79,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "CameraSensors/SceneCaptureCubeSensor.h"
+#include "../TestThermalFrames.h"
 #include "../TestWorldHelpers.h"
 #include "../TestJudgesOwnLogLines.h"
 #include "Api/SensorApiSubsystem.h"
@@ -1422,14 +1423,15 @@ bool FRSLandscapeGrassGlobalCaptureTest::RunTest(const FString& Parameters)
     T.FrameNumber = 1;
     T.LandscapeGrass = G;
     const FString Hash = FString::Printf(TEXT("%016llx"), G.SetHash);
-    UCameraSensorBase* Thermal = NewObject<UThermalSensor>(Fx.HostActor);
-    UCameraSensorBase* Seg = NewObject<USemanticSegmentationSensor>(Fx.HostActor);
-    for (UCameraSensorBase* S : { Thermal, Seg })
+    FSensorMetadataBuilder SegJson;
+    static_cast<UCameraSensorBase*>(NewObject<USemanticSegmentationSensor>(Fx.HostActor))->PopulateFrameMetadata(T, SegJson);
+    const TPair<const TCHAR*, FString> Written[] = {
+        { TEXT("thermal"), RealisticSensorsTests::DeliveredThermalMetadata(*NewObject<UTestQueuedThermalSensor>(Fx.HostActor), T) },
+        { TEXT("segmentation"), SegJson.ToJSON(false) } };
+    for (const TPair<const TCHAR*, FString>& W : Written)
     {
-        FSensorMetadataBuilder B;
-        S->PopulateFrameMetadata(T, B);
-        const FString J = B.ToJSON(false);
-        TestTrue(FString::Printf(TEXT("%s frame metadata carries the frame's landscape_grass set_hash"), *S->GetClass()->GetName()),
+        const FString& J = W.Value;
+        TestTrue(FString::Printf(TEXT("%s frame metadata carries the frame's landscape_grass set_hash"), W.Key),
                  J.Contains(TEXT("\"landscape_grass\"")) && J.Contains(Hash) && J.Contains(TEXT("\"held\":true")));
     }
     // NOTE: the two cameras' queues are fakes (UTestCameraSensor) that nothing lands: the session

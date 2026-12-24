@@ -245,6 +245,7 @@
 #include "Api/SensorApiSubsystem.h"
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"
 #include "CameraSensors/Segmentation/SemanticSegmentationSensor.h"
+#include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -279,25 +280,31 @@ struct FRSThermalLabelsTestAccess
     /** What a stencil-mode frame captured now resolves Stencil to. */
     static FValues Next(UThermalSensor* Thermal, int32 Stencil)
     {
-        const UThermalSensor::FThermalStencilTable& Table = *Thermal->RefreshStencilTable();
+        const FThermalStencilTable& Table = *Thermal->RefreshStencilTable();
         return { Table.Temperature[Stencil], Table.Emissivity[Stencil], Table.Fixed[Stencil], Table.SolarAbsorptivity[Stencil] };
     }
 
-    /** A frame's capture without a renderer: its view, the values it will be exported with. */
+    /** A frame's capture without a renderer: its copy, the values it will be computed with. */
     static void Capture(UThermalSensor* Thermal, int64 Frame)
     {
         FSensorTimingInfo Timing;
         Timing.FrameNumber = Frame;
+        Thermal->RecordFrameSettings(Frame);
         Thermal->PrepareCapture(Timing);
     }
 
-    /** A captured frame's export, every pixel showing Stencil: (surface temperature, emissivity) of a pixel. */
+    /** A captured frame's lookup (its copy taken, as its gather takes it), every pixel showing Stencil: (surface
+     *  temperature, emissivity) of a pixel. */
     static TPair<float, float> Export(UThermalSensor* Thermal, int64 Frame, uint8 Stencil)
     {
-        Thermal->AdoptCaptureViewForFrame(Frame);
-        Thermal->CachedStencilValues.Init(Stencil, 4);
-        Thermal->PopulatePerPixelFromLUT();
-        return { Thermal->CachedT_surface[0], Thermal->CachedEps[0] };
+        FThermalFrameSettings Copy;
+        if (!Thermal->CapturedFrames.Take(Frame, Copy)) { return { -999.0f, -999.0f }; }
+        TArray<FLinearColor> Picture;
+        Picture.Init(FLinearColor(Stencil / 255.0f, 0.0f, 0.0f, 1.0f), 4);
+        TArray<float> Eps, Surface, SkyView;
+        TArray<bool> Background;
+        RS::Thermal::PopulatePerPixelFromLUT(Picture, Copy, Eps, Surface, SkyView, Background);
+        return { Surface[0], Eps[0] };
     }
 
     /** Does the sensor hold an override for Actor (what its next stencil table gives the actor's values)? */
@@ -324,20 +331,24 @@ struct FRSThermalLabelsTestAccess
     /** The table rebuild a capture makes when the world's label generation moved (RSPerf.Labels.ThermalTableRebuild). */
     static void Rebuild(UThermalSensor* Thermal) { Thermal->RefreshStencilTable(); }
 
-    /** A captured frame's export of a whole stencil picture through the per-pixel lookup.
-     *  @return The seconds the lookup (PopulatePerPixelFromLUT) took, the capture and the picture's copy left out. */
-    static double ExportPicture(UThermalSensor* Thermal, int64 Frame, const TArray<uint8>& Picture)
+    /** A captured frame's per-pixel lookup of a whole stencil picture, in the calling thread's parallel ranges.
+     *  @param OutSurface  The surface temperature of each pixel.
+     *  @return The seconds the lookup (RS::Thermal::PopulatePerPixelFromLUT, the stencils read out of the landed colour
+     *          included) took, the capture and the picture's making left out. */
+    static double ExportPicture(UThermalSensor* Thermal, int64 Frame, const TArray<uint8>& Picture, TArray<float>& OutSurface)
     {
         Capture(Thermal, Frame);
-        Thermal->AdoptCaptureViewForFrame(Frame);
-        Thermal->CachedStencilValues = Picture;
+        FThermalFrameSettings Copy;
+        if (!Thermal->CapturedFrames.Take(Frame, Copy)) { OutSurface.Reset(); return 0.0; }
+        TArray<FLinearColor> Landed;
+        Landed.Reserve(Picture.Num());
+        for (const uint8 Stencil : Picture) { Landed.Add(FLinearColor(Stencil / 255.0f, 0.0f, 0.0f, 1.0f)); }
+        TArray<float> Eps, SkyView;
+        TArray<bool> Background;
         const double T0 = FPlatformTime::Seconds();
-        Thermal->PopulatePerPixelFromLUT();
+        RS::Thermal::PopulatePerPixelFromLUT(Landed, Copy, Eps, OutSurface, SkyView, Background);
         return FPlatformTime::Seconds() - T0;
     }
-
-    /** The surface temperature of each pixel of the last export. */
-    static const TArray<float>& Surface(const UThermalSensor* Thermal) { return Thermal->CachedT_surface; }
 };
 
 /** ULiDARSensor's automation fence for these tests (its friend): the last frame's points, and the ray work of a capture. */
@@ -2730,7 +2741,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSLabelsThermalFrameKeepsItsTableTest,
 bool FRSLabelsThermalFrameKeepsItsTableTest::RunTest(const FString& Parameters)
 {
     // A frame's pixels come back a few captures later; its values were read from the sensor's live LUT at export.
-    // The capture view resolves the environment at the sensor; a world with no climate says so. Not under test here.
+    // The capture resolves the environment at the sensor; a world with no climate says so. Not under test here.
     AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     RealisticSensorsTests::FControllerFixture Fx;
     FLabelsRig Rig(Fx, TEXT("ThermalFrameTable"));
@@ -3640,8 +3651,8 @@ namespace
     /** ThermalTableRebuild: NumMeshes meshes tagged 7, 8 and 9 in turn (ThermalPalette), every OverrideEvery-th with a
      *  thermal override of its own temperature, and a started stencil-mode thermal sensor. Rebuilds times one mesh is
      *  retagged (7 and 9 in turn, NotifyActorMutated), each a move of the label generation, and what thermal does to
-     *  follow (RefreshStencilTable, which builds the world's tables first) is timed; then Frames exports of a synthetic
-     *  Width x Height stencil picture through the per-pixel lookup (PopulatePerPixelFromLUT). Asserts the generation
+     *  follow (RefreshStencilTable, which builds the world's tables first) is timed; then Frames lookups of a synthetic
+     *  Width x Height stencil picture (RS::Thermal::PopulatePerPixelFromLUT). Asserts the generation
      *  moved at every retag, the table after the last rebuild (each class's values, each override on its number) and the
      *  last frame's pixels. */
     bool RunThermalTableRebuild(FAutomationTestBase& Test, int32 NumMeshes, int32 OverrideEvery, int32 Rebuilds,
@@ -3722,11 +3733,11 @@ namespace
         Picture.SetNumUninitialized(Width * Height);
         for (int32 i = 0; i < Picture.Num(); ++i) { Picture[i] = Values[i % Values.Num()]; }
         double LookupSeconds = 0.0;
+        TArray<float> Surface;
         for (int32 f = 0; f < Frames; ++f)
         {
-            LookupSeconds += FRSThermalLabelsTestAccess::ExportPicture(Thermal, f, Picture);
+            LookupSeconds += FRSThermalLabelsTestAccess::ExportPicture(Thermal, f, Picture, Surface);
         }
-        const TArray<float>& Surface = FRSThermalLabelsTestAccess::Surface(Thermal);
         int32 PixelsWrong = 0;
         for (int32 i = 0; i < Values.Num() && i < Surface.Num(); ++i)
         {

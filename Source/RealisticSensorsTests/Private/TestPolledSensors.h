@@ -1,13 +1,13 @@
-// Depth, optical-flow, segmentation, cube and RGB sensors whose readback POLL is whatever the test says.
+// Depth, optical-flow, thermal, segmentation, cube and RGB sensors whose readback POLL is whatever the test says.
 // A readback's frame is exported ticks after it was captured, with the timing that travelled with
 // its pixels — not the timing of the tick that exports it. Under -nullrhi no readback ever lands,
 // so the poll is the seam: these hand back a frame the test made up, stamped as another frame
 // than the one "current" when the export runs (RealisticSensors.Sink.LandedFrameCarriesItsOwnStamp,
 // .RecordsFromCubeFrame), or a frame whose decode state changed while it was in flight
-// (RealisticSensors.Segmentation.FrameTables.*). The RGB one and a second one each for segmentation, depth and optical
+// (RealisticSensors.Segmentation.FrameTables.*). The RGB one, the thermal one and a second one each for segmentation, depth and optical
 // flow also fake their readback QUEUE, so the base's rendezvous decides when a frame exports
 // (RealisticSensors.CameraSensor.CaptureTimeSettings.*, RealisticSensors.Segmentation.CaptureTimeSettings.*,
-// RealisticSensors.Depth.OnWorker.*, RealisticSensors.OpticalFlow.OnWorker.*), and can lose a capture's settings copies,
+// RealisticSensors.Depth.OnWorker.*, RealisticSensors.OpticalFlow.OnWorker.*, RealisticSensors.Thermal.OnWorker.*), and can lose a capture's settings copies,
 // so its export refuses the frame (.RefusedFrameIsLost.*, .OnWorker.NoCopyIsLost).
 #pragma once
 
@@ -16,6 +16,8 @@
 #include "CameraSensors/OpticalFlowSensor.h"
 #include "CameraSensors/SceneCaptureCubeSensor.h"
 #include "CameraSensors/Segmentation/SemanticSegmentationSensor.h"
+#include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"
+#include "CameraSensors/Segmentation/ThermalSensor.h"
 #include "CameraSensors/SceneCaptureSensor.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -241,10 +243,10 @@ protected:
     }
 };
 
-/** What UTestQueuedDepthSensor and UTestQueuedFlowSensor share (UTestPolledRgbSensor's seams, for a sensor whose frame
+/** What UTestQueuedDepthSensor, UTestQueuedFlowSensor and UTestQueuedThermalSensor share (UTestPolledRgbSensor's seams, for a sensor whose frame
  *  is an RGBA16f picture the test makes per pixel): the fake readback queue the test lands frames in, the raw poll's
  *  answer, the capture-time copies a capture may lose, and the gate that holds one frame's computing. A plain struct:
- *  the two sensors have no common test base to put it in. */
+ *  the sensors have no common test base to put it in. */
 struct FTestQueuedCapture
 {
     FTestFakeReadbackQueue FakeQueue;
@@ -404,6 +406,108 @@ protected:
     {
         return Queued.Poll(Frame, OutFrame, OutTimingInfo);
     }
+};
+
+/** As UTestQueuedDepthSensor, a thermal sensor (RealisticSensors.Thermal.OnWorker.*), in the source mode Config says:
+ *  Queued is the thermal pass in material mode and the base image in stencil mode. Material mode with a material-type
+ *  output on also has the id pass's queue, whose frames land at their capture. The capture draws nothing (no
+ *  CaptureBranchPass), so a frame's copy holds an empty render set. */
+UCLASS()
+class UTestQueuedThermalSensor : public UThermalSensor
+{
+    GENERATED_BODY()
+
+public:
+    FTestQueuedCapture Queued;
+    /** Frame's id-pass pixel at index (row-major): the material-type id in R (RS::MaterialTypeId). */
+    TFunction<FLinearColor(int64 Frame, int32 Index)> IdPixelAt = [](int64, int32 Index) { return FLinearColor(static_cast<float>(Index % 3), 0.0f, 0.0f, 1.0f); };
+    /** The raster the id pass lands at, when it is not the thermal pass's. */
+    TOptional<FIntPoint> LandedIdRaster;
+    /** Frames whose id pass never reaches its queue. */
+    TSet<int64> LoseIdPassOf;
+    /** The thermal clock at a frame's capture, s, in place of the world's (a test world's stands). */
+    TMap<int64, double> ThermalSecondsOf;
+
+    virtual bool IsAsyncReadbackEnabled() const override { return true; }
+    const FReadbackRendezvous& GetRendezvous() const { return Rendezvous; }
+    /** @return Whether the sensor's own store still holds Frame's capture-time copy. */
+    bool HoldsOwnCopy(int64 Frame) const { return CapturedFrames.Contains(Frame); }
+    /** Change Frame's capture-time copy, captured and not gathered yet. */
+    void EditOwnCopy(int64 Frame, TFunctionRef<void(FThermalFrameSettings&)> Edit) { EditCapturedFrame(Frame, Edit); }
+    /** Frame's capture-time copy as RecordFrameSettings and PrepareCapture make it from the sensor and its world now,
+     *  taken out of the store: for a test that runs RS::Thermal::ComputeFrame itself. */
+    FThermalFrameSettings MakeOwnCopy(const FSensorTimingInfo& TimingInfo)
+    {
+        RecordFrameSettings(TimingInfo.FrameNumber);
+        PrepareCapture(TimingInfo);
+        FThermalFrameSettings Copy;
+        CapturedFrames.Take(TimingInfo.FrameNumber, Copy);
+        return Copy;
+    }
+    /** Start the read noise's stream at Seed. No frame may be in the worker. */
+    void SeedNoise(int32 Seed) { FrameMemory->Noise.Initialize(Seed); }
+
+protected:
+    FTestFakeReadbackQueue FakeIdQueue;
+
+    virtual void GatherReadbackSlots(TArray<FCameraReadbackSlot>& Out) const override
+    {
+        const bool bMaterial = Config.SourceMode == EThermalSourceMode::Material;
+        Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&Queued.FakeQueue), bMaterial ? TEXT("thermal") : TEXT("image"), true});
+        if (HasIdPass())
+        {
+            Out.Add(FCameraReadbackSlot{const_cast<FTestFakeReadbackQueue*>(&FakeIdQueue), TEXT("material_type"), false});
+        }
+    }
+    virtual bool EnqueuesBaseReadback() const override { return false; }
+    virtual void CapturePasses(const FSensorTimingInfo& TimingInfo) override
+    {
+        Queued.Enqueue(TimingInfo);
+        if (HasIdPass() && !LoseIdPassOf.Contains(TimingInfo.FrameNumber)) { FakeIdQueue.Add(TimingInfo.FrameNumber, /*bLanded*/ true); }
+    }
+    virtual void RecordFrameSettings(int64 Frame) override
+    {
+        if (Queued.LoseOwnCopyOf.Contains(Frame)) { UCameraSensorBase::RecordFrameSettings(Frame); return; }
+        Super::RecordFrameSettings(Frame);
+    }
+    virtual void PrepareCapture(const FSensorTimingInfo& TimingInfo) override
+    {
+        Super::PrepareCapture(TimingInfo);
+        if (const double* Seconds = ThermalSecondsOf.Find(TimingInfo.FrameNumber))
+        {
+            EditCapturedFrame(TimingInfo.FrameNumber, [Seconds](FThermalFrameSettings& Copy) { Copy.ThermalSeconds = *Seconds; });
+        }
+    }
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override
+    {
+        const bool bGathered = Super::GatherFrame(Frame, OutCompute);
+        Queued.NoteGathered(Frame.Frame, OutCompute);
+        return bGathered;
+    }
+    virtual void UploadVisualizationPayload(const FSensorPayloadRef& Pixels) override
+    {
+        Queued.Uploaded.Add(Pixels);
+        Super::UploadVisualizationPayload(Pixels);
+    }
+    virtual bool PollAsyncRawFrameForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
+    {
+        return Config.SourceMode == EThermalSourceMode::Stencil && Queued.Poll(Frame, OutFrame, OutTimingInfo);
+    }
+    virtual bool PollThermalPassForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
+    {
+        return Queued.Poll(Frame, OutFrame, OutTimingInfo);
+    }
+    virtual bool PollMaterialIdPassForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo) override
+    {
+        FTestQueuedCapture Id;
+        Id.CapturedTimings = Queued.CapturedTimings;
+        Id.PixelAt = IdPixelAt;
+        Id.LandedRaster = LandedIdRaster ? LandedIdRaster : Queued.LandedRaster;
+        return Id.Poll(Frame, OutFrame, OutTimingInfo);
+    }
+
+private:
+    bool HasIdPass() const { return Config.SourceMode == EThermalSourceMode::Material && WantsMaterialIdPass(); }
 };
 
 /** A real segmentation sensor (its own capture, the world's stencil loan around its renders) that notes, at each render

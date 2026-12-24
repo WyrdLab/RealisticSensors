@@ -61,7 +61,7 @@
 //                                            then shuts down — the tail and final stats are kept.
 //   Lifecycle.DrainRunsBeforeTeardown        the session is left BEFORE the sensor's own teardown
 //                                            runs: a sensor whose teardown empties the per-frame
-//                                            state its export reads (thermal's CaptureViewByFrame)
+//                                            state its export reads (thermal's CapturedFrames)
 //                                            still exports its tail.
 //   Lifecycle.ShutdownInsideSessionEndDoesNotRecurse
 //                                            a sensor that shuts itself down inside its own
@@ -786,7 +786,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSLifecycleDrainBeforeTeardownTest,
 bool FRSLifecycleDrainBeforeTeardownTest::RunTest(const FString& Parameters)
 {
     // Every sensor's own teardown runs before its base's, and may free what its export reads
-    // (thermal: CaptureViewByFrame). The session has to be left before ANY of it: a drain run
+    // (thermal: CapturedFrames). The session has to be left before ANY of it: a drain run
     // from the base's teardown would find nothing to export.
     ShutdownMidControllerSession(*this, /*bExportNeedsCapturedTiming*/ true);
     return true;

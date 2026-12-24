@@ -6,11 +6,11 @@
 #include "Core/SensorOutputTypes.h"
 #include "Control/ThermalEnvironment.h"   // FThermalEnvironment (resolved per-capture from the world)
 #include "Control/ThermalWorldSubsystem.h" // EThermalOwnerPhysicsClock (snapshotted per capture)
+#include "Core/CapturedFrameStore.h"      // each frame's capture-time copy (RecordFrameSettings)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
 #include "Thermal/ThermalBranchTable.h"       // material mode's index rows (FIndexBuilder)
 #include "Thermal/ThermalEquilibrium.h"       // IsotropicPatternMean
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
-#include "Thermal/ThermalSky.h"               // ADR-0032: FSkyTiltTable, the per-capture eps_w(β) table
 #include "Thermal/ThermalStageTiming.h"       // per-capture stage clock
 #include "ThermalSensor.generated.h"
 
@@ -22,6 +22,13 @@ class UTexture2D;
 class UTexture;
 class FSensorAsyncReadback;
 class UThermalObjectComponent;
+
+namespace RS::Thermal
+{
+    // Private/CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h: one frame's computing on the frame worker.
+    struct FFrameMemory;
+    struct FFrameResult;
+}
 
 // ============================================================================
 // Source Mode (M3.10)
@@ -829,6 +836,128 @@ struct FThermalPooledSlot
     bool bPooled = false;
 };
 
+/** ADR-0048 decision 13 (amended 2026-11-12): the detector settings one capture is processed
+ *  with — the stages `debug_measured_temp` gets (MTF -> FPN gain/offset -> NETD -> dead pixels)
+ *  and the two display-window ends a stuck dead pixel reads (`StuckCold` reads the min,
+ *  `StuckHot` the max). A copy of those `FThermalConfig` fields, taken at the frame's capture:
+ *  a configure_sensor landing between a capture and its computing must not reach a frame
+ *  captured before it. Written per frame as `thermal_stats.detector`; sensor_config.json
+ *  `thermal_config` keeps the values the session OPENED with. */
+struct REALISTICSENSORS_API FThermalDetectorSettings
+{
+    bool  bEnableMTF         = false;
+    float MTFBlurSigmaPixels = 0.0f;
+    bool  bEnableFPN         = false;
+    float FPNGainSigma       = 0.0f;
+    float FPNOffsetSigmaC    = 0.0f;
+    float NETD_C             = 0.0f;
+    bool  bEnableDeadPixels  = false;
+    float DeadPixelFraction  = 0.0f;
+    EThermalDeadPixelMode DeadPixelMode = EThermalDeadPixelMode::StuckCold;
+    int32 FixedPatternSeed   = 1;
+    float MinDisplayTemp_C   = -10.0f;
+    float MaxDisplayTemp_C   = 50.0f;
+
+    /** The detector settings `InConfig` holds now.
+     *  @param InConfig the sensor's config.
+     *  @return a copy of its detector-stage fields and its display window. */
+    static FThermalDetectorSettings FromConfig(const FThermalConfig& InConfig);
+
+    /** Write the ten detector-stage keys, in `thermal_config`'s names and order (`netd_c` ...
+     *  `fixed_pattern_seed`; not the display window, which `thermal_config` writes elsewhere).
+     *  @param Out the JSON object to add them to. */
+    void WriteStageKeys(FJsonObject& Out) const;
+};
+
+/** Stencil mode: thermal values for each of the 256 values a stencil can show (RS ADR-0051). Held twice. As
+ *  UThermalSensor::ClassValues: the data asset's values by class id. As a stencil table: what a pixel that shows the
+ *  value is, built from ClassValues, the world's tables (USensorWorldSubsystem::GetLabelTables: the class and the owner
+ *  of each value) and the sensor's overrides by actor (ActorOverrides); immutable once built, and a capture's copy
+ *  (FThermalFrameSettings::StencilTable) keeps the one it drew with. */
+struct FThermalStencilTable
+{
+    float Temperature[256];
+    float Emissivity[256];
+    bool  Fixed[256];
+    float SolarAbsorptivity[256];
+};
+
+/** Everything a thermal frame's computing and metadata read of the sensor and of the world, copied at the frame's CAPTURE
+ *  (RS ADR-0049 decision 3): plain values, no asset. The frame's pixels come back a few ticks later and are computed on a
+ *  frame worker, and by then a setting may have changed and the world has moved on: a frame decoded or stamped with a
+ *  LATER frame's air and sky temperature is invisible at a frozen clock and wrong the moment time runs (ADR-0025).
+ *  UThermalSensor::RecordFrameSettings fills the sensor's settings, PrepareCapture the world's state, CapturePasses what
+ *  was drawn. Not thermal state: nothing here is integrated. */
+struct FThermalFrameSettings
+{
+    // The sensor's settings (RecordFrameSettings).
+
+    /** Which picture the frame is made of (FThermalConfig::SourceMode). */
+    EThermalSourceMode SourceMode = EThermalSourceMode::Stencil;
+    EThermalSpectralMode SpectralMode = EThermalSpectralMode::RGrey;
+    /** The band of EThermalSpectralMode::RBand, micrometres. */
+    float BandLowMicrons = 8.0f;
+    float BandHighMicrons = 14.0f;
+    /** The display range of the temperature channels' images: Detector's display window (Manual), or the percentiles
+     *  below on the channel's own field (AGC). */
+    EThermalDisplayMode DisplayMode = EThermalDisplayMode::Manual;
+    float AGCLowPercentile = 0.02f;
+    float AGCHighPercentile = 0.98f;
+    float AGCMinSpanC = 1.0f;
+    EThermalColorPalette ColorPalette = EThermalColorPalette::Rainbow;
+    bool bInvertPolarity = false;
+    TArray<FThermalOutputConfig> Outputs;
+    bool bExportAllDebugChannels = false;
+    /** How many types Config.MaterialLibrary holds (0 for no library): the top of the material-type channel's range. */
+    int32 NumMaterialTypes = 0;
+    /** ADR-0048 decision 13: the detector settings, and the display window, in force when the shutter opened. */
+    FThermalDetectorSettings Detector;
+
+    // The world as the shutter opened (PrepareCapture).
+
+    /** The environment at the sensor's location: the reflected sky and air of both modes, and stencil mode's surfaces. */
+    FThermalEnvironment Env;
+    /** The sun's elevation factor. */
+    float  ElevFac        = 1.0f;
+    /** Time of day, hours. Stamped into the frame metadata, where a stage's diurnal rung polls it to decide a frame is
+     *  "at" a setpoint; read live, a frame captured at 05:00 would advertise 14:00 because the hour moved while its
+     *  pixels were in flight. */
+    float  TimeOfDay_H    = 12.0f;
+    /** Thermal-clock seconds. The heating-rate channel differences it against the previous frame's value, so both ends
+     *  have to be capture-time or a solve landing mid-flight is attributed to the wrong frame. */
+    double ThermalSeconds = 0.0;
+    /** What thermal physics advanced by under an outside time owner. Written per frame as
+     *  `thermal_stats.owner_physics_clock`, because sensor_config.json records only the value the session OPENED with and
+     *  the option can be switched mid-session. */
+    EThermalOwnerPhysicsClock OwnerPhysicsClock = EThermalOwnerPhysicsClock::FollowOwner;
+    /** ADR-0032 decision 2 — the GROUND temperature the reflected term's `(1 − F_sky)` partner uses, and whether there
+     *  WAS a landscape level (false: the air temperature, and a once-per-sensor log).
+     *
+     *  What a leaning surface sees below it is the ground it faces, which by day runs 15-25 K
+     *  above air on M1 and below air at night — not the air, which is what ADR-0031's reflected
+     *  term used because it copied the BALANCE's `T_ground ≡ T_air` simplification. The balance
+     *  keeps that simplification deliberately (see the `DEBT(physics)` at `ComputeEquilibrium_C`);
+     *  only the RENDER moved. Copied with the rest because the level integrates between a capture and its readback. */
+    float  GroundTemperature_C = 20.0f;
+    bool   bHaveLandscapeLevel = false;
+    /** Stencil mode: the stencil table in force at the capture (RS ADR-0051), so a label or override changed
+     *  between the capture and its computing does not reach the frame. Unset in material mode. */
+    TSharedPtr<const FThermalStencilTable> StencilTable;
+
+    // What was drawn (CapturePasses: the resolve walk runs inside it, after the rest is copied).
+
+    /** The RENDER SET this capture's thermal pass actually drew — the number of actor
+     *  bindings and members the resolve walk left, and an order-independent hash of their
+     *  names. */
+    uint64 RenderSetHash  = 0;
+    int32  RenderSetCount = 0;
+    int32  RenderSetComponentCount = 0;
+    /** ADR-0038: static-mesh assets excluded from a PatternMean so far in this world for want
+     *  of a baked sun table (`UThermalWorldSubsystem::GetPatternMeanUnmeasuredMeshCount`),
+     *  read after the walk. */
+    int32  PatternMeanUnmeasuredMeshes = 0;
+};
+
 /**
  * UThermalSensor
  *
@@ -841,6 +970,11 @@ struct FThermalPooledSlot
  *   sensor captures via SCS_FinalColorHDR into RGBA16f.
  *   C++ extracts each pixel's stencil, looks its thermal properties up in the stencil table of the frame's
  *   capture (the class it stands for, or its owner's override), and computes per-pixel apparent temperature.
+ *
+ *   Frames are computed on the frame worker, not in the capture's tick (RS ADR-0049; both source modes): the game thread
+ *   collects a landed frame, a pool thread makes its pictures and statistics (RS::Thermal::ComputeFrame) from a copy of
+ *   the settings taken at the frame's capture, and the game thread hands them to the sinks one capture later. A setting
+ *   changed mid-session applies from the next capture on.
  *
  * THERMAL MODEL:
  *   The environment (air temperature, sky temperature, solar gain, sky-open
@@ -885,7 +1019,6 @@ public:
     // ========================================================================
 
     virtual ESensorType GetSensorType() const override { return ESensorType::ThermalCamera; }
-    virtual bool ExportReadbackFrame(const FReadbackFrame& Frame) override;
     virtual void ApplyRecommendedDefaults() override;
 
     /** The base's capture, with this capture's stage clock reset before it and reported after it
@@ -932,26 +1065,26 @@ public:
     //~ Statistics
     //~ ========================================================================
 
-    /** Frames this sensor exported (its readback landed and its outputs were handed to the sinks)
-     *  since InitializeSensor; not reset by a session start. Blueprint only. */
+    /** Frames this sensor exported (its readback landed and its outputs were handed to the sinks: counted at that
+     *  delivery) since InitializeSensor; not reset by a session start. Blueprint only. */
     UPROPERTY(BlueprintReadOnly, Category = "Realistic Sensors")
     int64 FramesExported = 0;
 
-    // FIXME: a frame with no non-NaN pixel leaves DetectTemperatureRange's start values. Stencil
+    // FIXME: a frame with no non-NaN pixel leaves the range walk's start values. Stencil
     // mode with no labelled pixel in view makes one: every stencil-0 pixel is NaN
-    // (PopulatePerPixelFromLUT; ComputeTemperatureField's NaN path), e.g. the default STENCIL
+    // (RS::Thermal::PopulatePerPixelFromLUT; TemperatureFieldPixel's NaN path), e.g. the default STENCIL
     // sensor aimed at sky or at an unlabelled scene. (Material mode's Hide fallback does not: an
     // untagged pixel decodes as background, which reads the finite in-band sky temperature.)
     // Then LastMinTemperature = FLT_MAX (3.4e38) and LastMaxTemperature = -FLT_MAX, and the frame's
-    // metadata `thermal_stats.detected_min_temp_c` / `detected_max_temp_c` says so (ThermalSensor.cpp
-    // DetectTemperatureRange, PopulateFrameMetadata).
-    /** The lowest clean apparent temperature in the last exported frame, °C, NaN pixels left out;
+    // metadata `thermal_stats.detected_min_temp_c` / `detected_max_temp_c` says so (ThermalFrameCompute.cpp
+    // DetectTemperatureRange, ThermalSensor.cpp PopulateFrameMetadata).
+    /** The lowest clean apparent temperature in the last delivered frame, °C, NaN pixels left out;
      *  also its metadata's `thermal_stats.detected_min_temp_c`. A frame with no such pixel reads
      *  3.4e38 (a known bug). Blueprint only. */
     UPROPERTY(BlueprintReadOnly, Category = "Realistic Sensors")
     float LastMinTemperature = 0.0f;
 
-    /** The highest clean apparent temperature in the last exported frame, °C, as
+    /** The highest clean apparent temperature in the last delivered frame, °C, as
      *  LastMinTemperature (-3.4e38 for a frame with no such pixel, a known bug). Blueprint only. */
     UPROPERTY(BlueprintReadOnly, Category = "Realistic Sensors")
     float LastMaxTemperature = 0.0f;
@@ -985,137 +1118,73 @@ protected:
 
     // Visualization
     virtual bool SupportsVisualization() const override { return true; }
-    virtual void GenerateVisualizationPixels(TArray<FColor>& OutPixels) override;
 
     // Metadata
     virtual void PopulateConfigMetadata(FSensorMetadataBuilder& Builder) const override;
+    /** The base's, and the frame's own `thermal_stats` (DeliveringResult): only inside a frame's delivery. */
     virtual void PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo,
         FSensorMetadataBuilder& Builder) const override;
 
-    // Cached data
-    TArray<uint8> CachedStencilValues;       // Stencil mode: per-pixel stencil byte
-    TArray<float> CachedEps;                  // Per-pixel emissivity (filled by Stencil OR Material path)
-    TArray<float> CachedT_surface;            // Per-pixel surface temp °C; NaN sentinel = skip this pixel
-    TArray<float> CachedSkyView;              // M3.10.7: per-pixel sky-view factor F_sky [0..1] for the (1-ε)
-                                              //   reflected term — material mode reads the M_ThermalPass B channel
-                                              //   (min(isotropic SVF, env SkyOpenness)); stencil mode fills it
-                                              //   uniformly with CapturedEnvironment.SkyOpenness (no per-pixel normal).
-    TArray<bool>  CachedBackground;           // Material mode: true where the pass rendered NO GEOMETRY (the sky). Written by
-                                              //   DecodeMaterialPassPixels; ComputeTemperatureField turns it into a blackbody-sky
-                                              //   apparent temperature. Stencil mode leaves it all-false — an UNLABELED pixel is
-                                              //   not a sky pixel (it is a mesh the stencil pass did not label).
-    TArray<float> CachedTemperature;          // Output: per-pixel CLEAN apparent temperature °C (no detector effects — ground truth)
-    TArray<float> CachedMeasured;             // Plan 2 Slice 2: apparent-T after the full DetectorStack (measured_temp channel)
-    TArray<float> CachedApparentMinusSurface; // M3.10.7 debug channel: CachedTemperature − CachedT_surface (from the CLEAN channel)
-                                              //   (the reflected-environment shift); filled in ComputeTemperatureField.
-    TArray<float> CachedHeatingRate;          // M3.10.7 debug channel: d(apparent temp)/dt in °C / simulated-minute
-                                              //   = (CachedTemperature − CachedTemperaturePrev) / Δ(subsystem sim-seconds);
-                                              //   NaN on the first frame / while physics is frozen. Filled in ComputeTemperatureField.
-    TArray<float> CachedTemperaturePrev;      // Previous capture's CachedTemperature (snapshot for the heating-rate diff).
-    TArray<float> CachedMaterialType;         // ADR-0023 debug channel: per-pixel categorical material-type id decoded from the
-                                              //   G-buffer A channel (0=background, 1=untyped, 2+libraryIndex=library type). Filled in
-                                              //   DecodeMaterialPassPixels — MATERIAL mode only (empty in stencil mode → channel gracefully skipped).
-    double PrevThermalSeconds = -1.0;         // Subsystem GetThermalSeconds() at the previous capture (-1 = none yet).
-    FSensorTimingInfo CachedTimingInfo;
+    /** Thermal frames are computed on the frame worker, in both source modes. */
+    virtual bool ComputesFramesOnWorker() const override { return true; }
+    /** Record the sensor's settings for this frame (CapturedFrames), after the base's. PrepareCapture and CapturePasses
+     *  write the world's part into the same entry. */
+    virtual void RecordFrameSettings(int64 Frame) override;
+    /** A frame dropped by the session's backlog policy: its copy goes with the base's. */
+    virtual void ReleaseFrameSettings(int64 Frame) override;
+    /** Take the frame's capture-time copy, poll its passes raw (the bytes handed over, nothing converted here), and hand
+     *  back RS::Thermal::ComputeFrame over them. A frame with no copy is refused (an Error). */
+    virtual bool GatherFrame(const FReadbackFrame& Frame, FCameraFrameCompute& OutCompute) override;
+    /** Material mode: the thermal pass's landed bytes for exactly this frame. Virtual for the tests alone, as
+     *  PollAsyncRawFrameForFrame, which stencil mode polls (under -nullrhi a test sensor makes the pixels).
+     *  @param Frame          The frame number.
+     *  @param OutFrame       The bytes, when it returns true.
+     *  @param OutTimingInfo  The timing the frame was enqueued with, when it returns true.
+     *  @return true when the frame's pass was there. */
+    virtual bool PollThermalPassForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo);
+    /** ADR-0023: the gated material-id pass. The id pass writes the values table with bEmitMaterialId 1
+     *  (EnqueueBranchTableWrite); a frame's computing decodes the id target's R channel (RS::Thermal::DecodeIdPassPicture).
+     *  @return true when a material_type output is requested (or bExportAllDebugChannels). */
+    bool WantsMaterialIdPass() const;
+    /** Material mode: the material-id pass's landed bytes for exactly this frame (ADR-0023); as PollThermalPassForFrame.
+     *  @param Frame          The frame number.
+     *  @param OutFrame       The bytes, when it returns true.
+     *  @param OutTimingInfo  The timing the frame was enqueued with, when it returns true.
+     *  @return true when the frame's pass was there. */
+    virtual bool PollMaterialIdPassForFrame(int64 Frame, FSensorReadbackFrame& OutFrame, FSensorTimingInfo& OutTimingInfo);
+    /** The base's metadata step, with the frame's own RS::Thermal::FFrameResult for PopulateFrameMetadata. */
+    virtual void DeliverFrameMetadata(const FCameraFrameOutput& Output, TArray<FString>&& OutputFiles) override;
+    /** The Blueprint statistics and the stage times of the delivered frame. */
+    virtual void OnFrameDelivered(const FCameraFrameOutput& Output) override;
 
-    /** M3.10.7: the environment at the sensor's location for the frame in hand.
-     *
-     *  TWO LIVES, one variable. During PrepareCapture / CapturePasses it is LIVE — just
-     *  resolved from the world — and that is what the MID and MPC pushes must use, since
-     *  they drive the pixels about to be rendered. From the moment that frame's async
-     *  readback lands it is the SNAPSHOT taken for that frame number, restored by
-     *  AdoptCaptureViewForFrame, so the decode, ComputeTemperatureField's reflected-sky
-     *  term, PopulatePerPixelFromLUT and the frame's metadata sidecar all describe ONE
-     *  capture rather than whatever the world had moved on to. */
+    /** Each frame captured and not yet gathered, with its copy, as the base keeps its own
+     *  (UCameraSensorBase::CapturedFrameSettings, the same capacity). Emptied at teardown; a frame number that comes
+     *  round again after a readback reset is re-captured, which replaces its entry. */
+    TCapturedFrameStore<FThermalFrameSettings> CapturedFrames{2 * FSensorAsyncReadback::MaxPendingRequests};
+
+    /** Write into the copy of a frame captured and not yet gathered (CapturedFrames); nothing for a frame without one.
+     *  @param Frame  The frame number.
+     *  @param Edit   What to write. */
+    void EditCapturedFrame(int64 Frame, TFunctionRef<void(FThermalFrameSettings&)> Edit);
+
+    /** The previous picture, the thermal clock of its capture and the read noise's stream: what the frame computings keep
+     *  between frames. Only they touch it while a frame is in the worker; the game thread seeds the noise at construction
+     *  and forgets the picture at teardown, after the worker is flushed. */
+    TSharedPtr<RS::Thermal::FFrameMemory, ESPMode::ThreadSafe> FrameMemory;
+
+    /** M3.10.7: the environment at the sensor's location for the capture in hand, resolved in PrepareCapture: what the
+     *  MID and MPC pushes of its passes use. LIVE: the frame's own copy, which its computing and its metadata read, is
+     *  FThermalFrameSettings::Env. */
     FThermalEnvironment CapturedEnvironment;
-
-    /** Solar-elevation factor for the frame in hand — same two lives as
-     *  CapturedEnvironment above. */
-    float CapturedElevFac = 1.0f;
-
-    /** Time of day (hours) for the frame in hand — same two lives. Stamped into the
-     *  metadata sidecar, where a stage's diurnal rung polls it to decide a frame is
-     *  "at" a setpoint; reading it live would let a frame captured at 05:00 advertise
-     *  14:00 because the hour moved while its pixels were in flight. */
-    float CapturedTimeOfDay_H = 12.0f;
-
-    /** Thermal-clock seconds for the frame in hand — same two lives. The heating-rate
-     *  channel differences it against the previous frame's value, so both ends have to
-     *  be capture-time or a solve landing mid-flight is attributed to the wrong frame. */
-    double CapturedThermalSeconds = 0.0;
-
-    /** What thermal physics advanced by under an outside time owner, for the frame in
-     *  hand — same two lives. Written per frame as `thermal_stats.owner_physics_clock`, because
-     *  sensor_config.json records only the value the session OPENED with and the option can be
-     *  switched mid-session. */
-    EThermalOwnerPhysicsClock CapturedOwnerPhysicsClock = EThermalOwnerPhysicsClock::FollowOwner;
-
-    /** ADR-0048 decision 13 (amended 2026-11-12): the detector settings one capture is processed
-     *  with — the stages `debug_measured_temp` gets (MTF -> FPN gain/offset -> NETD -> dead pixels)
-     *  and the two display-window ends a stuck dead pixel reads (`StuckCold` reads the min,
-     *  `StuckHot` the max). A copy of those `FThermalConfig` fields, taken in PrepareCapture. */
-    struct FThermalDetectorSettings
-    {
-        bool  bEnableMTF         = false;
-        float MTFBlurSigmaPixels = 0.0f;
-        bool  bEnableFPN         = false;
-        float FPNGainSigma       = 0.0f;
-        float FPNOffsetSigmaC    = 0.0f;
-        float NETD_C             = 0.0f;
-        bool  bEnableDeadPixels  = false;
-        float DeadPixelFraction  = 0.0f;
-        EThermalDeadPixelMode DeadPixelMode = EThermalDeadPixelMode::StuckCold;
-        int32 FixedPatternSeed   = 1;
-        float MinDisplayTemp_C   = -10.0f;
-        float MaxDisplayTemp_C   = 50.0f;
-
-        /** The detector settings `InConfig` holds now.
-         *  @param InConfig the sensor's config.
-         *  @return a copy of its detector-stage fields and its display window. */
-        static FThermalDetectorSettings FromConfig(const FThermalConfig& InConfig);
-
-        /** Write the ten detector-stage keys, in `thermal_config`'s names and order (`netd_c` ...
-         *  `fixed_pattern_seed`; not the display window, which `thermal_config` writes elsewhere).
-         *  @param Out the JSON object to add them to. */
-        void WriteStageKeys(FJsonObject& Out) const;
-    };
-
-    /** The detector settings for the frame in hand — same two lives as CapturedEnvironment.
-     *  ComputeTemperatureField fills the detector stack from THIS, never from the live Config:
-     *  a configure_sensor landing between a capture and its readback must not reach a frame
-     *  captured before it. Written per frame as `thermal_stats.detector`; sensor_config.json
-     *  `thermal_config` keeps the values the session OPENED with. */
-    FThermalDetectorSettings CapturedDetector;
-
-    /** ADR-0032 decision 2 — the GROUND temperature the reflected term's `(1 − F_sky)` partner
-     *  uses, for the frame in hand; same two lives as `CapturedEnvironment`.
-     *
-     *  What a leaning surface sees below it is the ground it faces, which by day runs 15-25 K
-     *  above air on M1 and below air at night — not the air, which is what ADR-0031's reflected
-     *  term used because it copied the BALANCE's `T_ground ≡ T_air` simplification. The balance
-     *  keeps that simplification deliberately (see the `DEBT(physics)` at `ComputeEquilibrium_C`);
-     *  only the RENDER moved. `bCapturedHaveLandscapeLevel` false means there is no landscape
-     *  level in this world and this fell back to air. */
-    float CapturedGroundTemperature_C = 20.0f;
-    bool  bCapturedHaveLandscapeLevel = false;
 
     /** One-shot guard for the "no landscape level — reflecting ground at air temperature" log. */
     bool bLoggedNoLandscapeGround = false;
 
-    /** The render set of the frame in hand; same two lives. See `FThermalCaptureView`. */
-    uint64 CapturedRenderSetHash  = 0;
-    int32  CapturedRenderSetCount = 0;
-    int32  CapturedRenderSetComponentCount = 0;
-    /** ADR-0038 — `thermal_stats.pattern_mean_unmeasured_meshes` of the frame in hand. */
-    int32  CapturedPatternMeanUnmeasuredMeshes = 0;
+    /** The size mismatch of the thermal pass and the material-id pass was logged (GatherFrame). */
+    bool bLoggedIdPassSize = false;
 
-    /** ADR-0032 — the 37-entry `eps_w(β)` table this frame reflected against, rebuilt once per
-     *  `ComputeTemperatureField` from the captured environment and kept so the frame's metadata
-     *  can report the very numbers the pixels used rather than re-deriving them. Entry 0 equals
-     *  the environment's `SkyInbandEmissivity` by construction. */
-    RS::Thermal::FSkyTiltTable CapturedSkyTiltTable;
-
-    /** Where THIS PerformCapture's time went. Reset at its top; see ThermalStageTiming.h. */
+    /** Where THIS PerformCapture's time went. Reset at its top; see ThermalStageTiming.h. The worker's stages are those
+     *  of the frames delivered in it, computed off the game thread. */
     RS::Thermal::FStageClock StageClock;
 
     /** `rs.Thermal.StageTiming 2`: block until the render thread and the GPU are idle and book the
@@ -1145,7 +1214,7 @@ protected:
 
     /** The render set of the CURRENT capture: the actor bindings and members its last resolve walk
      *  left (`FoldRenderSetAfterWalk`), before `CapturePasses` stamps it into that frame's
-     *  view. Reset at the top of the walk so a walk that binds nothing reports 0, not the
+     *  copy. Reset at the top of the walk so a walk that binds nothing reports 0, not the
      *  previous frame's set. */
     uint64 PendingRenderSetHash  = 0;
     int32  PendingRenderSetCount = 0;
@@ -1175,70 +1244,8 @@ protected:
      *  are one number rather than two reads that can drift apart. */
     float ResolveLandscapeGroundTemperature_C(bool& bOutHaveLandscapeLevel) const;
 
-    /** Stencil mode: thermal values for each of the 256 values a stencil can show (RS ADR-0051). Held twice. As
-     *  ClassValues: the data asset's values by class id. As a stencil table: what a pixel that shows the value is,
-     *  built from ClassValues, the world's tables (USensorWorldSubsystem::GetLabelTables: the class and the owner of
-     *  each value) and this sensor's overrides by actor (ActorOverrides); immutable once built, and a capture's view
-     *  keeps the one it drew with. */
-    struct FThermalStencilTable
-    {
-        float Temperature[256];
-        float Emissivity[256];
-        bool  Fixed[256];
-        float SolarAbsorptivity[256];
-    };
-
-    /** One capture's VIEW state — everything resolved from the world that the CPU passes,
-     *  the debug channels and the metadata need, and that the world could move underneath
-     *  them before the readback lands. Not thermal state: nothing here is integrated, it
-     *  is a copy of what was true when the shutter opened. */
-    struct FThermalCaptureView
-    {
-        FThermalEnvironment Env;
-        float  ElevFac        = 1.0f;
-        float  TimeOfDay_H    = 12.0f;
-        double ThermalSeconds = 0.0;
-        EThermalOwnerPhysicsClock OwnerPhysicsClock = EThermalOwnerPhysicsClock::FollowOwner;
-        /** ADR-0048 decision 13: the detector settings in force when the shutter opened. */
-        FThermalDetectorSettings Detector;
-        /** ADR-0032 decision 2: the LANDSCAPE level's temperature this capture reflects off the
-         *  ground half of a tilted surface's hemisphere, and whether there WAS a landscape level
-         *  (false → the air temperature, and a once-per-sensor log). Snapshotted with the rest of
-         *  the view because the level integrates between a capture and its readback. */
-        float  GroundTemperature_C = 20.0f;
-        bool   bHaveLandscapeLevel = false;
-        /** The RENDER SET this capture's thermal pass actually drew — the number of actor
-         *  bindings and members the resolve walk left, and an order-independent hash of their
-         *  names. Filled after the walk (which runs inside `CapturePasses`, i.e. AFTER the rest
-         *  of this struct is snapshotted in `PrepareCapture`). */
-        uint64 RenderSetHash  = 0;
-        int32  RenderSetCount = 0;
-        int32  RenderSetComponentCount = 0;
-        /** ADR-0038: static-mesh assets excluded from a PatternMean so far in this world for want
-         *  of a baked sun table (`UThermalWorldSubsystem::GetPatternMeanUnmeasuredMeshCount`),
-         *  read after the walk. */
-        int32  PatternMeanUnmeasuredMeshes = 0;
-        /** Stencil mode: the stencil table in force at the capture (RS ADR-0051), so a label or override changed
-         *  between the capture and its export does not reach the frame. */
-        TSharedPtr<const FThermalStencilTable> StencilTable;
-    };
-
-    /** Per-capture view snapshots keyed by the capture's frame number, consumed and erased
-     *  when that frame's readback lands (ADR-0025 rendezvous-by-frame-number:
-     *  align by IDENTITY, never freshness). The async readback lands 1-2 frames late, so
-     *  without this a frame is decoded and stamped with a LATER frame's air/sky
-     *  temperature — invisible at a frozen clock, wrong the moment time runs or a
-     *  set_time_of_day lands between captures. */
-    TMap<int64, FThermalCaptureView> CaptureViewByFrame;
-
-    /** One-shot guard for the "no snapshot for this frame" warning. */
-    bool bLoggedMissingCaptureView = false;
-
-    /** Restore the whole capture view (environment, sun elevation, time of day, thermal
-     *  seconds) from the snapshot taken for `FrameNumber` and drop it. Warns once and
-     *  leaves the latest values in place when the frame has no snapshot (a readback that
-     *  outlived its capture). */
-    void AdoptCaptureViewForFrame(int64 FrameNumber);
+    /** The frame whose metadata is being written (DeliverFrameMetadata); null outside it. */
+    const RS::Thermal::FFrameResult* DeliveringResult = nullptr;
 
     /** The data asset's thermal values by class id (BuildThermalLUT), which every stencil table reads. */
     FThermalStencilTable ClassValues;
@@ -1248,8 +1255,6 @@ protected:
     uint32 StencilTableGeneration = 0;
     /** ActorOverrides or ClassValues changed since StencilTable was built. */
     bool bStencilTableStale = true;
-    /** The stencil table of the frame being exported (AdoptCaptureViewForFrame); PopulatePerPixelFromLUT reads it. */
-    TSharedPtr<const FThermalStencilTable> CapturedStencilTable;
     /** Stencil mode: the stencil table in force, built again first when the world's label generation moved or this
      *  sensor's overrides changed since it was built; never per frame otherwise, and never a world walk. For each value:
      *  the override of its owner (OwnerOfStencil) when this sensor holds one, with, where the tag names none, the
@@ -1768,21 +1773,7 @@ protected:
      *  applies instead. */
     static void WarnOnceSkyViewInert(const AActor* Actor, const FString& TagValue, const TCHAR* Why);
 
-public:
-    /** Override so a session reset also drops the in-flight capture-view snapshots.
-     *
-     *  NOTE — this is NOT the old thermal-cache reset. A recording-session reset no
-     *  longer touches thermal state: bulk temperature is WORLD state (contract section 2)
-     *  and a sensor-side event has no business rewinding the world's history;
-     *  `rs.Thermal.ColdStartLevels` is the deliberate way to ask for that. The override
-     *  exists again for a narrower reason: the base class drops the managed readback
-     *  queues on a reset, so the captures those snapshots belong to will never land, and
-     *  CaptureViewByFrame is evicted by frame NUMBER — which is not monotonic across a
-     *  reset, so a stale snapshot could be adopted by a same-numbered later frame. */
-    virtual void SetFrameCounter(int64 NewValue) override;
-
 private:
-
     /** Automation fence for alpha/eps provenance (RealisticSensors.Thermal.BindingProvenance):
      *  the test binds actors through ApplyMaterialModeBindingToActor, runs
      *  PushPerActorEnvironmentToMIDs and reads the resulting MIDs' Emissivity /
@@ -1855,27 +1846,6 @@ private:
      *  inline MIDs through GetOrCreateInlineMID, as the resolve walk does, and reads their parameters. */
     friend class FRSThermalInlineMIDUnusedFixedTemperatureTest;
 
-    /** Automation fence for the sink seam (RealisticSensors.Sink.RecordsFromThermalFrame): the test
-     *  seeds the cached per-pixel fields and runs ExportOutputs to assert each channel's pixel-
-     *  encoding tag — the solve + readback that normally fill them need a renderer, which a
-     *  -nullrhi test world has not got. A friend is the narrower change. */
-    friend class FRSSinkThermalFrameRecordsTest;
-    /** The same route, to compare each record's typed intrinsics with the sensor's sensor_config. */
-    friend class FRSSinkImageRecordsCarryIntrinsicsTest;
-    /** The parallel per-pixel export loops, on an image that is not a whole number of chunks. */
-    friend class FRSSinkThermalPixelLoopsPartialChunkTest;
-    /** ADR-0038: `thermal_stats.pattern_mean_unmeasured_meshes` from a capture-view snapshot through
-     *  AdoptCaptureViewForFrame into PopulateFrameMetadata — the snapshot is private, and the capture
-     *  that normally fills it needs a renderer a -nullrhi test world has not got. */
-    friend class FRSThermalMeshSunTableMetadataTest;
-    /** The per-frame owner_physics_clock, PrepareCapture's snapshot -> frame metadata. */
-    friend class FRSTimeSourceOwnerPhysicsClockPerFrameTest;
-    /** ADR-0048 decision 13: the detector settings, PrepareCapture's snapshot -> the stack
-     *  ComputeTemperatureField runs and the frame's `thermal_stats.detector`. The readback that
-     *  normally drives the export needs a renderer a -nullrhi test world has not got. */
-    friend class FRSThermalDetectorPerFrameCaptureTimeTest;
-    friend class FRSThermalDetectorPerFrameEveryKeyTest;
-
     void ApplyStencilMaterial();
     /** ClassValues from Palette (the world's data asset at a start; the default one in the constructor); with none,
      *  generic values. */
@@ -1923,10 +1893,6 @@ private:
     /** Stencil mode: the overrides this sensor applied, by actor. */
     TMap<FObjectKey, FThermalActorOverride> ActorOverrides;
     void RestoreOriginalStencils();
-
-
-    // Per-pixel population (mode-specific; both fill CachedEps + CachedT_surface)
-    void PopulatePerPixelFromLUT();   // Stencil mode: CachedStencilValues → CachedEps/CachedT_surface
 
     // Material-mode init / shutdown (M3.10)
     void InitializeMaterialMode();
@@ -2434,56 +2400,10 @@ private:
      *  @return The value; 0 when the instance (or its set) is gone or has no such parameter. */
     float BranchLineScalar(const UMaterialInstanceDynamic& LineMID, FName Name) const;
 
-    // Material-mode RGBA decode (M3.10), by RS::Thermal::DecodeMaterialPassPixel
-    void DecodeMaterialPassPixels(const TArray<FLinearColor>& RGBA);
-
-    // ADR-0023: gated material-id pass. WantsMaterialIdPass = a material_type output
-    // is requested (or bExportAllDebugChannels); the id pass writes the values table with
-    // bEmitMaterialId 1 (EnqueueBranchTableWrite); DecodeIdPassPixels fills
-    // CachedMaterialType from the id RT's R channel.
-    bool WantsMaterialIdPass() const;
-    void DecodeIdPassPixels(const TArray<FLinearColor>& RGBA);
-
     // Per-actor rescan helpers
     bool ApplyThermalOverrideToActor(AActor* Actor);
     void ReleaseActorAllocations(AActor* Actor);
-    void ExtractClassIDs(const TArray<FLinearColor>& HDRPixels);
-    void ComputeTemperatureField();
-    void DetectTemperatureRange();
-
-    TArray<FString> ExportOutputs(const FSensorTimingInfo& TimingInfo);
-
-    /** The cached per-pixel array backing a debug channel:
-     *    ApparentTemperature  -> CachedTemperature
-     *    SurfaceTemperature   -> CachedT_surface
-     *    Emissivity           -> CachedEps
-     *    SkyViewFactor        -> CachedSkyView
-     *    ApparentMinusSurface -> CachedApparentMinusSurface
-     *  Returns nullptr if the array isn't populated (returns CachedTemperature for
-     *  the default channel). */
-    const TArray<float>* GetDebugChannelArray(EThermalDebugChannel Channel) const;
-
-    /** The display range (min, max) for a debug channel's normalized/colorized
-     *  output: temperatures use Config.MinDisplayTemp_C / MaxDisplayTemp_C;
-     *  Emissivity / SkyViewFactor are 0..1; ApparentMinusSurface is -5..+5 °C. */
-    void GetDebugChannelDisplayRange(EThermalDebugChannel Channel, const TArray<float>& Field, float& OutMin, float& OutMax) const;
-
-    // The exporters take an explicit per-pixel field + (for the normalized/colorized
-    // variants) the display range, so any debug channel reuses the same encodings.
-    FString ExportFieldRawEXR(const FString& Subfolder, const FSensorTimingInfo& TimingInfo, const TArray<float>& Field,
-                              ESensorPixelEncoding Encoding);
-    FString ExportFieldNorm16PNG(const FString& Subfolder, const FSensorTimingInfo& TimingInfo, const TArray<float>& Field, float MinV, float MaxV);
-    FString ExportFieldGrayscale8PNG(const FString& Subfolder, const FSensorTimingInfo& TimingInfo, const TArray<float>& Field, float MinV, float MaxV);
-    FString ExportFieldColorizedPNG(const FThermalOutputConfig& OutputConfig, const FSensorTimingInfo& TimingInfo, const TArray<float>& Field, float MinV, float MaxV);
-
-    static float NormalizeValue(float Value, float MinV, float MaxV);
-    FColor ValueToColor(float Value, float MinV, float MaxV) const;   // applies Config.ColorPalette
-    // Thin wrapper over the above using the apparent-temperature display range —
-    // kept for GenerateVisualizationPixels (the realtime preview RT shows temperature).
-    FColor TemperatureToColor(float T_C) const;
 
     // Preset name lookup for RS_Thermal= tag parsing
     static bool TryParsePresetName(const FString& Name, EThermalMaterialPreset& OutPreset);
-
-    FRandomStream NoiseRNG;
 };

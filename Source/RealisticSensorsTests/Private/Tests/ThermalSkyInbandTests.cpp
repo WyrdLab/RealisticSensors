@@ -528,7 +528,7 @@ bool FRSThermalSkyInbandScaleConsistencyTest::RunTest(const FString& Parameters)
 //    read 0.000 K against expectations of 1.805 to 30.775 K; all 24 tolerance assertions and all
 //    12 sign assertions failed.
 //    SCOPE, STATED: this runs the radiance model directly, so it proves the SIZE of the change,
-//    not that `UThermalSensor::ComputeTemperatureField` is wired to the in-band sky. That wiring
+//    not that a frame's `ComputeTemperatureField` (ThermalFrameCompute.cpp) is wired to the in-band sky. That wiring
 //    is covered by the stage staircase (S12's radiometric ladder, S13's radiance closure and its
 //    background-reads-T_sky check), not here.
 // ----------------------------------------------------------------------------
@@ -568,7 +568,7 @@ bool FRSThermalSkyInbandApparentErrorTest::RunTest(const FString& Parameters)
     {
         const RS::Thermal::FSkyResolveResult S = Clear(C.Air, C.RH);
 
-        // The endpoints exactly as `UThermalSensor::ComputeTemperatureField` forms them: the
+        // The endpoints exactly as a frame's `ComputeTemperatureField` forms them: the
         // sky endpoint is what ADR-0031 changed, the air endpoint is untouched.
         const float AirEndpoint      = Radiance.EnvEndpoint(C.Air);
         const float BroadbandEndpoint = Radiance.EnvEndpoint(S.SkyTemperature_C);

@@ -701,7 +701,7 @@ public:
      *  the atmospheric half `sin^(k-1)` (ADR-0027 decision 1 named those two). So it is the
      *  right factor for exactly the surfaces that ARE modelled as a face-up sheet and have no
      *  per-pixel geometry of their own, and its remaining callers are all of that kind:
-     *    - STENCIL mode's per-pixel LUT (`PopulatePerPixelFromLUT`) — a flat sun mask of 1.0;
+     *    - STENCIL mode's per-pixel LUT (`RS::Thermal::PopulatePerPixelFromLUT`) — a flat sun mask of 1.0;
      *    - the `elevation_factor` field of `get_thermal_inputs` provenance, and the
      *      `SunDriver.Report` console command — reporting, not physics;
      *

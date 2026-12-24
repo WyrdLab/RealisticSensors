@@ -11,7 +11,7 @@
 // a resize must leave every level as it
 // was — temperature (bit for bit), pin, material, probe, deep temperature — with or without a
 // time-of-day change before it. What a re-init does reset is the
-// sensor's OWN history (PrevThermalSeconds, CachedTemperaturePrev), as for a new sensor; that is not
+// sensor's OWN history (RS::Thermal::FFrameMemory's previous picture), as for a new sensor; that is not
 // asserted here.
 //
 // Thermal physics is frozen: this test characterizes, it changes nothing.

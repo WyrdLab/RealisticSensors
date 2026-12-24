@@ -96,6 +96,7 @@
 #include "Misc/AutomationTest.h"
 #include <atomic>
 #include <limits>
+#include "../TestThermalFrames.h"
 #include "../TestWorldHelpers.h"
 #include "../TestThermalClock.h"
 #include "../TestExportAccess.h"
@@ -796,17 +797,19 @@ bool FRSSinkThermalFrameRecordsTest::RunTest(const FString& Parameters)
     TScopedSink<FRecordingSink> Fake(TEXT("rs_test_thermal"));
     Fx.HostActor->Tags.Add(FName(TEXT("RS_Name:Rig_1")));
 
+    AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     constexpr int32 W = 8, H = 4;
-    UThermalSensor* Thermal = NewObject<UThermalSensor>(Fx.HostActor);
+    UTestQueuedThermalSensor* Thermal = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
     Thermal->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     Thermal->GetCommonSettings().Sinks = { Fake.Name };
     Thermal->GetCommonSettings().OutputPath = SinkTestDir() / TEXT("ThermalFrame");   // absolute; never written
     Thermal->ImageWidth = W;
     Thermal->ImageHeight = H;
+    Thermal->GetCommonSettings().bExportFrameMetadata = false;   // the image records alone
+    Thermal->Config.SourceMode = EThermalSourceMode::Material;
     Thermal->Config.bExportAllDebugChannels = false;
-    Thermal->CachedTemperature.Init(21.5f, W * H);
-    Thermal->CachedMeasured.Init(22.0f, W * H);
-    Thermal->CachedEps.Init(0.9f, W * H);
+    TArray<FLinearColor> Pixels;
+    Pixels.Init(RealisticSensorsTests::ThermalSurfacePixel(21.5f, 0.9f), W * H);
 
     auto Out = [](const TCHAR* Sub, EThermalOutputType Type, EThermalDebugChannel Channel)
     {
@@ -832,7 +835,7 @@ bool FRSSinkThermalFrameRecordsTest::RunTest(const FString& Parameters)
     };
 
     const FSensorTimingInfo Timing = MakeTiming(4, 4000000321);
-    RealisticSensorsTests::ExportAsCapturedFrame(*Thermal, Timing.FrameNumber, [&]() { Thermal->ExportOutputs(Timing); });
+    RealisticSensorsTests::DeliverThermalFrame(*Thermal, RealisticSensorsTests::MakeThermalFrame(*Thermal, Timing, Pixels, W, H));
 
     TSet<FString> Channels;
     for (const FSensorOutputRecord& R : Fake->Records)
@@ -871,25 +874,31 @@ bool FRSSinkThermalPixelLoopsPartialChunkTest::RunTest(const FString& Parameters
 
     constexpr int32 W = 181, H = 97, N = W * H;
     static_assert(N % 16384 != 0, "the image must end in a PARTIAL chunk");
-    UThermalSensor* Thermal = NewObject<UThermalSensor>(Fx.HostActor);
+    AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
+    UTestQueuedThermalSensor* Thermal = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
     Thermal->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
     Thermal->GetCommonSettings().Sinks = { Fake.Name };
     Thermal->GetCommonSettings().OutputPath = SinkTestDir() / TEXT("ThermalChunks");   // absolute; never written
     Thermal->ImageWidth = W;
     Thermal->ImageHeight = H;
+    Thermal->GetCommonSettings().bExportFrameMetadata = false;   // the image records alone
+    Thermal->Config.SourceMode = EThermalSourceMode::Material;
     Thermal->Config.bExportAllDebugChannels = false;
     Thermal->Config.ColorPalette = EThermalColorPalette::Rainbow;   // the HSV path, M1's palette
 
     // A ramp from -30 to +80 C across the image (past both ends of the default -10..50 window), a
-    // NaN every 97th pixel, and the LAST pixel distinct from its neighbour.
-    TArray<float>& T = Thermal->CachedTemperature;
-    T.SetNumUninitialized(N);
+    // NaN every 97th pixel, and the LAST pixel distinct from its neighbour. Emissivity 1: a black body's apparent
+    // temperature is its surface temperature, to the round trip through T^4.
+    TArray<float> Ramp;
+    Ramp.SetNumUninitialized(N);
     for (int32 i = 0; i < N; ++i)
     {
-        T[i] = (i % 97 == 13) ? std::numeric_limits<float>::quiet_NaN()
+        Ramp[i] = (i % 97 == 13) ? std::numeric_limits<float>::quiet_NaN()
                               : -30.0f + 110.0f * static_cast<float>(i) / static_cast<float>(N - 1);
     }
-    T[N - 1] = 42.25f;
+    Ramp[N - 1] = 42.25f;
+    TArray<FLinearColor> Pixels;
+    for (const float Value : Ramp) { Pixels.Add(RealisticSensorsTests::ThermalSurfacePixel(Value)); }
 
     auto Out = [](const TCHAR* Sub, EThermalOutputType Type)
     {
@@ -903,22 +912,37 @@ bool FRSSinkThermalPixelLoopsPartialChunkTest::RunTest(const FString& Parameters
         Out(TEXT("gray8"),     EThermalOutputType::Grayscale8),
         Out(TEXT("colorized"), EThermalOutputType::Colorized),
     };
-    RealisticSensorsTests::ExportAsCapturedFrame(*Thermal, 7, [&]() { Thermal->ExportOutputs(MakeTiming(7, 7000000123)); });
+    RS::Thermal::FFrameInput In = RealisticSensorsTests::MakeThermalFrame(*Thermal, MakeTiming(7, 7000000123), Pixels, W, H);
+    In.bVisualize = true;
+    const FThermalFrameSettings Settings = In.Settings;
+    FCameraFrameOutput Computed = RS::Thermal::ComputeFrame(MoveTemp(In));
+    const TSharedPtr<const FSensorPayload, ESPMode::ThreadSafe> LiveView = Computed.Visualization;
+    RealisticSensorsTests::DeliverAsCapturedFrame(*Thermal, 7, MoveTemp(Computed));
+
+    // The field the other images encode is the raw image's, checked against the ramp below: each pixel its own.
+    TArray<float> T;
+    if (const FSensorOutputRecord* Raw = Fake->Records.FindByPredicate([](const FSensorOutputRecord& R) { return R.Channel == TEXT("raw"); }))
+    {
+        for (const FLinearColor& Px : Raw->Payload->GetHdr()) { T.Add(Px.R); }
+    }
+    if (!TestEqual(TEXT("the raw image holds one value per pixel"), T.Num(), N)) { return false; }
 
     float MinV = 0.0f, MaxV = 1.0f;
-    Thermal->GetDebugChannelDisplayRange(EThermalDebugChannel::ApparentTemperature, T, MinV, MaxV);
+    RS::Thermal::GetDisplayRange(EThermalDebugChannel::ApparentTemperature, T, Settings, MinV, MaxV);
+    TestTrue(TEXT("precondition: the default Manual window"), MinV == -10.0f && MaxV == 50.0f);
+    const auto ColorOf = [&](float Value) { return RS::Thermal::ValueToColor(Value, MinV, MaxV, Settings.ColorPalette, Settings.bInvertPolarity); };
 
-    // The serial reference: the same per-pixel expression each export helper evaluates.
+    // The serial reference: the same per-pixel expression each encoding evaluates.
     auto WantLdr = [&](const FString& Channel, int32 i) -> FColor
     {
-        if (Channel == TEXT("colorized")) { return Thermal->ValueToColor(T[i], MinV, MaxV); }
+        if (Channel == TEXT("colorized")) { return ColorOf(T[i]); }
         if (FMath::IsNaN(T[i])) { return FColor(0, 0, 0, 255); }
         if (Channel == TEXT("norm16"))
         {
-            const uint16 V16 = static_cast<uint16>(UThermalSensor::NormalizeValue(T[i], MinV, MaxV) * 65535.0f);
+            const uint16 V16 = static_cast<uint16>(RS::Thermal::NormalizeValue(T[i], MinV, MaxV) * 65535.0f);
             return FColor((V16 >> 8) & 0xFF, V16 & 0xFF, 0, 255);
         }
-        const uint8 V8 = static_cast<uint8>(UThermalSensor::NormalizeValue(T[i], MinV, MaxV) * 255.0f);
+        const uint8 V8 = static_cast<uint8>(RS::Thermal::NormalizeValue(T[i], MinV, MaxV) * 255.0f);
         return FColor(V8, V8, V8, 255);
     };
 
@@ -935,7 +959,8 @@ bool FRSSinkThermalPixelLoopsPartialChunkTest::RunTest(const FString& Parameters
             for (int32 i = 0; i < N; ++i)
             {
                 const FLinearColor Want(T[i], T[i], T[i], 1.0f);
-                if (FMemory::Memcmp(&Px[i], &Want, sizeof(FLinearColor)) != 0)   // bitwise: NaN == NaN
+                const bool bOwnValue = FMath::IsNaN(Ramp[i]) ? FMath::IsNaN(T[i]) : FMath::Abs(T[i] - Ramp[i]) < 1e-3f;   // the ramp's step is 6e-3
+                if (!bOwnValue || FMemory::Memcmp(&Px[i], &Want, sizeof(FLinearColor)) != 0)   // bitwise: NaN == NaN
                 {
                     if (Bad++ == 0) { FirstBad = i; }
                 }
@@ -955,15 +980,13 @@ bool FRSSinkThermalPixelLoopsPartialChunkTest::RunTest(const FString& Parameters
     }
     TestEqual(TEXT("all four encoders emitted"), Seen.Num(), 4);
 
-    // The visualization loop, same shape.
-    TArray<FColor> Vis;
-    Thermal->GenerateVisualizationPixels(Vis);
+    // The live view's pixels, same shape.
     int32 VisBad = 0;
-    if (TestEqual(TEXT("visualization: one pixel per field value"), Vis.Num(), N))
+    if (TestTrue(TEXT("visualization: one pixel per field value"), LiveView.IsValid() && LiveView->GetLdr().Num() == N))
     {
-        for (int32 i = 0; i < N; ++i) { VisBad += (Vis[i] != Thermal->TemperatureToColor(T[i])) ? 1 : 0; }
+        for (int32 i = 0; i < N; ++i) { VisBad += (LiveView->GetLdr()[i] != ColorOf(T[i])) ? 1 : 0; }
     }
-    TestEqual(TEXT("visualization: every pixel equals TemperatureToColor, the partial last chunk included"),
+    TestEqual(TEXT("visualization: every pixel equals ValueToColor in the Manual window, the partial last chunk included"),
               VisBad, 0);
     return true;
 }
@@ -3175,10 +3198,18 @@ bool FRSSinkImageRecordsCarryIntrinsicsTest::RunTest(const FString& Parameters)
     // ---- thermal: an EXR (HDR) and a colorized PNG (LDR) channel ----
     {
         constexpr int32 W = 9, H = 5;
-        UThermalSensor* Thermal = NewObject<UThermalSensor>(Fx.HostActor);
+        AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
+        UTestQueuedThermalSensor* Thermal = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
         Prepare(Thermal, W, H, 70.0f, TEXT("IntrinsicsThermal"));
+        Thermal->GetCommonSettings().bExportFrameMetadata = false;   // the image records alone
+        Thermal->Config.SourceMode = EThermalSourceMode::Material;
         Thermal->Config.bExportAllDebugChannels = false;
-        Thermal->CachedTemperature.Init(21.5f, W * H);
+        TArray<FLinearColor> Pixels;
+        Pixels.Init(RealisticSensorsTests::ThermalSurfacePixel(21.5f), W * H);
+        const auto Deliver = [&](const FSensorTimingInfo& Timing)   // as a gather and a delivery hand it over
+        {
+            RealisticSensorsTests::DeliverThermalFrame(*Thermal, RealisticSensorsTests::MakeThermalFrame(*Thermal, Timing, Pixels, W, H));
+        };
         FThermalOutputConfig Raw(true, TEXT("raw"), EThermalOutputType::TemperatureRawEXR);
         Raw.DebugChannel = EThermalDebugChannel::ApparentTemperature;
         FThermalOutputConfig Colorized(true, TEXT("raw_colorized"), EThermalOutputType::Colorized);
@@ -3186,7 +3217,7 @@ bool FRSSinkImageRecordsCarryIntrinsicsTest::RunTest(const FString& Parameters)
         Thermal->Outputs = { Raw, Colorized };
 
         Fake->Records.Reset();
-        RealisticSensorsTests::ExportAsCapturedFrame(*Thermal, 1, [&]() { Thermal->ExportOutputs(Stamped(Thermal, 1, 1000)); });
+        Deliver(Stamped(Thermal, 1, 1000));
         TestEqual(TEXT("[thermal] two image records"), Fake->Records.Num(), 2);
         Check(TEXT("thermal"), Thermal, W, H, /*bExpectPinhole*/ true);
 
@@ -3194,14 +3225,12 @@ bool FRSSinkImageRecordsCarryIntrinsicsTest::RunTest(const FString& Parameters)
         // changes and the pinhole goes, on the record as in the config.
         Thermal->ProjectionType = ECameraProjectionMode::Orthographic;
         Thermal->OrthoWidth = 450.0f;
-        Thermal->CachedTemperature.Init(21.5f, W * H);
-        RealisticSensorsTests::ExportAsCapturedFrame(*Thermal, 2, [&]() { Thermal->ExportOutputs(Stamped(Thermal, 2, 2000)); });
+        Deliver(Stamped(Thermal, 2, 2000));
         Check(TEXT("thermal, orthographic"), Thermal, W, H, /*bExpectPinhole*/ false);
 
         // A timing no capture stamped (a caller that emits by hand): the image, and no camera —
         // never the sensor's camera of the moment passed off as the frame's.
-        Thermal->CachedTemperature.Init(21.5f, W * H);
-        RealisticSensorsTests::ExportAsCapturedFrame(*Thermal, 3, [&]() { Thermal->ExportOutputs(MakeTiming(3, 3000)); });
+        Deliver(MakeTiming(3, 3000));
         TestEqual(TEXT("[thermal, unstamped timing] the images still go out"), Fake->Records.Num(), 2);
         for (const FSensorOutputRecord& R : Fake->Records)
         {

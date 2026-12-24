@@ -51,7 +51,7 @@
 //     and quotes dropped, a repeated -Maps= / -Assets= refused, neither given refused.
 //
 //   RealisticSensors.Thermal.MeshSunTableMetadata
-//     `thermal_stats.pattern_mean_unmeasured_meshes` travels capture view -> frame metadata.
+//     `thermal_stats.pattern_mean_unmeasured_meshes` travels the frame's capture-time copy -> frame metadata.
 //
 //   RealisticSensors.Thermal.MeshSunTableResolve
 //     (b) editor on-demand: a mesh missing from the library still measures (built in memory); a
@@ -68,6 +68,7 @@
 //     -TestExit="Automation Test Queue Empty"
 
 #include "Misc/AutomationTest.h"
+#include "../TestThermalFrames.h"
 #include "../TestChildActorHost.h"
 #include "../TestWorldHelpers.h"
 #include "Control/ThermalWorldSubsystem.h"
@@ -1464,20 +1465,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalMeshSunTableMetadataTest::RunTest(const FString& Parameters)
 {
-    // The capture itself (CapturePasses stamps the subsystem's count into the frame's view) needs a
-    // renderer; from the view on, the path is the real one: AdoptCaptureViewForFrame -> PopulateFrameMetadata.
+    // The capture itself (CapturePasses writes the subsystem's count into the frame's copy) needs a
+    // renderer; from the copy on, the path is the real one: the computing, the delivery, PopulateFrameMetadata.
+    AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
     RealisticSensorsTests::FControllerFixture Fx;
     if (!Fx.HostActor) { AddError(TEXT("no fixture")); return false; }
-    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-    UThermalSensor::FThermalCaptureView View;
-    View.PatternMeanUnmeasuredMeshes = 3;
-    Sensor->CaptureViewByFrame.Add(42, View);
-    Sensor->AdoptCaptureViewForFrame(42);
+    UTestQueuedThermalSensor* Sensor = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
     FSensorTimingInfo T;
     T.FrameNumber = 42;
-    FSensorMetadataBuilder B;
-    Sensor->PopulateFrameMetadata(T, B);
-    const FString J = B.ToJSON(false);
+    const FString J = RealisticSensorsTests::DeliveredThermalMetadata(*Sensor, T,
+        [](FThermalFrameSettings& Copy) { Copy.PatternMeanUnmeasuredMeshes = 3; });
     TestTrue(TEXT("frame metadata carries thermal_stats.pattern_mean_unmeasured_meshes = 3"),
              J.Contains(TEXT("\"pattern_mean_unmeasured_meshes\":3")));
     return true;

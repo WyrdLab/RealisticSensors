@@ -61,6 +61,7 @@
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal.TimeSource; Quit"
 
 #include "Misc/AutomationTest.h"
+#include "../TestThermalFrames.h"
 #include "../TestWorldHelpers.h"
 #include "../TestThermalClock.h"
 #include "Api/SensorApiSubsystem.h"
@@ -1200,8 +1201,8 @@ bool FRSTimeSourceSwitchBackRestoresOwnerSpanTest::RunTest(const FString& Parame
 
 // ----------------------------------------------------------------------------
 // 17 — the per-frame `thermal_stats.owner_physics_clock` is the value the frame was
-//      CAPTURED under (PrepareCapture's snapshot), not the live value when its readback exports.
-//      The capture passes need a renderer; PrepareCapture and the view -> metadata path do not.
+//      CAPTURED under (PrepareCapture's copy), not the live value when it is computed and delivered.
+//      The capture passes need a renderer; PrepareCapture and the copy -> metadata path do not.
 // ----------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -1213,32 +1214,22 @@ bool FRSTimeSourceOwnerPhysicsClockPerFrameTest::RunTest(const FString& Paramete
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalWorldSubsystem* Subsys = GetThermalSubsystemOrFail(*this, Fx.World);
     if (!Subsys || !Fx.HostActor) { AddError(TEXT("no fixture")); return false; }
-    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
-
-    auto FrameJson = [&](int64 Frame)
-    {
-        Sensor->AdoptCaptureViewForFrame(Frame);
-        FSensorTimingInfo T;
-        T.FrameNumber = Frame;
-        FSensorMetadataBuilder B;
-        Sensor->PopulateFrameMetadata(T, B);
-        return B.ToJSON(false);
-    };
-
+    AddExpectedError(TEXT("\\[NoClimate\\]"), EAutomationExpectedErrorFlags::Contains, -1);
+    UTestQueuedThermalSensor* Sensor = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
     FSensorTimingInfo T7;
     T7.FrameNumber = 7;
     Subsys->SetOwnerPhysicsClock(EThermalOwnerPhysicsClock::WorldSeconds);
-    Sensor->PrepareCapture(T7);
+    const FThermalFrameSettings Copy7 = Sensor->MakeOwnCopy(T7);
     FSensorTimingInfo T8;
     T8.FrameNumber = 8;
     Subsys->SetOwnerPhysicsClock(EThermalOwnerPhysicsClock::FollowOwner);
-    Sensor->PrepareCapture(T8);
+    const FThermalFrameSettings Copy8 = Sensor->MakeOwnCopy(T8);
 
-    // Both readbacks land AFTER the switch back, frame 7 first.
-    const FString J7 = FrameJson(7);
+    // Both are computed AFTER the switch back, frame 7 first.
+    const FString J7 = RealisticSensorsTests::DeliveredThermalMetadata(*Sensor, T7, [&Copy7](FThermalFrameSettings& C) { C = Copy7; });
     TestTrue(FString::Printf(TEXT("frame 7 (captured under WorldSeconds) says world_seconds: %s"), *J7.Right(200)),
              J7.Contains(TEXT("\"owner_physics_clock\":\"world_seconds\"")));
-    const FString J8 = FrameJson(8);
+    const FString J8 = RealisticSensorsTests::DeliveredThermalMetadata(*Sensor, T8, [&Copy8](FThermalFrameSettings& C) { C = Copy8; });
     TestTrue(FString::Printf(TEXT("frame 8 (captured under FollowOwner) says follow_owner: %s"), *J8.Right(200)),
              J8.Contains(TEXT("\"owner_physics_clock\":\"follow_owner\"")));
     return true;

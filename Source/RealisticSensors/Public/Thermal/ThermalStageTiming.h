@@ -6,10 +6,13 @@
 //
 // NOTE: the clock is always running. Its cost is FPlatformTime reads: two per stage scope (~50 per
 // capture) and two per ComputeActorSunPatternMean call, about 0.01 ms at ~20 ns a read. That
-// per-read figure is an ESTIMATE, not measured here. It is
-// only REPORTED when `rs.Thermal.StageTiming` is non-zero, as one `ThermalStageTiming:` log line per
-// PerformCapture (parse it; FrameCosts stays byte-for-byte what the golden pins). Every stage is also
-// a TRACE_CPUPROFILER_EVENT_SCOPE named `Thermal_<Stage>`, so `-trace=cpu` / `Trace.File` shows the
+// per-read figure is an ESTIMATE, not measured here. The stages of a frame's computing (RunsOnFrameWorker) are
+// measured on the frame worker by the computing itself, travel with its result, and are booked at the frame's delivery:
+// they are the cost of the frames DELIVERED in the reported capture, and are never claimed from its game-thread
+// total. A capture that WAITS for the worker (every synchronous one, and one that finds it full) has that wait in its
+// total, claimed by no stage: it shows in `other`. The clock is only REPORTED when `rs.Thermal.StageTiming` is
+// non-zero, as one `ThermalStageTiming:` log line per PerformCapture (parse it; FrameCosts stays byte-for-byte what the
+// golden pins). Every stage is also a TRACE_CPUPROFILER_EVENT_SCOPE named `Thermal_<Stage>`, so `-trace=cpu` / `Trace.File` shows the
 // same breakdown in Unreal Insights.
 //
 // `rs.Thermal.StageTiming 2` additionally DRAINS the render thread and the GPU after each render pass
@@ -40,14 +43,14 @@ namespace RS::Thermal
         GpuThermal,     // mode 2: render thread + GPU of the thermal pass
         GpuId,          // mode 2: render thread + GPU of the id pass
         ReadbackFlush,  // Manual mode: the base's synchronous drain of every readback queue
-        Poll,           // readback poll + copy-out of an exported frame's passes
-        Decode,         // DecodeMaterialPassPixels / DecodeIdPassPixels / stencil LUT
-        TempField,      // ComputeTemperatureField
-        Range,          // DetectTemperatureRange
-        OutRaw,         // raw EXR channel exports (pixel build + emit; the encode itself is on the pool)
-        OutPng,         // PNG channel exports (colorize + emit)
-        Metadata,       // ExportFrameMetadata
-        Visualization,  // GenerateVisualizationPixels + upload
+        Poll,           // the raw readback polls of a gathered frame's passes
+        Decode,         // worker: the passes widened and decoded, or the stencils looked up
+        TempField,      // worker: the radiance balance, the detector stack, the heating rate
+        Range,          // worker: the clean picture's lowest and highest temperature, and its count of background pixels
+        OutRaw,         // worker: the raw EXR outputs' pixels (the encode itself is on the export pool)
+        OutPng,         // worker: the image outputs' pixels, with the display window's sort under AGC
+        Metadata,       // the frame metadata, at delivery
+        Visualization,  // worker: the live view's pixels
         BranchScene,    // material mode: the per-capture check that the world is as the rows were resolved (labels,
                         //   landscape grass, every component with its mesh and materials)
         BranchRows,     // material mode: when stale, the resolve walk; the world's rows
@@ -72,11 +75,21 @@ namespace RS::Thermal
         return Names[static_cast<int32>(Stage)];
     }
 
+    /** Whether a stage is part of a frame's computing (RS::Thermal::ComputeFrame), which runs on the frame worker and
+     *  measures it there.
+     *  @param Stage  The stage.
+     *  @return true for decode, temp_field, range, out_raw, out_png and visualization. */
+    inline bool RunsOnFrameWorker(EStage Stage)
+    {
+        return Stage == EStage::Decode || Stage == EStage::TempField || Stage == EStage::Range
+            || Stage == EStage::OutRaw || Stage == EStage::OutPng || Stage == EStage::Visualization;
+    }
+
     /** One PerformCapture's stage times (ms) and counts. Reset per capture. */
     struct FStageClock
     {
         double Ms[static_cast<int32>(EStage::Num)] = {};
-        int32  ExportedFrames = 0;   // frames exported during this capture (0 while the queue fills; 2 in catch-up)
+        int32  ExportedFrames = 0;   // frames delivered during this capture (0 while the queue fills; 2 in catch-up)
         // A SUBSET of push_env + resolve_rows, not a stage of its own: UThermalWorldSubsystem::
         // ComputeActorSunPatternMean's wall time, calls and table rebuilds during this capture.
         double PatternMeanMs       = 0.0;

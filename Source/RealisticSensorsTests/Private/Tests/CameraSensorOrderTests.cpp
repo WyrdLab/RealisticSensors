@@ -2,8 +2,8 @@
 //
 // PURPOSE
 // The base makes room in its readback queues before a capture enqueues; when a queue is full
-// that EXPORTS older frames, and an export restores its frame's capture-time state (thermal's
-// AdoptCaptureViewForFrame puts frame K's environment back into the Captured* members). A
+// that EXPORTS older frames, and an export may restore its frame's capture-time state (thermal's
+// put frame K's environment back into its live members, until its frames moved to the frame worker). A
 // sensor that snapshotted its state for frame N BEFORE that — thermal did, in a PerformCapture
 // override ahead of Super — then renders N's passes with K's environment. The base now runs
 // room-making, THEN PrepareCapture (the snapshot), THEN CapturePasses. This test fills a fake

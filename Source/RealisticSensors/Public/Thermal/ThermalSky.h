@@ -151,8 +151,8 @@ namespace RS::Thermal
      *  `eps_s = 0.773/(2·1.807) = 0.2139`, which every reachable `eps_s` is well above.
      *
      *  DEBT(physics): it is HEMISPHERICAL, i.e. right for a horizontal DIFFUSE reflector and
-     *  wrong for everything else — see the `DEBT(physics)` at `UThermalSensor::
-     *  ComputeTemperatureField`, which is where the consequence lands. */
+     *  wrong for everything else — see the `DEBT(physics)` at `ComputeTemperatureField`
+     *  (ThermalFrameCompute.cpp), which is where the consequence lands. */
     constexpr float WindowEps0 = -0.034f;
     constexpr float WindowEps1 = -0.773f;
     constexpr float WindowEps2 =  1.807f;

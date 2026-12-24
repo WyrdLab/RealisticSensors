@@ -2,7 +2,7 @@
 // G-buffer (ε, T_surf, F_sky) into a measured apparent-temperature image.
 //
 // Refactored in place: these were one fused loop inside
-// UThermalSensor::ComputeTemperatureField. Split into named stages so the
+// a frame's computing (ThermalFrameCompute.cpp). Split into named stages so the
 // radiance seam (CONTEXT.md § "Radiance & sensor pipeline") is explicit and the
 // spectral ladder (R-grey → R-band → R-spectral) has somewhere to plug in:
 //
@@ -251,7 +251,7 @@ struct FThermalDetectorStack
     //   InOut    — measured raster (starts as a copy of the clean apparent-T image)
     //   ValidMask— ValidMask[i] == false where the pixel is the NaN "unlabeled" sentinel;
     //              a detector artifact must never invent a reading there nor erase the NaN.
-    //   Width/Height — the focal-plane grid (sensor ImageWidth/ImageHeight).
+    //   Width/Height — the focal-plane grid (the raster the frame's pixels landed at).
     //   NoiseRNG — per-frame temporal stream for NETD only.
     // Order: (MTF → FPN — Slice 2b) → NETD → dead pixels. NaN pixels pass through every stage.
     void ApplyImage(TArray<float>& InOut, const TArray<bool>& ValidMask,
@@ -320,7 +320,7 @@ struct FThermalDetectorStack
 // ---------------------------------------------------------------------------
 //
 // Owns only WINDOW resolution (the [min,max] a temperature channel normalizes
-// against). Palette + polarity stay in the sensor's ValueToColor (they need UE
+// against). Palette + polarity stay in RS::Thermal::ValueToColor (they need UE
 // FColor/HSV); this struct is the UE-light, offline-checkable math — the AGC
 // window is a pure function of the field, like the detector hash is of (seed,i).
 //

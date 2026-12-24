@@ -102,7 +102,7 @@ struct REALISTICSENSORS_API FThermalEnvironment
     // reflector. A horizontal specular one sees the zenith and is 10-15 K colder; a VERTICAL
     // surface sees half warm horizon sky and half ground and is 28-39 K WARMER. Vehicles and
     // walls are vertical, so for those this number errs COLD. The per-pixel version needs a
-    // material pass — see the `DEBT(physics)` at `UThermalSensor::ComputeTemperatureField`.
+    // material pass — see the `DEBT(physics)` at `ComputeTemperatureField` (ThermalFrameCompute.cpp).
     //
     // 0 means this environment never went through the resolve (a hand-built struct), the same
     // reading `SkyEmissivity = 0` carries.

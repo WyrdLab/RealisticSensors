@@ -131,8 +131,8 @@ public:
     /** The sensor's OWN frame counter (the one SetFrameCounter sets). */
     int64 GetOwnFrameCounter() const { return CurrentFrameNumber; }
 
-    /** The "environment" as the thermal sensor keeps it: set by PrepareCapture for the frame
-     *  being captured, overwritten by an export with the exported frame's (AdoptCaptureView). */
+    /** An "environment" a sensor keeps live: set by PrepareCapture for the frame being captured, overwritten by an
+     *  export with the exported frame's (as the thermal sensor's was, until its frames moved to the frame worker). */
     int64 Environment = INDEX_NONE;
     /** Environment the passes rendered with, per captured frame. */
     TMap<int64, int64> RenderedWithEnvironment;
@@ -155,7 +155,7 @@ public:
     /** The timing each frame was captured with, by frame: the fake queue's half of "the timing
      *  travels with the pixel data". */
     TMap<int64, FSensorTimingInfo> CapturedTimings;
-    /** Stands in for the thermal sensor's in-flight capture snapshots (CaptureViewByFrame): a frame
+    /** Stands in for the thermal sensor's in-flight capture snapshots (CapturedFrames): a frame
      *  exports only while CapturedTimings still holds it, and the sensor's own teardown empties
      *  CapturedTimings before the base's runs, as thermal's does. */
     bool bExportNeedsCapturedTiming = false;
@@ -214,9 +214,9 @@ protected:
     {
         if (bExportNeedsCapturedTiming && !CapturedTimings.Contains(Frame.Frame))
         {
-            return true;   // its capture state is gone: nothing to export it from (as thermal: counted exported)
+            return true;   // its capture state is gone: nothing to export it from, and counted exported
         }
-        Environment = Frame.Frame;   // what AdoptCaptureViewForFrame does
+        Environment = Frame.Frame;
         Exported.Add(Frame.Frame);
         if (bEmitOnExport)
         {
