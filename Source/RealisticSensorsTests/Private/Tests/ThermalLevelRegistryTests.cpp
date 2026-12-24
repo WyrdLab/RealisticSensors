@@ -1276,7 +1276,7 @@ bool FRSThermalMemberPinGuardTest::RunTest(const FString& Parameters)
     };
 
     // --- (a) POSITIVE CONTROL: a bare member actor still takes a pin -----------
-    // A measurable, unbound actor is exactly who member levels are FOR, and pinning
+    // An unbound actor is exactly who member levels are FOR, and pinning
     // one ahead of the capture walk that mints it is the point of pin-by-name.
     AStaticMeshActor* Bare = Fx.World->SpawnActor<AStaticMeshActor>();
     if (!Bare) { AddError(TEXT("Failed to spawn the bare AStaticMeshActor.")); return false; }

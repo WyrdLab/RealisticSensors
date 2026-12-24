@@ -90,11 +90,12 @@ struct REALISTICSENSORS_API FThermalLevelKey
     // ONE actor that renders through that class/type — the actor's ADDRESSABLE name per ADR-0024
     // (`RS_Name:` tag value, else the cook-stable FName; `RS::Thermal::MakeActorKeyName` is
     // the one spelling of that rule). Such a key is the level of THAT ACTOR's surface: its own
-    // measured mean incidence `m`, its own probe, its own MID, registered with the TYPE's
-    // material bundle.
+    // mean incidence `m` (measured, or the isotropic 0.25 of a body that cannot be: skeletal, no
+    // baked sun table), its own probe, its own MID, registered with the TYPE's material bundle.
     //
-    // NAME_None on a Class/Type key is the POOLED key: the level of every UNMEASURABLE member
-    // (skeletal, CPU-inaccessible) and of the pooled MID they render through — flat
+    // NAME_None on a Class/Type key is the POOLED key: the level of what draws through the pooled
+    // MID (objects with no actor, as a world packed by FastGeo has; terrains; a bound actor's
+    // typed slots) — flat
     // `m = sin(elev)`, `bShapeMeasured = false`, and the pooled MID's `PatternMean` is that same
     // `m` (UThermalSensor::SharedSetPatternMean; ADR-0027 2b, amended 2026-12-21).
     //
@@ -105,8 +106,7 @@ struct REALISTICSENSORS_API FThermalLevelKey
     // NOTE (the S14 incident this exists for): before 2b a class/type key took the AREA-WEIGHTED
     // mean of its members, so S14's Stone type — a sphere and a 30 × 24 m wall behind the camera
     // — handed the sphere the WALL's level (+0.74 °C residual once the azimuth swept). A ball and
-    // a sheet of the same material must not read the same level; each measurable member now owns
-    // its own.
+    // a sheet of the same material must not read the same level; each member now owns its own.
     //
     // Ref: ADR-0027 2b.
     /** The member actor. For a Class or Type key, the addressable name of one actor that renders

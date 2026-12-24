@@ -3887,7 +3887,6 @@ bool UThermalWorldSubsystem::RemoveLevel(const FThermalLevelKey& Key)
     // destroys tagged actors, and the entry would also answer for a key that no longer exists if
     // one were ever re-registered under the same name.
     LevelShapeCache.Remove(Key);
-    LoggedUnmeasurableMemberKeys.Remove(Key);
     return Levels.Remove(Key) > 0;
 }
 
@@ -4333,8 +4332,8 @@ FThermalEqInputs UThermalWorldSubsystem::ResolveLevelInputs(
     const float Alpha    = FMath::Clamp(L.Mat.SolarAbsorptivity, 0.0f, 1.0f);
     // ADR-0027 decision 1/2/2b: the level's solar share is the mean incidence of the surface
     // THIS KEY owns, not a face-up sheet's. `m` is the landscape's measured terrain mean, ONE
-    // actor's own measured mean (an ActorOverride key, or a class/type MEMBER key naming that
-    // actor), or the flat sin(elev) fallback — and the flat case reproduces the old `sin(elev)^k`
+    // actor's own mean, measured or a ball's 0.25 (an ActorOverride key, or a class/type MEMBER key
+    // naming that actor), or the flat sin(elev) fallback — and the flat case reproduces the old `sin(elev)^k`
     // exactly, so a genuinely flat key does not move.
     bool  bShapeMeas   = false;
     const float ShapeM = ComputeLevelSolarShapeFactor(Key, &bShapeMeas);
@@ -6160,7 +6159,7 @@ float UThermalWorldSubsystem::ComputeLevelSolarShapeFactor(const FThermalLevelKe
         return M;
     };
 
-    // The FLAT form, and the fallback everywhere a measurement cannot be made: the mean incidence
+    // The FLAT form, and the fallback for every key with no body to ask: the mean incidence
     // of a face-up plane is the sun direction's Z. Paired with GetSolarAtmosphericFactor this
     // reproduces the pre-ADR-0027 `sin(elev)^k` EXACTLY, so a key that falls back here does not
     // move at all — which is what makes the fallback safe to take (and why it must still be
@@ -6196,8 +6195,9 @@ float UThermalWorldSubsystem::ComputeLevelSolarShapeFactor(const FThermalLevelKe
     // walk per key. Cached, those become a signature compare — which is what the call site always
     // claimed and, before the cache existed, was not.
     //
-    // The membership half of the signature went with decision 2b: a measurable member owns its own
-    // key now, so no key's `m` is a reduction over a set that can change under it.
+    // The membership half of the signature went with decision 2b: a member owns its own key now, so
+    // no key's `m` is a reduction over a set that can change under it. An actor that becomes
+    // measurable, or stops being so, clears its entry through NoteActorMeasurability.
     uint32 Sig = 0u;
     Sig = RsHashQuantised(Sig, SunDirToward.X);
     Sig = RsHashQuantised(Sig, SunDirToward.Y);
@@ -6266,8 +6266,8 @@ float UThermalWorldSubsystem::ComputeLevelSolarShapeFactor(const FThermalLevelKe
     //   * ActorOverride — the actor is `Key.Name` (RS_Name: else the cook-stable FName, ADR-0024).
     //   * Class / Type with a non-None `Key.Actor` — a MEMBER key, whose actor is `Key.Actor`,
     //     named by the SAME rule. The pooled Class/Type key (Actor == NAME_None) names no actor
-    //     and falls flat below: it is the level of the members that could NOT be measured
-    //     (skeletal, CPU-inaccessible) and of the pooled MID they render through.
+    //     and falls flat below: it is the level of what draws through the pooled MID, which has no
+    //     actor (a world packed by FastGeo), is a terrain, or is a bound actor's typed slot.
     // The lookup is O(actors), so the resolved actor is kept ON the cache entry: without that,
     // every such key walked the whole world every tick.
     const FName ActorKeyName = (Key.Scope == EThermalLevelScope::ActorOverride) ? Key.Name : Key.Actor;
@@ -6295,39 +6295,24 @@ float UThermalWorldSubsystem::ComputeLevelSolarShapeFactor(const FThermalLevelKe
     Entry.Mean      = ComputeActorSunPatternMean(Owner, SunDirToward, &bMeas);
     Entry.bMeasured = bMeas;
 
-    // A member key whose actor is NOT measurable. The capture walk mints one only for an actor
-    // whose geometry measured (ADR-0027 2b), so this used to be read as "the geometry went away
-    // under the key" — a mesh cleared, an LOD0 dropped from the CPU, a static body swapped for a
-    // skeletal one after minting. That is one way to get here and not the only one: a CLIENT can
-    // create a member key too, by pinning ahead of the mint (`pin_thermal_level` with scope +
-    // name + actor creates the level, contract §5), and it may legally name an unmeasurable or
-    // skeletal actor — the pin guard refuses only a BOUND one. So this is a reachable state on a
-    // legal RPC sequence, not a programming error, and it carries no ensure: an ensure fails the
-    // automation case that provokes it and prints a callstack in a stage run, and neither is a
-    // fair answer to something a client is entitled to do. What stays is the once-per-key Warning,
-    // because the level silently
-    // reverting to the flat sheet's share is exactly the plausible-wrong number.
-    //
-    // An ActorOverride key is NOT held to that at all: it is minted from a tag, not from a
-    // measurement, so an unmeasurable one legitimately takes ComputeActorSunPatternMean's
-    // isotropic 0.25 (decision 2, unchanged). Only a MEMBER key promises measurability.
-    if (!bMeas && Key.Scope != EThermalLevelScope::ActorOverride)
-    {
-        Entry.Mean = FlatM;
-        if (!LoggedUnmeasurableMemberKeys.Contains(Key))
-        {
-            LoggedUnmeasurableMemberKeys.Add(Key);
-            UE_LOG(LogThermalWorld, Warning,
-                TEXT("[LevelShape] MEMBER key scope=%d name=%s class_id=%d actor=%s has no "
-                     "measurable geometry (its mesh was cleared or replaced by a skeletal one "
-                     "after the key was minted — or the key was PINNED into existence on an "
-                     "actor that never had any) — its solar share falls back to the FLAT "
-                     "sheet's mean incidence sin(elev)=%.4f. Ref: ADR-0027 2b."),
-                (int32)Key.Scope, *Key.Name.ToString(), (int32)Key.ClassId,
-                *Key.Actor.ToString(), FlatM);
-        }
-    }
+    // An actor that cannot be measured (skeletal, no baked sun table) keeps the isotropic 0.25 that
+    // ComputeActorSunPatternMean gave, reported unmeasured, on a member key as on an ActorOverride one
+    // (ADR-0027 2b, amended 2026-12-24): its pattern subtracts the same number, so level and pattern
+    // stay one pair whichever way the actor took its values.
     return Report(Entry.Mean, Entry.bMeasured);
+}
+
+void UThermalWorldSubsystem::NoteActorMeasurability(const FThermalLevelKey& Key, const AActor& Actor,
+                                                    bool bMeasured) const
+{
+    FLevelShapeCache* Entry = LevelShapeCache.Find(Key);
+    // Only the entry of THIS actor: two actors that carry one RS_Name share one key, and the one the key did not
+    // resolve to must not clear it at every capture. A changed MEAN is no reason (a body turning in place): the
+    // sun-only signature's stated lag, see FLevelShapeCache.
+    if (Entry && Entry->bValid && Entry->bMeasured != bMeasured && Entry->ResolvedActor.Get() == &Actor)
+    {
+        Entry->bValid = false;
+    }
 }
 
 // ============================================================================

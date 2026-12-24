@@ -8,6 +8,7 @@
 #include "Control/ThermalWorldSubsystem.h" // EThermalOwnerPhysicsClock (snapshotted per capture)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
 #include "Thermal/ThermalBranchTable.h"       // material mode's index rows (FIndexBuilder)
+#include "Thermal/ThermalEquilibrium.h"       // IsotropicPatternMean
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
 #include "Thermal/ThermalSky.h"               // ADR-0032: FSkyTiltTable, the per-capture eps_w(β) table
 #include "Thermal/ThermalStageTiming.h"       // per-capture stage clock
@@ -759,11 +760,12 @@ struct REALISTICSENSORS_API FThermalMaterialModeBinding
 /**
  * FThermalMemberMID — one MEMBER of a class/type key that owns its own level (ADR-0027 2b).
  *
- * Minted by the capture's resolve walk when a mesh slot resolves to a POOLED class/type MID and the
- * owning actor's geometry is MEASURABLE (`ComputeActorSunPatternMean` → measured). It is a
- * per-actor instance of that type's material: same parameters as the pooled MID it was cloned
- * from, but `BaseT_C` from the member level and `PatternMean` the actor's OWN mean incidence —
- * so the pattern is zero-mean about a level that is the actor's own, not the class's.
+ * Minted by the capture's resolve walk when a mesh slot of an actor the bind path does not own
+ * resolves to a POOLED class/type MID. It is a per-actor instance of that type's material: same
+ * parameters as the pooled MID it was cloned from, but `BaseT_C` from the member level and
+ * `PatternMean` the actor's OWN mean incidence, measured (`ComputeActorSunPatternMean`) or the
+ * isotropic 0.25 of a body that cannot be (skeletal, no baked sun table) — so the pattern is about
+ * a level that is the actor's own, not the class's.
  *
  * Keyed in `MemberMIDs` by the MEMBER KEY, so ONE MID serves an actor's every slot of that type,
  * and an actor spanning two types gets one per type.
@@ -799,6 +801,15 @@ struct REALISTICSENSORS_API FThermalMemberMID
      *  removed. Ref: ADR-0027 2b (lifetime). */
     UPROPERTY()
     bool bSeenThisWalk = false;
+};
+
+/** One actor's mean of `saturate(N·Sun)` for one push of scalars. */
+struct FActorPatternMean
+{
+    /** The mean: measured, or the isotropic 0.25. */
+    float Mean = RS::Thermal::IsotropicPatternMean;
+    /** Whether it was measured from the actor's geometry. */
+    bool bMeasured = false;
 };
 
 /**
@@ -1354,12 +1365,12 @@ protected:
     UPROPERTY(Transient)
     TArray<struct FThermalMaterialModeBinding> ActorMIDBindings;
 
-    // ADR-0027 2b: one MID per (actor, class/type) for every MEASURABLE member of a pooled
+    // ADR-0027 2b: one MID per (actor, class/type) for every member of a pooled
     // class/type key, keyed by the MEMBER KEY (`FThermalLevelKey::Actor` names the actor).
     // Minted in the capture's resolve walk, pushed each capture like a per-actor binding, swept after
     // each complete walk and by the H9 orphan sweep. UPROPERTY for the GC reason above.
     /** Material mode: one MID per (actor, class or type) for each actor of a pooled class or type
-     *  whose own sun-pattern mean can be measured, keyed by its member level key; made and pushed
+     *  that has no per-actor binding, keyed by its member level key; made and pushed
      *  in the capture walk. An entry goes when its actor is gone, when a complete walk no longer
      *  resolves the actor to that key (a hidden actor and a landscape whose grass the world owns are
      *  kept), when the actor gains a per-actor binding, and at shutdown. */
@@ -1630,10 +1641,9 @@ protected:
      *     or the ambient pool;
      *   * the owning actor already has a per-actor BINDING (`bActorBound`) — the bind path owns
      *     that actor's temperature and its ActorOverride key, and a member key must never coexist
-     *     with one on the same actor;
-     *   * the actor's geometry is not MEASURABLE — skeletal or CPU-inaccessible. That actor keeps
-     *     the POOLED MID and the pooled key's flat level, which is decision 2's fallback rule
-     *     unchanged (S13's skeletal subject rides this).
+     *     with one on the same actor.
+     * An actor whose geometry cannot be measured (skeletal, no baked sun table) gets one like any
+     * other: its level and its pattern then both take the isotropic 0.25.
      *
      * On a mint it registers the member level with the TYPE's `FMaterialThermal` and a probe at
      * the actor, and asks for a cold start — deferred like an inline mint, because a level created
@@ -1664,19 +1674,21 @@ protected:
 
     /** Push one MEMBER MID its per-capture scalars: `BaseT_C` from its own member level,
      *  `SolarGain_C` / `SkyOpenness` from the environment AT THE ACTOR, and `PatternMean` the
-     *  actor's OWN measured mean. The same push a bound per-actor MID gets — one spelling, so the
+     *  actor's OWN mean (measured, or the isotropic 0.25). The same push a bound per-actor MID gets — one spelling, so the
      *  per-capture loop and the mid-walk mint replay cannot drift.
      *
      *  `AtmFac` is `GetSolarAtmosphericFactor()` (`sin(elev)^(k-1)`), NOT the elevation factor:
      *  the pattern's own `saturate(N·Sun)` is the shape half per pixel. See the reason in full at
      *  `PushPerActorEnvironmentToMIDs`.
      *
-     *  `PatternMeanMemo`, when given, holds each ACTOR's measured mean for this push: an actor
+     *  `PatternMeanMemo`, when given, holds each ACTOR's mean for this push: an actor
      *  with several member keys (one per material type — M1's InstancedFoliageActor_0 has three)
-     *  is measured once, not once per key. Same actor, same sun, same capture: the same number. */
-    void PushMemberMIDScalars(const FThermalLevelKey& Key, const FThermalMemberMID& Entry,
+     *  is measured once, not once per key. Same actor, same sun, same capture: the same number.
+     *
+     *  Returns whether the pushed mean was measured (false: the isotropic 0.25, and with no sun). */
+    bool PushMemberMIDScalars(const FThermalLevelKey& Key, const FThermalMemberMID& Entry,
                               float AtmFac, const FVector& SunDirToward, bool bHaveSun,
-                              TMap<const AActor*, float>* PatternMeanMemo = nullptr);
+                              TMap<const AActor*, FActorPatternMean>* PatternMeanMemo = nullptr);
 
     /** Drop member MIDs that no longer describe anything, and their UNPINNED levels (ADR-0027 2b
      *  lifetime). `bAfterFullWalk` means the caller just completed a world-wide resolve walk, so an
@@ -1837,6 +1849,7 @@ private:
     friend class FRSThermalSolarShapeMemberPushMeasuresOnceTest;   // one measurement per actor per push
     friend class FRSThermalSolarShapeSharedSetPatternMeanTest;     // a shared set subtracts its level's m
     friend class FRSThermalSolarShapeSharedSetNoSunTest;           // ...and keeps 0.25 with no sun
+    friend class FRSThermalSolarShapeMemberUnmeasurableTest;       // a member that cannot be measured is a ball
     friend struct FRSThermalSharedSetsTestAccess;                  // installs the shared sets those two read
     /** RealisticSensors.Thermal.LevelRegistry.InlineMIDIgnoresUnusedFixedTemperature mints pooled
      *  inline MIDs through GetOrCreateInlineMID, as the resolve walk does, and reads their parameters. */

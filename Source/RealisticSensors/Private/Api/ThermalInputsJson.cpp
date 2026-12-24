@@ -161,7 +161,7 @@ namespace
         J->SetNumberField(TEXT("elevation_factor"),         P.ElevationFactor);
         // ADR-0027 — the SHAPE half of the solar share. `solar_shape_factor` is the key's own mean
         // incidence m; `shape_measured` false means it is a FALLBACK (an unmeasurable mesh's
-        // isotropic 0.25, a POOLED class/type key — flat since 2b, because every measurable member
+        // isotropic 0.25, a POOLED class/type key — flat since 2b, because every actor of it
         // owns its own level — or the ambient key, flat by design) rather than geometry.
         // A reader reproduces delta_solar_c as
         //   solar_bulk_gain_c * solar_absorptivity * sun_visibility * solar_shape_factor

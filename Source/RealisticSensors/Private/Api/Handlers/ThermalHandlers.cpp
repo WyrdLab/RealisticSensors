@@ -99,7 +99,8 @@ namespace
 
         // ADR-0027 2b — the MEMBER half of a class/type key: one actor of that class or type,
         // named by ADR-0024's rule (its RS_Name tag value, else its FName). Omitted (or empty)
-        // addresses the POOLED key, which is the level of the members that could not be measured.
+        // addresses the POOLED key, which is the level of what has no level of its own (an object of a
+        // packed world, a landscape, a slot of an actor with its own thermal tag or component).
         // Refused BY NAME on any other scope rather than ignored: an 'actor' on an
         // actor_override key is the caller spelling the same thing twice in two places ('name' IS
         // the actor there), and on the landscape it addresses nothing — silently dropping it would

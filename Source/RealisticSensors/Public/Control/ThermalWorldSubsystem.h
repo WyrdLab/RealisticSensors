@@ -189,9 +189,9 @@ struct FThermalInputsProvenance
      *  needs the exponent, which is not on the wire. Ref: ADR-0027 decision 1. */
     float AtmosphericFactor = 0.0f;
     /** False when `SolarShapeFactor` is a FALLBACK rather than a measurement — an
-     *  unmeasurable mesh (skeletal / CPU-inaccessible, isotropic 0.25), a POOLED class/type key
-     *  (flat `sin(elev)`: since ADR-0027 2b it is the level of the members that could not be
-     *  measured), or the ambient key, which is flat BY DESIGN (ADR-0027 decision 2). A reader
+     *  unmeasurable mesh (skeletal / no baked sun table, isotropic 0.25), a POOLED class/type key
+     *  (flat `sin(elev)`: ADR-0027 2b gives every actor of that class/type its own level),
+     *  or the ambient key, which is flat BY DESIGN (ADR-0027 decision 2). A reader
      *  must be able to tell geometry from fallback (a plausible number is the dangerous
      *  one). */
     bool bShapeMeasured = false;
@@ -751,14 +751,13 @@ public:
      *   - `Class` at `ClassId == 0` (the AMBIENT fallback key) — FLAT, `bOutMeasured=false`, BY
      *     DESIGN. See the DEBT in the .cpp: its members would be every untagged mesh in the world.
      *   - `Class` (tagged) / `Type` with a non-None `Key.Actor` — a MEMBER key (ADR-0027 2b): the
-     *     ONE actor it names, via `ComputeActorSunPatternMean`. Unmeasurable cannot happen (only a
-     *     measurable actor is minted a member key) — if it does, the geometry went away under the
-     *     key and it falls flat with a Warning.
+     *     ONE actor it names, via `ComputeActorSunPatternMean`: measured, or the isotropic 0.25 with
+     *     `bOutMeasured=false` for an actor that cannot be (skeletal, no baked sun table). An actor
+     *     that is not found (destroyed, streamed out, pinned ahead of its spawn) falls flat.
      *   - `Class` (tagged) / `Type` with `Key.Actor == NAME_None` — the POOLED key: flat,
-     *     `bOutMeasured=false`. It is the level of every UNMEASURABLE member (skeletal,
-     *     CPU-inaccessible) and of the pooled MID they render through, and it keeps the whole
-     *     pre-ADR-0027 solar share by construction (decision 2's flat-fallback rule).
-     *   - `ActorOverride` — the one actor the key names, via `ComputeActorSunPatternMean`.
+     *     `bOutMeasured=false`. It is the level of what draws through the pooled MID: objects with
+     *     no actor (a world packed by FastGeo), terrains, a bound actor's typed slots.
+     *   - `ActorOverride` — the one actor the key names, as a member key's.
      *   - anything else, or no directional sun ⇒ flat `max(0, sin(elev))`, `bOutMeasured=false`.
      *
      * `bOutMeasured` false means the returned number is a FALLBACK, not a measurement — the
@@ -772,6 +771,18 @@ public:
      */
     float ComputeLevelSolarShapeFactor(const FThermalLevelKey& Key,
                                        bool* bOutMeasured = nullptr) const;
+
+    /**
+     * Tell the world whether the actor of a member key could be measured just now. When that differs from what
+     * the key's kept `m` was made from (the actor's mesh was swapped, its first instances were added), the kept
+     * `m` is dropped and the next `ComputeLevelSolarShapeFactor` makes it afresh, so the level's share follows
+     * the one its pattern subtracts. A changed mean alone drops nothing.
+     *
+     * @param Key        The member's level key.
+     * @param Actor      The actor that was asked; a key that resolved to another actor is left alone.
+     * @param bMeasured  What `ComputeActorSunPatternMean` reported for it.
+     */
+    void NoteActorMeasurability(const FThermalLevelKey& Key, const AActor& Actor, bool bMeasured) const;
 
     /**
      * Accumulated bounds of every Landscape-class actor in the world, false when there is none.
@@ -2332,7 +2343,7 @@ protected:
          *  time would put back most of the cost the cache exists to remove. */
         TWeakObjectPtr<AActor> ResolvedActor;
         /** The sun direction, folded at the same 1e-4 resolution the per-actor table signature
-         *  uses. The MEMBERSHIP half went with ADR-0027 2b: a measurable member owns its own key
+         *  uses. The MEMBERSHIP half went with ADR-0027 2b: a member owns its own key
          *  now, so no key's `m` is a reduction over a set that can change under it. */
         uint32 Sig = 0u;
         bool   bValid = false;
@@ -2352,21 +2363,12 @@ protected:
      *      changes a mesh's mean incidence, and nothing here notices it — the per-actor table
      *      underneath does (it is keyed on rotation and scale), but this entry never asks it again
      *      until the next invalidation. One capture of lag, on a level whose own time constant is
-     *      minutes to hours; stated rather than fixed.
+     *      minutes to hours; stated rather than fixed. A MEMBER's actor that becomes measurable or
+     *      stops being so IS noticed, at the next capture (`NoteActorMeasurability`).
      *    * A DESTROYED actor returns its last mean until the next invalidation, for the same
      *      reason. `ResolvedActor` is weak, so the following resolve re-looks-up and finds
      *      nothing, and the key falls back to flat. */
     mutable TMap<FThermalLevelKey, FLevelShapeCache> LevelShapeCache;
-
-    /** Log-once latch, per MEMBER key, for a member key with no measurable geometry (ADR-0027 2b).
-     *  A state, not an invariant violation — two legal routes reach it: the capture walk MINTS a
-     *  member key only for an actor `ComputeActorSunPatternMean` measured, so a minted one landing
-     *  here means the mesh was cleared or swapped underneath; but a CLIENT can create the same key
-     *  by pinning ahead of the mint (`pin_thermal_level` with scope + name + actor), and may name
-     *  any actor the pin guard does not refuse — a skeletal one included. Never silent: a flat
-     *  `m` is numerically identical to the pre-ADR-0027 behaviour, so without the line a level
-     *  that should have been shaped and was not looks exactly like one that is correctly flat. */
-    mutable TSet<FThermalLevelKey> LoggedUnmeasurableMemberKeys;
 
     /** Warn-once latch for ComputeLandscapeSunPatternMean's zero-hit fallback. RESET whenever the
      *  cache signature changes: a world that gains its landscape after the first push (or a second

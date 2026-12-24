@@ -1,6 +1,7 @@
 // ThermalSolarShapeTests.cpp -- the fence for ADR-0027: a LEVEL's solar share is the mean
 // incidence of the surface that KEY owns, not a face-up sheet's -- and, since decision 2b, a
-// measurable class/type MEMBER owns its own level rather than a share of a class mean.
+// class/type MEMBER owns its own level rather than a share of a class mean: measured if its shape can
+// be, the isotropic 0.25 of a ball if it cannot (amended 2026-12-24).
 //
 // Before ADR-0027 every level took `DeltaSolar_C = gain * alpha * SunVis * sin(elev)^k` -- the
 // mean incidence of a horizontal plane, handed to every shape alike, so a ball and a sheet of the
@@ -13,9 +14,8 @@
 // half took the AREA-WEIGHTED mean of a class's members. It shipped and then failed on S14: its
 // Stone type holds a sphere and a 30 x 24 m wall behind the camera, the wall's area dominates,
 // and the sphere rendered at the WALL's level (+0.737 C residual once the azimuth swept). So the
-// class mean is RETIRED: a member with measurable geometry gets its own key
-// (`FThermalLevelKey::Actor`), its own level, and its own MID; the pooled class/type key stays
-// behind as the FLAT level of every member that could not be measured.
+// class mean is RETIRED: a member gets its own key (`FThermalLevelKey::Actor`), its own level, and
+// its own MID; the pooled class/type key stays behind as the FLAT level of what has no actor.
 //
 // Every expectation here is ANALYTIC, worked out from the geometry, never read off a run --
 // because ADR-0027 moves ABSOLUTES that nothing in the engine can referee
@@ -26,8 +26,8 @@
 //      number, at two elevations so it cannot be an accident of one sun. Since 2b this is asserted
 //      between two MEMBER keys of ONE type, which is the exact case that used to be impossible.
 //   2. THE POOLED KEY IS FLAT, and SAYS SO -- even with measurable actors of that type in the
-//      world. It is no longer a reduction over anything: it is the level of the members that could
-//      not be measured. A flat m is numerically identical to the old behaviour, so without
+//      world. It is no longer a reduction over anything: it is the level of what draws through the
+//      pooled set with no actor of its own. A flat m is numerically identical to the old behaviour, so without
 //      `bShapeMeasured` a key that should have been shaped and was not is indistinguishable from
 //      one that is correctly flat (the plausible number is the dangerous one).
 //   3. THE IDENTITY. For m == sin(elev) the new product `m * sin^(k-1)` equals the old `sin^k` to
@@ -348,9 +348,8 @@ bool FRSThermalSolarShapeMemberLevelsTest::RunTest(const FString& Parameters)
                                          FVector(1.0f), FVector(100000.0f, 0.0f, 0.0f));
     if (!Sphere || !Plane) { AddError(TEXT("could not spawn the sphere/plane rig")); return false; }
 
-    // A SKELETAL actor of the same type: unmeasurable, so it must get NO member key and keep the
-    // pooled MID and the pooled key's flat level. This is decision 2's stated asymmetry (S13's
-    // subject rides it) and 2b must not quietly change it.
+    // A SKELETAL actor of the same type: it cannot be measured, and gets its own member level all the
+    // same, as a ball (ADR-0027 2b, amended 2026-12-24). Beside the sphere, so the two share one air.
     AActor* Skeletal = Fx.World->SpawnActor<AActor>();
     if (!Skeletal) { AddError(TEXT("could not spawn the skeletal subject")); return false; }
     {
@@ -389,18 +388,14 @@ bool FRSThermalSolarShapeMemberLevelsTest::RunTest(const FString& Parameters)
     UMaterialInstanceDynamic* SkeletalMID =
         Sensor->EnsureMemberMID(Pooled, Skeletal, PooledMID, SunDirToward, /*bActorBound=*/false);
 
-    // (a) TWO member levels, one per measurable actor.
+    // (a) one member level per actor.
     TestTrue(TEXT("the sphere is minted its own member MID"), SphereMID != nullptr);
     TestTrue(TEXT("the plane is minted its own member MID"),  PlaneMID  != nullptr);
     TestTrue(TEXT("...and they are DIFFERENT MIDs, not one shared instance"),
              SphereMID != PlaneMID && SphereMID != PooledMID);
 
-    // (b) the unmeasurable member gets NOTHING and keeps the pooled MID.
-    TestTrue(TEXT("a SKELETAL actor of the same type is minted NO member MID -- it keeps the "
-                  "pooled MID and the pooled key's flat level (ADR-0027 decision 2's asymmetry)"),
-             SkeletalMID == nullptr);
-    TestTrue(TEXT("...and no member level was registered for it"),
-             Subsys->GetLevel(RS::Thermal::MakeMemberKey(Pooled.Key, Skeletal)) == nullptr);
+    TestTrue(TEXT("a SKELETAL actor of the same type is minted its own member MID too"),
+             SkeletalMID != nullptr && SkeletalMID != PooledMID && SkeletalMID != SphereMID);
 
     const FThermalLevelKey SphereKey = RS::Thermal::MakeMemberKey(Pooled.Key, Sphere);
     const FThermalLevelKey PlaneKey  = RS::Thermal::MakeMemberKey(Pooled.Key, Plane);
@@ -428,6 +423,19 @@ bool FRSThermalSolarShapeMemberLevelsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("both minted member levels are MEASURED"), bSphereMeas && bPlaneMeas);
     TestEqual(TEXT("the sphere's member level takes the isotropic 1/4"), SphereM, 0.25f, 0.01f);
     TestEqual(TEXT("the plane's member level takes sin(elev) = 1 overhead"), PlaneM, 1.0f, 1.e-3f);
+
+    // (b) the member that cannot be measured is solved as a ball: the sphere's temperature, not the pooled
+    // (flat) level's, which is the hottest a level of this material can be under an overhead sun.
+    {
+        const FThermalLevel* SkeletalLevel = Subsys->GetLevel(RS::Thermal::MakeMemberKey(Pooled.Key, Skeletal));
+        const FThermalLevel* PooledLevel   = Subsys->GetLevel(Pooled.Key);
+        if (!SkeletalLevel || !PooledLevel) { AddError(TEXT("no skeletal member level, or no pooled one")); return false; }
+        TestEqual(FString::Printf(TEXT("the skeletal member settles where the sphere does (%.3f, sphere %.3f, pooled %.3f C)"),
+                                  SkeletalLevel->T_C, SphereLevel->T_C, PooledLevel->T_C),
+                  SkeletalLevel->T_C, SphereLevel->T_C, 0.2f);
+        TestTrue(TEXT("...and well below the pooled level, a flat sheet's in the same sun"),
+                 SkeletalLevel->T_C < PooledLevel->T_C - 2.0f);
+    }
 
     // (c) THE INVARIANT (ADR-0026 section 2): the member MID's pattern is zero-mean about the
     // member LEVEL, which means its PatternMean must be the number the level was solved with.
@@ -875,13 +883,12 @@ bool FRSThermalSolarShapeMemberUpkeepTest::RunTest(const FString& Parameters)
 // ---------------------------------------------------------------------------------------------
 // 3c -- a member key PINNED onto an unmeasurable actor is a legal client sequence
 // ---------------------------------------------------------------------------------------------
-// The capture walk mints a member key only for MEASURED geometry, and ComputeLevelSolarShapeFactor
-// used to state that as an invariant with an `ensure`. It is not one: `pin_thermal_level` creates
-// the level for any key whose actor the guard does not refuse, and an actor with no CPU-readable
-// mesh -- no mesh at all here, a skeletal one in a real scene -- is not refused. So the whole
-// sequence below is legal, and an ensure on it took down an automation case (and would print a
-// callstack mid-stage) for something a client is entitled to do. What must remain is the
-// once-per-key Warning: a flat `m` is numerically identical to a correct flat one.
+// `pin_thermal_level` creates the level for any key whose actor the guard does not refuse, and an
+// actor that cannot be measured -- no mesh at all here, a skeletal one in a real scene -- is not
+// refused. So the whole sequence below is legal. ComputeLevelSolarShapeFactor once held it to be
+// impossible with an `ensure`, which took down an automation case for something a client is entitled
+// to do. Its level takes a ball's share, reported unmeasured; only a key whose actor is not there
+// falls flat.
 //
 // RED with the ensure restored, 2026-09-20,
 // `Automation2bFixes_RED3_ensure.log` in the thermal host project's evidence folder: this test fails on the
@@ -934,9 +941,8 @@ bool FRSThermalSolarShapeMemberPinUnmeasurableTest::RunTest(const FString& Param
     }
 
     // THE call that used to hit the ensure: resolving that key's inputs walks
-    // ComputeLevelSolarShapeFactor, which finds the actor, fails to measure it, and takes the
-    // flat fallback. Twice, because the Warning is latched per key and the second call must not
-    // be a different code path.
+    // ComputeLevelSolarShapeFactor, which finds the actor and fails to measure it. Twice: made, then
+    // read from the cache.
     for (int32 Pass = 0; Pass < 2; ++Pass)
     {
         int32 Code = 0; FString Msg;
@@ -958,6 +964,22 @@ bool FRSThermalSolarShapeMemberPinUnmeasurableTest::RunTest(const FString& Param
                  && Entry->TryGetObjectField(TEXT("provenance"), Prov) && Prov && Prov->IsValid()
                  && (*Prov)->TryGetBoolField(TEXT("shape_measured"), bMeasured)
                  && !bMeasured);
+        double ShapeFactor = -1.0;
+        if (Prov && Prov->IsValid()) { (*Prov)->TryGetNumberField(TEXT("solar_shape_factor"), ShapeFactor); }
+        TestEqual(TEXT("...and that it is a ball's 0.25, not the flat sheet's sin(elev) = 1"),
+                  ShapeFactor, (double)RS::Thermal::IsotropicPatternMean, 1.e-6);
+    }
+
+    // A key whose actor is NOT THERE (pinned ahead of its spawn, streamed out) has no body to be a ball: flat.
+    {
+        FThermalLevelKey Absent;
+        Absent.Scope = EThermalLevelScope::Type;
+        Absent.Name  = FName(TypeName);
+        Absent.Actor = FName(TEXT("ShapeTest_NobodyHere"));
+        bool bMeasured = true;
+        TestEqual(TEXT("a member key whose actor is not found keeps the flat sheet's share"),
+                  Subsys->ComputeLevelSolarShapeFactor(Absent, &bMeasured), 1.0f, 1.e-3f);
+        TestFalse(TEXT("...reported unmeasured"), bMeasured);
     }
 
     {
@@ -965,6 +987,123 @@ bool FRSThermalSolarShapeMemberPinUnmeasurableTest::RunTest(const FString& Param
         TestTrue(TEXT("and the level releases cleanly"),
                  Call(TEXT("release_thermal_level"), MemberParams(), Code, Msg).IsValid());
     }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3d -- a member that cannot be measured is a BALL, in its level and in its pattern (ADR-0027 2b,
+//       amended 2026-12-24)
+// ---------------------------------------------------------------------------------------------
+// The rule at several sun heights, one below 14.5 degrees (where the flat sheet's share is under 0.25 and the
+// two rules err the other way): the member set of a skeletal actor subtracts bit for bit the share its level is
+// solved with, 0.25 and reported unmeasured, while the pooled set and level of the SAME type keep the flat
+// sheet's, and a measured member beside it keeps what its own geometry gives.
+// Then an actor whose measurability CHANGES while its key lives: the level's share follows the pattern's at the
+// next push, though the sun (the level cache's only signature) stood still.
+// RED (2026-12-24, the flat fall back put back and NoteActorMeasurability made to do nothing): the level read
+// sin(elev) against a pushed 0.25 at every height, and the turned plane's level kept its old share.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalSolarShapeMemberUnmeasurableTest,
+    "RealisticSensors.Thermal.SolarShape.MemberUnmeasurable",
+    TestFlags)
+bool FRSThermalSolarShapeMemberUnmeasurableTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    if (!Fx.World) { AddError(TEXT("Test fixture provided no UWorld.")); return false; }
+    UThermalWorldSubsystem* Subsys = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    if (!Subsys) { AddError(TEXT("UThermalWorldSubsystem not present.")); return false; }
+    UThermalObjectComponent* Sun = SpawnSun(Fx.World, 60.0f);
+
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    if (!Sensor->Config.ThermalPassMaterial)
+    {
+        AddError(TEXT("Sensor has no Config.ThermalPassMaterial -- no MID can be minted."));
+        return false;
+    }
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+
+    const FMaterialThermal Mat = MakeMat(0.8f);
+    UMaterialInstanceDynamic* PooledMID = Sensor->GetOrCreateInlineMID(Mat);
+    if (!PooledMID) { AddError(TEXT("GetOrCreateInlineMID minted nothing")); return false; }
+    FThermalPooledSlot Pooled;
+    Pooled.Key     = RS::Thermal::MakeInlineKey(Mat.LevelHash());
+    Pooled.Mat     = Mat;
+    Pooled.bPooled = true;
+
+    auto AddSkeletal = [](AActor* A)
+    {
+        USkeletalMeshComponent* SKC = NewObject<USkeletalMeshComponent>(A);
+        A->AddInstanceComponent(SKC);
+        SKC->RegisterComponent();
+        return SKC;
+    };
+    AActor* Body = Fx.World->SpawnActor<AActor>();
+    AStaticMeshActor* Plane = SpawnMesh(Fx.World, TEXT("/Engine/BasicShapes/Plane.Plane"), FVector(1.0f),
+                                        FVector(100000.0f, 0.0f, 0.0f));
+    if (!Body || !Plane) { AddError(TEXT("could not spawn the rig")); return false; }
+    AddSkeletal(Body);
+
+    const FVector Toward60 = Sun->GetEffectiveDirectionOrPosition().GetSafeNormal();
+    UMaterialInstanceDynamic* BodyMID  = Sensor->EnsureMemberMID(Pooled, Body,  PooledMID, Toward60, false);
+    UMaterialInstanceDynamic* PlaneMID = Sensor->EnsureMemberMID(Pooled, Plane, PooledMID, Toward60, false);
+    if (!TestTrue(TEXT("both actors own a member set"), BodyMID && PlaneMID)) { return false; }
+    const FThermalLevelKey BodyKey  = RS::Thermal::MakeMemberKey(Pooled.Key, Body);
+    const FThermalLevelKey PlaneKey = RS::Thermal::MakeMemberKey(Pooled.Key, Plane);
+    auto Pushed = [](UMaterialInstanceDynamic* MID) { return MID->K2_GetScalarParameterValue(TEXT("PatternMean")); };
+
+    for (const float Elev : { 5.0f, 30.0f, 60.0f, 90.0f })
+    {
+        Sun->SetWorldRotation(FRotator(-Elev, 0.0f, 0.0f));
+        Sensor->PushPerActorEnvironmentToMIDs();
+        const float SinElev = FMath::Sin(FMath::DegreesToRadians(Elev));
+        bool bBodyMeas = true, bPlaneMeas = false, bPooledMeas = true;
+        const float BodyM   = Subsys->ComputeLevelSolarShapeFactor(BodyKey, &bBodyMeas);
+        const float PlaneM  = Subsys->ComputeLevelSolarShapeFactor(PlaneKey, &bPlaneMeas);
+        const float PooledM = Subsys->ComputeLevelSolarShapeFactor(Pooled.Key, &bPooledMeas);
+        const FString At = FString::Printf(TEXT("[elev %.0f]"), Elev);
+        TestTrue(At + TEXT(" the skeletal member subtracts exactly the share its level is solved with"),
+                 Pushed(BodyMID) == BodyM);
+        TestTrue(At + TEXT(" ...a ball's 0.25"), BodyM == RS::Thermal::IsotropicPatternMean);
+        TestFalse(At + TEXT(" ...reported unmeasured"), bBodyMeas);
+        TestEqual(At + TEXT(" the pooled level of the same type keeps the flat sheet's share"), PooledM, SinElev, 1.e-3f);
+        TestTrue(At + TEXT(" ...and its set still subtracts it"), Pushed(PooledMID) == PooledM);
+        TestFalse(At + TEXT(" ...unmeasured"), bPooledMeas);
+        TestTrue(At + TEXT(" the measured member beside it keeps its own"), bPlaneMeas && Pushed(PlaneMID) == PlaneM);
+        TestEqual(At + TEXT(" ...a plane's sin(elev)"), PlaneM, SinElev, 1.e-3f);
+    }
+
+    // The sun now stands at 90 degrees and does not move again. The plane's mesh goes and a skeletal body comes.
+    UStaticMeshComponent* SMC = Plane->GetStaticMeshComponent();
+    UStaticMesh* PlaneMesh = SMC->GetStaticMesh();
+    SMC->SetStaticMesh(nullptr);
+    USkeletalMeshComponent* SKC = AddSkeletal(Plane);
+    Sensor->PushPerActorEnvironmentToMIDs();
+    {
+        bool bMeasured = true;
+        const float M = Subsys->ComputeLevelSolarShapeFactor(PlaneKey, &bMeasured);
+        TestTrue(FString::Printf(TEXT("turned skeletal under a standing sun: the level's share follows the pattern's (%.4f, %.4f)"),
+                                 M, Pushed(PlaneMID)),
+                 M == Pushed(PlaneMID) && M == RS::Thermal::IsotropicPatternMean && !bMeasured);
+    }
+    // And back.
+    SKC->DestroyComponent();
+    SMC->SetStaticMesh(PlaneMesh);
+    Sensor->PushPerActorEnvironmentToMIDs();
+    {
+        bool bMeasured = false;
+        const float M = Subsys->ComputeLevelSolarShapeFactor(PlaneKey, &bMeasured);
+        TestTrue(FString::Printf(TEXT("turned back: measured again, and the two agree (%.4f, %.4f)"), M, Pushed(PlaneMID)),
+                 M == Pushed(PlaneMID) && bMeasured && FMath::IsNearlyEqual(M, 1.0f, 1.e-3f));
+    }
+
+    // Two actors may carry one RS_Name and so share one key: the one the key did not resolve to clears nothing.
+    Subsys->ConsumePatternMeanCost();
+    Subsys->NoteActorMeasurability(PlaneKey, *Body, /*bMeasured=*/false);
+    Subsys->ComputeLevelSolarShapeFactor(PlaneKey);
+    TestEqual(TEXT("another actor's measurability leaves the key's kept share alone (no new measurement)"),
+              Subsys->ConsumePatternMeanCost().Calls, 0);
     return true;
 }
 

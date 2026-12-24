@@ -396,7 +396,7 @@ bool FRSThermalInputsComponentMatchesResolverTest::RunTest(const FString& Parame
         // being emitted would slip through it entirely.
         // shape_measured is a BOOL, so it is not in the float table — exactly the shape of field
         // the sweep exists to catch (ADR-0027). `shape_member_count` went with the class mean
-        // (ADR-0027 2b): a measurable member owns its own level, so no key is a reduction over a
+        // (ADR-0027 2b): a member owns its own level, so no key is a reduction over a
         // set and there is no count to report.
         for (const TCHAR* Name : { TEXT("precipitation_type"), TEXT("inertia"),
                                    TEXT("surface_conditions"), TEXT("skip_dynamics"),

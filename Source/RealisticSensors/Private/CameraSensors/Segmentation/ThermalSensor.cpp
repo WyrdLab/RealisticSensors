@@ -1765,9 +1765,11 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         // sun. For these keys that `m` is the flat sheet's sin(elev) (`bShapeMeasured=false`). The
         // isotropic 0.25 these sets kept until then is a sphere's mean: about a level solved for a
         // flat sheet it put every surface on the set `alpha*Gain*SunVis*(sin(elev) - 0.25)` too
-        // warm, sunlit or shaded (too cool below 14.5 degrees of sun). Every MEASURABLE member
-        // renders through its own member MID instead (the loop at the bottom of this function),
-        // with its own level and its own m.
+        // warm, sunlit or shaded (too cool below 14.5 degrees of sun). Every actor the bind path does
+        // not own renders through its own member MID instead (the loop at the bottom of this function),
+        // with its own level and its own m. What draws through a pooled set is what has no actor (a world
+        // packed by FastGeo), a bound actor's typed slots, a terrain's own line of the set, and the
+        // untagged surfaces on the ambient one.
         //
         // NOT the class's area-weighted member mean: that predecessor is what S14 killed: one
         // 30 x 24 m wall dominated the Stone type's mean and the sphere rendered its pattern about
@@ -2211,19 +2213,17 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
     }
 
     // ---- MEMBER MIDs (ADR-0027 2b) --------------------------------------------------------
-    // The same per-actor push the bindings above get, for every measurable member of a pooled
-    // class/type key: its own level's BaseT_C, the environment at its own location, and its own
-    // measured `m`. Minted by the capture's resolve walk, so on the frame a member first appears this
+    // The same per-actor push the bindings above get, for every member of a pooled class/type key:
+    // its own level's BaseT_C, the environment at its own location, and its own `m`, measured or the
+    // isotropic 0.25. Minted by the capture's resolve walk, so on the frame a member first appears this
     // loop has not run for it yet — FlushMIDsMintedDuringWalk performs the identical push then.
-    // A member is measurable BY CONSTRUCTION (that is the mint's condition), so every one of these
-    // counts as measured; an entry whose actor died since the last sweep is skipped and the sweep
-    // takes it.
+    // An entry whose actor died since the last sweep is skipped and the sweep takes it.
     //
     // One measurement per ACTOR per push: the sun and the geometry cannot change inside
     // this loop, and each ComputeActorSunPatternMean call re-hashes the actor's whole component set
     // (every instance, at stride) just to find its cached table — ~6 ms for M1's foliage actor,
     // which has a member key per foliage type. Test: RealisticSensors.Thermal.SolarShape.MemberPushMeasuresOnce.
-    TMap<const AActor*, float> PatternMeanMemo;
+    TMap<const AActor*, FActorPatternMean> PatternMeanMemo;
     // For the same reason the loop is one batch of the subsystem's: each mesh's kept signature part is checked once
     // in it, not once per actor, and the actors' table signatures are made first, on several threads.
     const UThermalWorldSubsystem::FPatternMeanBatch PatternMeanBatch(ThermalSubsys);
@@ -2239,8 +2239,8 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
     for (const TPair<FThermalLevelKey, FThermalMemberMID>& P : MemberMIDs)
     {
         if (!P.Value.MID || !P.Value.Actor.IsValid()) { continue; }
-        PushMemberMIDScalars(P.Key, P.Value, AtmFac, SunDirToward, bHaveSun, &PatternMeanMemo);
-        if (bHaveSun) { ++NumMeanMeasured; } else { ++NumMeanIsotropic; }
+        const bool bMeasured = PushMemberMIDScalars(P.Key, P.Value, AtmFac, SunDirToward, bHaveSun, &PatternMeanMemo);
+        if (bMeasured) { ++NumMeanMeasured; } else { ++NumMeanIsotropic; }
     }
 
     // The measured/isotropic SPLIT, once per capture, so a stage log says how many per-actor MIDs
@@ -3614,7 +3614,7 @@ EThermalBindOutcome UThermalSensor::ApplyMaterialModeBindingToActor(AActor* Acto
     // 2b opened. Removed HERE rather than only in the !bOwnsLevel branch below, because BOTH
     // branches bind the actor: the branch below is about who owns the ActorOverride level, and
     // ownership of a MEMBER level is settled by the binding existing at all. Cost: a linear scan
-    // of MemberMIDs per bound actor per rescan — the map holds one entry per (measurable member,
+    // of MemberMIDs per bound actor per rescan — the map holds one entry per (member,
     // type) this sensor has walked, and a bound actor is never in it, so the scan normally falls
     // through. It is a scan and not a lookup because an actor's member keys are one per TYPE and
     // the type is not known here.
@@ -3947,7 +3947,7 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
 {
     // Ref: ADR-0027 2b. THE mint site — the capture's resolve walk is the only place that knows which
     // actor renders through which pooled MID (the per-actor bind path mints ActorOverride keys
-    // only), so it is also the only place that can say "this actor is a measurable member".
+    // only), so it is also the only place that can say "this actor is a member of that key".
     if (!Pooled.bPooled || !Owner || !PooledMID) { return nullptr; }
 
     // A member key must NEVER coexist with an ActorOverride key on the same actor: the bind path
@@ -3997,7 +3997,7 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
         // cost every member an O(actors) name lookup and a re-measure per frame for nothing.
         //
         // DEBT(perf/accuracy): a member that moves more than the threshold EVERY capture — any
-        // driving vehicle — drops its shape-cache entry every capture and pays that O(actors)
+        // driving vehicle, any walking person — drops its shape-cache entry every capture and pays that O(actors)
         // lookup plus a re-measure per frame. And the drop is also papering over a gap: the
         // cache's signature is the SUN alone (ThermalWorldSubsystem.cpp, ComputeLevelSolarShapeFactor),
         // so a member that ROTATES IN PLACE — turning, not travelling — moves no further than the
@@ -4012,17 +4012,11 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
         return Existing->MID;
     }
 
-    // MEASURABLE or nothing. The table behind this is cached per actor on its component set,
-    // rotation and scale, and the capture's per-actor push asks for the same number a few lines
-    // later — so this is a cache lookup after the first call, not a second measurement.
-    bool bMeasured = false;
-    ThermalSubsys->ComputeActorSunPatternMean(Owner, SunDirToward, &bMeasured);
-    if (!bMeasured)
-    {
-        // Skeletal, or no baked sun table (ADR-0038). It keeps the POOLED MID and the pooled key's FLAT
-        // level — decision 2's fallback rule, unchanged by 2b, and the stated asymmetry S13 rides.
-        return nullptr;
-    }
+    // MEASURED IF IT CAN BE, A BALL IF IT CANNOT (ADR-0027 2b, amended 2026-12-24): a skeletal body, or a
+    // mesh with no baked sun table (ADR-0038), gets its member level too, and both halves of it take the
+    // isotropic 0.25 (ComputeLevelSolarShapeFactor for the level, PushMemberMIDScalars for the pattern), as
+    // the same actor does with a thermal component. On the pooled key it took a flat sheet's share, and on
+    // a level held from another hour it read too cold by alpha*Gain*(sin(elev) - its own mean).
 
     // A per-actor INSTANCE of the same material: cloned from the pooled MID rather than rebuilt
     // from `Pooled.Mat`, so every parameter the pool was created with — eps, alpha, the
@@ -4077,22 +4071,22 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
 
     UE_LOG(LogRealisticSensors, Verbose,
         TEXT("ThermalSensor[material]: minted a MEMBER level for '%s' of %s key (scope=%d "
-             "name=%s class_id=%d) — its geometry is measurable, so it owns its own level instead "
-             "of reading the pool's. Ref: ADR-0027 2b."),
+             "name=%s class_id=%d): it owns its own level instead of reading the pool's. "
+             "Ref: ADR-0027 2b."),
         *MemberKey.Actor.ToString(),
         (Pooled.Key.Scope == EThermalLevelScope::Class) ? TEXT("class") : TEXT("type"),
         (int32)Pooled.Key.Scope, *Pooled.Key.Name.ToString(), (int32)Pooled.Key.ClassId);
     return MID;
 }
 
-void UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
+bool UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
                                           const FThermalMemberMID& Entry,
                                           float AtmFac, const FVector& SunDirToward,
-                                          bool bHaveSun, TMap<const AActor*, float>* PatternMeanMemo)
+                                          bool bHaveSun, TMap<const AActor*, FActorPatternMean>* PatternMeanMemo)
 {
     UMaterialInstanceDynamic* MID = Entry.MID;
     AActor* Actor = Entry.Actor.Get();
-    if (!MID || !Actor) { return; }
+    if (!MID || !Actor) { return false; }
 
     UWorld* World = GetWorld();
     const UThermalWorldSubsystem* ThermalSubsys =
@@ -4118,24 +4112,29 @@ void UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
         FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f));
 
     // THE point of 2b: this MID's pattern is zero-mean about THIS ACTOR's level, because both
-    // halves use the actor's own measured mean. The pooled MID and the pooled level both use the
-    // flat sheet's `m` (SharedSetPatternMean) — neither is this actor's any more.
+    // halves use the actor's own mean, measured or the isotropic 0.25 of a body that cannot be. The
+    // pooled MID and the pooled level both use the flat sheet's `m` (SharedSetPatternMean) — neither
+    // is this actor's any more.
     // With no directional source the mean is undefined and 0.25 is a placeholder that cannot be
     // read: SunVis is 0 at night, so the shader's whole pattern term is 0.
-    float M = RS::Thermal::IsotropicPatternMean;
+    FActorPatternMean M;
     if (ThermalSubsys && bHaveSun)
     {
-        if (const float* Memo = PatternMeanMemo ? PatternMeanMemo->Find(Actor) : nullptr)
+        if (const FActorPatternMean* Memo = PatternMeanMemo ? PatternMeanMemo->Find(Actor) : nullptr)
         {
             M = *Memo;
         }
         else
         {
-            M = ThermalSubsys->ComputeActorSunPatternMean(Actor, SunDirToward);
+            M.Mean = ThermalSubsys->ComputeActorSunPatternMean(Actor, SunDirToward, &M.bMeasured);
             if (PatternMeanMemo) { PatternMeanMemo->Add(Actor, M); }
         }
+        // The level keeps its share until the sun moves; an actor that became measurable since, or stopped being
+        // so (its mesh swapped, its instances added), would otherwise solve with one share and draw with another.
+        ThermalSubsys->NoteActorMeasurability(Key, *Actor, M.bMeasured);
     }
-    SetPassScalar(MID, TEXT("PatternMean"), M);
+    SetPassScalar(MID, TEXT("PatternMean"), M.Mean);
+    return M.bMeasured;
 }
 
 int32 UThermalSensor::SweepMemberMIDs(bool bAfterFullWalk)
@@ -5084,7 +5083,7 @@ UMaterialInstanceDynamic* UThermalSensor::ResolvePerSlotMID(
                     if (UMaterialInstanceDynamic* M = GetOrCreateInlineMID(Ov.InlineThermal))
                     {
                         // An inline key is a per-material-VALUE type key (ADR-0022), so it mints
-                        // members exactly like a library type: two measurable actors sharing one
+                        // members exactly like a library type: two actors sharing one
                         // authored inline override each get their own level.
                         if (OutPooled)
                         {

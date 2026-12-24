@@ -91,7 +91,7 @@ FThermalLevelKey RS::Thermal::MakeMemberKey(const FThermalLevelKey& PooledKey, c
 {
     // Ref: ADR-0027 2b. Same scope / name / class id as the pooled key — a reader of `get_levels`
     // can still see WHICH type the member is of — plus the actor's addressable name. The pooled
-    // key stays behind as the level of every member that could NOT be measured.
+    // key stays behind as the level of what has no level of its own (ThermalLevelRegistry.h).
     FThermalLevelKey K = PooledKey;
     K.Actor = MakeActorKeyName(Actor);
     return K;
