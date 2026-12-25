@@ -601,6 +601,64 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   landscape drawn by an ordinary prepared material has it, counted from one minus the absorptivity (a paint layer's
   colour cannot be measured).
 
+### Shadows that fade: shadow memory
+
+By default a surface in material mode shows the sun's shadow of this instant, at its full depth at once. With
+`Config.bShadowMemory` on it remembers: ground a car was parked on stays cool after the car has left and warms up over
+hours, a place a shadow has just reached is still warm. How fast follows from the surface's own time constant and ground
+(RS ADR-0059).
+
+```python
+rs.attach_sensor(actor, "ThermalSensor", config={
+    "Config.SourceMode": "Material", "bThermalUsesSunShadowDepthMap": True, "Config.bShadowMemory": True})
+```
+
+- **Off is the picture of before**, byte for byte. `sensor_config.json` has `shadow_memory` only when it is
+  in force: without the sun's shadow map, or in a second world of the process, the switch does nothing and the key is absent.
+- **It needs the sun's shadow map** (`bThermalUsesSunShadowDepthMap`); without it the sensor warns once.
+- **Run the clock with captures in between.** While it runs, a shadow map is kept every 5 simulated minutes, 11 at most
+  over the past 7.7 hours. Advance in steps of an hour or less: over a longer gap nothing was seen.
+- **A past nobody saw is assumed, not known.** At the first capture, and after `set_time_of_day`,
+  `thermal_diurnal_spinup` or a solve, the past is built from what stands in the scene now, along the sun driver's path.
+  A car standing there then counts as having stood there all day, and one that has gone never was. The log says so once.
+- **Parked and passing.** An object that has not moved since the last kept map is in the next one; one that is moving,
+  and an animated figure, leaves no trace. The shade under a moving thing shows at about a fifth of the instant one, at
+  any speed; under a fast car the true value is smaller. That holds within the kept maps' reach only (105 m around the
+  spot the view looks at, measured across the sun's direction): beyond it, it can be as deep as the instant one. The
+  surface of an object that itself moved in that time shows the shadow of the instant.
+- **A car that leaves within 5 simulated minutes of the assumed past leaves no patch**: it is taken for passing. So a
+  real-time recording shorter than 5 minutes shows none.
+- **Under a stopped clock** no map is kept. With a sun driver the past is still assumed along the sun's path, so the
+  picture is the remembered one. Where nothing aims the sun along a path, a still scene shows the instant shadow (to
+  0.06 °C). An object moved or spawned after the first capture keeps a shadow of about a fifth of its depth.
+- **A moving opaque object marked `RS_ThermalNotSurface`** casts its shadow in the live map only: about a fifth of the
+  instant depth, or all of it in an otherwise still scene under a sun without a path.
+- **Under an outside time owner whose physics runs on world seconds** (`rs.Thermal.OwnerPhysicsClock world_seconds`) the
+  past is assumed again when the hour leaps by more than a minute between two captures. Smaller steps are not noticed and
+  not added up.
+- **Accuracy**, against the exact answer of a thick solid, on the test street's asphalt: 0.6 °C rms, 1.1 at the 95th
+  percentile, 7.8 at most (the shadow of the instant: 3.9 rms, 16 at most). At a shadow's rim, within about 2 pixels of
+  its edge, it can be several degrees off: 18 % of the shaded pixels were off by more than 1.5 °C at some time of the
+  day, 1.7 % by more than 3. The first minutes after a shadow has moved off are answered too fast. A patch can deepen a
+  little as maps are exchanged: single pixels by up to 0.75 °C in one step, its mean by 0.04 (15:00 to 17:00). Late in the
+  day the patch of a car that stood for more than 7.7 hours warms in one step soon after it leaves: 1.1 °C on asphalt and
+  2.3 on concrete in a model at 17:00. No real measurement was compared.
+- **Limits:** a past shadow is drawn from texels of 20 cm; 7.7 hours after sunset nothing is left; a thin sheet with a time
+  constant of a few minutes is not resolved; moving instances of an instanced mesh are not noticed, nor is an object of
+  static mobility hidden at run time, unless it is animated; fixed, textured and pinned surfaces have no memory.
+- **One view.** The kept maps follow the view of the first sensor that switched it on. Where that view moves on (by more
+  than 50 m), the new place's past is assumed, one map a capture, 11 in all. Until then, and for a second sensor that
+  looks elsewhere, the live shadow stands for the past: never deeper than the instant one, but for shade that kept maps do
+  show there, and too deep where the shadow moves. On the test street's road, at 14:15: 17.4 °C, where the instant shadow has
+  20.0 and a history built there 15.3 (under a tree 15.4 against 9.1); at 17:00: 6.6, 6.6 and 1.9.
+- **Cost:** 48 MB of video memory for the world while a sensor has it on, one extra depth render each time a map is
+  kept, and 11 in one frame when the past is assumed, also when something moves within 5 simulated minutes of that. On a
+  small street at 1920 × 1080 (one desktop card, clock held): 0.1 ms of GPU time a frame; 0.4 ms more, with 5 ms of
+  render thread, in a frame that keeps a map; 4.5 ms more, with 21 ms of render thread, in one that renders 11. One world
+  per process: a second one shows the shadows of the instant, with a Warning.
+- **Landscapes** whose material calls the plugin's own function `MF_Thermalize` have no memory. A landscape drawn by an
+  ordinary prepared material has it.
+
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 
 ```

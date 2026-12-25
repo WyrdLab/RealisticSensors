@@ -3,6 +3,7 @@
 #include "Control/ThermalEnvRunFile.h"   // ApplyAtBeginPlay — the run file (ADR-0048 decision 8)
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalOccluderComponent.h"
+#include "Control/ThermalShadowHistory.h"
 #include "Control/RsSunDriverComponent.h"   // FindSunDriver
 #include "Control/WeatherEnvironmentVolume.h"
 #include "Control/SensorWorldSubsystem.h"   // DispatchActorRescan — Gap D wire-up (ADR-0005)
@@ -596,6 +597,12 @@ void UThermalWorldSubsystem::Deinitialize()
             World->OnWorldBeginPlay.Remove(WorldBeginPlayHandle);
             WorldBeginPlayHandle.Reset();
         }
+    }
+
+    if (ShadowHistory)
+    {
+        ShadowHistory->Release();
+        ShadowHistory = nullptr;
     }
 
     // Tear down the sun-shadow depth capture host (ADR-0014).
@@ -1338,9 +1345,11 @@ float UThermalWorldSubsystem::GetSolarAtmosphericFactor() const
     //
     // Ref: ADR-0027.
     const UThermalObjectComponent* Sun = FindDirectionalSource();
-    if (!Sun) { return 0.0f; }
+    return Sun ? SolarAtmosphericFactorAt(Sun->GetEffectiveDirectionOrPosition().GetSafeNormal().Z) : 0.0f;
+}
 
-    const float SinElev = Sun->GetEffectiveDirectionOrPosition().GetSafeNormal().Z;
+float UThermalWorldSubsystem::SolarAtmosphericFactorAt(const float SinElev) const
+{
     if (SinElev <= 0.0f) { return 0.0f; }   // at or below the horizon -- no solar load
 
     // k >= 1 (the UPROPERTY's ClampMin, tightened from 0.1 by ADR-0027 — see the header for why a
@@ -2451,6 +2460,7 @@ int32 UThermalWorldSubsystem::StepODE(float dt)
             // double-floor (preset then product) is equivalent: preset < 0.1
             // implies product < 0.1, floored identically.
             const float NewT  = StepLevel_C(T_A_C, T_eq, A->GetThermalTimeConstant_s(), TauScale, dt);
+            if (FMath::IsFinite(TauScale)) { A->LastSolvedTau_s = A->GetThermalTimeConstant_s() * TauScale; }
             const TCHAR* Bad = nullptr;
             if (!FMath::IsFinite(NewT))
             {
@@ -6476,6 +6486,80 @@ bool UThermalWorldSubsystem::EnsureSunShadowCapture()
     return true;
 }
 
+FVector UThermalWorldSubsystem::FindSunShadowFocus(const USceneCaptureComponent2D* SensorView) const
+{
+    // --- Footprint fit -------------------------------------------------------
+    // Focus the shadow ortho on the ground point the sensor is looking at.
+    // DEBT(feature): slice-2 ships a pragmatic fit — fixed square extent centered
+    // on that focus point. Precise frustum-corner-to-ground fit (tighter texels for
+    // a narrow-FOV sensor) is the documented refinement (ADR-0014 "fit-to-frustum");
+    // validate the basic version in-editor against the read-back gate first.
+    const FVector SensorLoc = SensorView ? SensorView->GetComponentLocation() : FVector::ZeroVector;
+    const FVector SensorFwd = SensorView ? SensorView->GetForwardVector()     : FVector(0, 0, -1);
+
+    FVector FocusPoint = SensorLoc + SensorFwd * 5000.0f;
+    if (const UWorld* const World = GetWorld())
+    {
+        FHitResult Hit;
+        FCollisionQueryParams QP(TEXT("SunShadowFocus"), /*bTraceComplex=*/true);
+        if (World->LineTraceSingleByChannel(Hit, SensorLoc, SensorLoc + SensorFwd * 1.0e6f,
+                                            ECC_Visibility, QP))
+        {
+            FocusPoint = Hit.ImpactPoint;
+        }
+    }
+    return FocusPoint;
+}
+
+bool UThermalWorldSubsystem::RenderSunDepth(const FVector& SunToward, const FVector& Focus, UTextureRenderTarget2D* Into,
+    const TArray<TWeakObjectPtr<UPrimitiveComponent>>& Hidden, const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags,
+    FVector& OutRight, FVector& OutUp, FVector& OutForward)
+{
+    if (!EnsureSunShadowCapture()) { return false; }
+
+    // --- Aim the capture: look from the sun toward the scene ------------------
+    const FVector Forward = -SunToward;                    // view dir == light travel dir
+    SunShadowCapture->SetWorldLocationAndRotation(Focus - Forward * SunShadowReach, Forward.Rotation());
+    SunShadowCapture->OrthoWidth = SunShadowOrthoWidth;
+
+    // Read the capture's ACTUAL axes back (so the material basis matches the
+    // rendered image exactly — don't recompute right/up by hand).
+    OutRight   = SunShadowCapture->GetRightVector();
+    OutUp      = SunShadowCapture->GetUpVector();
+    OutForward = SunShadowCapture->GetForwardVector();
+
+    // --- Render the depth RT (synchronous; ordered before the thermal capture) -
+    UTextureRenderTarget2D* const Own = SunShadowCapture->TextureTarget;
+    const FEngineShowFlags OwnFlags = SunShadowCapture->ShowFlags;
+    if (Into) { SunShadowCapture->TextureTarget = Into; }
+    SunShadowCapture->HiddenComponents = Hidden;
+    if (AdjustShowFlags) { AdjustShowFlags(SunShadowCapture->ShowFlags); }
+    SunShadowCapture->CaptureScene();
+    SunShadowCapture->ShowFlags = OwnFlags;
+    SunShadowCapture->HiddenComponents.Reset();
+    SunShadowCapture->TextureTarget = Own;
+    return true;
+}
+
+URsThermalShadowHistory* UThermalWorldSubsystem::JoinShadowHistory(const USceneCaptureComponent2D& Sensor)
+{
+    if (!ShadowHistory) { ShadowHistory = NewObject<URsThermalShadowHistory>(this); }
+    ShadowHistory->Users.AddUnique(&Sensor);
+    return ShadowHistory;
+}
+
+void UThermalWorldSubsystem::LeaveShadowHistory(const USceneCaptureComponent2D& Sensor)
+{
+    if (!ShadowHistory) { return; }
+    ShadowHistory->Users.RemoveAll([&Sensor](const TWeakObjectPtr<const USceneCaptureComponent2D>& U)
+    {
+        return !U.IsValid() || U.Get() == &Sensor;
+    });
+    if (ShadowHistory->Users.Num() > 0) { return; }
+    ShadowHistory->Release();
+    ShadowHistory = nullptr;
+}
+
 void UThermalWorldSubsystem::RenderSunShadowDepthForView(const USceneCaptureComponent2D* SensorView,
                                                          UMaterialParameterCollection* MPC,
                                                          const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags)
@@ -6499,62 +6583,18 @@ void UThermalWorldSubsystem::RenderSunShadowDepthForView(const USceneCaptureComp
         Disable(); return;
     }
 
-    if (!EnsureSunShadowCapture()) { Disable(); return; }
-
-    // --- Footprint fit -------------------------------------------------------
-    // Focus the shadow ortho on the ground point the sensor is looking at.
-    // DEBT(feature): slice-2 ships a pragmatic fit — fixed square extent centered
-    // on that focus point. Precise frustum-corner-to-ground fit (tighter texels for
-    // a narrow-FOV sensor) is the documented refinement (ADR-0014 "fit-to-frustum");
-    // validate the basic version in-editor against the read-back gate first.
-    const FVector SensorLoc = SensorView ? SensorView->GetComponentLocation() : FVector::ZeroVector;
-    const FVector SensorFwd = SensorView ? SensorView->GetForwardVector()     : FVector(0, 0, -1);
-
-    FVector FocusPoint = SensorLoc + SensorFwd * 5000.0f;
-    {
-        FHitResult Hit;
-        FCollisionQueryParams QP(TEXT("SunShadowFocus"), /*bTraceComplex=*/true);
-        if (World->LineTraceSingleByChannel(Hit, SensorLoc, SensorLoc + SensorFwd * 1.0e6f,
-                                            ECC_Visibility, QP))
-        {
-            FocusPoint = Hit.ImpactPoint;
-        }
-    }
+    const FVector FocusPoint = FindSunShadowFocus(SensorView);
+    FVector Right, Up, Fwd;
+    if (!RenderSunDepth(SunDir, FocusPoint, nullptr, {}, AdjustShowFlags, Right, Up, Fwd)) { Disable(); return; }
 
     // Footprint and reach live on the class (SunShadowOrthoWidth / SunShadowReach) because
     // ComputeLandscapeSunPatternMean's sun-ward occlusion trace must reach exactly as far as
     // this capture sees, or the CPU mean and the rendered shadow disagree by construction.
     // Ref: ComputeLandscapeSunPatternMean's occlusion pass; ThermalWorldSubsystem.h.
     const float OrthoW = SunShadowOrthoWidth;
+    const float BackDist = SunShadowReach;                 // half-footprint + height margin
     const int32 RTRes  = (SunShadowCapture->TextureTarget) ? SunShadowCapture->TextureTarget->SizeX : 2048;
     const float TexelWorld = OrthoW / static_cast<float>(FMath::Max(RTRes, 1));
-
-    // --- Aim the capture: look from the sun toward the scene ------------------
-    const FVector Forward = -SunDir;                       // view dir == light travel dir
-    const float   BackDist = SunShadowReach;               // half-footprint + height margin
-    const FVector CaptureOrigin = FocusPoint - Forward * BackDist;
-
-    SunShadowCapture->SetWorldLocationAndRotation(CaptureOrigin, Forward.Rotation());
-    SunShadowCapture->OrthoWidth = OrthoW;
-
-    // Read the capture's ACTUAL axes back (so the material basis matches the
-    // rendered image exactly — don't recompute right/up by hand).
-    const FVector Right = SunShadowCapture->GetRightVector();
-    const FVector Up    = SunShadowCapture->GetUpVector();
-    const FVector Fwd   = SunShadowCapture->GetForwardVector();
-
-    // --- Render the depth RT (synchronous; ordered before the thermal capture) -
-    if (AdjustShowFlags)
-    {
-        const FEngineShowFlags Own = SunShadowCapture->ShowFlags;
-        AdjustShowFlags(SunShadowCapture->ShowFlags);
-        SunShadowCapture->CaptureScene();
-        SunShadowCapture->ShowFlags = Own;
-    }
-    else
-    {
-        SunShadowCapture->CaptureScene();
-    }
 
     // --- Push world→shadow basis to the MPC (capture-relative for LWC) -------
     // Material recovers, per ground pixel:

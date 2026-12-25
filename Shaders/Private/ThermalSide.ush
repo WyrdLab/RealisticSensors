@@ -14,6 +14,8 @@
 //   pixel = lerp(RsThermalEncodePixel(saturate(eps), T, saturate(F_sky)), MaterialTypeId, emit)
 // and, where the value set carries an absorption detail (texel 7, written only while the sensor's
 // FThermalConfig::AbsorptionDetailStrength is above 0; RS ADR-0058), T is shifted by RsThermalAbsorptionDetail.
+// Where the value set carries a memory (texel 6's second channel, written only while FThermalConfig::bShadowMemory is on;
+// RS ADR-0059), SunPattern is the remembered one, RsThermalSunMemory.
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -102,9 +104,95 @@ float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMea
     return DAlpha * (Detail.x + SunPatternPerAlphaC);
 }
 
+// The sun pattern a surface remembers, °C per unit of absorptivity (RS ADR-0059): the pattern of now and of up to 11 kept
+// times, each with its own sun and shadow map, weighted by how much of the surface's answer to that time is still there.
+//   sum over k of Gain_k * saturate(N.Sun_k) * Shadow_k + TailGain * saturate(N.Sun_oldest) * TailLit - MeanSum
+// The gains (weight x solar gain x the sun's visibility then) and MeanSum are the line's, folded on the CPU; the past suns
+// are the scene line's. Positions: ThermalBranchTable.h (SunGainTexel, PastSunTexel, PackPastSuns).
+// The time before the oldest kept one (TailGain) is in shade only where every past map with a sun on this surface shows
+// shade: TailLit is the most lit of them, 1 without any. With the oldest map's own shadow instead, the patch of a parked
+// car grew deeper again whenever a map that held the car came to be the oldest.
+// A past map may say nothing about this point: it is not there though its sun was up, or its footprint ends before it. The
+// live shadow then stands for the past one, and may take no more than this instant's own depth: Unseen, what it takes at
+// each past time's own sun, is given back as far as it exceeds what the live map's share and the shade the other past maps
+// do show leave of the instant shadow. So a pixel is deeper than that only by shade that past maps hold.
+// Without that a shadow of minutes, late in the day, took the noon sun away.
+//   Sun, ShadowVis   the live sun and shadow, kept time 0
+//   SolarNow         this instant's whole gain, solar gain x the sun's visibility
+//   HistoryTex       the past maps' atlas, depth from the sun, cm
+float RsThermalSunMemory(Texture2D ValuesTex, Texture2D HistoryTex, int Line, float MeanSum, float TailGain, float3 N,
+                         float3 Sun, float ShadowVis, float SolarNow, float3 WorldPos)
+{
+    // The test RealisticSensors.Thermal.ShadowMemory.ShaderNumbers holds these four to the C++ constants, as text.
+    const int GainTexel = 72;    // ThermalBranchTable.h, SunGainTexel
+    const int PastTexel = 11;    // ThermalBranchTable.h, PastSunTexel
+    const int Tile = 1024;       // ThermalShadowHistory.h, TileTexels
+    const int TilesX = 4;        // ThermalShadowHistory.h, TilesX
+    float3 G = ValuesTex.Load(int3(GainTexel, Line, 0)).yzw;
+    const float Left = max((SolarNow - G.x) * saturate(dot(N, Sun)) * (1.0 - ShadowVis), 0.0);
+    float Sum = G.x * (saturate(dot(N, Sun)) * ShadowVis);
+    float Unseen = 0.0, Shaded = 0.0;   // taken by the live shadow in a past map's place; by past maps that show shade
+    bool bAnyUnseen = false;
+    float4 Head = ValuesTex.Load(int3(PastTexel, 0, 0));
+    float3 Rel = WorldPos - Head.yzw;
+    float3 OldestSun = 0.0;
+    float TailLit = -1.0;   // no past map with a sun yet
+    [loop] for (int k = 1; k <= (int)Head.x; ++k)
+    {
+        if (k % 3 == 0) { G = ValuesTex.Load(int3(GainTexel + k / 3, Line, 0)).yzw; }
+        float Gain = G[k % 3];
+        int T = PastTexel + 1 + 4 * (k - 1);
+        float4 Past = ValuesTex.Load(int3(T + 3, 0, 0));   // toward the sun; its square, or LiveSlot -1, NoSunSlot -2
+        OldestSun = Past.xyz;
+        const bool bTail = TailGain > 0.0 && TailLit < 1.0 && Past.w > -1.5;
+        if (Gain == 0.0 && !bTail) { continue; }   // the sun was down, or the live map stands for this one
+        float Facing = saturate(dot(N, Past.xyz));
+        if (Facing == 0.0) { continue; }   // a sun behind the surface shows no shadow on it
+        float Lit = ShadowVis;
+        // Seen without a square: one the live map stands for, by its weight too (no gain of its own left), and one of a sun
+        // on the horizon, which weighs next to nothing.
+        bool bSeen = Past.w < -1.5 || (Past.w < 0.0 && Gain == 0.0);
+        float4 U = ValuesTex.Load(int3(T, 0, 0)), V = ValuesTex.Load(int3(T + 1, 0, 0));
+        float2 At = float2(dot(Rel, U.xyz) + U.w, dot(Rel, V.xyz) + V.w);
+        if (Past.w >= 0.0 && all(At >= 0.0) && all(At < (float)Tile))
+        {
+            float4 D = ValuesTex.Load(int3(T + 2, 0, 0));
+            float Dist = dot(Rel, D.xyz) + D.w;
+            int Slot = (int)Past.w;
+            int2 Corner = int2(Slot % TilesX, Slot / TilesX) * Tile;
+            int2 A = clamp((int2)floor(At - 0.5), 0, Tile - 1), B = min(A + 1, Tile - 1);
+            float2 F = saturate(At - 0.5 - (float2)A);
+            float4 Stored = float4(HistoryTex.Load(int3(Corner + A, 0)).r,
+                                   HistoryTex.Load(int3(Corner + int2(B.x, A.y), 0)).r,
+                                   HistoryTex.Load(int3(Corner + int2(A.x, B.y), 0)).r,
+                                   HistoryTex.Load(int3(Corner + B, 0)).r);
+            // The depth of the surface's own plane at each of the four texels, not at the pixel: a sunlit slope then never
+            // shades itself, and no shadow has to be pushed toward its object for it (the live map's normal bias). Never
+            // deeper than the pixel's own: past the foot of a wall the texel holds the pavement, not the wall's plane.
+            float NS = max(Facing, 0.01);
+            float2 Slope = float2(dot(N, U.xyz) / dot(U.xyz, U.xyz), dot(N, V.xyz) / dot(V.xyz, V.xyz)) / NS;
+            float2 ToA = -F * Slope, ToB = (1.0 - F) * Slope;
+            float4 Is = step(Dist + min(float4(ToA.x + ToA.y, ToB.x + ToA.y, ToA.x + ToB.y, ToB.x + ToB.y), 0.0), Stored);
+            Lit = lerp(lerp(Is.x, Is.y, F.x), lerp(Is.z, Is.w, F.x), F.y);
+            bSeen = true;
+        }
+        Sum += Gain * (Facing * Lit);
+        if (bSeen) { Shaded += Gain * Facing * (1.0 - Lit); }
+        else { Unseen += Gain * Facing * (1.0 - ShadowVis); bAnyUnseen = true; }
+        if (bTail) { TailLit = max(TailLit, Lit); }
+    }
+    if (TailLit < 0.0) { TailLit = 1.0; }
+    // NOTE: a correction on top, not a sum of another form: where every map is seen the pixel keeps its bits.
+    float Back = 0.0;
+    [branch] if (bAnyUnseen) { Back = max(Unseen + TailGain * saturate(dot(N, OldestSun)) * (1.0 - TailLit) - max(Left - Shaded, 0.0), 0.0); }
+    return Sum + TailGain * (saturate(dot(N, OldestSun)) * TailLit) - MeanSum + Back;
+}
+
 //   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
 //   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
-//   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none)
+//   HistoryTex    the past sun shadow maps' atlas, read only where the value set carries a memory
+//   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none). A quarter on top
+//                 of the row marks an object that moved within the kept times: it takes the sun of this instant alone
 //   WorldPos      world position, as M_ThermalPass hands it to MF_ThermalCore (masked to xyz)
 //   ShadowPos     world position, as MF_SunShadowVis reads it
 //   ShadowNormal  vertex world normal, as MF_SunShadowVis reads it, and of the heat-source term (as M_ThermalPass's
@@ -116,7 +204,7 @@ float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMea
 //   ColourMean    the material's ThermalColourMean: the mean luminance of that colour, below 0 = not measured
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
 float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
-                     float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
+                     Texture2D HistoryTex, float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
                      float TexR, float3 OwnColour, float ColourMean)
 {
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
@@ -139,7 +227,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float4 V3 = ValuesTex.Load(int3(3, Line, 0));   // bUseThermalTexture, ThermalTexMin_C, ThermalTexMax_C, ThermalTexOffset_C
     float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
     float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId
-    float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
+    float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, has a memory, its mean sum, the gain before the oldest
     float4 V7 = ValuesTex.Load(int3(7, Line, 0));   // AbsorptionSlope_C, detail strength, detail limit, 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
 
@@ -149,6 +237,13 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
 
     float GainC = V0.y * V1.y;                                            // alpha x SolarGain_C
     float SunPatternC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, GainC, V1.w);
+    const bool bMemory = V6.y > 0.5 && frac(Row) < 0.125;
+    float MemoryPerAlphaC = 0.0;
+    [branch] if (bMemory)
+    {
+        MemoryPerAlphaC = RsThermalSunMemory(ValuesTex, HistoryTex, Line, V6.z, V6.w, N, S0.xyz, ShadowVis, V1.y * S0.w, ShadowPos);
+        SunPatternC = V0.y * MemoryPerAlphaC;
+    }
     float MicroVarC = RsThermalMicroVariation(N, WorldPos, V2.x, V2.y, V2.z);
     float TScalars = lerp(SunPatternC + V1.x, V0.z, V0.w);               // T_surface_from_scalars
     float TTexture = V3.w + lerp(V3.y, V3.z, TexR);                       // T_surface_from_texture
@@ -158,8 +253,9 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float T_C = (HeatC + TSurface) + MicroVarC;
     [branch] if (V7.y > 0.0)
     {
-        T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y,
-                                         RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w));
+        float PatternPerAlphaC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w);
+        if (bMemory) { PatternPerAlphaC = MemoryPerAlphaC; }
+        T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y, PatternPerAlphaC);
     }
 
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);

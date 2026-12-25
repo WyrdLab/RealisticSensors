@@ -487,6 +487,10 @@ public:
      *  0 for a `bSkipDynamics` source and in the Tier-2 solve, whose balance has no solar term. */
     float AbsorptionSlope_C = 0.0f;
 
+    /** The time constant the last Tier-1 step relaxed with, s: GetThermalTimeConstant_s shortened by the wind and the
+     *  sources of that step, the component's `FThermalLevel::LastSolvedTau_s`. 0 before the first step. */
+    float LastSolvedTau_s = 0.0f;
+
     // ========================================================================
     // Helpers
     // ========================================================================

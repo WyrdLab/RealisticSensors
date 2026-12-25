@@ -11,6 +11,7 @@
 #include "Thermal/ThermalBranchTable.h"       // material mode's index rows (FIndexBuilder)
 #include "Thermal/ThermalEquilibrium.h"       // IsotropicPatternMean
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
+#include "Thermal/ThermalShadowMemory.h"      // FAnswer: how a surface answers the sun of a while ago
 #include "Thermal/ThermalStageTiming.h"       // per-capture stage clock
 #include "ThermalSensor.generated.h"
 
@@ -257,6 +258,15 @@ struct REALISTICSENSORS_API FThermalConfig
         meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Absorption Detail Limit",
                 EditCondition = "SourceMode == EThermalSourceMode::Material"))
     float AbsorptionDetailLimit = 0.25f;
+
+    /** Shadows leave a mark that fades (material mode): the sun and the cast shadow of each pixel act with the surface's
+     *  own lag, over the last 7.7 hours, instead of at once. Asphalt a car has stood on stays cool after it drives off,
+     *  and a wall the sun has just left stays warm. Needs the sun's shadow map (bThermalUsesSunShadowDepthMap). Costs
+     *  48 MB of video memory for the world's past shadow maps and one more small shadow map every 5 simulated minutes.
+     *  False (the default) = the shadows of the instant. (RS ADR-0059.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (DisplayName = "Shadow Memory", EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    bool bShadowMemory = false;
 
     // ========================================================================
     // Display / Normalization
@@ -2259,6 +2269,48 @@ private:
     TOptional<uint32> BranchIndexGeneration;
     /** True while BranchIndexTexels has not been written to the index table since it was built. */
     bool bBranchIndexUnwritten = true;
+    /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
+    TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
+    /** True once the Warning that shadow memory needs the sun's shadow map was given. */
+    bool bSaidNoShadowMap = false;
+    /** What a value line needs of its surface to remember the sun with. */
+    struct FMemorySource
+    {
+        RS::Thermal::ShadowMemory::FAnswer Answer;
+        /** The solar gain under a sun straight overhead, °C per unit of absorptivity: the environment's, times what of it
+         *  the surface's balance keeps and the sun it is reached by. */
+        float Gain_C = 0.0f;
+        /** The actor whose own shape the pattern is zero-mean about; null: a flat sheet facing up. */
+        const AActor* Shape = nullptr;
+    };
+    /** Each value set that has a memory, by its pass instance: made at each capture (CollectMemorySources). */
+    TMap<TObjectKey<UMaterialInstanceDynamic>, FMemorySource> MemorySources;
+    /** One line at one kept time: its solar gain times the sun's visibility then (°C per unit of absorptivity), and its
+     *  pattern's mean. */
+    struct FLineSun
+    {
+        uint32 MapId = 0;
+        float Gain_C = 0.0f;
+        float Mean = 0.0f;
+    };
+    /** Each line's past, worked out once per kept map: from the line itself for a map taken now, else from its source. */
+    TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLineSun>> LineSuns;
+    /** Is shadow memory asked for, and is there a sun shadow map for it to remember?
+     *  @return Config.bShadowMemory, where the sensor renders the sun's shadow map. */
+    bool CanRememberShadows() const { return Config.bShadowMemory && bThermalUsesSunShadowDepthMap && Config.ThermalSceneMPC; }
+    /** Join or leave the world's shadow memory as the settings say, before the rows.
+     *  @param World  The sensor's world. */
+    void UpdateShadowMemory(UWorld& World);
+    /** Leave the world's shadow memory, and take the moved objects' marks off when it was the last sensor. */
+    void LeaveShadowMemory();
+    /** Fill MemorySources from the value sets' levels and components. */
+    void CollectMemorySources();
+    /** Put the remembered sun into this capture's lines (RS::Thermal::Branch::PackSunMemory) and the past suns into its
+     *  scene line.
+     *  @param Values    The lines, packed; the scene line first.
+     *  @param NumLines  How many there are. */
+    void PackShadowMemory(TArray<float>& Values, int32 NumLines);
+
     /** Each binding's heat sources of this capture, by its pass instance (PushPerActorHeatSourcesToMIDs): written into
      *  the instance's line. */
     TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>> BranchHeatTexels;

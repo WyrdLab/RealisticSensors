@@ -66,6 +66,19 @@ namespace RS::Thermal::Branch
     /** The texel of a line that holds the absorption detail: (AbsorptionSlope_C, strength, limit, 0). */
     inline constexpr int32 AbsorptionDetailTexel = 7;
 
+    /** The most kept times of the sun and its shadow the thermal side sums: now, and the past ones (RS ADR-0059). */
+    inline constexpr int32 MaxSuns = 12;
+    /** Floats of a value line that say it has a memory (1); what its remembered pattern subtracts per unit of absorptivity
+     *  (the sum of gain times pattern mean, °C); and the gain of the time before the oldest kept one. */
+    inline constexpr int32 LineMemoryFloat = LineWrittenFloat + 1, LineMemoryMeanFloat = LineWrittenFloat + 2,
+                           LineMemoryTailFloat = LineWrittenFloat + 3;
+    /** The first texel of a value line that holds its kept times' gains: gain k at texel SunGainTexel + k / 3, channel
+     *  1 + k % 3. These channels lie beside the heat sources' visibilities, which use the first one alone. */
+    inline constexpr int32 SunGainTexel = ScalarTexels + HeatSourceSlots;
+    /** The scene line's past suns: texel PastSunTexel = (how many, the point their matrices count from, cm); then
+     *  four texels each (PackPastSuns). */
+    inline constexpr int32 PastSunTexel = 11;
+
     /** One line of the values picture. */
     struct FLine
     {
@@ -104,6 +117,47 @@ namespace RS::Thermal::Branch
      * @param Limit     The largest change of absorptivity either way.
      */
     REALISTICSENSORS_API void PackAbsorptionDetail(FLine& Line, float Slope_C, float Strength, float Limit);
+
+    /**
+     * Put a value set's remembered sun into its line (RS ADR-0059): its sun pattern is then
+     * alpha * (sum over k of Gains[k] * saturate(N.Sun_k) * Shadow_k + TailGain * saturate(N.Sun_oldest) * the largest
+     * Shadow_k of the past suns that were up - MeanSum) instead of this instant's. A line that is fixed or textured stays
+     * as it is, and so does one with a value that is not finite.
+     * @param Line      The line, its heat sources already in.
+     * @param Gains     Per kept time, now first: its weight times the solar gain and the sun's visibility of that time,
+     *                  °C per unit of absorptivity; at most MaxSuns.
+     * @param TailGain  The same of the time before the oldest one.
+     * @param MeanSum   The sum of each gain times the pattern's mean at that time.
+     */
+    REALISTICSENSORS_API void PackSunMemory(FLine& Line, TConstArrayView<float> Gains, float TailGain, float MeanSum);
+
+    /** FPastSun::Slot of a sun that was up and has no square to read. With a gain of 0 the live map stands for it, its weight
+     *  in the live gain; with a gain nothing was seen then, and the live shadow stands in, no deeper than the instant one. */
+    inline constexpr int32 LiveSlot = -1;
+    /** FPastSun::Slot of a sun that was down: it says nothing of what was lit. */
+    inline constexpr int32 NoSunSlot = -2;
+
+    /** One past sun, as the scene line holds it. */
+    struct FPastSun
+    {
+        FVector SunToward = FVector::UpVector;
+        /** Its square of the atlas, LiveSlot or NoSunSlot. */
+        int32 Slot = LiveSlot;
+        FVector Center = FVector::ZeroVector, Right = FVector::RightVector, Up = FVector::UpVector, Forward = FVector::ForwardVector;
+    };
+
+    /**
+     * Put the past suns into the scene line. Sun k (kept time k + 1) takes the texels from PastSunTexel + 1 + 4k: three
+     * rows that turn a world position, counted from the first sun's centre, into a texel of its square of the atlas (x,
+     * y) and the depth to compare with (cm, the bias already taken off), then (the unit vector toward the sun, its Slot).
+     * @param Line         The scene line.
+     * @param Suns         The past suns, the newest first; at most MaxSuns - 1.
+     * @param Width_cm     The side of every map's footprint.
+     * @param BackDist_cm  How far up-sun of its centre a map's depth starts.
+     * @param TileTexels   The side of one square, texels.
+     */
+    REALISTICSENSORS_API void PackPastSuns(FLine& Line, TConstArrayView<FPastSun> Suns, double Width_cm,
+                                           double BackDist_cm, int32 TileTexels);
 
     /** The scene-wide values the thermal side reads. */
     struct FSceneValues

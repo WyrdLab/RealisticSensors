@@ -79,6 +79,60 @@ namespace RS::Thermal::Branch
         Line.V[AbsorptionDetailTexel * 4 + 2] = FMath::Min(Limit, 1.0f);
     }
 
+    void PackSunMemory(FLine& Line, TConstArrayView<float> Gains, const float TailGain, const float MeanSum)
+    {
+        static_assert(LineMemoryTailFloat < AbsorptionDetailTexel * 4, "beside the written mark");
+        static_assert((MaxSuns + 2) / 3 <= HeatSourceSlots, "the gains lie beside the visibilities");
+        const TArray<FName>& Names = SurfaceScalarNames();
+        const int32 Fixed = Names.IndexOfByKey(FName(TEXT("IsFixed")));
+        const int32 Textured = Names.IndexOfByKey(FName(TEXT("bUseThermalTexture")));
+        if (Line.V[Fixed] != 0.0f || Line.V[Textured] != 0.0f) { return; }   // its temperature is given, not solved
+        check(Gains.Num() <= MaxSuns);
+        for (const float Gain : Gains) { if (!FMath::IsFinite(Gain)) { return; } }
+        if (!FMath::IsFinite(MeanSum) || !FMath::IsFinite(TailGain)) { return; }
+        for (int32 k = 0; k < Gains.Num(); ++k)
+        {
+            Line.V[(SunGainTexel + k / 3) * 4 + 1 + k % 3] = Gains[k];
+        }
+        Line.V[LineMemoryFloat] = 1.0f;
+        Line.V[LineMemoryMeanFloat] = MeanSum;
+        Line.V[LineMemoryTailFloat] = TailGain;
+    }
+
+    void PackPastSuns(FLine& Line, TConstArrayView<FPastSun> Suns, const double Width_cm, const double BackDist_cm,
+                      const int32 TileTexels)
+    {
+        static_assert(PastSunTexel + 1 + 4 * (MaxSuns - 1) <= LineTexels, "the past suns end inside the scene line");
+        if (Suns.Num() == 0) { return; }
+        check(Suns.Num() < MaxSuns);
+        auto Put = [&Line](int32 Texel, const FVector& V, double W)
+        {
+            Line.V[Texel * 4 + 0] = static_cast<float>(V.X);
+            Line.V[Texel * 4 + 1] = static_cast<float>(V.Y);
+            Line.V[Texel * 4 + 2] = static_cast<float>(V.Z);
+            Line.V[Texel * 4 + 3] = static_cast<float>(W);
+        };
+        const FVector Origin = Suns[0].Center;
+        const double PerCm = TileTexels / Width_cm;
+        // A lookup compares each of its four texels with the depth of the surface's own plane there; the texel taken off
+        // here is for what is not a plane.
+        const double Texel_cm = Width_cm / TileTexels;
+        Line.V[PastSunTexel * 4 + 0] = static_cast<float>(Suns.Num());
+        Line.V[PastSunTexel * 4 + 1] = static_cast<float>(Origin.X);
+        Line.V[PastSunTexel * 4 + 2] = static_cast<float>(Origin.Y);
+        Line.V[PastSunTexel * 4 + 3] = static_cast<float>(Origin.Z);
+        for (int32 k = 0; k < Suns.Num(); ++k)
+        {
+            const FPastSun& Sun = Suns[k];
+            const int32 First = PastSunTexel + 1 + 4 * k;
+            const FVector Off = Origin - Sun.Center;
+            Put(First + 0, Sun.Right * PerCm, FVector::DotProduct(Off, Sun.Right) * PerCm + 0.5 * TileTexels);
+            Put(First + 1, -Sun.Up * PerCm, 0.5 * TileTexels - FVector::DotProduct(Off, Sun.Up) * PerCm);
+            Put(First + 2, Sun.Forward, FVector::DotProduct(Off, Sun.Forward) + BackDist_cm - Texel_cm);
+            Put(First + 3, Sun.SunToward, Sun.Slot);
+        }
+    }
+
     FLine PackSceneLine(const FSceneValues& Scene)
     {
         FLine Line;

@@ -20,6 +20,8 @@ class UTextureRenderTarget2D;
 class AActor;
 class UMaterialParameterCollection;
 class AWeatherEnvironmentVolume;
+class UPrimitiveComponent;
+class URsThermalShadowHistory;
 
 /** Outcome report of a one-shot thermal solve (SolveSteadyState / DiurnalSpinup).
  *  Components == 0 means BOTH registries — the thermal components AND the level
@@ -316,6 +318,9 @@ UCLASS(Config=Game)
 class REALISTICSENSORS_API UThermalWorldSubsystem : public UTickableWorldSubsystem
 {
     GENERATED_BODY()
+
+    /** The past shadow maps read the sun driver's path (FindSunDriver). */
+    friend class URsThermalShadowHistory;
 
     /** Automation tests that call a member made private in testbed 2.1e (1.1 decision #4) —
      *  GetOrCreateLevel, GetLevelCount, FindSunDriver, SeedLevelAtEquilibrium,
@@ -734,6 +739,11 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal|Environment")
     float GetSolarAtmosphericFactor() const;
+
+    /** GetSolarAtmosphericFactor for a sun that stood elsewhere (the past suns of RS ADR-0059).
+     *  @param SinElev  The sine of the sun's height above the horizon.
+     *  @return The factor, 0..1; 0 at or below the horizon. */
+    float SolarAtmosphericFactorAt(float SinElev) const;
 
     /**
      * `m` for one LEVEL key — the mean incidence `E[saturate(N·Sun)]` over the surface that key
@@ -1519,6 +1529,45 @@ public:
     void RenderSunShadowDepthForView(const USceneCaptureComponent2D* SensorView,
                                      UMaterialParameterCollection* MPC,
                                      const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags = nullptr);
+
+    /**
+     * The point the sun shadow's footprint is centred on for a sensor: the first thing its view axis hits, else 50 m
+     * ahead.
+     * @param SensorView  The sensor's capture component; null looks straight down from the origin.
+     * @return The world position, cm.
+     */
+    FVector FindSunShadowFocus(const USceneCaptureComponent2D* SensorView) const;
+
+    /**
+     * Render the scene's depth from the sun: the footprint SunShadowOrthoWidth around a point, from SunShadowReach up-sun
+     * of it (RenderSunShadowDepthForView's render, and that of the past maps of RS ADR-0059).
+     * @param SunToward        The unit vector toward the sun.
+     * @param Focus            The footprint's middle, world cm.
+     * @param Into             The render target; null is the live map's own asset (SunShadowRTPath).
+     * @param Hidden           Components left out of the render.
+     * @param AdjustShowFlags  As for RenderSunShadowDepthForView.
+     * @param OutRight         The picture's axis along +u.
+     * @param OutUp            The picture's axis along -v.
+     * @param OutForward       The axis depth is measured along: the way the light goes.
+     * @return False when the capture could not be made (nothing is rendered).
+     */
+    bool RenderSunDepth(const FVector& SunToward, const FVector& Focus, UTextureRenderTarget2D* Into,
+                        const TArray<TWeakObjectPtr<UPrimitiveComponent>>& Hidden,
+                        const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags,
+                        FVector& OutRight, FVector& OutUp, FVector& OutForward);
+
+    /**
+     * Join the sensors that share this world's past shadow maps (RS ADR-0059); the first one makes the history.
+     * @param Sensor  A thermal sensor with FThermalConfig::bShadowMemory on; joining twice is joining once.
+     * @return The history, until the last sensor leaves it.
+     */
+    URsThermalShadowHistory* JoinShadowHistory(const USceneCaptureComponent2D& Sensor);
+    /** Leave them; with the last one the history and its memory go.
+     *  @param Sensor  A sensor that joined; any other changes nothing. */
+    void LeaveShadowHistory(const USceneCaptureComponent2D& Sensor);
+    /** This world's past shadow maps.
+     *  @return The history; null while no sensor has shadow memory on. */
+    URsThermalShadowHistory* GetShadowHistory() const { return ShadowHistory; }
 
     /** Plugin content path of the shared sun-shadow depth render-target asset.
      *  Created by `ue_build_material.py`; the capture writes it, the thermal
@@ -2815,6 +2864,10 @@ protected:
      *  RT asset (SunShadowRTPath) that the thermal material samples. */
     UPROPERTY(Transient)
     TObjectPtr<USceneCaptureComponent2D> SunShadowCapture;
+
+    /** The past shadow maps of the sensors with shadow memory (RS ADR-0059); null while there is none. */
+    UPROPERTY(Transient)
+    TObjectPtr<URsThermalShadowHistory> ShadowHistory;
 
     /** Lazily spawn + configure the sun-shadow capture (and bind its RT). Returns
      *  false if the RT asset can't be loaded (capture is then a no-op). */
