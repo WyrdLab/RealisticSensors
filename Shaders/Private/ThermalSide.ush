@@ -87,18 +87,18 @@ float RsThermalSideHeatSources(Texture2D ValuesTex, int Line, int NumSrc, float3
 
 // The temperature shift of a pixel whose own colour differs from its material's mean colour, °C (RS ADR-0058).
 //   alpha         the value set's absorptivity: what the surface absorbs on average
-//   dAlpha        clamp(Detail.y * (Yref - Y), -Detail.z, Detail.z), a darker pixel absorbing more
+//   dAlpha        clamp(Detail.y * (ColourMean - Y), -Detail.z, Detail.z), a darker pixel absorbing more
 //   the shift     dAlpha * (Detail.x + the sun pattern of a unit of absorptivity): how much warmer the surface's level
 //                 would be per unit of alpha with the same history, and what the pixel's own facing and shadow add now
 // Detail = texel 7 (AbsorptionSlope_C, strength x the material's multiplier, limit, 0). ColourMean below 0 = not
-// measured: the colour that reflects what the table says is not absorbed stands in. A colour below 0 is an unwired
-// input (a material edited before the input was there): no shift.
+// measured: no shift, since a guessed mean moves the whole surface and not its texture (one minus alpha stood in once,
+// and terrain and a pond ran 4 to 9 degrees warm). A colour below 0 is an unwired input (a material edited before the
+// input was there): no shift.
 float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMean, float Alpha, float SunPatternPerAlphaC)
 {
-    if (OwnColour.r < 0.0) { return 0.0; }
+    if (OwnColour.r < 0.0 || ColourMean < 0.0) { return 0.0; }
     float Y = dot(saturate(OwnColour), float3(0.2126, 0.7152, 0.0722));   // Rec. 709; the tool's mean uses the same
-    float YRef = ColourMean >= 0.0 ? ColourMean : 1.0 - Alpha;
-    float DAlpha = clamp(Detail.y * (YRef - Y), -Detail.z, Detail.z);
+    float DAlpha = clamp(Detail.y * (ColourMean - Y), -Detail.z, Detail.z);
     // Kept inside 0.02..0.98; a table value outside that range is its own bound, so it alone shifts nothing.
     DAlpha = clamp(Alpha + DAlpha, min(0.02, Alpha), max(0.98, Alpha)) - Alpha;
     return DAlpha * (Detail.x + SunPatternPerAlphaC);

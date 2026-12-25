@@ -63,8 +63,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      as its own parameter value where it differs from the one it reads from its parent. A value is written only when the
      measure is more than COLOUR_MEAN_STEP from the one there, so a second run changes nothing. A masked material's mean
      is over the texels its cut-out leaves. A colour that cannot be measured (one that depends on the surface: world
-     position, each object's own data) is written as -1, and the sensor then takes one minus the surface's
-     absorptivity: `colour_unmeasured` names each with why. A mesh's vertex colour is taken as white
+     position, each object's own data) is written as -1, and the surface then has no absorption
+     detail: `colour_unmeasured` names each with why (an instance the project cannot save is named there too, and
+     reads its parent's mean). A mesh's vertex colour is taken as white
      (`colour_vertex_white` names each such material): wrong where it paints or blends layers. When the measuring itself
      fails (the engine's baking module does not load) the value there is kept, and `colour_failed` says why;
   5. sets the usage flags each edited material needs for the components that draw it;
