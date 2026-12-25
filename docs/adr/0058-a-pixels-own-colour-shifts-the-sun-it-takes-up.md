@@ -1,14 +1,15 @@
 # 0058 — A pixel's own colour shifts the sun it takes up
 
-> **Status: Proposed 2026-12-24 — built on a work branch for review, off by default.** The physics was given to the
-> building session by the session that planned it; where a choice below is the building session's it says so.
+> **Status: Accepted 2026-12-25 — on by default (the owner's decision).** Proposed 2026-12-24, and off by default until
+> then. The physics was given to the building session by the session that planned it; where a choice below is the
+> building session's it says so.
 
 ## In plain terms
 
 A thermal camera sees lane paint, a tar patch, the bricks of a wall and the stains on concrete by day, because dark
 spots take up more sunlight than pale ones and get warmer. After sunset the difference fades. The plugin gave each
 surface **one** absorptivity (`alpha`, the share of sunlight taken up), so a road was one flat temperature with noise
-on it. Now, when a sensor asks for it, each pixel's own colour moves `alpha` a little up or down.
+on it. Now each pixel's own colour moves `alpha` a little up or down, unless a sensor turns that off.
 
 How much warmer that makes the pixel is not a new formula. The world already works out how a surface warms and cools
 over the day. It now does so twice for each surface: once as it is, and once for a **twin** that takes up slightly
@@ -24,7 +25,7 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
    T     += dAlpha · (LevelSlope + SolarGain_C · Sun_Visibility · (saturate(N·Sun) · ShadowVis − PatternMean))
    ```
 
-   `Strength` and `Limit` are the sensor's (`Config.AbsorptionDetailStrength`, default 0 = off, and
+   `Strength` and `Limit` are the sensor's (`Config.AbsorptionDetailStrength`, default 1, 0 = off, and
    `Config.AbsorptionDetailLimit`, default 0.25); `Detail` is the material's own multiplier
    (`FMaterialThermal::AbsorptionDetail`), which belongs to the value set a surface draws with and not to its level: two
    inline slot overrides that differ only there share one level and draw each with its own. The second bracket is the shader's sun pattern (ADR-0026) for one unit of
@@ -43,7 +44,9 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
    texture coordinates, of a masked material over the texels its cut-out leaves (at its own clip value), and writes it
    as the material's parameter `ThermalColourMean`. A colour or a cut-out that depends on where or on what the surface
    is, or on how it is looked at (world position, per-object or custom primitive data, a Fresnel term, the screen), is
-   not measured: −1, and `Yref = 1 − alpha`. Vertex colour is taken as white instead: a mesh without it draws white,
+   not measured: −1, and the surface has no detail. Until 2026-12-25 `Yref = 1 − alpha` stood in there. With the
+   detail on by default the stage tests showed what that does: the guess is far from the real colour, so the surface
+   moved as a whole and its texture with it (a pond 7 °C, blended terrain 4 °C warmer at noon). Vertex colour is taken as white instead: a mesh without it draws white,
    and every material imported from glTF multiplies by it, so leaving those unmeasured left whole models shifted. The
    tool lists such materials apart. A measuring that itself fails changes no stored value.
    The parameter sits in each material and is wired into `MF_ThermalSide`, as `ThermalColumn` is, not inside the
@@ -55,8 +58,10 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
    feeds the first from the source it already gives the switch. A material prepared before keeps drawing as it did; a
    sensor with the strength above 0 says once how many such materials its scene holds (editor runs: a packaged game
    has no graph to ask).
-7. **Off is the picture of before, byte for byte.** The detail travels in texel 7 of a value line, which is 0 unless
-   the strength is above 0, and the shader's work sits behind a branch on it.
+7. **Off (strength 0) is the picture of before, byte for byte.** The detail travels in texel 7 of a value line, which is
+   0 unless the strength is above 0, and the shader's work sits behind a branch on it.
+8. **On by default, at strength 1** (owner): a pixel absorbs what its colour does not reflect. `sensor_config.json` of a
+   material-mode sensor always carries the strength and the limit.
 
 ## Consequences and limits
 
@@ -71,12 +76,12 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
   with it.
 - A level seeded under a frozen clock after sunset has no detail of its own; one on ground keeps what its ground gives,
   whose slope is seeded at the mean of the day.
-- A library or palette saved before the multiplier existed reads 1 for every type, its leaves and glass included:
-  nothing in the file tells them apart. Set it by hand there.
+- A library or palette saved before the multiplier existed reads 1 for every type, its leaves and glass included. Each
+  sensor names, once per table, the types whose recorded preset is one of 5's while their multiplier is not 0, with the
+  command that sets it. A type saved as `Custom` says nothing of what it is, and the values on an actor's thermal
+  component (its own, its slot overrides') are not looked at: set those by hand.
 - Landscapes drawn by the plugin's own functions (`MF_Thermalize`) have no detail in this version.
 - The slope is one number per level: the detail near a cast shadow's edge has the level's history, not the pixel's.
-- DEBT: `sensor_config.json` names the two settings only while the strength is above 0 (the comment at the line says
-  why, and what the proper version is).
 
 ## Considered
 

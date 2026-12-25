@@ -6608,6 +6608,32 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
             *FString::Join(WithoutColour, TEXT(", ")));
     }
 #endif
+    // A table saved before AbsorptionDetail existed reads 1 for every type (ADR-0058).
+    auto SayMisleading = [this](const UObject* Table, const TArray<FString>& Names)
+    {
+        const FString Path = Table->GetOutermost()->GetName();
+        if (Names.Num() == 0 || BranchReported.Contains(TEXT("misleading:") + Path)) { return; }
+        BranchReported.Add(TEXT("misleading:") + Path);
+        FString Sets;
+        for (const FString& Name : Names) { Sets += FString::Printf(TEXT(" --set %s.AbsorptionDetail=0"), *Name); }
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[material] %s: the absorption detail is on, and '%s' has it on for %s, whose colour says ")
+            TEXT("little about the sun they take up (leaves, skin, glass, water): the table was probably saved before the ")
+            TEXT("setting existed. Set it to 0 there: UnrealEditor-Cmd.exe <project> -run=pythonscript ")
+            TEXT("-script=\"<plugin>/ExternalAssets/rs_client/scripts/edit_thermal_library.py --asset %s%s\""),
+            *GetName(), *Path, *FString::Join(Names, TEXT(", ")), *Path, *Sets);
+    };
+    if (Config.AbsorptionDetailStrength > 0.0f)
+    {
+        if (Config.MaterialLibrary)
+        {
+            SayMisleading(Config.MaterialLibrary, RS::Thermal::TypesWithMisleadingDetail(Config.MaterialLibrary->Types));
+        }
+        if (const USemanticPaletteAsset* Palette = WorldLabelPalette())
+        {
+            SayMisleading(Palette, RS::Thermal::TypesWithMisleadingDetail(Palette->Classes));
+        }
+    }
     if (Conflicts > 0)
     {
         // DEBT: a per-slot override (ADR-0022 rungs 1 and 2) between two slots whose materials name the same
@@ -7621,22 +7647,13 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
     if (Config.SourceMode == EThermalSourceMode::Material)
     {
         ThermalObj->SetStringField(TEXT("thermal_draw"), TEXT("scene_materials"));
-        // ADR-0058: each pixel's own colour shifts the sun it takes up.
-        // DEBT: written only while the strength is above 0, so a reader must take a missing pair as "off". The proper
-        // version writes both always; that adds two keys to every file, which the reference recordings hold byte for
-        // byte, so it waits for the next time they are recorded again with the owner's leave.
-        if (Config.AbsorptionDetailStrength > 0.0f)
-        {
-            ThermalObj->SetNumberField(TEXT("absorption_detail_strength"), Config.AbsorptionDetailStrength);
-            ThermalObj->SetNumberField(TEXT("absorption_detail_limit"), Config.AbsorptionDetailLimit);
-        }
+        // ADR-0058: each pixel's own colour shifts the sun it takes up. Written always, 0 = off.
+        ThermalObj->SetNumberField(TEXT("absorption_detail_strength"), Config.AbsorptionDetailStrength);
+        ThermalObj->SetNumberField(TEXT("absorption_detail_limit"), Config.AbsorptionDetailLimit);
         // ADR-0059: shadows fade with the surface's own lag. As the vertex movement above, what is IN FORCE, not the live
-        // Config field: without the sun's shadow map, or without the atlas, the shadows of the instant are drawn. DEBT:
-        // written only while it is, for the same reason and to be paid at the same time as the pair above.
-        if (CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasAtlasFor(*GetWorld()))
-        {
-            ThermalObj->SetBoolField(TEXT("shadow_memory"), true);
-        }
+        // Config field: without the sun's shadow map, or without the atlas, the shadows of the instant are drawn.
+        ThermalObj->SetBoolField(TEXT("shadow_memory"),
+            CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasAtlasFor(*GetWorld()));
     }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);

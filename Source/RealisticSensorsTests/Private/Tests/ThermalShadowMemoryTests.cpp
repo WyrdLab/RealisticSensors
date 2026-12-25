@@ -26,8 +26,8 @@
 //   .FoldsIntoLive — a map whose sun stands where the sun stands now is read from the live one, until something that is drawn
 //     moves.
 //   .Lifetime — the history goes with the last sensor that uses it, and with its world.
-//   .ConfigNamesIt — sensor_config.json carries shadow_memory only while it is in force: on, with the sun's shadow map, and
-//     with the atlas not in another world's hands.
+//   .ConfigNamesIt — sensor_config.json carries shadow_memory always, true only while it is in force: on, with the sun's
+//     shadow map, and with the atlas not in another world's hands.
 // What a picture shows of it needs a GPU: read off the testbed's street scene (Content/Scratch/ThermalStreet).
 //
 // HOW TO RUN
@@ -932,15 +932,16 @@ bool FRSThermalShadowMemoryConfigTest::RunTest(const FString& Parameters)
         static_cast<const UCameraSensorBase*>(Sensor)->PopulateConfigMetadata(Builder);
         return Builder.ToJSON();
     };
-    TestFalse(TEXT("off by default, and not named"), Sensor->Config.bShadowMemory || ConfigText().Contains(TEXT("shadow_memory")));
+    const FString Off = TEXT("\"shadow_memory\": false");
+    TestTrue(TEXT("off by default, and said"), !Sensor->Config.bShadowMemory && ConfigText().Contains(Off));
     Sensor->Config.bShadowMemory = true;
-    TestFalse(TEXT("on without the sun's shadow map: not in force"), ConfigText().Contains(TEXT("shadow_memory")));
+    TestTrue(TEXT("on without the sun's shadow map: not in force"), ConfigText().Contains(Off));
     Sensor->bThermalUsesSunShadowDepthMap = true;
     TestTrue(TEXT("on: named"), ConfigText().Contains(TEXT("\"shadow_memory\": true")));
     {
         RsShadowMemoryTest::FStreet Other(12.0f);
         Other.Capture();
-        TestFalse(TEXT("another world has the atlas: not in force"), ConfigText().Contains(TEXT("shadow_memory")));
+        TestTrue(TEXT("another world has the atlas: not in force"), ConfigText().Contains(Off));
     }
     TestTrue(TEXT("and named again when it is free"), ConfigText().Contains(TEXT("\"shadow_memory\": true")));
     return true;

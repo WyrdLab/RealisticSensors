@@ -6,11 +6,13 @@
 //   .TwinIsAComponent — the same for a dynamic thermal component, while it warms up in the sun and settled.
 //   .GivenTemperature — a pinned and a fixed level have no slope, and a released pin grows one again.
 //   .Presets — vegetation, skin, water and glass carry no detail; every other preset the whole of it.
+//   .OldTables — the types of a table whose recorded preset has no detail and whose saved value has: named, in a library
+//     and in a palette, and said once per table in a Warning that carries the command, only while the strength is above 0.
 //   .TableTexel — the detail's place in a value line (texel 7, ThermalSide.ush's V7): all 0 while the strength is 0, for
 //     a fixed or textured line and for a value that is not finite; else slope, strength, limit; no other float moves.
 //   .OwnColourWire — WireOwnColourToSide wires the very output the switch takes into the thermal side, once; while the
 //     strength is above 0 the walk counts the materials without that wire in one Warning, once, and still draws them;
-//     at strength 0 it says nothing. sensor_config.json carries the two settings only while the strength is above 0.
+//     at strength 0 it says nothing. The strength is 1 by default, and sensor_config.json carries the two settings always.
 //   .MeanOfTheVisible — a masked material's mean colour counts only the texels its cut-out leaves, at its own clip value.
 //   .ColourThatDepends — a colour or a cut-out that depends on where or on what the surface is (a node of that kind, a
 //     parameter of custom primitive data, a node inside a material layer) is not measurable; vertex colour is taken as
@@ -268,6 +270,56 @@ bool FRSThermalAbsorptionDetailPresetsTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailOldTablesTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.OldTables",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailOldTablesTest::RunTest(const FString& Parameters)
+{
+    using RS::Thermal::TypesWithMisleadingDetail;
+    // Each entry as an old file reads: the preset's stamp, and the field it never saved at the struct's default.
+    auto Type = [](const TCHAR* Name, const EThermalMaterialPreset Preset, const float Detail)
+    {
+        FMaterialTypeEntry E;
+        E.TypeName = FName(Name);
+        E.ThermalPreset = Preset;
+        E.Thermal = GetThermalPresetProperties(Preset);
+        E.Thermal.AbsorptionDetail = Detail;
+        return E;
+    };
+    UMaterialThermalLibrary* Library = NewObject<UMaterialThermalLibrary>();
+    Library->Types = { Type(TEXT("Pane"), EThermalMaterialPreset::Glass, 1.0f), Type(TEXT("Road"), EThermalMaterialPreset::Asphalt, 1.0f),
+                       Type(TEXT("Leaf"), EThermalMaterialPreset::Vegetation, 0.5f), Type(TEXT("Pond"), EThermalMaterialPreset::Water, 0.0f),
+                       Type(TEXT("Mine"), EThermalMaterialPreset::Custom, 1.0f), Type(TEXT("Hand"), EThermalMaterialPreset::Skin, 1.0f) };
+    TestEqual(TEXT("a library's"), FString::Join(TypesWithMisleadingDetail(Library->Types), TEXT(" ")), FString(TEXT("Pane Leaf Hand")));
+
+    FSemanticClassEntry Tree(9, TEXT("Tree"), FColor::Green), Wall(4, TEXT("Wall"), FColor::White);
+    Tree.ApplyThermalPreset(EThermalMaterialPreset::Vegetation);
+    Wall.ApplyThermalPreset(EThermalMaterialPreset::Brick);
+    TArray<FSemanticClassEntry> Classes = { Tree, Wall };
+    TestEqual(TEXT("a palette's, freshly stamped"), TypesWithMisleadingDetail(Classes).Num(), 0);
+    Classes[0].Thermal.AbsorptionDetail = 1.0f;
+    TestEqual(TEXT("and as an old file reads"), FString::Join(TypesWithMisleadingDetail(Classes), TEXT(" ")), FString(TEXT("Tree")));
+
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    Sensor->Config.AbsorptionDetailStrength = 0.0f;
+    Sensor->Config.MaterialLibrary = Library;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    const FString Said = TEXT("misleading:") + Library->GetOutermost()->GetName();
+    AddExpectedMessagePlain(TEXT("--set Pane.AbsorptionDetail=0 --set Leaf.AbsorptionDetail=0 --set Hand.AbsorptionDetail=0"),
+                            ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("at strength 0 nothing is said"), Sensor->BranchReported.Contains(Said));
+    Sensor->Config.AbsorptionDetailStrength = 1.0f;
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("above 0 the table is named, once"), Sensor->BranchReported.Contains(Said));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalAbsorptionDetailTableTexelTest,
     "RealisticSensors.Thermal.AbsorptionDetail.TableTexel",
     RsAbsorptionDetailTest::TestFlags)
@@ -364,17 +416,19 @@ bool FRSThermalAbsorptionDetailOwnColourWireTest::RunTest(const FString& Paramet
     };
     AddExpectedMessagePlain(TEXT("and 1 material(s) were prepared before their thermal side took their own colour"),
                             ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+    TestEqual(TEXT("on by default"), Sensor->Config.AbsorptionDetailStrength, 1.0f);
+    TestTrue(TEXT("sensor_config.json says the strength and the limit"),
+             Config().Contains(TEXT("\"absorption_detail_strength\": 1")) && Config().Contains(TEXT("\"absorption_detail_limit\": 0.25")));
+    Sensor->Config.AbsorptionDetailStrength = 0.0f;
     Sensor->ResolveBranchRows(*Fx.World);
     TestFalse(TEXT("at strength 0 the walk says nothing"), Sensor->BranchReported.Contains(Said));
     TestFalse(TEXT("precondition: the mesh is drawn"), IsLeftOut());
-    TestFalse(TEXT("at strength 0 sensor_config.json is as before"), Config().Contains(TEXT("absorption_detail")));
+    TestTrue(TEXT("and sensor_config.json says that it is off"), Config().Contains(TEXT("\"absorption_detail_strength\": 0,")));
     Sensor->Config.AbsorptionDetailStrength = 1.0f;
     Sensor->ResolveBranchRows(*Fx.World);
     Sensor->ResolveBranchRows(*Fx.World);
     TestTrue(TEXT("above 0 it counts the material"), Sensor->BranchReported.Contains(Said));
     TestFalse(TEXT("which is drawn all the same"), IsLeftOut());
-    TestTrue(TEXT("above 0 sensor_config.json says the strength and the limit"),
-             Config().Contains(TEXT("absorption_detail_strength")) && Config().Contains(TEXT("absorption_detail_limit")));
 
     TestEqual(TEXT("the wire is made"), URsThermalBranchPinLibrary::WireOwnColourToSide(Mat, bWired), FString());
     TestTrue(TEXT("now"), bWired);

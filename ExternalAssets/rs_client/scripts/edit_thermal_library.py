@@ -1,5 +1,5 @@
-# edit_thermal_library.py — set ONE field on ONE type of a UMaterialThermalLibrary asset,
-# from a headless editor, and print the whole table before and after.
+# edit_thermal_library.py — set ONE field on ONE type of a UMaterialThermalLibrary asset, or on
+# one class of a USemanticPaletteAsset, from a headless editor, and print the whole table before and after.
 #
 # This runs INSIDE the editor's embedded Python (it imports `unreal`), unlike the rest of
 # this directory, which is WSL-side. Invoke it as:
@@ -54,6 +54,13 @@ REPORT_FIELDS = [
 ]
 
 
+def table_of(asset):
+    """(the asset's array of entries, the entry's name property): a library's types or a palette's classes."""
+    if isinstance(asset, unreal.SemanticPaletteAsset):
+        return "classes", "class_name"
+    return "types", "type_name"
+
+
 def prop(obj, name):
     """`get_editor_property` wants the UHT name in snake_case for most fields but keeps
     the authored spelling for ones with underscores/prefixes already. Try both."""
@@ -91,7 +98,8 @@ def set_prop(obj, name, value):
 def dump(asset, header):
     unreal.log("")
     unreal.log("=== %s : %s ===" % (header, asset.get_path_name()))
-    types = asset.get_editor_property("types")
+    array, name = table_of(asset)
+    types = asset.get_editor_property(array)
     unreal.log("%-18s %s" % ("TypeName", "  ".join("%s" % f for f in REPORT_FIELDS)))
     for entry in types:
         thermal = entry.get_editor_property("thermal")
@@ -99,15 +107,16 @@ def dump(asset, header):
         for f in REPORT_FIELDS:
             v = prop(thermal, f)
             vals.append("%s=%s" % (f, ("%.4f" % v) if isinstance(v, float) else v))
-        unreal.log("  %-16s %s" % (entry.get_editor_property("type_name"), "  ".join(vals)))
+        unreal.log("  %-16s %s" % (entry.get_editor_property(name), "  ".join(vals)))
     unreal.log("=== end %s (%d types) ===" % (header, len(types)))
 
 
 def main(argv):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asset", required=True, help="/Game/... path of the library asset")
-    ap.add_argument("--set", action="append", default=[],
-                    help="<TypeName>.<Field>=<value>, repeatable. With none, the script "
+    ap.add_argument("--asset", required=True, help="/Game/... path of the library or palette asset")
+    # The engine splits the -script line at every space, quotes or not, so a name with spaces arrives in pieces.
+    ap.add_argument("--set", action="append", nargs="+", default=[],
+                    help="<TypeName>.<Field>=<value>, repeatable; the name may hold single spaces. With none, the script "
                          "only PRINTS — which is how the saved asset is read back, in a "
                          "second process (see the header).")
     args = ap.parse_args(argv)
@@ -124,7 +133,7 @@ def main(argv):
 
     # Parse every edit first, so a bad one changes nothing.
     edits = []
-    for spec in args.set:
+    for spec in (" ".join(words) for words in args.set):
         lhs, _, raw = spec.partition("=")
         type_name, _, field = lhs.partition(".")
         if not type_name or not field or raw == "":
@@ -145,13 +154,14 @@ def main(argv):
     # only the LIST back logged "[edit] Vegetation.AirCouplingScale : 1.0 -> 7.0", saved
     # successfully, and left the asset at 1.0 — a save that did not take, looking exactly
     # like one that did.
-    types = asset.get_editor_property("types")
+    array, name = table_of(asset)
+    types = asset.get_editor_property(array)
     applied = 0
     for type_name, field, value in edits:
         found = False
         for i in range(len(types)):
             entry = types[i]
-            if str(entry.get_editor_property("type_name")) != type_name:
+            if str(entry.get_editor_property(name)) != type_name:
                 continue
             thermal = entry.get_editor_property("thermal")
             before = prop(thermal, field)
@@ -166,15 +176,15 @@ def main(argv):
             unreal.log_error("no type named %r in %s — refusing to create one"
                              % (type_name, args.asset))
             return 1
-    asset.set_editor_property("types", types)
+    asset.set_editor_property(array, types)
 
     # VERIFY BEFORE SAVING. The write-back above is three assignments deep; if any of them
     # lands on a copy the save would record a no-op as success.
-    check = asset.get_editor_property("types")
+    check = asset.get_editor_property(array)
     for type_name, field, value in edits:
         got = None
         for entry in check:
-            if str(entry.get_editor_property("type_name")) == type_name:
+            if str(entry.get_editor_property(name)) == type_name:
                 got = prop(entry.get_editor_property("thermal"), field)
                 break
         if got is None or abs(float(got) - float(value)) > 1e-4:

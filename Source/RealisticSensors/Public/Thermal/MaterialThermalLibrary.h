@@ -316,3 +316,18 @@ REALISTICSENSORS_API FName MatchScanRule(
  *  @return true when MeshFilter is empty; otherwise, for IncludeOnly, whether MeshAsset is
  *          listed, and for Exclude, whether it is not. */
 REALISTICSENSORS_API bool ScanRuleAppliesToMesh(const FScanRule& Rule, const UObject* MeshAsset);
+
+namespace RS::Thermal
+{
+    /** The types of a library that take the absorption detail though their colour misleads (ADR-0058): the preset
+     *  recorded in the entry stamps an AbsorptionDetail of 0 (leaves, skin, glass, water), and the entry's is not 0. So
+     *  reads a library saved before that field existed. A Custom entry says nothing of what it is, and is not named.
+     *  @param Types  The library's entries. One without a name is skipped: no surface reads it.
+     *  @return Their type names, in the table's order. */
+    REALISTICSENSORS_API TArray<FString> TypesWithMisleadingDetail(TConstArrayView<FMaterialTypeEntry> Types);
+
+    /** The same of a palette's classes.
+     *  @param Classes  The palette's entries. One without a name is skipped.
+     *  @return Their class names, in the table's order. */
+    REALISTICSENSORS_API TArray<FString> TypesWithMisleadingDetail(TConstArrayView<FSemanticClassEntry> Classes);
+}

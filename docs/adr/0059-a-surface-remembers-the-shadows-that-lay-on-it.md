@@ -142,8 +142,6 @@ that time is still there. Heavy ground remembers for hours, a thin sheet for min
 - A surface that is pinned, fixed, textured or reads the air has no memory, nor has an actor whose temperature is held.
 - Landscapes drawn by the plugin's own functions (`MF_Thermalize`) do not go through this shader and have none. A
   landscape drawn by an ordinary prepared material has it.
-- DEBT: `sensor_config.json` names the switch only while it is in force (the comment at the line says why, and what the proper
-  version is).
 
 ## Considered
 

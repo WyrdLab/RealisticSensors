@@ -133,3 +133,32 @@ FName ResolveTypeForMaterial(
     }
     return NAME_None;
 }
+
+namespace RS::Thermal
+{
+    /** Does this recorded preset stamp no detail while the entry's values have some? Read off the presets themselves. */
+    static bool HasMisleadingDetail(const EThermalMaterialPreset Preset, const FMaterialThermal& Thermal)
+    {
+        return Thermal.AbsorptionDetail != 0.0f && GetThermalPresetProperties(Preset).AbsorptionDetail == 0.0f;
+    }
+
+    TArray<FString> TypesWithMisleadingDetail(const TConstArrayView<FMaterialTypeEntry> Types)
+    {
+        TArray<FString> Names;
+        for (const FMaterialTypeEntry& E : Types)
+        {
+            if (!E.TypeName.IsNone() && HasMisleadingDetail(E.ThermalPreset, E.Thermal)) { Names.Add(E.TypeName.ToString()); }
+        }
+        return Names;
+    }
+
+    TArray<FString> TypesWithMisleadingDetail(const TConstArrayView<FSemanticClassEntry> Classes)
+    {
+        TArray<FString> Names;
+        for (const FSemanticClassEntry& E : Classes)
+        {
+            if (!E.ClassName.IsEmpty() && HasMisleadingDetail(E.ThermalPreset, E.Thermal)) { Names.Add(E.ClassName); }
+        }
+        return Names;
+    }
+}

@@ -275,6 +275,9 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "world_position_offset_disabled": false,   // Config.bDisableWorldPositionOffset as this sensor was initialized
     "thermal_draw": "scene_materials",   // material mode only: the scene's own materials drew the picture
                                          // (absent in stencil mode, and in a recording made before this way)
+    "absorption_detail_strength": 1.0,   // these three in material mode only: "Detail from the surface's own colour"
+    "absorption_detail_limit": 0.25,
+    "shadow_memory": false,              // whether it is in force: "Shadows that fade"
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
         "solar_absorptivity": 0.85, "fixed_temperature": false,
@@ -556,33 +559,38 @@ equilibrium.
 
 ### Detail from the surface's own colour
 
-By default a surface has one absorptivity (`α_s`, the share of sunlight it takes up), so lane paint, a tar patch and
-the bricks of a wall all read their surface's one temperature. With `Config.AbsorptionDetailStrength` above 0, each
-pixel's own colour moves its absorptivity: darker than the material's mean takes up more and runs warmer in the sun,
-paler less. The difference follows the sun with the surface's own lag and fades after sunset; over heavy ground a
-little of it lasts into the night (RS ADR-0058).
+In material mode each pixel's own colour moves its absorptivity (`α_s`, the share of sunlight it takes up): lane
+paint, a tar patch and the bricks of a wall show in the picture by day, because what is darker than the material's mean
+takes up more and runs warmer in the sun, and what is paler less. The difference follows the sun with the surface's own
+lag and fades after sunset; over heavy ground a little of it lasts into the night (RS ADR-0058). It is on by default.
+With `Config.AbsorptionDetailStrength` at 0 a surface has one absorptivity, and all of it reads its one temperature.
 
 | Setting | Meaning | Default |
 |---|---|---|
-| `Config.AbsorptionDetailStrength` | Change of absorptivity per unit of linear luminance, 0 to 1. 1 = a pixel absorbs what its colour does not reflect | 0 (off) |
+| `Config.AbsorptionDetailStrength` | Change of absorptivity per unit of linear luminance, 0 to 1. 1 = a pixel absorbs what its colour does not reflect; 0 = off | 1 |
 | `Config.AbsorptionDetailLimit` | The largest change either way | 0.25 |
 | `AbsorptionDetail` of a thermal type (a library type, a palette class, an actor's component) | A multiplier on the strength for that material | 1; 0 in the presets `Vegetation`, `Skin`, `Glass` and `Water` |
 
 ```python
+rs.attach_sensor(actor, "ThermalSensor", config={"Config.SourceMode": "Material"})   # with the detail
 rs.attach_sensor(actor, "ThermalSensor", config={
-    "Config.SourceMode": "Material", "Config.AbsorptionDetailStrength": 0.8})
+    "Config.SourceMode": "Material", "Config.AbsorptionDetailStrength": 0.0})        # without it
 ```
 
-- **Off is the picture of before**, byte for byte. `sensor_config.json` names the two settings
-  (`absorption_detail_strength`, `absorption_detail_limit`) only when the strength is above 0; a file without them was
-  recorded with it off.
+- **Off (strength 0) is the picture without the feature**, byte for byte. In material mode `sensor_config.json` always
+  carries `absorption_detail_strength`, `absorption_detail_limit` and `shadow_memory` (the next section). An older
+  recording may lack them: a missing key means off.
 - **Materials must be prepared by a scene tool of this version.** One prepared earlier is drawn as before, and the
   sensor says once how many it met (editor runs; a packaged game cannot tell).
 - **The surface keeps its average over one tile of its texture:** the shift is counted from the material's measured
   mean colour, of a masked material over what its cut-out leaves. A view, or a mesh that shows only a part of the
   texture, can be darker or paler than that mean, and then runs warmer or colder as a whole, by the limit at most.
-- **A colour that cannot be measured** (it depends on world position, on each object's own data, on the screen) is
-  counted from one minus the absorptivity, so such a surface too can shift as a whole, by the limit at most.
+- **A colour that cannot be measured** (it depends on world position, on each object's own data, on the screen) gives
+  no detail: the surface reads its one temperature. The scene tool names each such material with the reason
+  (`colour_unmeasured`). If you know the mean luminance (linear) of its colour, set it as the material's scalar
+  parameter `ThermalColourMean`: the detail is then on. The next run of the scene tool sets it back to -1.
+  An instance outside the project's own content cannot be written: it is named there too and reads its parent's mean, so
+  one of another colour than its parent can shift as a whole, by the limit at most.
 - **Vertex colour is taken as white** when the mean is measured. That is right for a mesh that has none (every
   material imported from glTF multiplies its colour by it, whether or not the mesh has any). Where vertex colour paints a mesh or blends
   its layers the mean is wrong, and the surface can shift as a whole: look at `colour_vertex_white` for the materials
@@ -592,14 +600,17 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   `ThermalColourMean` to the new mean luminance (linear) with it.
 - **No detail** on a surface whose temperature is given: fixed, textured, pinned, a heat source.
 - **Leaves, skin, glass and water** have it off because their visible colour says little about the sun they absorb. A
-  library or palette saved before this setting existed reads 1 for every type: set those types to 0 by hand
-  (`ExternalAssets/rs_client/scripts/edit_thermal_library.py --set <Type>.AbsorptionDetail=0`).
+  library or palette saved before this setting existed reads 1 for every type. Each sensor names those of its types that
+  were made from one of these presets, once per table, with the command that sets them to 0
+  (`ExternalAssets/rs_client/scripts/edit_thermal_library.py --asset <table> --set <Type>.AbsorptionDetail=0`). A type
+  whose preset is `Custom` it cannot judge, nor does it look at the values an actor's thermal component carries (its own
+  or its slot overrides'): set leaves, skin, glass and water by hand there.
 - **A frozen clock has no history.** Set to an hour after sunset with no march there (`thermal_diurnal_spinup`,
   `advance_thermal_seconds`), a level starts at that hour's balance: a surface without ground has no detail then, and
   one on ground only the little that its ground gives, which starts at the mean of the day.
 - **Landscapes** whose material calls the plugin's own function `MF_Thermalize` have no such detail in this version. A
-  landscape drawn by an ordinary prepared material has it, counted from one minus the absorptivity (a paint layer's
-  colour cannot be measured).
+  landscape drawn by an ordinary prepared material has none either where it blends paint layers, whose colour cannot be
+  measured.
 
 ### Shadows that fade: shadow memory
 
@@ -613,8 +624,8 @@ rs.attach_sensor(actor, "ThermalSensor", config={
     "Config.SourceMode": "Material", "bThermalUsesSunShadowDepthMap": True, "Config.bShadowMemory": True})
 ```
 
-- **Off is the picture of before**, byte for byte. `sensor_config.json` has `shadow_memory` only when it is
-  in force: without the sun's shadow map, or in a second world of the process, the switch does nothing and the key is absent.
+- **Off is the picture of before**, byte for byte. `shadow_memory` in `sensor_config.json` says whether it is in force:
+  without the sun's shadow map, or in a second world of the process, the switch does nothing and the key is `false`.
 - **It needs the sun's shadow map** (`bThermalUsesSunShadowDepthMap`); without it the sensor warns once.
 - **Run the clock with captures in between.** While it runs, a shadow map is kept every 5 simulated minutes, 11 at most
   over the past 7.7 hours. Advance in steps of an hour or less: over a longer gap nothing was seen.

@@ -244,13 +244,13 @@ struct REALISTICSENSORS_API FThermalConfig
     /** How strongly a surface's own colour shifts the sunlight each of its pixels takes up (material mode): a pixel
      *  darker than its material's mean colour absorbs more and runs warmer in the sun, a paler one cooler, and the
      *  difference fades at night with the surface's own time constant. The change of absorptivity is this times the
-     *  difference of linear luminance, times the material's own FMaterialThermal::AbsorptionDetail. 0 (the default) =
-     *  off: a surface has one absorptivity. 1 = a pixel absorbs what its colour does not reflect. Needs materials prepared
+     *  difference of linear luminance, times the material's own FMaterialThermal::AbsorptionDetail. 1 (the default) = a
+     *  pixel absorbs what its colour does not reflect. 0 = off: a surface has one absorptivity. Needs materials prepared
      *  by a scene tool of this version or later; the log counts the others. (RS ADR-0058.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Absorption Detail From Colour",
                 EditCondition = "SourceMode == EThermalSourceMode::Material"))
-    float AbsorptionDetailStrength = 0.0f;
+    float AbsorptionDetailStrength = 1.0f;
 
     /** The largest change of absorptivity AbsorptionDetailStrength may make at a pixel, either way. The absorptivity
      *  itself also stays inside 0.02..0.98. */
@@ -1872,6 +1872,7 @@ private:
     friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
     friend class FRSThermalAbsorptionDetailOwnColourWireTest;
+    friend class FRSThermalAbsorptionDetailOldTablesTest;
     /** RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier mints inline value sets as the resolve walk does, pushes
      *  them as a capture does, and reads their scalars. */
     friend class FRSThermalAbsorptionDetailInlineMultiplierTest;
