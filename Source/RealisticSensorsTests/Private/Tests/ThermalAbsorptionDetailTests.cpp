@@ -415,8 +415,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     RsAbsorptionDetailTest::TestFlags)
 bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Parameters)
 {
-    // Each case: a switched material whose colour (or cut-out) is one expression, given by its class. Under -nullrhi a
-    // colour the graph says can be measured answers Failed: this editor draws nothing.
+    // Each case: a switched material whose colour (or cut-out) is one expression, given by its class. A colour the graph
+    // says can be measured answers Failed: under -nullrhi because the editor draws nothing, on a GPU because none of these
+    // materials was ever compiled.
     int32 Made = 0;
     auto Add = [](UMaterial* Mat, const TCHAR* ClassName) -> UMaterialExpression*
     {

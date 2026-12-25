@@ -861,6 +861,9 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     }
     OutVertexColourAsWhite = Colour.bVertexColour || Cut.bVertexColour;
     if (!FApp::CanEverRender()) { return Say(ERsColourMeasure::Failed, TEXT("this editor draws nothing (-nullrhi)")); }
+    // NOTE: the baking module reads the material's compiled resource without asking whether there is one (engine
+    // ExportMaterialProxy.h, FExportMaterialProxy): a material made in memory and never compiled crashed the editor there.
+    if (!Material->GetMaterialResource(GMaxRHIShaderPlatform)) { return Say(ERsColourMeasure::Failed, TEXT("it was never compiled")); }
     IMaterialBakingModule* const Baking = FModuleManager::Get().LoadModulePtr<IMaterialBakingModule>(TEXT("MaterialBaking"));
     if (!Baking) { return Say(ERsColourMeasure::Failed, TEXT("the engine's material baking module does not load")); }
     // One tile of the texture coordinates on the module's own flat square, small: each texture is read at a low mip,
