@@ -158,7 +158,8 @@ def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(
     unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side.side_effect = \
         lambda m: (wired.append(m.path), ("", len(wired) == 1))[1]
     for name, value in (("is_edited", True), ("set_column", False), ("add_missing_pins", []), ("add_missing_colour", []),
-                        ("switch_source", None), ("clear_constant_pins", []), ("nearest_surface_settings", []), ("is_thin_glass", False),
+                        ("switch_source", None), ("restore_typed_values", []),
+                        ("clear_constant_pins", []), ("nearest_surface_settings", []), ("is_thin_glass", False),
                         ("check_edit", None), ("measure_colour", False)):
         monkeypatch.setattr(scene, name, lambda *a, value=value: value)
 
@@ -173,19 +174,47 @@ def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(
         scene.edit_base(mat, 3, {}, [], [], scene.new_report())
 
 
+class _Node:
+    def __init__(self, **properties):
+        self.properties, self.inputs = properties, {}
+
+    def get_editor_property(self, name):
+        return self.properties.get(name, "")
+
+    def set_editor_property(self, name, value):
+        self.properties[name] = value
+
+
+def test_a_value_typed_on_a_pin_goes_through_the_switch_and_is_put_back_where_it_was_lost(tool, monkeypatch):
+    scene, unreal = tool.scene, tool.unreal
+    mp = scene.MP
+    typed = {mp.MP_ROUGHNESS: types.SimpleNamespace(r=0.1),
+             mp.MP_BASE_COLOR: types.SimpleNamespace(r=0.2, g=0.4, b=0.6)}
+    unreal.RsThermalBranchPinLibrary.typed_pin_value.side_effect = lambda mat, prop: typed.get(prop)
+    unreal.LinearColor.side_effect = lambda *rgba: rgba
+    switch = _Node()
+    monkeypatch.setattr(scene.MEL, "get_material_property_input_node", lambda mat, prop: None)
+    monkeypatch.setattr(scene.MEL, "create_material_expression", lambda *a: _Node())
+    monkeypatch.setattr(scene.MEL, "connect_material_expressions",
+                        lambda src, out, dst, pin: dst.inputs.__setitem__(pin, src) or True)
+    mat = _Material("/Game/Paint")
+    for k, (prop, name, default) in enumerate(scene.PINS):
+        scene.wire_pin(mat, switch, None, k, prop, name, default, 0)
+    got = {pin: node.properties for pin, node in switch.inputs.items()}
+    assert got["OwnRoughness"]["r"] == 0.1 and got["OwnBaseColor"]["constant"][:3] == (0.2, 0.4, 0.6)
+    assert got["OwnSpecular"]["r"] == 0.5 and got["OwnMetallic"]["r"] == 0.0, "nobody typed there: the engine's default"
+
+    # As an earlier version of the tool left it: the default stands where a value was typed.
+    monkeypatch.setattr(scene, "switch_source", lambda mat, pin: switch.inputs.get(pin))
+    got["OwnRoughness"].update(r=0.5, desc=got["OwnSpecular"]["desc"].replace("Specular", "Roughness"))
+    assert scene.restore_typed_values(mat) == ["Roughness"], "that one alone"
+    assert got["OwnRoughness"]["r"] == 0.1
+    assert scene.restore_typed_values(mat) == [], "a second run changes nothing"
+
+
 def test_a_material_with_nothing_on_its_roughness_pin_mirrors_nothing(tool, monkeypatch):
     """The switch hands on the engine's 0.5 for such a pin; the thermal side gets -1, once, and never that 0.5."""
     scene, unreal = tool.scene, tool.unreal
-
-    class _Node:
-        def __init__(self, **properties):
-            self.properties, self.inputs = properties, {}
-
-        def get_editor_property(self, name):
-            return self.properties.get(name, "")
-
-        def set_editor_property(self, name, value):
-            self.properties[name] = value
 
     default, own = _Node(desc="RS sensor switch: unconnected Roughness", r=0.5), _Node(desc="", r=0.1)
     switch, side = _Node(), _Node()

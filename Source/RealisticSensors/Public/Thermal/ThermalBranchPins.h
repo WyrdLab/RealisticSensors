@@ -64,6 +64,17 @@ namespace RS::Thermal::Branch
      */
     REALISTICSENSORS_API TArray<EMaterialProperty> ClearConstantOnSwitchedPins(UMaterial& Material);
 
+    /**
+     * The value somebody typed on a switched pin in the material editor, which the engine draws where nothing is wired to
+     * the pin. The engine keeps it when the pin is wired later, so it is still there in a material the scene tool edited.
+     * @param Material  The base material.
+     * @param Pin       The pin.
+     * @param OutValue  The value (a scalar in R); untouched when there is none.
+     * @return False when nobody typed one: the pin has the engine's own default, draws no constant (unwired, without the
+     *         flag), is no switched pin, or the material uses material attributes.
+     */
+    REALISTICSENSORS_API bool TypedPinValue(const UMaterial& Material, EMaterialProperty Pin, FLinearColor& OutValue);
+
     /** A pin's name as the material editor shows it ("BaseColor", "EmissiveColor").
      *  @param Pin  The pin.
      *  @return Its name. */
@@ -200,6 +211,16 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static TArray<FString> ClearConstantOnSwitchedPins(UMaterial* Material);
+
+    /**
+     * The value somebody typed on one of Material's switched pins (RS::Thermal::Branch::TypedPinValue).
+     * @param Material  The base material; none has none.
+     * @param Pin       The pin.
+     * @param OutValue  The value (a scalar in R); black when there is none.
+     * @return True when there is one.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static bool TypedPinValue(UMaterial* Material, EMaterialProperty Pin, FLinearColor& OutValue);
 
     /**
      * The compile errors of Material for the shader platform this editor runs, read after its shaders have FINISHED

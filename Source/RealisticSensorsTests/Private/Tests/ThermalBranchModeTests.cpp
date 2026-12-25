@@ -588,7 +588,22 @@ bool FRSThermalBranchLeavesOutConstantPinsTest::RunTest(const FString& Parameter
     Sensor->ResolveBranchRows(*Fx.World);
     TestTrue(TEXT("a switched material whose wired pin compiles its constant is left out"), LeftOut());
 
+    // A value typed on a pin is found, before the pin is wired and after; the engine's own default is not one.
+    FLinearColor Typed;
+    TestFalse(TEXT("the engine's default was typed by nobody"), RS::Thermal::Branch::TypedPinValue(*Unwired, MP_Specular, Typed));
+    UnwiredData->Specular.Constant = 0.1f;
+    TestTrue(TEXT("a typed scalar"), RS::Thermal::Branch::TypedPinValue(*Unwired, MP_Specular, Typed) && Typed.R == 0.1f);
+    UnwiredData->BaseColor.Constant = decltype(UnwiredData->BaseColor.Constant)(FLinearColor(0.2f, 0.4f, 0.6f));
+    TestFalse(TEXT("an unwired pin without the flag draws no constant"), RS::Thermal::Branch::TypedPinValue(*Unwired, MP_BaseColor, Typed));
+    UnwiredData->BaseColor.UseConstant = 1;
+    TestTrue(TEXT("a typed colour"), RS::Thermal::Branch::TypedPinValue(*Unwired, MP_BaseColor, Typed)
+        && Typed.Equals(FLinearColor(0.2f, 0.4f, 0.6f, Typed.A), 1.0e-6f));
+    TestFalse(TEXT("a wired pin nobody typed on"), RS::Thermal::Branch::TypedPinValue(*Stuck, MP_EmissiveColor, Typed));
+    Data->EmissiveColor.Constant = decltype(Data->EmissiveColor.Constant)(FLinearColor(0.0f, 1.0f, 0.0f));
+
     const TArray<EMaterialProperty> Cleared = RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Stuck);
+    TestTrue(TEXT("a wired pin keeps its typed value, the flag cleared too"),
+             RS::Thermal::Branch::TypedPinValue(*Stuck, MP_EmissiveColor, Typed) && Typed.G == 1.0f);
     TestTrue(TEXT("the clear reaches the wired pin only"), Cleared.Num() == 1 && Cleared[0] == MP_EmissiveColor);
     TestFalse(TEXT("the wired pin compiles its wire now"), Data->EmissiveColor.UseConstant != 0);
     TestEqual(TEXT("the clear leaves an unwired pin alone"), RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Unwired).Num(), 0);

@@ -373,7 +373,9 @@ happens: read the result file. In short, the tool:
 - edits each base material the maps draw: a `ThermalColumn` parameter (the material's thermal type from the
   libraries), the thermal side, and the switch between the material's own colour, metal, specular, roughness,
   emissive and opacity and its pins. Everything else of the material (normal, cut-out, vertex and depth offsets) stays
-  as it is;
+  as it is. A value typed straight on one of those pins in the material editor goes through the switch like a wired one.
+  A version of the tool before 2026-12-25 put the engine's default in its place, which changed the colour picture too:
+  the next run puts the typed value back (`typed_values_restored` in the material's entry of the result);
 - wires the material's own colour into the thermal side and measures its mean (`ThermalColourMean`), for "Detail from
   the surface's own colour" below; an instance with a mean of its own carries it as its own parameter value.
   The result names each material and instance under what became of its mean: `colour_measured`,

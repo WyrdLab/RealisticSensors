@@ -134,6 +134,31 @@ namespace RS::Thermal::Branch
         return Out;
     }
 
+    bool TypedPinValue(const UMaterial& Material, const EMaterialProperty Pin, FLinearColor& OutValue)
+    {
+        const UMaterialEditorOnlyData* Data = Material.GetEditorOnlyData();
+        if (!Data || Material.bUseMaterialAttributes) { return false; }
+        const FVector4f Default = FMaterialAttributeDefinitionMap::GetDefaultValue(Pin);
+        bool bTyped = false;
+        VisitSwitchedPin(*Data, Pin, [&](const auto& Input)
+        {
+            if (!Input.Expression && !Input.UseConstant) { return; }
+            FLinearColor Value;
+            if constexpr (std::is_same_v<std::decay_t<decltype(Input.Constant)>, float>)
+            {
+                Value = FLinearColor(Input.Constant, 0.0f, 0.0f, 0.0f);
+                bTyped = Value.R != Default.X;
+            }
+            else
+            {
+                Value = FLinearColor(Input.Constant);
+                bTyped = Value.R != Default.X || Value.G != Default.Y || Value.B != Default.Z;
+            }
+            if (bTyped) { OutValue = Value; }
+        });
+        return bTyped;
+    }
+
     bool IsSwitchCall(const UMaterialExpression* Expression)
     {
         const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expression);
@@ -298,6 +323,12 @@ TArray<FString> URsThermalBranchPinLibrary::ClearConstantOnSwitchedPins(UMateria
     if (!Material) { return {}; }
     Material->Modify();
     return Names(RS::Thermal::Branch::ClearConstantOnSwitchedPins(*Material));
+}
+
+bool URsThermalBranchPinLibrary::TypedPinValue(UMaterial* Material, const EMaterialProperty Pin, FLinearColor& OutValue)
+{
+    OutValue = FLinearColor::Black;
+    return Material && RS::Thermal::Branch::TypedPinValue(*Material, Pin, OutValue);
 }
 
 TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterial* Material)

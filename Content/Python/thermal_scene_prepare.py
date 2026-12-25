@@ -150,6 +150,7 @@ COLOUR_MEAN_STEP = 0.005   # a stored mean this near the measured one stands
 COLOUR_LISTS = ("colour_measured", "colour_vertex_white", "colour_unmeasured", "colour_failed")
 MARK = "RS sensor switch:"      # the Desc of every node this tool adds: how an edited material is recognised
 UNCONNECTED = "unconnected %s"          # the rest of it on the constant that stands for a pin with nothing on it (wire_pin)
+TYPED = "the value typed on %s"         # and on the constant that carries a value typed on a pin
 
 MEL = unreal.MaterialEditingLibrary
 EAL = unreal.EditorAssetLibrary
@@ -494,9 +495,9 @@ def make_input(mat, make, pin):
 
 
 def wire_pin(mat, sw, make, k, prop, name, default, x0):
-    """Put MF_SensorSwitch between one of PINS and what feeds it: the pin's own source (or the engine's default for an
-    unconnected pin, as a constant) into the switch's Own<name>, the switch's <name> into the pin. Returns the nodes
-    added."""
+    """Put MF_SensorSwitch between one of PINS and what feeds it: the pin's own source (or, for an unconnected pin, a
+    constant: the value typed on it in the material editor, else the engine's default) into the switch's Own<name>, the
+    switch's <name> into the pin. Returns the nodes added."""
     added = 0
     if make is not None:
         src, out = make_input(mat, make, MAKE_PINS[name])
@@ -507,12 +508,11 @@ def wire_pin(mat, sw, make, k, prop, name, default, x0):
         wire(src, sw, "Own" + name, out)
     else:
         y = -1000 + 100 * k
-        if isinstance(default, tuple):
-            c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, y, UNCONNECTED % name)
-            c.set_editor_property("constant", unreal.LinearColor(default[0], default[1], default[2], 1.0))
-        else:
-            c = expr(mat, unreal.MaterialExpressionConstant, x0 + 300, y, UNCONNECTED % name)
-            c.set_editor_property("r", float(default))
+        typed = typed_value(mat, prop, default)
+        value, desc = (default, UNCONNECTED % name) if typed is None else (typed, TYPED % name)
+        c = expr(mat, unreal.MaterialExpressionConstant3Vector if isinstance(default, tuple)
+                 else unreal.MaterialExpressionConstant, x0 + 300, y, desc)
+        set_constant(c, value)
         wire(c, sw, "Own" + name)
         added += 1
     if make is not None:
@@ -520,6 +520,41 @@ def wire_pin(mat, sw, make, k, prop, name, default, x0):
     elif not MEL.connect_material_property(sw, name, prop):
         raise RuntimeError("could not connect MF_SensorSwitch.%s to the material's pin" % name)
     return added
+
+
+def set_constant(node, value):
+    """Set a Constant node's number, or a Constant3Vector node's colour."""
+    if isinstance(value, tuple):
+        node.set_editor_property("constant", unreal.LinearColor(value[0], value[1], value[2], 1.0))
+    else:
+        node.set_editor_property("r", float(value))
+
+
+def typed_value(mat, prop, default):
+    """The value somebody typed on a material's pin in the material editor, of default's kind, or None. A Make Material
+    Attributes node's inputs carry none."""
+    answer = unreal.RsThermalBranchPinLibrary.typed_pin_value(mat, prop)
+    if not isinstance(answer, tuple):   # (found, value), or the value alone (None when not found), by the binding
+        answer = (answer is not None, answer)
+    if not answer[0]:
+        return None
+    return (answer[1].r, answer[1].g, answer[1].b) if isinstance(default, tuple) else answer[1].r
+
+
+def restore_typed_values(mat):
+    """A material edited before this tool read the values typed on its pins draws the engine's defaults in their place, in
+    every camera's picture: put each value back into the constant that stands for the pin. Returns the pins' names."""
+    done = []
+    for prop, name, default in PINS:
+        node = switch_source(mat, "Own" + name)
+        if node is None or str(node.get_editor_property("desc")) != "%s %s" % (MARK, UNCONNECTED % name):
+            continue
+        typed = typed_value(mat, prop, default)
+        if typed is not None:
+            set_constant(node, typed)
+            node.set_editor_property("desc", "%s %s" % (MARK, TYPED % name))
+            done.append(name)
+    return done
 
 
 def light_factor(mat):
@@ -699,6 +734,10 @@ def edit_base(target, column, entry, see_through_users, usage_flags, report):
         if wired:
             entry.setdefault("pins_added", []).extend(wired)
             target_changed = True
+        typed = restore_typed_values(target)
+        if typed:
+            entry["typed_values_restored"] = typed
+            target_changed = True
         coloured = add_missing_colour(target)
         if coloured:
             entry["colour_added"] = coloured
@@ -756,7 +795,8 @@ def put_back_failed_edit(target, entry, error):
         reloaded, err = unreal.EditorLoadingAndSavingUtils.reload_packages(
             [target.get_package()], unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
         back = "read again from its file" if reloaded else "NOT read again from its file: %s" % err
-    for k in ("nodes_added", "pins_added", "colour_added", "roughness_added", "constant_pins_cleared",
+    for k in ("nodes_added", "pins_added", "typed_values_restored", "colour_added", "roughness_added",
+              "constant_pins_cleared",
               "nearest_surface_set", "usage_set",
               "thin_glass_routed", "pixel_instructions", "samplers", "copy", "copied"):
         entry.pop(k, None)
