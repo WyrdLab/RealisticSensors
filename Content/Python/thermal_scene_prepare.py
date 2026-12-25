@@ -44,8 +44,10 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      way its other attributes (normal, the cut-out, vertex and depth offsets, custom ones) stay as they are. Every pin it
      wires has its "use constant" flag cleared, edited now or before (Thermal/ThermalBranchPins.h: with the flag set
      the engine compiles the pin's old constant, not the switch). A material already edited is otherwise left as it is
-     but for its column, and a pin an earlier version of the switch did not carry (Opacity), which is wired through it
-     now. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
+     but for its column, a pin an earlier version of the switch did not carry (Opacity), which is wired through it
+     now, and its colour: every edited material carries a scalar parameter ThermalColourMean, wired with the material's
+     own BaseColor (the same source the switch takes) into MF_ThermalSide (RS ADR-0058: the thermal camera's absorption
+     detail). A material that lacks them gets the node and the two wires, and nothing else. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
      fills the sky), one that is not opaque, masked, translucent or alpha composite (additive and modulated blends
      cannot be drawn solid), that uses material attributes with nothing wired to them, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
@@ -56,6 +58,15 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      and carries the one it read before when its base took its direct uses' column). Libraries that give one material
      different columns refuse it; one material or instance in two slots of different columns keeps the first and is
      reported (`slot_column_clashes`);
+     It also measures each material's and each drawn instance's mean colour (MeanOwnColour: the mean linear luminance
+     of its own BaseColor over one tile of its texture coordinates) and writes it as ThermalColourMean, an instance's
+     as its own parameter value where it differs from the one it reads from its parent. A value is written only when the
+     measure is more than COLOUR_MEAN_STEP from the one there, so a second run changes nothing. A masked material's mean
+     is over the texels its cut-out leaves. A colour that cannot be measured (one that depends on the surface: world
+     position, each object's own data) is written as -1, and the sensor then takes one minus the surface's
+     absorptivity: `colour_unmeasured` names each with why. A mesh's vertex colour is taken as white
+     (`colour_vertex_white` names each such material): wrong where it paints or blends layers. When the measuring itself
+     fails (the engine's baking module does not load) the value there is kept, and `colour_failed` says why;
   5. sets the usage flags each edited material needs for the components that draw it;
   6. saves ONLY the packages it changed itself (an edited material, a copy, an instance whose column it set, an actor
      or map whose slots it pointed at a copy, a library it added a binding to), each backed up first when it exists
@@ -130,6 +141,10 @@ import thermal_scene_build as build_mod
 
 OUT_DIR = build_mod.OUT_DIR
 COLUMN_PARAM = "ThermalColumn"   # Thermal/ThermalBranchTable.h, ColumnParameterName
+COLOUR_MEAN_PARAM = "ThermalColourMean"   # Thermal/ThermalBranchTable.h, ColourMeanParameterName
+COLOUR_MEAN_STEP = 0.005   # a stored mean this near the measured one stands
+# The report's lists of what became of each mean colour, in the order the log counts them.
+COLOUR_LISTS = ("colour_measured", "colour_vertex_white", "colour_unmeasured", "colour_failed")
 MARK = "RS sensor switch:"      # the Desc of every node this tool adds: how an edited material is recognised
 
 MEL = unreal.MaterialEditingLibrary
@@ -526,10 +541,11 @@ def edit(mat, column):
     side.set_editor_property("material_function", EAL.load_asset(build_mod.P_SIDE))
     MEL.update_material_function(side.get_editor_property("material_function"))
     wire(col, side, "Column")
+    wire(colour_mean_node(mat, x0), side, "ColourMean")
     sw = expr(mat, unreal.MaterialExpressionMaterialFunctionCall, x0 + 700, -1200, "MF_SensorSwitch")
     sw.set_editor_property("material_function", EAL.load_asset(build_mod.P_SWITCH))
     wire(side, sw, "Flag", "Flag")
-    added = 3
+    added = 4
     factor = light_factor(mat)
     if factor is None:
         wire(side, sw, "SensorEmissive", "Emissive")
@@ -547,13 +563,92 @@ def edit(mat, column):
         why = unreal.RsThermalBranchPinLibrary.wire_switch_around_attributes(mat, brk, sw, st)
         if why:
             raise RuntimeError("%s: %s" % (path_of(mat), why))
+        wire_own_colour(mat)
         return added + 2
     for k, (prop, name, default) in enumerate(PINS):
         added += wire_pin(mat, sw, make, k, prop, name, default, x0)
+    wire_own_colour(mat)
     return added
 
 
-def edit_base(target, column, entry, see_through_users, usage_flags):
+def colour_mean_node(mat, x0):
+    """A new ThermalColourMean parameter in a base material, not measured yet (-1)."""
+    node = expr(mat, unreal.MaterialExpressionScalarParameter, x0, -1100, "the mean luminance of the material's colour")
+    node.set_editor_property("parameter_name", COLOUR_MEAN_PARAM)
+    node.set_editor_property("default_value", -1.0)
+    return node
+
+
+def wire_own_colour(mat):
+    """The material's own BaseColor into its MF_ThermalSide call, from the source its switch takes; True when wired
+    now."""
+    why, wired = unreal.RsThermalBranchPinLibrary.wire_own_colour_to_side(mat)
+    if why:
+        raise RuntimeError("%s: its colour cannot be wired into MF_ThermalSide: %s" % (path_of(mat), why))
+    return wired
+
+
+def add_missing_colour(mat):
+    """An edited material whose MF_ThermalSide call was made before it took the material's colour: add the
+    ThermalColourMean parameter and the two wires. Returns what was added; empty when it had them."""
+    side = function_call(mat, build_mod.P_SIDE)
+    if side is None:
+        return []
+    MEL.update_material_function(side.get_editor_property("material_function"))
+    names = [str(n) for n in MEL.get_material_expression_input_names(side)]
+    peers = list(MEL.get_inputs_for_material_expression(mat, side))
+    done = []
+    if "ColourMean" in names and peers[names.index("ColourMean")] is None:
+        node = parameter_node(mat, COLOUR_MEAN_PARAM)
+        wire(node if node is not None else colour_mean_node(mat, -1600), side, "ColourMean")
+        done.append("ColourMean")
+    if wire_own_colour(mat):
+        done.append("OwnBaseColor")
+    return done
+
+
+def measure_colour(mat_or_inst, report):
+    """Measure a material's or an instance's mean colour and write it as its ThermalColourMean. One whose colour cannot
+    be measured gets -1 (an instance must not read its parent's: it is another colour); one whose measuring failed
+    keeps the value it has, since nothing was learnt about it. Each is reported (COLOUR_LISTS). True when the value
+    changed."""
+    path = path_of(mat_or_inst)
+    answer, mean, vertex_white, why = unreal.RsThermalBranchPinLibrary.mean_own_colour(mat_or_inst)
+    if answer == unreal.RsColourMeasure.MEASURED:
+        report["colour_vertex_white" if vertex_white else "colour_measured"][path] = round(mean, 4)
+    elif answer == unreal.RsColourMeasure.NOT_MEASURABLE:
+        report["colour_unmeasured"][path] = why
+        mean = -1.0
+    else:
+        report["colour_failed"][path] = why
+        return False
+    inst = isinstance(mat_or_inst, unreal.MaterialInstanceConstant)
+    now = (MEL.get_material_instance_scalar_parameter_value(mat_or_inst, COLOUR_MEAN_PARAM) if inst
+           else parameter_node(mat_or_inst, COLOUR_MEAN_PARAM).get_editor_property("default_value"))
+    if (now < 0.0) == (mean < 0.0) and abs(now - mean) <= COLOUR_MEAN_STEP:
+        return False
+    return set_scalar(mat_or_inst, COLOUR_MEAN_PARAM, round(mean, 4))
+
+
+def colour_reported(path, report):
+    """Whether this run has already said what became of a material's or an instance's mean colour."""
+    return any(path in report[k] for k in COLOUR_LISTS)
+
+
+def measure_instances(instances, report, changed):
+    """measure_colour for each instance once; a changed one's package joins changed. An instance the project cannot save
+    reads its parent's value, and is reported as not measured."""
+    for path, inst in sorted({path_of(i): i for i in instances if isinstance(i, unreal.MaterialInstanceConstant)}.items()):
+        if colour_reported(path, report):
+            continue
+        if not is_editable(path):
+            report["colour_unmeasured"][path] = "not the project's own content: it reads its parent's value"
+            continue
+        if measure_colour(inst, report):
+            changed.append(inst.get_package())
+
+
+def edit_base(target, column, entry, see_through_users, usage_flags, report):
     """Edit one base material the project can save (or bring an earlier edit up to date): the switch and the thermal
     side, its column, the switched pins' constants cleared, its custom depth set up when it or an instance of it draws
     see-through, the usage flags its users need; recompiled and checked (check_edit). Fills entry; True when the
@@ -565,6 +660,10 @@ def edit_base(target, column, entry, see_through_users, usage_flags):
         wired = add_missing_pins(target)
         if wired:
             entry.setdefault("pins_added", []).extend(wired)
+            target_changed = True
+        coloured = add_missing_colour(target)
+        if coloured:
+            entry["colour_added"] = coloured
             target_changed = True
     else:
         entry.update(state="edited", column=column, nodes_added=edit(target, column))
@@ -592,6 +691,11 @@ def edit_base(target, column, entry, see_through_users, usage_flags):
         target_changed = True
     MEL.recompile_material(target)
     check_edit(target)
+    # After the check: only a material that compiles has a colour to measure. The value is a parameter's default, which
+    # a compiled material takes without its shaders compiling again; the recompile passes it on.
+    if not colour_reported(path_of(target), report) and measure_colour(target, report):
+        MEL.recompile_material(target)
+        target_changed = True
     st = MEL.get_statistics(target)
     entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
     entry["samplers"] = st.get_editor_property("num_samplers")
@@ -611,7 +715,7 @@ def put_back_failed_edit(target, entry, error):
         reloaded, err = unreal.EditorLoadingAndSavingUtils.reload_packages(
             [target.get_package()], unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
         back = "read again from its file" if reloaded else "NOT read again from its file: %s" % err
-    for k in ("nodes_added", "pins_added", "constant_pins_cleared", "nearest_surface_set", "usage_set",
+    for k in ("nodes_added", "pins_added", "colour_added", "constant_pins_cleared", "nearest_surface_set", "usage_set",
               "thin_glass_routed", "pixel_instructions", "samplers", "copy", "copied"):
         entry.pop(k, None)
     entry.update(state="refused", why="its edit failed the check and was put back (%s): %s" % (back, error),
@@ -619,20 +723,28 @@ def put_back_failed_edit(target, entry, error):
     log("%s: REFUSED, put back (%s): %s" % (path, back, error))
 
 
-def switch_call(mat):
-    """The material's MF_SensorSwitch call node, or None."""
+def function_call(mat, function_path):
+    """The material's call node of that function, or None."""
     for e in MEL.get_material_expressions(mat):
         if isinstance(e, unreal.MaterialExpressionMaterialFunctionCall):
             f = e.get_editor_property("material_function")
-            if f is not None and path_of(f) == build_mod.P_SWITCH:
+            if f is not None and path_of(f) == function_path:
                 return e
+    return None
+
+
+def parameter_node(mat, name):
+    """The base material's scalar parameter node of that name, or None."""
+    for e in MEL.get_material_expressions(mat):
+        if isinstance(e, unreal.MaterialExpressionScalarParameter) and str(e.get_editor_property("parameter_name")) == name:
+            return e
     return None
 
 
 def add_missing_pins(mat):
     """An edited material whose switch call has an input no earlier edit wired (a pin a later switch carries, as
     Opacity): wire that pin through the switch now. Returns the names of the pins wired."""
-    sw = switch_call(mat)
+    sw = function_call(mat, build_mod.P_SWITCH)
     if sw is None:
         return []
     MEL.update_material_function(sw.get_editor_property("material_function"))
@@ -700,21 +812,25 @@ def check_edit(mat):
                            (path_of(mat), errs))
 
 
+def set_scalar(mat_or_inst, name, value):
+    """Set one of the tool's scalar parameters; True when the value changed."""
+    if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
+        if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, name) == float(value):
+            return False
+        MEL.set_material_instance_scalar_parameter_value(mat_or_inst, name, float(value))
+        return True
+    node = parameter_node(mat_or_inst, name)
+    if node is None:
+        raise RuntimeError("%s has no %s parameter" % (path_of(mat_or_inst), name))
+    if node.get_editor_property("default_value") == float(value):
+        return False
+    node.set_editor_property("default_value", float(value))
+    return True
+
+
 def set_column(mat_or_inst, column):
     """Set the column; True when the value changed."""
-    if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
-        if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, COLUMN_PARAM) == float(column):
-            return False
-        MEL.set_material_instance_scalar_parameter_value(mat_or_inst, COLUMN_PARAM, float(column))
-        return True
-    for e in MEL.get_material_expressions(mat_or_inst):
-        if isinstance(e, unreal.MaterialExpressionScalarParameter) and \
-                str(e.get_editor_property("parameter_name")) == COLUMN_PARAM:
-            if e.get_editor_property("default_value") != float(column):
-                e.set_editor_property("default_value", float(column))
-                return True
-            return False
-    raise RuntimeError("%s has no %s parameter" % (path_of(mat_or_inst), COLUMN_PARAM))
+    return set_scalar(mat_or_inst, COLUMN_PARAM, column)
 
 
 def slot_column_of(libs, comp, index):
@@ -1227,7 +1343,7 @@ def run_map(map_path, cfg, libs, report):
         unreal.SystemLibrary.collect_garbage()   # between materials: the editor's handles do not run out on a city
         try:
             target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
-                                       {usage_needed(c) for _, c, _, _ in uses} - {None})
+                                       {usage_needed(c) for _, c, _, _ in uses} - {None}, report)
         except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
             put_back_failed_edit(target, entry, e)
             continue
@@ -1306,6 +1422,7 @@ def run_map(map_path, cfg, libs, report):
             entry.setdefault("instance_columns", {})[sp] = own
             if set_column(slot, own):
                 changed.append(slot.get_package())
+        measure_instances([new_slot.get((a, c, i), sl) for a, c, i, sl in uses], report, changed)
         # A see-through instance: its opacity mask clip value at 1, so only the thermal view writes its custom depth.
         for (actor, comp, i, _slot) in uses:
             inst = new_slot.get((actor, comp, i), _slot)
@@ -1407,7 +1524,7 @@ def run_sweep(cfg, libs, report):
         entry.setdefault("swept", []).extend(names)
         unreal.SystemLibrary.collect_garbage()   # between materials, as in run_map
         try:
-            if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set()):
+            if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set(), report):
                 changed.append(base.get_package())
         except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
             put_back_failed_edit(base, entry, e)
@@ -1434,6 +1551,7 @@ def run_sweep(cfg, libs, report):
                     entry.setdefault("nearest_surface_instances", []).append(mp)
                     changed.append(m.get_package())
             swept[mp] = "switched"
+        measure_instances(mats, report, changed)
     if changed:
         backup_and_save(cfg["backup_dir"], changed, report)
 
@@ -1442,7 +1560,7 @@ def new_report():
     """The report's empty form."""
     return {"maps": [], "materials": {}, "components": {}, "backed_up": [], "new_files": [], "saved_packages": [],
             "unswitched": {}, "landscapes": {}, "swept": {}, "grass_rebuilt_by_save": {}, "partitioned": {},
-            "not_drawn": {}, "not_surfaces": {}, "actor_files": {}}
+            "not_drawn": {}, "not_surfaces": {}, "actor_files": {}, **{k: {} for k in COLOUR_LISTS}}
 
 
 def run(cfg, report):
@@ -1464,6 +1582,10 @@ def run(cfg, report):
             log("%s landscape %s: %s%s" % (m, p, e["state"], (" (%s)" % e["why"]) if "why" in e else ""))
     for p, state in sorted(report["swept"].items()):
         log("swept %s: %s" % (p, state))
+    if any(report[k] for k in COLOUR_LISTS):
+        log("mean colour: %d material(s) and instance(s) measured, %d more with vertex colour taken as white, %d that cannot "
+            "be measured, %d whose measuring failed (value kept); %s name them" %
+            (*(len(report[k]) for k in COLOUR_LISTS), ", ".join(COLOUR_LISTS)))
     for m, us in sorted(report["unswitched"].items()):
         log("%s draws %d material(s) with no switch%s" % (m, len(us), (": " + ", ".join(us)) if us else ""))
 

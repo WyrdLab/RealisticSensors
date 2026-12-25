@@ -9,6 +9,12 @@ namespace RS::Thermal::Branch
         return Name;
     }
 
+    FName ColourMeanParameterName()
+    {
+        static const FName Name(TEXT("ThermalColourMean"));
+        return Name;
+    }
+
     const TArray<FName>& SurfaceScalarNames()
     {
         // NOTE: ThermalSide.ush reads these by position (texel k / 4, channel k % 4). Change both together.
@@ -57,6 +63,20 @@ namespace RS::Thermal::Branch
             Put(ScalarTexels + i, PosTempK.IsValidIndex(i) ? PosTempK[i] : FLinearColor::Transparent);
             Put(ScalarTexels + HeatSourceSlots + i, Vis.IsValidIndex(i) ? Vis[i] : FLinearColor::Transparent);
         }
+    }
+
+    void PackAbsorptionDetail(FLine& Line, const float Slope_C, const float Strength, const float Limit)
+    {
+        static_assert(AbsorptionDetailTexel < ScalarTexels && AbsorptionDetailTexel * 4 > LineWrittenFloat,
+                      "a texel of its own, after the written mark and before the heat sources");
+        const TArray<FName>& Names = SurfaceScalarNames();
+        const int32 Fixed = Names.IndexOfByKey(FName(TEXT("IsFixed")));
+        const int32 Textured = Names.IndexOfByKey(FName(TEXT("bUseThermalTexture")));
+        if (Line.V[Fixed] != 0.0f || Line.V[Textured] != 0.0f) { return; }   // its temperature is given, not solved
+        if (!(Strength > 0.0f) || !FMath::IsFinite(Strength) || !FMath::IsFinite(Slope_C) || !(Limit > 0.0f)) { return; }
+        Line.V[AbsorptionDetailTexel * 4 + 0] = Slope_C;
+        Line.V[AbsorptionDetailTexel * 4 + 1] = Strength;
+        Line.V[AbsorptionDetailTexel * 4 + 2] = FMath::Min(Limit, 1.0f);
     }
 
     FLine PackSceneLine(const FSceneValues& Scene)

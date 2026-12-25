@@ -1,0 +1,660 @@
+// ThermalAbsorptionDetailTests.cpp — the sun a pixel takes up by its own colour (RS ADR-0058).
+//
+//   .TwinIsALevel — a level's AbsorptionSlope_C is what a second level with AbsorptionTwinStep more absorptivity reads
+//     above it, over that step: at the seed and through a day and a night of advances, with and without ground under
+//     it. The slope is largest by day, lags the sun, and fades after sunset, slower over ground.
+//   .TwinIsAComponent — the same for a dynamic thermal component, while it warms up in the sun and settled.
+//   .GivenTemperature — a pinned and a fixed level have no slope, and a released pin grows one again.
+//   .Presets — vegetation, skin, water and glass carry no detail; every other preset the whole of it.
+//   .TableTexel — the detail's place in a value line (texel 7, ThermalSide.ush's V7): all 0 while the strength is 0, for
+//     a fixed or textured line and for a value that is not finite; else slope, strength, limit; no other float moves.
+//   .OwnColourWire — WireOwnColourToSide wires the very output the switch takes into the thermal side, once; while the
+//     strength is above 0 the walk counts the materials without that wire in one Warning, once, and still draws them;
+//     at strength 0 it says nothing. sensor_config.json carries the two settings only while the strength is above 0.
+//   .MeanOfTheVisible — a masked material's mean colour counts only the texels its cut-out leaves, at its own clip value.
+//   .ColourThatDepends — a colour or a cut-out that depends on where or on what the surface is (a node of that kind, a
+//     parameter of custom primitive data, a node inside a material layer) is not measurable; vertex colour is taken as
+//     white and said; an editor that cannot measure says so of itself, not of the material.
+//   .InlineMultiplier — two inline slot overrides that differ only in AbsorptionDetail share one level and draw each with
+//     its own multiplier, through the mint, the per-capture push and an actor's own (member) sets.
+// The shift itself (its sign, its limit, its night fade in a picture) is the shader's: it needs a GPU, and is read off
+// the pictures of the testbed's street scene (Content/Scratch/ThermalStreet).
+//
+// HOW TO RUN
+//   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
+//     -ExecCmds="Automation RunTests RealisticSensors.Thermal.AbsorptionDetail; Quit"
+
+#include "Misc/AutomationTest.h"
+#include "../TestWorldHelpers.h"
+#include "../TestSwitchedMaterial.h"
+#include "CameraSensors/Segmentation/SemanticPaletteAsset.h"   // GetThermalPresetProperties
+#include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Components/StaticMeshComponent.h"
+#include "Control/RsSunDriverComponent.h"
+#include "Control/ThermalEnvironment.h"
+#include "Control/ThermalObjectComponent.h"
+#include "Control/ThermalWorldSubsystem.h"
+#include "Core/SensorMetadata.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionVertexColor.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
+#include "Materials/MaterialFunctionMaterialLayer.h"
+#include "Thermal/ThermalBranchPins.h"
+#include "Thermal/ThermalBranchTable.h"
+#include "Thermal/ThermalEquilibrium.h"
+#include "Thermal/ThermalLevelKeys.h"
+#include "Thermal/ThermalLevelRegistry.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+namespace RsAbsorptionDetailTest
+{
+    constexpr EAutomationTestFlags TestFlags =
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
+
+    /** A clear, windy summer day: a climate, a driven sun, and the directional source it aims. */
+    URsSunDriverComponent* BuildDay(UWorld* World, UThermalWorldSubsystem& Subsys)
+    {
+        UThermalClimateProfile* Profile = NewObject<UThermalClimateProfile>(World);
+        Profile->AirTemperatureMean_C            = 22.0f;
+        Profile->AirTemperatureRange_C           = 12.0f;
+        Profile->AirTemperaturePeakHour_h        = 15.0f;
+        Profile->ClearSkyTemperature_C           = 8.0f;
+        Profile->CloudCover_frac                 = 0.0f;
+        Profile->SolarBulkGain_C                 = 40.0f;
+        Profile->SolarSurfaceGain_C              = 40.0f;
+        Profile->ConvectionCoefficient_W_per_m2K = 10.9f;
+        Profile->WindVelocity_m_per_s            = FVector(200.0, 0.0, 0.0);
+        Subsys.DefaultClimateProfile = Profile;
+        AActor* Rig = World->SpawnActor<AActor>();
+        UThermalObjectComponent* Source = NewObject<UThermalObjectComponent>(Rig);
+        Source->Shape         = EThermalSourceShape::Directional;
+        Source->Temperature_C = 5500.0f;
+        Source->bSkipDynamics = true;
+        Rig->AddInstanceComponent(Source);
+        Source->RegisterComponent();
+        URsSunDriverComponent* Driver = NewObject<URsSunDriverComponent>(Rig);
+        Driver->bEnabled = true;
+        Rig->AddInstanceComponent(Driver);
+        Driver->RegisterComponent();
+        return Driver;
+    }
+
+    FMaterialThermal Surface(const float Alpha, const float GroundP_tiu)
+    {
+        FMaterialThermal M = GetThermalPresetProperties(EThermalMaterialPreset::Concrete);
+        M.SolarAbsorptivity = Alpha;
+        M.GroundThermalInertia_tiu = GroundP_tiu;
+        return M;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailTwinIsALevelTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.TwinIsALevel",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailTwinIsALevelTest::RunTest(const FString& Parameters)
+{
+    using namespace RsAbsorptionDetailTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    URsSunDriverComponent* Sun = BuildDay(Fx.World, *Subsys);
+    auto SetHour = [Subsys, Sun](const float Hour)
+    {
+        Subsys->SetTimeOfDayHours(Hour);
+        Sun->ApplyHour(Hour);
+    };
+
+    constexpr float Alpha = 0.6f;
+    constexpr float Step = RS::Thermal::AbsorptionTwinStep;
+    const float Grounds[] = { 0.0f, 1785.0f };
+    const TCHAR* const Names[] = { TEXT("no ground"), TEXT("ground") };
+    FThermalLevelKey Own[2], More[2];
+    SetHour(13.0f);
+    for (int32 g = 0; g < 2; ++g)
+    {
+        Own[g]  = RS::Thermal::MakeTypeKey(FName(*FString::Printf(TEXT("TwinOwn%d"), g)));
+        More[g] = RS::Thermal::MakeTypeKey(FName(*FString::Printf(TEXT("TwinMore%d"), g)));
+        Subsys->RegisterLevel(Own[g],  Surface(Alpha, Grounds[g]), FVector::ZeroVector);
+        Subsys->RegisterLevel(More[g], Surface(Alpha + Step, Grounds[g]), FVector::ZeroVector);
+    }
+    Subsys->ColdStartLevels();
+
+    // The second level is the anchor: the same registry, seed and advance, with the absorptivity itself changed.
+    float Slope[2] = {};
+    auto Compare = [&](const TCHAR* When)
+    {
+        for (int32 g = 0; g < 2; ++g)
+        {
+            const FThermalLevel* A = Subsys->GetLevel(Own[g]);
+            const FThermalLevel* B = Subsys->GetLevel(More[g]);
+            if (!TestTrue(TEXT("both levels exist"), A && B)) { return; }
+            Slope[g] = A->AbsorptionSlope_C;
+            const float Want = (B->T_C - A->T_C) / Step;
+            AddInfo(FString::Printf(TEXT("%s, %s: level %.3f C, slope %.3f, the other level's %.3f C per unit; deep %.3f, %.3f"),
+                When, Names[g], A->T_C, Slope[g], Want, A->DeepAbsorptionSlope_C, (B->T_deep_C - A->T_deep_C) / Step));
+            // 0.05 C per unit = 0.0025 C between the two levels: the seeds' own tolerance (1e-3) over the step.
+            TestEqual(FString::Printf(TEXT("%s, %s: the slope is the other level's"), When, Names[g]), Slope[g], Want, 0.05f);
+        }
+    };
+    Compare(TEXT("seeded at 13:00"));
+    TestTrue(TEXT("a sunlit surface that takes up more is warmer"), Slope[0] > 5.0f && Slope[1] > 2.0f);
+
+    float At[25][2] = {};
+    double Now = Subsys->GetThermalSeconds();
+    for (int32 i = 1; i <= 14 * 12; ++i)   // 13:00 to 03:00, five minutes a step
+    {
+        const float Hour = FMath::Fmod(13.0f + i / 12.0f, 24.0f);
+        SetHour(Hour);
+        Now += 300.0;
+        Subsys->AdvanceLevels(Now);
+        if (i % 12 == 0)
+        {
+            Compare(*FString::Printf(TEXT("%02d:00"), FMath::RoundToInt(Hour) % 24));
+            At[i / 12][0] = Slope[0];
+            At[i / 12][1] = Slope[1];
+        }
+    }
+    // Sunset is at 18:00 on this arc: hour index 5; 19:00 is 6, 03:00 is 14.
+    for (int32 g = 0; g < 2; ++g)
+    {
+        TestTrue(FString::Printf(TEXT("%s: an hour after sunset it has shrunk from 14:00 but is not gone"), Names[g]),
+                 At[6][g] < At[1][g] && At[6][g] > 0.0f);
+        TestTrue(FString::Printf(TEXT("%s: by 03:00 it is smaller again"), Names[g]), At[14][g] < At[6][g]);
+    }
+    TestTrue(TEXT("over ground, which stored the day, more of it is left at 03:00"), At[14][1] > At[14][0]);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailTwinIsAComponentTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.TwinIsAComponent",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailTwinIsAComponentTest::RunTest(const FString& Parameters)
+{
+    using namespace RsAbsorptionDetailTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    URsSunDriverComponent* Sun = BuildDay(Fx.World, *Subsys);
+    // A test world runs no BeginPlay, so the driver does not follow the spin-up's clock: the sun stands at 13:00.
+    Sun->ApplyHour(13.0f);
+    UThermalObjectComponent* Two[2] = {};
+    for (int32 k = 0; k < 2; ++k)
+    {
+        // Kilometres apart, so neither warms the other.
+        AActor* Owner = Fx.World->SpawnActor<AActor>();
+        Two[k] = NewObject<UThermalObjectComponent>(Owner);
+        Two[k]->SolarAbsorptivity = 0.6f + k * RS::Thermal::AbsorptionTwinStep;
+        Two[k]->ThermalInertia = EThermalInertia::Slow;   // so a quarter of an hour in the sun does not settle it
+        Owner->AddInstanceComponent(Two[k]);
+        Owner->SetRootComponent(Two[k]);
+        Two[k]->RegisterComponent();
+        Owner->SetActorLocation(FVector(k * 1.0e6, 0.0, 0.0));
+    }
+    float Early = 0.0f;
+    for (const float From : { 12.75f, 6.0f })   // still warming up from the air, then settled
+    {
+        Subsys->DiurnalSpinup(13.0f, From, 300.0f, 1000);
+        const float Slope = Two[0]->AbsorptionSlope_C;
+        const float Want = (Two[1]->CurrentT_bulk_C - Two[0]->CurrentT_bulk_C) / RS::Thermal::AbsorptionTwinStep;
+        AddInfo(FString::Printf(TEXT("from %.2f h: component %.3f C, slope %.3f, the other component's %.3f"), From,
+                                Two[0]->CurrentT_bulk_C, Slope, Want));
+        TestEqual(TEXT("the slope is the other component's"), Slope, Want, 0.05f);
+        TestTrue(TEXT("warmer in the sun, and more so the longer it stood in it"), Slope > Early + 0.5f);
+        Early = Slope;
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailGivenTemperatureTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.GivenTemperature",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailGivenTemperatureTest::RunTest(const FString& Parameters)
+{
+    using namespace RsAbsorptionDetailTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    URsSunDriverComponent* Sun = BuildDay(Fx.World, *Subsys);
+    Subsys->SetTimeOfDayHours(13.0f);
+    Sun->ApplyHour(13.0f);
+    const FThermalLevelKey Pinned = RS::Thermal::MakeTypeKey(FName(TEXT("DetailPinned")));
+    const FThermalLevelKey Fixed = RS::Thermal::MakeTypeKey(FName(TEXT("DetailFixed")));
+    FMaterialThermal Held = Surface(0.6f, 0.0f);
+    Held.bFixedTemperature = true;
+    Held.FixedTemperature_C = 60.0f;
+    Subsys->RegisterLevel(Pinned, Surface(0.6f, 0.0f), FVector::ZeroVector);
+    Subsys->RegisterLevel(Fixed, Held, FVector::ZeroVector);
+    Subsys->ColdStartLevels();
+    TestTrue(TEXT("before the pin it has a slope"), Subsys->GetLevel(Pinned)->AbsorptionSlope_C > 5.0f);
+    Subsys->PinLevel(Pinned, 50.0f);
+    TestEqual(TEXT("a pinned level has none at once"), Subsys->GetLevel(Pinned)->AbsorptionSlope_C, 0.0f);
+    double Now = Subsys->GetThermalSeconds();
+    Subsys->AdvanceLevels(Now += 600.0);
+    TestEqual(TEXT("nor after an advance"), Subsys->GetLevel(Pinned)->AbsorptionSlope_C, 0.0f);
+    TestEqual(TEXT("a fixed level has none"), Subsys->GetLevel(Fixed)->AbsorptionSlope_C, 0.0f);
+    Subsys->ReleaseLevel(Pinned);
+    Subsys->AdvanceLevels(Now += 600.0);
+    const float Grown = Subsys->GetLevel(Pinned)->AbsorptionSlope_C;
+    TestTrue(FString::Printf(TEXT("released, it grows from none (%.3f)"), Grown), Grown > 0.0f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailPresetsTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.Presets",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailPresetsTest::RunTest(const FString& Parameters)
+{
+    const TSet<EThermalMaterialPreset> None = { EThermalMaterialPreset::Vegetation, EThermalMaterialPreset::Skin,
+                                                EThermalMaterialPreset::Water, EThermalMaterialPreset::Glass };
+    const UEnum* Enum = StaticEnum<EThermalMaterialPreset>();
+    for (int32 i = 0; i < Enum->NumEnums() - 1; ++i)
+    {
+        const EThermalMaterialPreset Preset = static_cast<EThermalMaterialPreset>(Enum->GetValueByIndex(i));
+        TestEqual(*Enum->GetNameStringByIndex(i), GetThermalPresetProperties(Preset).AbsorptionDetail,
+                  None.Contains(Preset) ? 0.0f : 1.0f);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailTableTexelTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.TableTexel",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailTableTexelTest::RunTest(const FString& Parameters)
+{
+    using namespace RS::Thermal::Branch;
+    auto LineWith = [](const TCHAR* SetName)
+    {
+        return PackSurfaceLine([SetName](FName Name) { return Name == FName(SetName) ? 1.0f : 0.0f; });
+    };
+    auto Same = [](const FLine& A, const FLine& B) { return FMemory::Memcmp(A.V, B.V, sizeof(A.V)) == 0; };
+    const FLine Plain = LineWith(TEXT("Emissivity"));
+    TestEqual(TEXT("the texel the shader reads (V7)"), AbsorptionDetailTexel, 7);
+
+    FLine On = Plain;
+    PackAbsorptionDetail(On, 12.5f, 0.8f, 0.25f);
+    TestEqual(TEXT("slope t7.x"), On.V[28], 12.5f);
+    TestEqual(TEXT("strength t7.y"), On.V[29], 0.8f);
+    TestEqual(TEXT("limit t7.z"), On.V[30], 0.25f);
+    TestEqual(TEXT("t7.w"), On.V[31], 0.0f);
+    for (float& F : TArrayView<float>(&On.V[28], 4)) { F = 0.0f; }
+    TestTrue(TEXT("no other float of the line moves"), Same(On, Plain));
+
+    FLine Off = Plain;
+    PackAbsorptionDetail(Off, 12.5f, 0.0f, 0.25f);
+    PackAbsorptionDetail(Off, 12.5f, 0.8f, 0.0f);
+    PackAbsorptionDetail(Off, NAN, 0.8f, 0.25f);
+    TestTrue(TEXT("strength 0, limit 0 or a slope that is not finite: the line as it was, byte for byte"), Same(Off, Plain));
+    for (const TCHAR* Given : { TEXT("IsFixed"), TEXT("bUseThermalTexture") })
+    {
+        FLine Line = LineWith(Given);
+        PackAbsorptionDetail(Line, 12.5f, 0.8f, 0.25f);
+        TestTrue(FString::Printf(TEXT("%s: its temperature is given, no detail"), Given), Same(Line, LineWith(Given)));
+    }
+    return true;
+}
+
+#if WITH_EDITOR
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailOwnColourWireTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.OwnColourWire",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailOwnColourWireTest::RunTest(const FString& Parameters)
+{
+    using namespace RsAbsorptionDetailTest;
+    using RealisticSensorsTests::MakeSwitchedMaterial;
+    // A material as an earlier version of the scene tool left it: both calls, the switch taking the material's colour,
+    // the thermal side not.
+    UMaterial* Mat = MakeSwitchedMaterial(TEXT("RsDetailTestOwnColour"));
+    UMaterialExpressionConstant3Vector* Red = NewObject<UMaterialExpressionConstant3Vector>(Mat);
+    Red->Constant = FLinearColor(0.5f, 0.1f, 0.1f);
+    Mat->GetExpressionCollection().AddExpression(Red);
+    UMaterialExpressionMaterialFunctionCall* Side = NewObject<UMaterialExpressionMaterialFunctionCall>(Mat);
+    Mat->GetExpressionCollection().AddExpression(Side);
+    Side->SetMaterialFunction(LoadObject<UMaterialFunction>(nullptr,
+        TEXT("/RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide.MF_ThermalSide")));
+    bool bWired = true;
+    AddInfo(URsThermalBranchPinLibrary::WireOwnColourToSide(Mat, bWired));
+    TestFalse(TEXT("nothing to wire while the switch takes no colour"), bWired);
+    for (UMaterialExpression* E : Mat->GetExpressions())
+    {
+        if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+        UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
+        for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
+        {
+            if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Red); }
+        }
+    }
+
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    AActor* Owner = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* Mesh = NewObject<UStaticMeshComponent>(Owner);
+    Mesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    Mesh->SetMaterial(0, Mat);
+    Owner->AddInstanceComponent(Mesh);
+    Mesh->RegisterComponent();
+
+    auto Config = [Sensor]()
+    {
+        FSensorMetadataBuilder Builder;
+        static_cast<const UCameraSensorBase*>(Sensor)->PopulateConfigMetadata(Builder);
+        return Builder.ToJSON();
+    };
+    // Said once per material: the key the report keeps, and one Warning through every resolve below.
+    const FString Said = TEXT("owncolour:") + Mat->GetPathName();
+    auto IsLeftOut = [Sensor, Mesh]()
+    {
+        return Sensor->BranchLeftOut.ContainsByPredicate(
+            [Mesh](const TWeakObjectPtr<UPrimitiveComponent>& W) { return W.Get() == Mesh; });
+    };
+    AddExpectedMessagePlain(TEXT("and 1 material(s) were prepared before their thermal side took their own colour"),
+                            ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestFalse(TEXT("at strength 0 the walk says nothing"), Sensor->BranchReported.Contains(Said));
+    TestFalse(TEXT("precondition: the mesh is drawn"), IsLeftOut());
+    TestFalse(TEXT("at strength 0 sensor_config.json is as before"), Config().Contains(TEXT("absorption_detail")));
+    Sensor->Config.AbsorptionDetailStrength = 1.0f;
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->ResolveBranchRows(*Fx.World);
+    TestTrue(TEXT("above 0 it counts the material"), Sensor->BranchReported.Contains(Said));
+    TestFalse(TEXT("which is drawn all the same"), IsLeftOut());
+    TestTrue(TEXT("above 0 sensor_config.json says the strength and the limit"),
+             Config().Contains(TEXT("absorption_detail_strength")) && Config().Contains(TEXT("absorption_detail_limit")));
+
+    TestEqual(TEXT("the wire is made"), URsThermalBranchPinLibrary::WireOwnColourToSide(Mat, bWired), FString());
+    TestTrue(TEXT("now"), bWired);
+    TestTrue(TEXT("and found"), RS::Thermal::Branch::SideTakesOwnColour(*Mat));
+    int32 ToSide = 0;
+    for (int32 i = 0; FExpressionInput* In = Side->GetInput(i); ++i) { ToSide += In->Expression == Red ? 1 : 0; }
+    TestEqual(TEXT("from the switch's own source, into one input"), ToSide, 1);
+    TestEqual(TEXT("a second call finds nothing to do"), URsThermalBranchPinLibrary::WireOwnColourToSide(Mat, bWired), FString());
+    TestFalse(TEXT("and changes nothing"), bWired);
+    return true;
+}
+#endif
+
+#if WITH_EDITOR
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailMeanOfTheVisibleTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.MeanOfTheVisible",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailMeanOfTheVisibleTest::RunTest(const FString& Parameters)
+{
+    using RS::Thermal::Branch::MeanVisibleLuminance;
+    const FColor Black(0, 0, 0), White(255, 255, 255), Mid(128, 128, 128), Third(85, 85, 85);
+    TestEqual(TEXT("no cut-out: every texel"), MeanVisibleLuminance({ White, Black, Black, Black }, false, {}, 0.3333f), 0.25f, 1.0e-4f);
+    TestEqual(TEXT("the cut-away texels do not count"),
+        MeanVisibleLuminance({ White, Black, Black, Black }, false, { White, White, Black, Black }, 0.3333f), 0.5f, 1.0e-4f);
+    TestEqual(TEXT("at the material's own clip value"),
+        MeanVisibleLuminance({ White, Black }, false, { Mid, Third }, 0.3333f), 0.5f, 1.0e-4f);
+    TestEqual(TEXT("whatever it is"), MeanVisibleLuminance({ White, Black }, false, { Mid, Third }, 0.5f), 1.0f, 1.0e-4f);
+    TestEqual(TEXT("nothing left"), MeanVisibleLuminance({ White, White }, false, { Black, Black }, 0.3333f), -1.0f);
+    TestEqual(TEXT("a linear picture"), MeanVisibleLuminance({ Mid }, true, {}, 0.0f), 128.0f / 255.0f, 1.0e-3f);
+    TestEqual(TEXT("an sRGB one"), MeanVisibleLuminance({ Mid }, false, {}, 0.0f), 0.2159f, 1.0e-3f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailColourThatDependsTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.ColourThatDepends",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Parameters)
+{
+    // Each case: a switched material whose colour (or cut-out) is one expression, given by its class. Under -nullrhi a
+    // colour the graph says can be measured answers Failed: this editor draws nothing.
+    int32 Made = 0;
+    auto Add = [](UMaterial* Mat, const TCHAR* ClassName) -> UMaterialExpression*
+    {
+        UClass* const Class = FindObject<UClass>(nullptr, *FString::Printf(TEXT("/Script/Engine.MaterialExpression%s"), ClassName));
+        UMaterialExpression* const E = Class ? NewObject<UMaterialExpression>(Mat, Class) : nullptr;
+        if (E) { Mat->GetExpressionCollection().AddExpression(E); }
+        return E;
+    };
+    auto Wire = [](UMaterial* Mat, UMaterialExpression* Colour)
+    {
+        for (UMaterialExpression* E : Mat->GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
+            for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
+            {
+                if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Colour); }
+            }
+        }
+    };
+    auto New = [&Made](const EBlendMode Blend = BLEND_Opaque)
+    {
+        return RealisticSensorsTests::MakeSwitchedMaterial(*FString::Printf(TEXT("RsDetailTestDepends%d"), Made++), Blend);
+    };
+    bool bWhite = false;
+    FString Why;
+    auto Ask = [&](UMaterialInterface* Mat)
+    {
+        float Mean = 0.0f;
+        const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, Mean, bWhite, Why);
+        if (Answer != ERsColourMeasure::Measured) { TestEqual(TEXT("no mean unless measured"), Mean, -1.0f); }
+        return Answer;
+    };
+
+    for (const TCHAR* Name : { TEXT("RuntimeVirtualTextureSample"), TEXT("RuntimeVirtualTextureSampleParameter"),
+        TEXT("ObjectLocalBounds"), TEXT("ObjectOrientation"), TEXT("VertexTangentWS"), TEXT("Fresnel"), TEXT("ScreenPosition"),
+        TEXT("SceneTexture"), TEXT("MeshPaintTextureObject"), TEXT("MeshPaintTextureCoordinateIndex"), TEXT("WorldPosition"),
+        TEXT("PerInstanceRandom") })
+    {
+        UMaterial* Mat = New();
+        UMaterialExpression* E = Add(Mat, Name);
+        if (!TestNotNull(FString::Printf(TEXT("precondition: the engine has %s"), Name), E)) { continue; }
+        Wire(Mat, E);
+        TestTrue(FString::Printf(TEXT("%s: not measurable (%s)"), Name, *Why), Ask(Mat) == ERsColourMeasure::NotMeasurable && Why.Contains(Name));
+    }
+
+    // A parameter is measurable; the same one taken from each object's own data is not.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionVectorParameter* Tint = CastChecked<UMaterialExpressionVectorParameter>(Add(Mat, TEXT("VectorParameter")));
+        Wire(Mat, Tint);
+        TestTrue(TEXT("a colour parameter: nothing against it"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        Tint->bUseCustomPrimitiveData = true;
+        TestTrue(TEXT("of custom primitive data: not measurable"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+        AddInfo(Why);
+        Mat = New();
+        UMaterialExpressionScalarParameter* Shade = CastChecked<UMaterialExpressionScalarParameter>(Add(Mat, TEXT("ScalarParameter")));
+        Shade->bUseCustomPrimitiveData = true;
+        Wire(Mat, Shade);
+        TestTrue(TEXT("a scalar of custom primitive data: not measurable"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+    }
+    // Vertex colour is taken as white, and said.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionVertexColor* Vertex = CastChecked<UMaterialExpressionVertexColor>(Add(Mat, TEXT("VertexColor")));
+        Wire(Mat, Vertex);
+        TestTrue(TEXT("vertex colour: nothing against it"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("but said"), bWhite);
+        Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
+        Ask(Mat);
+        TestFalse(TEXT("only where it is part of the colour"), bWhite);
+    }
+    // A cut-out that depends on the surface, of a masked material only.
+    {
+        for (const EBlendMode Blend : { BLEND_Masked, BLEND_Opaque })
+        {
+            UMaterial* Mat = New(Blend);
+            Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
+            Mat->GetEditorOnlyData()->OpacityMask.Connect(0, Add(Mat, TEXT("PixelDepth")));
+            TestTrue(TEXT("a cut-out by depth counts where it cuts"),
+                (Ask(Mat) == ERsColourMeasure::NotMeasurable) == (Blend == BLEND_Masked));
+        }
+    }
+    // The side of a static switch that is drawn, of the material asked about.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionStaticSwitchParameter* Switch =
+            CastChecked<UMaterialExpressionStaticSwitchParameter>(Add(Mat, TEXT("StaticSwitchParameter")));
+        Switch->ParameterName = TEXT("ByPlace");
+        Switch->A.Connect(0, Add(Mat, TEXT("WorldPosition")));
+        Switch->B.Connect(0, Add(Mat, TEXT("Constant3Vector")));
+        Wire(Mat, Switch);
+        Mat->UpdateCachedExpressionData();
+        TestTrue(TEXT("a switch that is off: its other side does not count"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        Switch->DefaultValue = true;
+        Mat->UpdateCachedExpressionData();
+        TestTrue(TEXT("on: it does"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+    }
+    // Of a called function, what feeds the output in use, and the inputs that reads.
+    {
+        UMaterialFunction* Fn = NewObject<UMaterialFunction>(GetTransientPackage());
+        auto Inner = [Fn]<typename T>(T* E) { Fn->GetExpressionCollection().AddExpression(E); return E; };
+        UMaterialExpressionFunctionInput* In[2];
+        UMaterialExpressionFunctionOutput* Out[2];
+        for (int32 i = 0; i < 2; ++i)
+        {
+            In[i] = Inner(NewObject<UMaterialExpressionFunctionInput>(Fn));
+            In[i]->InputName = FName(TEXT("In"), i + 1);
+            In[i]->Id = FGuid::NewGuid();
+            In[i]->SortPriority = i;
+            Out[i] = Inner(NewObject<UMaterialExpressionFunctionOutput>(Fn));
+            Out[i]->OutputName = FName(TEXT("Out"), i + 1);
+            Out[i]->Id = FGuid::NewGuid();
+            Out[i]->SortPriority = i;
+            Out[i]->A.Connect(0, In[i]);
+        }
+        UMaterial* Mat = New();
+        UMaterialExpressionMaterialFunctionCall* Call =
+            CastChecked<UMaterialExpressionMaterialFunctionCall>(Add(Mat, TEXT("MaterialFunctionCall")));
+        Call->SetMaterialFunction(Fn);
+        if (!TestEqual(TEXT("precondition: a call of two inputs"), Call->FunctionInputs.Num(), 2)) { return false; }
+        UMaterialExpression* Plain = Add(Mat, TEXT("Constant3Vector"));
+        UMaterialExpression* Place = Add(Mat, TEXT("WorldPosition"));
+        Wire(Mat, Call);   // its first output
+        Call->GetInput(0)->Connect(0, Plain);
+        Call->GetInput(1)->Connect(0, Place);
+        TestTrue(TEXT("an input the output in use does not read"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        Call->GetInput(0)->Connect(0, Place);
+        Call->GetInput(1)->Connect(0, Plain);
+        TestTrue(TEXT("the input it reads"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+    }
+    // A material layer's own graph.
+    {
+        UMaterialFunctionMaterialLayer* Layer = NewObject<UMaterialFunctionMaterialLayer>(GetTransientPackage());
+        UMaterialExpressionFunctionOutput* Out = NewObject<UMaterialExpressionFunctionOutput>(Layer);
+        UMaterialExpression* Position = NewObject<UMaterialExpressionWorldPosition>(Layer);
+        Layer->GetExpressionCollection().AddExpression(Out);
+        Layer->GetExpressionCollection().AddExpression(Position);
+        UMaterial* Mat = New();
+        UMaterialExpressionMaterialAttributeLayers* Stack =
+            CastChecked<UMaterialExpressionMaterialAttributeLayers>(Add(Mat, TEXT("MaterialAttributeLayers")));
+        Stack->DefaultLayers.Layers = { Layer };
+        Wire(Mat, Stack);
+        TestTrue(TEXT("a layer that reads nothing of the surface"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        Out->A.Connect(0, Position);
+        TestTrue(TEXT("a layer that reads the world position"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+        AddInfo(Why);
+    }
+    float Mean = 0.0f;
+    TestTrue(TEXT("no material: the asking failed, not the material"),
+        URsThermalBranchPinLibrary::MeanOwnColour(nullptr, Mean, bWhite, Why) == ERsColourMeasure::Failed);
+    return true;
+}
+#endif
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailInlineMultiplierTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailInlineMultiplierTest::RunTest(const FString& Parameters)
+{
+    using namespace RsAbsorptionDetailTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    URsSunDriverComponent* Sun = BuildDay(Fx.World, *Subsys);
+    Subsys->SetTimeOfDayHours(13.0f);
+    Sun->ApplyHour(13.0f);
+    UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    Sensor->Config.AbsorptionDetailStrength = 1.0f;
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    if (!TestNotNull(TEXT("precondition: the pass material"), Sensor->Config.ThermalPassMaterial.Get())) { return false; }
+
+    // The one without detail first: the level keeps the first material registered under its key.
+    FMaterialThermal None = Surface(0.6f, 0.0f), Whole = None;
+    None.AbsorptionDetail = 0.0f;
+    Whole.AbsorptionDetail = 1.0f;
+    TestEqual(TEXT("precondition: one level serves both"), None.LevelHash(), Whole.LevelHash());
+    UMaterialInstanceDynamic* const NoneSet = Sensor->GetOrCreateInlineMID(None);
+    UMaterialInstanceDynamic* const WholeSet = Sensor->GetOrCreateInlineMID(Whole);
+    if (!TestTrue(TEXT("both sets are made"), NoneSet && WholeSet)) { return false; }
+    TestTrue(TEXT("two multipliers are two value sets"), NoneSet != WholeSet);
+    TestTrue(TEXT("the same values again are the same set"), Sensor->GetOrCreateInlineMID(Whole) == WholeSet);
+
+    auto Read = [](UMaterialInstanceDynamic* Set, const TCHAR* Name) { return Set->K2_GetScalarParameterValue(FName(Name)); };
+    auto Compare = [&](const TCHAR* When)
+    {
+        TestEqual(FString::Printf(TEXT("%s: the first set has its own multiplier"), When), Read(NoneSet, TEXT("AbsorptionDetail")), 0.0f);
+        TestEqual(FString::Printf(TEXT("%s: and the second its own"), When), Read(WholeSet, TEXT("AbsorptionDetail")), 1.0f);
+        TestTrue(FString::Printf(TEXT("%s: one slope, the level's"), When), Read(WholeSet, TEXT("AbsorptionSlope_C")) > 5.0f
+            && Read(WholeSet, TEXT("AbsorptionSlope_C")) == Read(NoneSet, TEXT("AbsorptionSlope_C")));
+        TestEqual(FString::Printf(TEXT("%s: one temperature"), When), Read(NoneSet, TEXT("BaseT_C")), Read(WholeSet, TEXT("BaseT_C")));
+    };
+    Compare(TEXT("made"));
+    Sensor->PushPerActorEnvironmentToMIDs();
+    Compare(TEXT("pushed"));
+
+    // An actor with a slot of each: one member level of its own, and again two sets.
+    AActor* Owner = Fx.World->SpawnActor<AActor>();
+    auto Member = [&](const FMaterialThermal& Mat, UMaterialInstanceDynamic* Pooled)
+    {
+        FThermalPooledSlot Slot;
+        Slot.Key = RS::Thermal::MakeInlineKey(Mat.LevelHash());
+        Slot.Mat = Mat;
+        Slot.bPooled = true;
+        return Sensor->EnsureMemberMID(Slot, Owner, Pooled, FVector::UpVector, false);
+    };
+    UMaterialInstanceDynamic* const NoneMember = Member(None, NoneSet);
+    UMaterialInstanceDynamic* const WholeMember = Member(Whole, WholeSet);
+    if (!TestTrue(TEXT("both member sets are made"), NoneMember && WholeMember && NoneMember != WholeMember)) { return false; }
+    TestTrue(TEXT("and found again"), Member(None, NoneSet) == NoneMember && Member(Whole, WholeSet) == WholeMember);
+    TestEqual(TEXT("as one member"), Sensor->MemberMIDs.Num(), 1);
+    auto CompareMembers = [&](const TCHAR* When)
+    {
+        TestEqual(FString::Printf(TEXT("%s: the first member set has its own multiplier"), When), Read(NoneMember, TEXT("AbsorptionDetail")), 0.0f);
+        TestEqual(FString::Printf(TEXT("%s: and the second its own"), When), Read(WholeMember, TEXT("AbsorptionDetail")), 1.0f);
+        for (const TCHAR* Name : { TEXT("BaseT_C"), TEXT("AbsorptionSlope_C"), TEXT("PatternMean"), TEXT("SolarGain_C"), TEXT("SkyOpenness"), TEXT("Emissivity") })
+        {
+            TestEqual(FString::Printf(TEXT("%s: one %s"), When, Name), Read(WholeMember, Name), Read(NoneMember, Name));
+        }
+    };
+    CompareMembers(TEXT("made"));
+    Subsys->SetTimeOfDayHours(16.0f);
+    Sun->ApplyHour(16.0f);
+    const float GainBefore = Read(WholeMember, TEXT("SolarGain_C"));
+    Sensor->PushPerActorEnvironmentToMIDs();
+    CompareMembers(TEXT("pushed"));
+    TestTrue(TEXT("the push reached the second member set"), Read(WholeMember, TEXT("SolarGain_C")) != GainBefore);
+
+    // One level: a pin on it reaches both sets. And it is a temperature given for the whole surface: no detail.
+    Subsys->PinLevel(RS::Thermal::MakeInlineKey(Whole.LevelHash()), 30.0f);
+    Sensor->PushPerActorEnvironmentToMIDs();
+    TestEqual(TEXT("pinned: the first set reads the pin"), Read(NoneSet, TEXT("BaseT_C")), 30.0f);
+    TestEqual(TEXT("pinned: and the second"), Read(WholeSet, TEXT("BaseT_C")), 30.0f);
+    TestEqual(TEXT("pinned: no slope"), Read(WholeSet, TEXT("AbsorptionSlope_C")), 0.0f);
+    return true;
+}
+
+#endif  // WITH_DEV_AUTOMATION_TESTS

@@ -184,6 +184,7 @@ void UThermalObjectComponent::OnRegister()
     // ODE step in UThermalWorldSubsystem evolves CurrentT_bulk_C from here;
     // bSkipDynamics components stay at this value forever.
     CurrentT_bulk_C = Temperature_C;
+    AbsorptionSlope_C = 0.0f;
 
     if (UWorld* World = GetWorld())
     {

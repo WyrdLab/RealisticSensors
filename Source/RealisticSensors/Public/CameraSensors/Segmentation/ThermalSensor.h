@@ -240,6 +240,24 @@ struct REALISTICSENSORS_API FThermalConfig
         meta = (ClampMin = "1.0", ClampMax = "1000.0", DisplayName = "Heat-Source Min Distance (cm)"))
     float HeatSourceMinDistance_cm = 50.0f;
 
+    /** How strongly a surface's own colour shifts the sunlight each of its pixels takes up (material mode): a pixel
+     *  darker than its material's mean colour absorbs more and runs warmer in the sun, a paler one cooler, and the
+     *  difference fades at night with the surface's own time constant. The change of absorptivity is this times the
+     *  difference of linear luminance, times the material's own FMaterialThermal::AbsorptionDetail. 0 (the default) =
+     *  off: a surface has one absorptivity. 1 = a pixel absorbs what its colour does not reflect. Needs materials prepared
+     *  by a scene tool of this version or later; the log counts the others. (RS ADR-0058.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Absorption Detail From Colour",
+                EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    float AbsorptionDetailStrength = 0.0f;
+
+    /** The largest change of absorptivity AbsorptionDetailStrength may make at a pixel, either way. The absorptivity
+     *  itself also stays inside 0.02..0.98. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Absorption Detail Limit",
+                EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    float AbsorptionDetailLimit = 0.25f;
+
     // ========================================================================
     // Display / Normalization
     // ========================================================================
@@ -764,6 +782,29 @@ struct REALISTICSENSORS_API FThermalMaterialModeBinding
     FThermalLevelKey OwnedLevelKey;
 };
 
+/** What tells the value sets of inline overrides apart: everything their level is keyed by, and the one value a set draws
+ *  with that a level never reads (RS ADR-0058). */
+USTRUCT()
+struct FThermalInlineSetKey
+{
+    GENERATED_BODY()
+
+    /** FMaterialThermal::LevelHash: the level key's part. */
+    UPROPERTY()
+    uint32 LevelHash = 0;
+
+    /** AbsorptionDetail in thousandths. */
+    UPROPERTY()
+    int32 Detail = 0;
+
+    FThermalInlineSetKey() = default;
+    explicit FThermalInlineSetKey(const FMaterialThermal& M)
+        : LevelHash(M.LevelHash()), Detail(FMaterialThermal::QuantizeLevelValue(M.AbsorptionDetail * 1000.0f)) {}
+
+    bool operator==(const FThermalInlineSetKey& Other) const = default;
+    friend uint32 GetTypeHash(const FThermalInlineSetKey& Key) { return HashCombine(Key.LevelHash, ::GetTypeHash(Key.Detail)); }
+};
+
 /**
  * FThermalMemberMID — one MEMBER of a class/type key that owns its own level (ADR-0027 2b).
  *
@@ -793,6 +834,11 @@ struct REALISTICSENSORS_API FThermalMemberMID
      *  (BaseT_C) and sun-pattern mean. */
     UPROPERTY()
     TObjectPtr<UMaterialInstanceDynamic> MID;
+
+    /** The same member's sets for its slots whose inline override differs from MID's only in AbsorptionDetail (RS ADR-0058):
+     *  the level, which never reads that multiplier, is one, and each slot keeps its own. Nearly always empty. */
+    UPROPERTY()
+    TArray<TObjectPtr<UMaterialInstanceDynamic>> OtherDetailMIDs;
 
     /** The actor this member level is the surface of. Weak: its death is sweep-detected, not
      *  event-driven (the same lifetime FThermalMaterialModeBinding has). */
@@ -1333,12 +1379,12 @@ protected:
      *  (RefreshMaterialTypeReverseMap). */
     TMap<const UMaterialInterface*, FName> MaterialTypeReverseMap;
 
-    // ADR-0022: minted MIDs for inline per-slot overrides, keyed by a hash of the
+    // ADR-0022: minted MIDs for inline per-slot overrides, keyed by the values of the
     // inline FMaterialThermal so identical values share one MID.
-    /** Material mode: the MIDs made for inline per-slot overrides, keyed by a hash of the inline
+    /** Material mode: the MIDs made for inline per-slot overrides, keyed by the values of the inline
      *  FMaterialThermal, so identical values share one MID. */
     UPROPERTY(Transient)
-    TMap<uint32, TObjectPtr<UMaterialInstanceDynamic>> InlineOverrideMIDs;
+    TMap<FThermalInlineSetKey, TObjectPtr<UMaterialInstanceDynamic>> InlineOverrideMIDs;
 
     /** Last ENVIRONMENT scalars pushed to the per-type/inline MID pools — replayed
      *  onto a lazily-minted inline MID so it isn't stale for the frame it's created
@@ -1720,9 +1766,24 @@ protected:
      *  — the `W_env/H` the solver's own blend used, which every level-backed pattern gain
      *  must carry (ADR-0029 decision 3). One lookup, so the gain and the base a MID renders
      *  cannot come from two different levels; 1 on the air fallback, where there is no
-     *  level to be zero-mean about. */
+     *  level to be zero-mean about.
+     *
+     *  `OutAbsorptionSlope_C`, when asked for, is how much warmer the same level would be per unit of absorptivity
+     *  (FThermalLevel::AbsorptionSlope_C, RS ADR-0058); 0 on the air fallback and for a pinned level. */
     float ResolveLevelT_C(const FThermalLevelKey& Key, float FallbackAirT_C,
-                          float* OutSolarDilution = nullptr);
+                          float* OutSolarDilution = nullptr, float* OutAbsorptionSlope_C = nullptr);
+
+    /** Set how much warmer a pass instance's surface would be per unit of absorptivity, for its line of the table (RS
+     *  ADR-0058). Nothing while the sensor's strength is 0: the line is then packed without it.
+     *  @param MID      The pass instance; null is ignored.
+     *  @param Slope_C  Its level's or component's slope; 0 = no detail. */
+    void PushAbsorptionSlope(UMaterialInstanceDynamic* MID, float Slope_C) const;
+
+    /** Give a pass instance its material's AbsorptionDetail multiplier (RS ADR-0058), once, where it is made: the
+     *  multiplier is a value set's own, never its level's.
+     *  @param MID  The pass instance; null is ignored.
+     *  @param M    The material it is made from. */
+    void StampAbsorptionDetail(UMaterialInstanceDynamic* MID, const FMaterialThermal& M) const;
 
     /** The `PatternMean` a SHARED value set subtracts (a class-fallback, material-type, inline or ambient MID): the
      *  shape factor `m` its level is solved with, read from the solve (`ComputeLevelSolarShapeFactor` of the same key),
@@ -1800,6 +1861,10 @@ private:
     /** Reads the packed-world kind per source mode (RealisticSensors.PackedWorld.Kind.ThermalFollowsTheMode). */
     friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
+    friend class FRSThermalAbsorptionDetailOwnColourWireTest;
+    /** RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier mints inline value sets as the resolve walk does, pushes
+     *  them as a capture does, and reads their scalars. */
+    friend class FRSThermalAbsorptionDetailInlineMultiplierTest;
     /** Material mode: several sensors share one world's rows (.SeveralSensors), a see-through slot is drawn solid when its
      *  material carries the switch (.SeeThroughSolid), a heat-pattern texture's private copy is made once
      *  (.PrivateCopyOnce). */
@@ -1903,7 +1968,8 @@ private:
     void RefreshMaterialTypeReverseMap();
 
     /** ADR-0022: lazily mint (and cache by content hash) a per-instance MID for an
-     *  inline FMaterialThermal override. Identical inline values share one MID. The
+     *  inline FMaterialThermal override. Identical inline values share one MID; values that differ
+     *  only in AbsorptionDetail are two MIDs on one level (RS ADR-0058). The
      *  freshly-minted MID is seeded with the last-cached env scalars so it isn't
      *  stale for the frame it's created in. */
     UMaterialInstanceDynamic* GetOrCreateInlineMID(const FMaterialThermal& M);

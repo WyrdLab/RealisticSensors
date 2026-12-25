@@ -12,6 +12,8 @@
 //       + (heat sources at TScalars - HeatSrcRefContribution_C) + MicroVariation
 //   F_sky = min(SkyOpenness, ConeAO * saturate((1 + N.z) * 0.5))          (ConeAO's node returns 1: BYPASS)
 //   pixel = lerp(RsThermalEncodePixel(saturate(eps), T, saturate(F_sky)), MaterialTypeId, emit)
+// and, where the value set carries an absorption detail (texel 7, written only while the sensor's
+// FThermalConfig::AbsorptionDetailStrength is above 0; RS ADR-0058), T is shifted by RsThermalAbsorptionDetail.
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -81,6 +83,25 @@ float RsThermalSideHeatSources(Texture2D ValuesTex, int Line, int NumSrc, float3
     return Acc * Strength;
 }
 
+// The temperature shift of a pixel whose own colour differs from its material's mean colour, °C (RS ADR-0058).
+//   alpha         the value set's absorptivity: what the surface absorbs on average
+//   dAlpha        clamp(Detail.y * (Yref - Y), -Detail.z, Detail.z), a darker pixel absorbing more
+//   the shift     dAlpha * (Detail.x + the sun pattern of a unit of absorptivity): how much warmer the surface's level
+//                 would be per unit of alpha with the same history, and what the pixel's own facing and shadow add now
+// Detail = texel 7 (AbsorptionSlope_C, strength x the material's multiplier, limit, 0). ColourMean below 0 = not
+// measured: the colour that reflects what the table says is not absorbed stands in. A colour below 0 is an unwired
+// input (a material edited before the input was there): no shift.
+float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMean, float Alpha, float SunPatternPerAlphaC)
+{
+    if (OwnColour.r < 0.0) { return 0.0; }
+    float Y = dot(saturate(OwnColour), float3(0.2126, 0.7152, 0.0722));   // Rec. 709; the tool's mean uses the same
+    float YRef = ColourMean >= 0.0 ? ColourMean : 1.0 - Alpha;
+    float DAlpha = clamp(Detail.y * (YRef - Y), -Detail.z, Detail.z);
+    // Kept inside 0.02..0.98; a table value outside that range is its own bound, so it alone shifts nothing.
+    DAlpha = clamp(Alpha + DAlpha, min(0.02, Alpha), max(0.98, Alpha)) - Alpha;
+    return DAlpha * (Detail.x + SunPatternPerAlphaC);
+}
+
 //   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
 //   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
 //   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none)
@@ -91,10 +112,12 @@ float RsThermalSideHeatSources(Texture2D ValuesTex, int Line, int NumSrc, float3
 //   FacingSign    the material's TwoSidedSign: -1 on the back face of a two-sided material, else 1
 //   TexR          the R channel of the object's heat-pattern texture at the mesh's UV 0 (the material's own sample
 //                 node; the engine's default texture where the object has none, and then not used)
+//   OwnColour     the scene material's own BaseColor, linear; below 0 = not wired
+//   ColourMean    the material's ThermalColourMean: the mean luminance of that colour, below 0 = not measured
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
 float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
                      float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
-                     float TexR)
+                     float TexR, float3 OwnColour, float ColourMean)
 {
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
     // replaces the scene material, so the scene's normal map never reaches it there. Here the scene material's own normal
@@ -117,6 +140,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
     float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, 0, 0, 0
+    float4 V7 = ValuesTex.Load(int3(7, Line, 0));   // AbsorptionSlope_C, detail strength, detail limit, 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
 
     float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal * FacingSign, ShadowTex, ShadowTexSampler, S1.x,
@@ -132,6 +156,11 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float HeatC = RsThermalSideHeatSources(ValuesTex, Line, (int)V4.x, WorldPos, N, V0.x, TScalars, V2.w, V4.y, V4.z)
                   - V4.w;
     float T_C = (HeatC + TSurface) + MicroVarC;
+    [branch] if (V7.y > 0.0)
+    {
+        T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y,
+                                         RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w));
+    }
 
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);
     float FSky = min(V1.z, 1.0 * FSkyPixel);

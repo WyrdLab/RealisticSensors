@@ -233,6 +233,15 @@ struct REALISTICSENSORS_API FMaterialThermal
         meta = (ClampMin = "0.0", ClampMax = "10.0"))
     float NoiseAmplitude_C = 0.0f;
 
+    /** How much this material's own colour says about the sun it takes up, 0..1: multiplies the sensor's
+     *  FThermalConfig::AbsorptionDetailStrength for its surfaces. 1 = a surface whose dark parts absorb more (mineral,
+     *  paint, wood, plastic). 0 = one whose colour misleads: leaves and skin reflect much of the near-infrared half
+     *  of sunlight, and glass and water let light through. A library or palette saved before this field existed
+     *  reads 1 for every type, its leaves and glass included. (ADR-0058.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Micro-variation",
+        meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    float AbsorptionDetail = 1.0f;
+
     // ========================================================================
     // Tier-2 physics fields. Read by nothing yet: the component's Tier-2
     // resistance-network solve takes its own VolumetricHeatCapacity_J_per_m3K
@@ -304,7 +313,7 @@ struct REALISTICSENSORS_API FMaterialThermal
      *   3. the re-seed rule in UThermalWorldSubsystem::RegisterLevel (a re-register
      *      whose material differs HERE invalidates the stored temperature).
      *
-     * Micro-variation (CurvatureGain / NoiseScale / NoiseAmplitude_C) and the Tier-2
+     * Micro-variation (CurvatureGain / NoiseScale / NoiseAmplitude_C / AbsorptionDetail) and the Tier-2
      * fields are deliberately OUT: they are per-pixel or ODE-only, no level reads them,
      * so re-tagging an actor's noise gain must not cost it its stored heat. FixedTemperature_C
      * is IN only for a fixed material: AdvanceLevels reads it only under bFixedTemperature (and

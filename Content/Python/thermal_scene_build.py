@@ -143,7 +143,8 @@ SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "    clip(Parameters.SvPosition.z - RsNearestZ * 0.9999);\n"
              "#endif\n"
              "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos,\n"
-             "                                   ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR);\n"
+             "                                   ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR, OwnColour,\n"
+             "                                   ColourMean);\n"
              "#if MATERIALBLENDING_TRANSLUCENT\n"
              "    RsPixel *= 1.00006103515625;\n"
              "#endif\n"
@@ -210,6 +211,17 @@ def wire(src, dst, pin, out=""):
 
 
 KEPT = {}   # function path -> {("in"|"out", name): the kept FunctionInput / FunctionOutput node}
+
+
+def optional(fn_in, value):
+    """A function input a caller may leave unwired: it then reads value (a scalar, or a colour's three numbers)."""
+    v = value if isinstance(value, tuple) else (value, 0.0, 0.0)
+    preview = unreal.Vector4f()   # its constructor takes no numbers
+    for axis, number in zip("xyzw", v + (1.0,)):
+        preview.set_editor_property(axis, number)
+    fn_in.set_editor_property("preview_value", preview)
+    fn_in.set_editor_property("use_preview_value_as_default", True)
+    return fn_in
 
 
 def fn_input(fn, name, kind, order, y):
@@ -296,7 +308,7 @@ def dump_nodes(fn, label):
     for e in MEL.get_material_function_expressions(fn):
         bits = [e.get_class().get_name()]
         for p in ("input_name", "output_name", "description", "code", "parameter_name", "primitive_data_index",
-                  "const_bit_index", "texture", "sampler_source"):
+                  "const_bit_index", "texture", "sampler_source", "use_preview_value_as_default"):
             try:
                 v = e.get_editor_property(p)
             except Exception:  # noqa: BLE001 - the class has no such property
@@ -319,6 +331,13 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     if shadow is None:
         raise RuntimeError("missing " + P_SHADOW)
     column = fn_input(fn, "Column", unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, 0, 0)
+    # The material's own BaseColor and its mean luminance, for the sun each pixel takes up by its colour (RS ADR-0058).
+    # Optional: a material edited before they were there leaves them unwired, reads below 0 and is drawn as it was. The
+    # mean comes in as an input, not as a parameter of this function: a parameter inside a called function has one
+    # default for every caller, and a base material must carry its own.
+    colour = optional(fn_input(fn, "OwnBaseColor", unreal.FunctionInputType.FUNCTION_INPUT_VECTOR3, 1, 1200),
+                      (-1.0, -1.0, -1.0))
+    mean = optional(fn_input(fn, "ColourMean", unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, 2, 1300), -1.0)
     row = fn_expr(fn, unreal.MaterialExpressionScalarParameter, -1200, 150)
     row.set_editor_property("parameter_name", "ThermalRow")
     row.set_editor_property("default_value", 0.0)
@@ -359,12 +378,12 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
     pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
-            "TexR")
+            "TexR", "OwnColour", "ColourMean")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
                      (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
-                     (vn, "ShadowNormal")):
+                     (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean")):
         wire(src, side, pin)
     wire(t_sample, side, "TexR", "R")
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
@@ -374,8 +393,8 @@ def build_thermal_side(index_rt, values_rt, row_slot, bit):
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 15:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 15" % nodes)
+    if nodes != 17:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 17" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 

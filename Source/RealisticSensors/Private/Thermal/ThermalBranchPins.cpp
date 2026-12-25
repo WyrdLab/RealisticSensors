@@ -27,6 +27,48 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Materials/MaterialExpressionThinTranslucentMaterialOutput.h"   // thin glass
 #include "Materials/MaterialExpressionLinearInterpolate.h"
+#include "Materials/MaterialExpressionNamedReroute.h"
+#include "Materials/MaterialExpressionComposite.h"   // FUpstream: what feeds a colour
+#include "Materials/MaterialExpressionPinBase.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionVertexColor.h"
+#if WITH_EDITOR
+#include "IMaterialBakingModule.h"   // MeanOwnColour
+#include "MaterialBakingStructures.h"
+#include "Misc/App.h"
+#include "Modules/ModuleManager.h"
+#endif
+
+#if WITH_EDITORONLY_DATA
+namespace
+{
+    /** An input's name, as the graph shows it (a function call's without its type: GetInputName adds " (V3)"). */
+    FString NameOfInput(UMaterialExpression& Expression, const int32 Index)
+    {
+        if (const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(&Expression))
+        {
+            return Call->GetInputNameWithType(Index, false).ToString();
+        }
+        return Expression.GetInputName(Index).ToString();
+    }
+
+    /** An expression's input of that name, or null. */
+    FExpressionInput* InputNamed(UMaterialExpression& Expression, const FString& Name)
+    {
+        for (int32 i = 0; FExpressionInput* Input = Expression.GetInput(i); ++i)
+        {
+            if (NameOfInput(Expression, i) == Name) { return Input; }
+        }
+        return nullptr;
+    }
+}
+#endif
 
 namespace RS::Thermal::Branch
 {
@@ -309,31 +351,11 @@ namespace
         return FString::Join(Out, TEXT(", "));
     }
 
-    /** An input's name, as the graph shows it (a function call's without its type: GetInputName adds " (V3)"). */
-    FString NameOfInput(UMaterialExpression& Expression, const int32 Index)
-    {
-        if (const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(&Expression))
-        {
-            return Call->GetInputNameWithType(Index, false).ToString();
-        }
-        return Expression.GetInputName(Index).ToString();
-    }
-
     FString InputNames(UMaterialExpression& Expression)
     {
         TArray<FString> Out;
         for (int32 i = 0; Expression.GetInput(i); ++i) { Out.Add(NameOfInput(Expression, i)); }
         return FString::Join(Out, TEXT(", "));
-    }
-
-    /** An expression's input of that name, or null. */
-    FExpressionInput* InputNamed(UMaterialExpression& Expression, const FString& Name)
-    {
-        for (int32 i = 0; FExpressionInput* Input = Expression.GetInput(i); ++i)
-        {
-            if (NameOfInput(Expression, i) == Name) { return Input; }
-        }
-        return nullptr;
     }
 }
 
@@ -491,6 +513,17 @@ namespace RS::Thermal::Branch
         return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SidePath;
     }
 
+    bool SideTakesOwnColour(const UMaterial& Material)
+    {
+        for (UMaterialExpression* E : Material.GetExpressions())
+        {
+            if (!IsSideCall(E)) { continue; }
+            const FExpressionInput* const Own = InputNamed(*E, TEXT("OwnBaseColor"));
+            return Own && Own->Expression;
+        }
+        return false;
+    }
+
     namespace
     {
         /** The thin glass output of a material's graph, or null. */
@@ -580,6 +613,280 @@ FString URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch(UMaterial* 
     Route(Thin->SurfaceCoverage, 1.0f, 1.0f, 1);
     Material->UpdateCachedExpressionData();
     return RS::Thermal::Branch::ThinTranslucentBypassesSwitch(*Material) ? TEXT("routed, and still not read as routed") : FString();
+}
+
+namespace
+{
+    /** What feeds MF_SensorSwitch's OwnBaseColor in a material's graph, or null. */
+    const FExpressionInput* OwnColourOf(const UMaterial& Material)
+    {
+        for (UMaterialExpression* E : Material.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            const FExpressionInput* const Own = InputNamed(*E, TEXT("OwnBaseColor"));
+            return Own && Own->Expression ? Own : nullptr;
+        }
+        return nullptr;
+    }
+
+    /** Whether a flat square cannot show an expression's value: it reads where or what the surface is, or how it is
+     *  looked at. Not here: VertexColor, which the square has as white (FUpstream::bVertexColour). */
+    bool ReadsTheSurface(const UMaterialExpression& Expression)
+    {
+        // A parameter that takes its value from the object's custom primitive data: a tint of each object's own.
+        if (const UMaterialExpressionScalarParameter* Scalar = Cast<UMaterialExpressionScalarParameter>(&Expression))
+        {
+            return Scalar->bUseCustomPrimitiveData;
+        }
+        if (const UMaterialExpressionVectorParameter* Vector = Cast<UMaterialExpressionVectorParameter>(&Expression))
+        {
+            return Vector->bUseCustomPrimitiveData;
+        }
+        // Written shader code reads the surface through the pixel's own parameters.
+        if (const UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(&Expression))
+        {
+            return Custom->Code.Contains(TEXT("Parameters."));
+        }
+        static const TSet<FString> Names = {
+            // where it is
+            TEXT("WorldPosition"), TEXT("LocalPosition"), TEXT("ActorPositionWS"), TEXT("ObjectPositionWS"),
+            TEXT("PreSkinnedPosition"), TEXT("TransformPosition"),
+            // what it is
+            TEXT("ObjectBounds"), TEXT("ObjectLocalBounds"), TEXT("ObjectRadius"), TEXT("ObjectOrientation"), TEXT("Bounds"),
+            TEXT("PreSkinnedLocalBounds"), TEXT("PerInstanceRandom"), TEXT("PerInstanceCustomData"),
+            TEXT("PerInstanceCustomData3Vector"), TEXT("PerInstanceFadeAmount"), TEXT("DistanceCullFade"),
+            TEXT("DynamicParameter"), TEXT("MaterialCache"), TEXT("SpeedTree"),
+            // which way it faces
+            TEXT("VertexNormalWS"), TEXT("VertexTangentWS"), TEXT("PixelNormalWS"), TEXT("PreSkinnedNormal"),
+            TEXT("Transform"),
+            // how it is looked at, and what is around it
+            TEXT("Fresnel"), TEXT("CameraPositionWS"), TEXT("CameraVectorWS"), TEXT("ReflectionVectorWS"),
+            TEXT("LightVector"), TEXT("PixelDepth"), TEXT("DepthFade"), TEXT("ScreenPosition"), TEXT("SceneTexture"),
+            TEXT("UserSceneTexture"), TEXT("SceneColor"), TEXT("SceneDepth"), TEXT("SceneDepthWithoutWater"),
+            TEXT("DBufferTexture"), TEXT("DistanceToNearestSurface"), TEXT("DistanceFieldGradient"),
+            TEXT("DistanceFieldApproxAO"), TEXT("PrecomputedAOMask"), TEXT("LightmapUVs") };
+        // Whole families: a landscape's layers, a runtime virtual texture (what lies there in the world), the mesh's own
+        // painted texture, a particle's values.
+        static const TCHAR* const Families[] = { TEXT("Landscape"), TEXT("RuntimeVirtualTextureSample"),
+            TEXT("MeshPaintTexture"), TEXT("Particle") };
+        FString Name = Expression.GetClass()->GetName();
+        Name.RemoveFromStart(TEXT("MaterialExpression"));
+        for (const TCHAR* Family : Families)
+        {
+            if (Name.StartsWith(Family)) { return true; }
+        }
+        return Names.Contains(Name);
+    }
+
+    /** What feeds an input of a material's graph, as far as a flat square can stand for the surface. */
+    struct FUpstream
+    {
+        const UMaterialExpression* Surface = nullptr;   // the first expression found that ReadsTheSurface
+        bool bVertexColour = false;                     // the mesh's vertex colour, which the square has as white
+
+        /** Walk everything upstream of an input into this. Of a called function only what feeds the output in use counts,
+         *  and only the inputs of the call that it reads (the body of an imported glTF material makes the normal beside
+         *  the colour, and takes the camera's direction for it); of a static switch, the side in use; of a layer stack,
+         *  every layer and blend the material (or instance) has.
+         *  @param Material  Whose graph it is, the instance when one is asked about: it can have layers of its own.
+         *  @param Start     The input. */
+        void Walk(const UMaterialInterface& Material, const FExpressionInput& Start)
+        {
+            // Inside a called function: the call it was entered by, and the place that call itself is in (-1: the material).
+            struct FCall
+            {
+                const UMaterialExpressionMaterialFunctionCall* Node = nullptr;
+                int32 In = INDEX_NONE;
+                bool operator==(const FCall& Other) const = default;
+            };
+            using FAt = TTuple<UMaterialExpression*, int32 /*output*/, int32 /*into Calls*/>;
+            TArray<FCall> Calls;
+            TArray<FAt> Open = { FAt(Start.Expression, Start.OutputIndex, INDEX_NONE) };
+            TSet<FAt> Seen;
+            bool bInLayers = false;
+            while (Open.Num() > 0 && !Surface)
+            {
+                const FAt At = Open.Pop();
+                const auto [E, Output, In] = At;
+                bool bSeen = false;
+                Seen.Add(At, &bSeen);
+                if (!E || bSeen) { continue; }
+                if (ReadsTheSurface(*E)) { Surface = E; return; }
+                bVertexColour |= E->IsA<UMaterialExpressionVertexColor>();
+
+                if (const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(E))
+                {
+                    UMaterialExpression* const Gives = Call->FunctionOutputs.IsValidIndex(Output)
+                        ? Call->FunctionOutputs[Output].ExpressionOutput : nullptr;
+                    if (Gives)
+                    {
+                        const int32 Inside = Calls.AddUnique(FCall{ Call, In });
+                        Open.Add(FAt(Gives, 0, Inside));
+                        continue;   // its inputs: from the function's own input nodes, below
+                    }
+                }
+                if (E->IsA<UMaterialExpressionFunctionInput>() && Calls.IsValidIndex(In))
+                {
+                    const FCall Entered = Calls[In];
+                    const FFunctionExpressionInput* const Given = Entered.Node->FunctionInputs.FindByPredicate(
+                        [E](const FFunctionExpressionInput& Input) { return Input.ExpressionInput == E; });
+                    if (Given && Given->Input.Expression)
+                    {
+                        Open.Add(FAt(Given->Input.Expression, Given->Input.OutputIndex, Entered.In));
+                        continue;   // wired: not its own preview, which GetInput gives
+                    }
+                }
+                // Of a static switch parameter, the side the material draws. Both sides of any other switch, and of every
+                // switch met once a layer is entered: a layer's parameters go by its place in the stack, not by name alone.
+                bool bOn = false;
+                FGuid Unused;
+                const UMaterialExpressionStaticSwitchParameter* const Switch = Cast<UMaterialExpressionStaticSwitchParameter>(E);
+                if (Switch && !Switch->DynamicBranch && !bInLayers &&
+                    Material.GetStaticSwitchParameterValue(FHashedMaterialParameterInfo(Switch->ParameterName), bOn, Unused))
+                {
+                    const FExpressionInput& Side = bOn ? Switch->A : Switch->B;
+                    Open.Add(FAt(Side.Expression, Side.OutputIndex, In));
+                    continue;
+                }
+                for (int32 i = 0; FExpressionInput* Input = E->GetInput(i); ++i)
+                {
+                    Open.Add(FAt(Input->Expression, Input->OutputIndex, In));
+                }
+                if (const UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(E))
+                {
+                    Open.Add(FAt(Usage->Declaration, 0, In));
+                }
+                else if (const UMaterialExpressionComposite* Composite = Cast<UMaterialExpressionComposite>(E))
+                {
+                    Open.Add(FAt(Composite->OutputExpressions, 0, In));   // collapsed nodes: all they give out
+                }
+                else if (const UMaterialExpressionMaterialAttributeLayers* Stack = Cast<UMaterialExpressionMaterialAttributeLayers>(E))
+                {
+                    bInLayers = true;
+                    FMaterialLayersFunctions Own;
+                    TArray<UMaterialFunctionInterface*> Functions = Stack->DefaultLayers.Layers;
+                    Functions.Append(Stack->DefaultLayers.Blends);
+                    if (Material.GetMaterialLayers(Own))
+                    {
+                        Functions = Own.Layers;
+                        Functions.Append(Own.Blends);
+                    }
+                    for (UMaterialFunctionInterface* Function : Functions)
+                    {
+                        const UMaterialFunction* const Base = Function ? Function->GetBaseFunction() : nullptr;
+                        if (!Base) { continue; }
+                        for (UMaterialExpression* Inner : Base->GetExpressions())
+                        {
+                            if (Inner && Inner->IsA<UMaterialExpressionFunctionOutput>()) { Open.Add(FAt(Inner, 0, INDEX_NONE)); }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    /** What feeds a material's cut-out (Opacity Mask), or null when nothing does or when the colour's own source gives it
+     *  too (attributes from anything but a Make node: walking the colour walks them whole). */
+    const FExpressionInput* CutOutOf(const UMaterial& Material)
+    {
+        UMaterialEditorOnlyData* const Data = const_cast<UMaterial&>(Material).GetEditorOnlyData();
+        if (!Material.bUseMaterialAttributes) { return Data->OpacityMask.Expression ? &Data->OpacityMask : nullptr; }
+        const UMaterialExpressionMakeMaterialAttributes* const Make =
+            Cast<UMaterialExpressionMakeMaterialAttributes>(Data->MaterialAttributes.Expression);
+        return Make && Make->OpacityMask.Expression ? &Make->OpacityMask : nullptr;
+    }
+}
+
+float RS::Thermal::Branch::MeanVisibleLuminance(TConstArrayView<FColor> Colours, const bool bLinear,
+                                                TConstArrayView<FColor> CutOut, const float ClipValue)
+{
+    double Sum = 0.0;
+    int64 Visible = 0;
+    for (int32 i = 0; i < Colours.Num(); ++i)
+    {
+        if (CutOut.IsValidIndex(i) && CutOut[i].R / 255.0f < ClipValue) { continue; }
+        const FLinearColor L = bLinear ? Colours[i].ReinterpretAsLinear() : FLinearColor(Colours[i]);
+        Sum += 0.2126 * L.R + 0.7152 * L.G + 0.0722 * L.B;   // the shader's weights (ThermalSide.ush)
+        ++Visible;
+    }
+    return Visible > 0 ? static_cast<float>(Sum / Visible) : -1.0f;
+}
+
+FString URsThermalBranchPinLibrary::WireOwnColourToSide(UMaterial* Material, bool& OutWired)
+{
+    OutWired = false;
+    if (!Material) { return TEXT("no material"); }
+    if (RS::Thermal::Branch::SideTakesOwnColour(*Material)) { return FString(); }
+    const FExpressionInput* const Own = OwnColourOf(*Material);
+    if (!Own) { return TEXT("no MF_SensorSwitch call with its OwnBaseColor wired (edit the material first)"); }
+    for (UMaterialExpression* E : Material->GetExpressions())
+    {
+        if (!RS::Thermal::Branch::IsSideCall(E)) { continue; }
+        FExpressionInput* const In = InputNamed(*E, TEXT("OwnBaseColor"));
+        if (!In) { return TEXT("its MF_ThermalSide call has no OwnBaseColor input (build the thermal side's assets again)"); }
+        Material->Modify();
+        In->Connect(Own->OutputIndex, Own->Expression);
+        OutWired = true;
+        return FString();
+    }
+    return TEXT("no MF_ThermalSide call (edit the material first)");
+}
+
+ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* Material, float& OutMean,
+                                                           bool& OutVertexColourAsWhite, FString& OutWhy)
+{
+    OutMean = -1.0f;
+    OutVertexColourAsWhite = false;
+    OutWhy.Reset();
+    auto Say = [&OutWhy](const ERsColourMeasure Answer, FString&& Why) { OutWhy = MoveTemp(Why); return Answer; };
+    const UMaterial* const Base = Material ? Material->GetMaterial() : nullptr;
+    if (!Base) { return Say(ERsColourMeasure::Failed, TEXT("no material")); }
+    const FExpressionInput* const Own = OwnColourOf(*Base);
+    if (!Own) { return Say(ERsColourMeasure::Failed, TEXT("no MF_SensorSwitch call with its OwnBaseColor wired")); }
+    // The graph first: what it says of the colour holds whether or not this editor can draw it.
+    const bool bMasked = Material->GetBlendMode() == BLEND_Masked;
+    FUpstream Colour, Cut;
+    Colour.Walk(*Material, *Own);
+    if (const FExpressionInput* const CutOut = bMasked ? CutOutOf(*Base) : nullptr) { Cut.Walk(*Material, *CutOut); }
+    if (const UMaterialExpression* const Reads = Colour.Surface ? Colour.Surface : Cut.Surface)
+    {
+        FString Name = Reads->GetClass()->GetName();
+        Name.RemoveFromStart(TEXT("MaterialExpression"));
+        if (Reads->IsA<UMaterialExpressionScalarParameter>() || Reads->IsA<UMaterialExpressionVectorParameter>())
+        {
+            Name += TEXT(", from custom primitive data");
+        }
+        return Say(ERsColourMeasure::NotMeasurable, FString::Printf(TEXT("its %s depends on the surface it is on (%s)"),
+            Colour.Surface ? TEXT("colour") : TEXT("cut-out"), *Name));
+    }
+    OutVertexColourAsWhite = Colour.bVertexColour || Cut.bVertexColour;
+    if (!FApp::CanEverRender()) { return Say(ERsColourMeasure::Failed, TEXT("this editor draws nothing (-nullrhi)")); }
+    IMaterialBakingModule* const Baking = FModuleManager::Get().LoadModulePtr<IMaterialBakingModule>(TEXT("MaterialBaking"));
+    if (!Baking) { return Say(ERsColourMeasure::Failed, TEXT("the engine's material baking module does not load")); }
+    // One tile of the texture coordinates on the module's own flat square, small: each texture is read at a low mip,
+    // which is a mean already. A cut-out's shape needs finer texels than a mean does. The switch's flag is off in this
+    // view, so the material's own colour is what is drawn. The cut-out is drawn beside the colour, not applied to it:
+    // the module's own masked draw cuts at 0.5, whatever the material's clip value.
+    const FIntPoint Size = bMasked ? FIntPoint(512, 512) : FIntPoint(128, 128);
+    FMaterialData Settings;
+    Settings.Material = Material;
+    Settings.PropertySizes.Add(MP_BaseColor, Size);
+    if (bMasked) { Settings.PropertySizes.Add(MP_OpacityMask, Size); }
+    Settings.bPerformBorderSmear = false;
+    Settings.bPerformShrinking = false;
+    FMeshData Square;
+    TArray<FBakeOutput> Outputs;
+    Baking->BakeMaterials(TArray<FMaterialData*>{ &Settings }, TArray<FMeshData*>{ &Square }, Outputs);
+    const TArray<FColor>* const Pixels = Outputs.Num() == 1 ? Outputs[0].PropertyData.Find(MP_BaseColor) : nullptr;
+    const TArray<FColor>* const Mask = Outputs.Num() == 1 ? Outputs[0].PropertyData.Find(MP_OpacityMask) : nullptr;
+    if (!Pixels || Pixels->Num() == 0 || (bMasked && (!Mask || Mask->Num() != Pixels->Num())))
+    {
+        return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour"));
+    }
+    OutMean = RS::Thermal::Branch::MeanVisibleLuminance(*Pixels, Outputs[0].PropertyIsLinearColor.FindRef(MP_BaseColor),
+        bMasked ? TConstArrayView<FColor>(*Mask) : TConstArrayView<FColor>(), Material->GetOpacityMaskClipValue());
+    if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of one texture tile")); }
+    return ERsColourMeasure::Measured;
 }
 
 bool URsThermalBranchPinLibrary::ThinTranslucentBypassesSwitch(UMaterial* Material)

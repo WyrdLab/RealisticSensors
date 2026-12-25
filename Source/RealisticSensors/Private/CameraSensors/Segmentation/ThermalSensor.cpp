@@ -1042,7 +1042,9 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
         // walk (`ColdStartScopesHeld > 0`), which wants the capture's resolve walk; a
         // deferral fixture would fence it.
         float Dilution = 1.0f;
-        SetPassScalar(P.Key, TEXT("BaseT_C"), ResolveLevelT_C(P.Value, AirT_C, &Dilution));
+        float Slope_C = 0.0f;
+        SetPassScalar(P.Key, TEXT("BaseT_C"), ResolveLevelT_C(P.Value, AirT_C, &Dilution, &Slope_C));
+        PushAbsorptionSlope(P.Key, Slope_C);
         SetPassScalar(P.Key, TEXT("SolarGain_C"), CachedPushSolar_C * Dilution);
         SetPassScalar(P.Key, TEXT("SkyOpenness"), CachedPushSkyOpen);
         SetPassScalar(P.Key, TEXT("PatternMean"), SharedSetPatternMean(ThermalSubsys, P.Value, bSunSource));
@@ -1051,8 +1053,10 @@ void UThermalSensor::FlushMIDsMintedDuringWalk()
 }
 
 float UThermalSensor::ResolveLevelT_C(const FThermalLevelKey& Key, float FallbackAirT_C,
-                                      float* OutSolarDilution /*=nullptr*/)
+                                      float* OutSolarDilution /*=nullptr*/,
+                                      float* OutAbsorptionSlope_C /*=nullptr*/)
 {
+    if (OutAbsorptionSlope_C) { *OutAbsorptionSlope_C = 0.0f; }
     // ADR-0029 decision 3: 1 is the honest answer on every path that does NOT find a level —
     // those push AIR as the base, and air carries no solar rise for a pattern to be diluted
     // against. Set first so no early return can leave it uninitialised.
@@ -1077,6 +1081,10 @@ float UThermalSensor::ResolveLevelT_C(const FThermalLevelKey& Key, float Fallbac
         // same level its base came from, never re-derived and never from a second GetLevel
         // that a sweep could have invalidated in between.
         if (OutSolarDilution) { *OutSolarDilution = Level->LastSolvedSolarDilution; }
+        // A pin is a temperature given for the whole surface: its pixels keep it.
+        // NOTE: the slope is the level's, the multiplier is not: two materials that differ only in AbsorptionDetail
+        // share a level, so each value set keeps the multiplier it was made with (StampAbsorptionDetail).
+        if (OutAbsorptionSlope_C && !Level->bPinned) { *OutAbsorptionSlope_C = Level->AbsorptionSlope_C; }
         return Level->T_C;
     }
     // Every MID's creator registers its key, so this is a programming error, not a
@@ -1091,6 +1099,20 @@ float UThermalSensor::ResolveLevelT_C(const FThermalLevelKey& Key, float Fallbac
             (int32)Key.Scope, *Key.Name.ToString(), Key.ClassId);
     }
     return FallbackAirT_C;
+}
+
+void UThermalSensor::PushAbsorptionSlope(UMaterialInstanceDynamic* MID, const float Slope_C) const
+{
+    if (!(Config.AbsorptionDetailStrength > 0.0f)) { return; }
+    // NOTE: M_ThermalPass has no parameters of this name or of StampAbsorptionDetail's; the instance keeps them all the
+    // same, for its line of the table (EnqueueBranchTableWrite), as it keeps every other value of its set.
+    SetPassScalar(MID, TEXT("AbsorptionSlope_C"), Slope_C);
+}
+
+void UThermalSensor::StampAbsorptionDetail(UMaterialInstanceDynamic* MID, const FMaterialThermal& M) const
+{
+    // Not a number reads as no detail, and equal to itself (EnsureMemberMID compares it).
+    SetPassScalar(MID, TEXT("AbsorptionDetail"), FMath::IsFinite(M.AbsorptionDetail) ? M.AbsorptionDetail : 0.0f);
 }
 
 float UThermalSensor::SharedSetPatternMean(const UThermalWorldSubsystem* ThermalSubsys, const FThermalLevelKey& Key,
@@ -1778,15 +1800,18 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                     SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar);
                     SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
                     SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
+                    PushAbsorptionSlope(MID, 0.0f);
                     continue;
                 }
                 const FMaterialThermal Mat = (*EntryPtr)->GetEffectiveMaterialThermal();
 
                 float Dilution = 1.0f;
+                float Slope_C = 0.0f;
                 const float BaseT_C = ResolveLevelT_C(RS::Thermal::MakeClassKey(Pair.Key),
-                                                      Env.AirTemperature_C, &Dilution);
+                                                      Env.AirTemperature_C, &Dilution, &Slope_C);
 
                 SetPassScalar(MID, TEXT("BaseT_C"), BaseT_C);
+                PushAbsorptionSlope(MID, Slope_C);
                 SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar * Dilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
                 SetPassScalar(MID, TEXT("PatternMean"),
@@ -1812,6 +1837,7 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                     SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar);
                     SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
                     SetPassScalar(MID, TEXT("PatternMean"), RS::Thermal::IsotropicPatternMean);
+                    PushAbsorptionSlope(MID, 0.0f);
                 }
             }
         }
@@ -1829,8 +1855,10 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
             // (`Config.AmbientThermal` authors no coupling and no ground), which is exactly why
             // it would go unnoticed. The fence needs an ambient key whose dilution is not 1.
             float AmbientDilution = 1.0f;
+            float Slope_C = 0.0f;
             SetPassScalar(AmbientFallbackMID, TEXT("BaseT_C"),
-                ResolveLevelT_C(RS::Thermal::MakeAmbientKey(), Env.AirTemperature_C, &AmbientDilution));
+                ResolveLevelT_C(RS::Thermal::MakeAmbientKey(), Env.AirTemperature_C, &AmbientDilution, &Slope_C));
+            PushAbsorptionSlope(AmbientFallbackMID, Slope_C);
             SetPassScalar(AmbientFallbackMID, TEXT("SolarGain_C"), FallbackSolar * AmbientDilution);
             SetPassScalar(AmbientFallbackMID, TEXT("SkyOpenness"), FallbackSkyOpen);
             SetPassScalar(AmbientFallbackMID, TEXT("PatternMean"),
@@ -1848,8 +1876,10 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
                 // air coupling and `Road` its ground term, so this is the mesh push whose
                 // dilution is first not 1.
                 float TypeDilution = 1.0f;
+                float Slope_C = 0.0f;
                 SetPassScalar(MID, TEXT("BaseT_C"),
-                    ResolveLevelT_C(RS::Thermal::MakeTypeKey(Pair.Key), Env.AirTemperature_C, &TypeDilution));
+                    ResolveLevelT_C(RS::Thermal::MakeTypeKey(Pair.Key), Env.AirTemperature_C, &TypeDilution, &Slope_C));
+                PushAbsorptionSlope(MID, Slope_C);
                 SetPassScalar(MID, TEXT("SolarGain_C"), FallbackSolar * TypeDilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), FallbackSkyOpen);
                 SetPassScalar(MID, TEXT("PatternMean"),
@@ -1862,17 +1892,19 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         // pool. BaseT_C is not cached — each inline MID reads its own level.
         CachedPushSolar_C = FallbackSolar;
         CachedPushSkyOpen = FallbackSkyOpen;
-        for (const TPair<uint32, TObjectPtr<UMaterialInstanceDynamic>>& Pair : InlineOverrideMIDs)
+        for (const TPair<FThermalInlineSetKey, TObjectPtr<UMaterialInstanceDynamic>>& Pair : InlineOverrideMIDs)
         {
             if (UMaterialInstanceDynamic* MID = Pair.Value)
             {
                 float InlineDilution = 1.0f;
+                float Slope_C = 0.0f;
                 SetPassScalar(MID, TEXT("BaseT_C"),
-                    ResolveLevelT_C(RS::Thermal::MakeInlineKey(Pair.Key), Env.AirTemperature_C, &InlineDilution));
+                    ResolveLevelT_C(RS::Thermal::MakeInlineKey(Pair.Key.LevelHash), Env.AirTemperature_C, &InlineDilution, &Slope_C));
+                PushAbsorptionSlope(MID, Slope_C);
                 SetPassScalar(MID, TEXT("SolarGain_C"), CachedPushSolar_C * InlineDilution);
                 SetPassScalar(MID, TEXT("SkyOpenness"), CachedPushSkyOpen);
                 SetPassScalar(MID, TEXT("PatternMean"),
-                    SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeInlineKey(Pair.Key), bSunSource));
+                    SharedSetPatternMean(ThermalSubsys, RS::Thermal::MakeInlineKey(Pair.Key.LevelHash), bSunSource));
             }
         }
 
@@ -2003,11 +2035,17 @@ void UThermalSensor::PushPerActorEnvironmentToMIDs()
         // definition) can never take.
         float BindingDilution = 1.0f;
         float Tier1BaseT_C    = 0.0f;
+        float Slope_C = 0.0f;   // none: a source (held at its temperature), or a surface that reads the air
         if (Binding.bUsesTier1)
         {
             Tier1BaseT_C = ResolveLevelT_C(RS::Thermal::MakeActorOverrideKey(Actor), Env.AirTemperature_C,
-                                           &BindingDilution);
+                                           &BindingDilution, &Slope_C);
         }
+        else if (Comp && !Comp->bSkipDynamics && !Comp->IsDirectional())
+        {
+            Slope_C = Comp->AbsorptionSlope_C;
+        }
+        PushAbsorptionSlope(Binding.MID, Slope_C);
         SetPassScalar(Binding.MID, TEXT("SolarGain_C"),
             Env.SolarSurfaceGain_C * AtmFac * BindingSunVis * BindingDilution);
 
@@ -2700,6 +2738,7 @@ void UThermalSensor::BuildAmbientFallbackMID()
         /*ThermalTexOffset_C*/ 0.0f,
         /*BaseT_C*/            ResolveThermalEnvironmentAt(GetComponentLocation()).AirTemperature_C,
         /*SurfaceVariationStrength*/ Config.SurfaceVariationStrength);
+    StampAbsorptionDetail(AmbientFallbackMID, M);
 
     // NOTE: the material the ambient key's level is registered with (MakeAmbientKey() IS MakeClassKey(0)) —
     // testbed 2.1e. BOTH builders register this key when BuildClassFallbackMIDs runs and the palette has a
@@ -2770,6 +2809,7 @@ void UThermalSensor::BuildClassFallbackMIDs()
             /*BaseT_C*/            ResolveThermalEnvironmentAt(GetComponentLocation()).AirTemperature_C);
         if (MID)
         {
+            StampAbsorptionDetail(MID, Eff);
             ClassFallbackMIDs.Add(Entry.ClassID, MID);
             // The class's level carries the SAME FMaterialThermal the MID renders with.
             // Probe = this sensor's location (contract section 4, "env at sensor").
@@ -2813,6 +2853,7 @@ void UThermalSensor::BuildMaterialTypeMIDs()
             // to emissive in place of the result of MF_ThermalEncode.
             SetPassScalar(MID, TEXT("MaterialTypeId"),
                 (float)RS::MaterialTypeId::EncodeLibraryIndex(TypeIdx));
+            StampAbsorptionDetail(MID, M);
             MaterialTypeMIDs.Add(Entry.TypeName, MID);
             // Probe = this sensor's location (contract section 4, "env at sensor").
             RegisterLevelKey(RS::Thermal::MakeTypeKey(Entry.TypeName), M, GetComponentLocation());
@@ -2853,9 +2894,12 @@ UMaterialInstanceDynamic* UThermalSensor::GetOrCreateInlineMID(const FMaterialTh
     // that unused field of one non-fixed override would render NaN on every peer sharing the
     // key (`Lerp(a, NaN, 0)` is NaN). Eps and alpha go in raw, so two values that round to
     // the same thousandth share the first one's — below the key's resolution, on purpose
-    // (a float round-trip through tag parsing is not an edit). Micro-variation stays out
-    // because the inline pool does not push it.
-    uint32 Key = M.LevelHash();
+    // (a float round-trip through tag parsing is not an edit). AbsorptionDetail is the one field the
+    // MID draws with that the level never reads (RS ADR-0058): it is in the set's key and not in the
+    // level's, so two overrides that differ only there are two MIDs on ONE level. The rest of the
+    // micro-variation (CurvatureGain, the noise pair) stays out of both because the inline pool does
+    // not push it.
+    const FThermalInlineSetKey Key(M);
 
     if (const TObjectPtr<UMaterialInstanceDynamic>* Found = InlineOverrideMIDs.Find(Key))
     {
@@ -2876,10 +2920,11 @@ UMaterialInstanceDynamic* UThermalSensor::GetOrCreateInlineMID(const FMaterialTh
         /*BaseT_C*/            ResolveThermalEnvironmentAt(GetComponentLocation()).AirTemperature_C);
     if (MID)
     {
+        StampAbsorptionDetail(MID, M);
         InlineOverrideMIDs.Add(Key, MID);
         // Register + cold-start this key immediately so the MID reads a real level on
         // the very frame it is minted, not the 25 C struct default.
-        const FThermalLevelKey LevelKey = RS::Thermal::MakeInlineKey(Key);
+        const FThermalLevelKey LevelKey = RS::Thermal::MakeInlineKey(Key.LevelHash);
         RegisterLevelKey(LevelKey, M, GetComponentLocation());
         UWorld* World = GetWorld();
         UThermalWorldSubsystem* ThermalSubsys = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
@@ -2901,10 +2946,12 @@ UMaterialInstanceDynamic* UThermalSensor::GetOrCreateInlineMID(const FMaterialTh
             // this branch runs only when an inline MID is minted OUTSIDE a walk, and no
             // automation reads the scalar back.
             float Dilution = 1.0f;
+            float Slope_C = 0.0f;
             SetPassScalar(MID, TEXT("BaseT_C"),
                 ResolveLevelT_C(LevelKey,
                                 ResolveThermalEnvironmentAt(GetComponentLocation()).AirTemperature_C,
-                                &Dilution));
+                                &Dilution, &Slope_C));
+            PushAbsorptionSlope(MID, Slope_C);
             SetPassScalar(MID, TEXT("SolarGain_C"), CachedPushSolar_C * Dilution);
             SetPassScalar(MID, TEXT("SkyOpenness"), CachedPushSkyOpen);
             // The pattern mean its level is solved with, as the per-capture push gives it (SharedSetPatternMean).
@@ -3448,6 +3495,8 @@ EThermalBindOutcome UThermalSensor::ApplyMaterialModeBindingToActor(AActor* Acto
         return EThermalBindOutcome::Failed;
     }
 
+    StampAbsorptionDetail(MID, Resolved);
+
     FThermalMaterialModeBinding Binding;
     Binding.Actor = Actor;
     Binding.MID = MID;
@@ -3981,7 +4030,24 @@ UMaterialInstanceDynamic* UThermalSensor::EnsureMemberMID(const FThermalPooledSl
         // matters — M1's vehicles are the first that could.
         Existing->Mat = Pooled.Mat;
         RestampMemberIfMoved(MemberKey, *Existing, *Owner);
-        return Existing->MID;
+        // Two inline overrides that differ only in AbsorptionDetail are one member level and two value sets.
+        const float Detail = BranchLineScalar(*PooledMID, TEXT("AbsorptionDetail"));
+        auto DrawsWith = [this, Detail](const UMaterialInstanceDynamic* Set)
+        {
+            return Set && BranchLineScalar(*Set, TEXT("AbsorptionDetail")) == Detail;
+        };
+        if (DrawsWith(Existing->MID)) { return Existing->MID; }
+        for (const TObjectPtr<UMaterialInstanceDynamic>& Set : Existing->OtherDetailMIDs)
+        {
+            if (DrawsWith(Set)) { return Set; }
+        }
+        // This member's own values, all but the one: its level, its sun share and its environment as last pushed.
+        UMaterialInstanceDynamic* const Other = UMaterialInstanceDynamic::Create(Config.ThermalPassMaterial, this);
+        if (!Other) { return nullptr; }
+        Other->CopyParameterOverrides(Existing->MID);
+        SetPassScalar(Other, TEXT("AbsorptionDetail"), Detail);
+        Existing->OtherDetailMIDs.Add(Other);
+        return Other;
     }
 
     // MEASURED IF IT CAN BE, A BALL IF IT CANNOT (ADR-0027 2b, amended 2026-12-24): a skeletal body, or a
@@ -4059,6 +4125,12 @@ bool UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
     UMaterialInstanceDynamic* MID = Entry.MID;
     AActor* Actor = Entry.Actor.Get();
     if (!MID || !Actor) { return false; }
+    // Into every value set of the member: its own, and those that differ from it only in AbsorptionDetail.
+    auto Set = [this, &Entry](const TCHAR* Name, const float Value)
+    {
+        SetPassScalar(Entry.MID, Name, Value);
+        for (UMaterialInstanceDynamic* Other : Entry.OtherDetailMIDs) { SetPassScalar(Other, Name, Value); }
+    };
 
     UWorld* World = GetWorld();
     const UThermalWorldSubsystem* ThermalSubsys =
@@ -4069,7 +4141,10 @@ bool UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
     // be about the same environment the level was solved in.
     const FThermalEnvironment Env = ResolveThermalEnvironmentAt(Actor->GetActorLocation());
     float Dilution = 1.0f;
-    SetPassScalar(MID, TEXT("BaseT_C"), ResolveLevelT_C(Key, Env.AirTemperature_C, &Dilution));
+    float Slope_C = 0.0f;
+    Set(TEXT("BaseT_C"), ResolveLevelT_C(Key, Env.AirTemperature_C, &Dilution, &Slope_C));
+    PushAbsorptionSlope(MID, Slope_C);
+    for (UMaterialInstanceDynamic* Other : Entry.OtherDetailMIDs) { PushAbsorptionSlope(Other, Slope_C); }
     // The ATMOSPHERIC half, for the reason stated in full at PushPerActorEnvironmentToMIDs: the
     // pattern's own `sat(N·Sun)` is the shape half per pixel (ADR-0027 decision 1), so a gain of
     // sin^k would count sin(elev) twice. For a MEMBER MID the identity is at its sharpest —
@@ -4079,8 +4154,8 @@ bool UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
     // The DILUTION is the level's own `W_env/H` (ADR-0029 decision 3), read from the same
     // lookup as `BaseT_C` above: a member of a `Vegetation` type inherits the pooled material,
     // so its level carries the same air coupling and the same shrunken solar rise.
-    SetPassScalar(MID, TEXT("SolarGain_C"), Env.SolarSurfaceGain_C * AtmFac * Dilution);
-    SetPassScalar(MID, TEXT("SkyOpenness"),
+    Set(TEXT("SolarGain_C"), Env.SolarSurfaceGain_C * AtmFac * Dilution);
+    Set(TEXT("SkyOpenness"),
         FMath::Clamp(Env.SkyOpenness, 0.0f, 1.0f));
 
     // THE point of 2b: this MID's pattern is zero-mean about THIS ACTOR's level, because both
@@ -4105,7 +4180,7 @@ bool UThermalSensor::PushMemberMIDScalars(const FThermalLevelKey& Key,
         // so (its mesh swapped, its instances added), would otherwise solve with one share and draw with another.
         ThermalSubsys->NoteActorMeasurability(Key, *Actor, M.bMeasured);
     }
-    SetPassScalar(MID, TEXT("PatternMean"), M.Mean);
+    Set(TEXT("PatternMean"), M.Mean);
     return M.bMeasured;
 }
 
@@ -5569,6 +5644,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     TMap<const UMaterial*, TArray<EMaterialProperty>> ConstantPins;   // switched pins that still compile a constant
     TMap<const UMaterial*, TArray<EMaterialProperty>> UnfedPins;      // switched pins the switch does not feed
     TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
+    TMap<const UMaterial*, bool> TakesOwnColour;                       // asked only while the absorption detail is on
 #endif
     // A left-out component is off the drawn list (BranchDrawn), so on the capture's hidden list (BranchHidden), and on
     // the left-out list with its material and why
@@ -5914,6 +5990,13 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                                         *BaseMat->GetPathName()));
                                 }
                                 continue;
+                            }
+                            // Drawn all the same: a material edited before its thermal side took its colour keeps one
+                            // absorptivity (ADR-0058).
+                            if (bDrawable && Config.AbsorptionDetailStrength > 0.0f && !TakesOwnColour.Contains(BaseMat)
+                                && !RS::Thermal::IsLightLikeMaterial(*SlotMat))
+                            {
+                                TakesOwnColour.Add(BaseMat, RS::Thermal::Branch::SideTakesOwnColour(*BaseMat));
                             }
                         }
 #else
@@ -6471,6 +6554,26 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 TEXT("clears the flag."), *GetName(), *Pair.Key->GetPathName(), *Joined);
         }
     }
+    TArray<FString> WithoutColour;
+    for (const TPair<const UMaterial*, bool>& Pair : TakesOwnColour)
+    {
+        const FString Path = Pair.Key->GetPathName();
+        if (Pair.Value || BranchReported.Contains(TEXT("owncolour:") + Path)) { continue; }
+        BranchReported.Add(TEXT("owncolour:") + Path);
+        WithoutColour.Add(Path);
+    }
+    if (WithoutColour.Num() > 0)
+    {
+        // NOTE: a cooked build carries no graph to ask, so a packaged game does not say this.
+        WithoutColour.Sort();
+        const int32 Count = WithoutColour.Num();
+        WithoutColour.SetNum(FMath::Min(Count, 8));
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[material] %s: the absorption detail is on, and %d material(s) were prepared before their ")
+            TEXT("thermal side took their own colour: they are drawn without it. Run the scene tool ")
+            TEXT("(Content/Python/thermal_scene_prepare.py) again. The first ones: %s"), *GetName(), Count,
+            *FString::Join(WithoutColour, TEXT(", ")));
+    }
 #endif
     if (Conflicts > 0)
     {
@@ -6542,6 +6645,12 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
             const int32 N = Heat->Num() / 2;
             PackHeatSources(Line, TConstArrayView<FLinearColor>(Heat->GetData(), N),
                             TConstArrayView<FLinearColor>(Heat->GetData() + N, N));
+        }
+        if (Config.AbsorptionDetailStrength > 0.0f)
+        {
+            PackAbsorptionDetail(Line, BranchLineScalar(*MID, TEXT("AbsorptionSlope_C")),
+                Config.AbsorptionDetailStrength * BranchLineScalar(*MID, TEXT("AbsorptionDetail")),
+                Config.AbsorptionDetailLimit);
         }
         FMemory::Memcpy(Values.GetData() + k * LineFloats, Line.V, sizeof(float) * LineFloats);
     }
@@ -7269,6 +7378,15 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
     if (Config.SourceMode == EThermalSourceMode::Material)
     {
         ThermalObj->SetStringField(TEXT("thermal_draw"), TEXT("scene_materials"));
+        // ADR-0058: each pixel's own colour shifts the sun it takes up.
+        // DEBT: written only while the strength is above 0, so a reader must take a missing pair as "off". The proper
+        // version writes both always; that adds two keys to every file, which the reference recordings hold byte for
+        // byte, so it waits for the next time they are recorded again with the owner's leave.
+        if (Config.AbsorptionDetailStrength > 0.0f)
+        {
+            ThermalObj->SetNumberField(TEXT("absorption_detail_strength"), Config.AbsorptionDetailStrength);
+            ThermalObj->SetNumberField(TEXT("absorption_detail_limit"), Config.AbsorptionDetailLimit);
+        }
     }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);

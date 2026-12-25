@@ -382,6 +382,58 @@ namespace
     }
 
     /**
+     * One step of an absorption twin (ADR-0058): the surface's own equilibrium and relaxation, evaluated for the
+     * surface with AbsorptionTwinStep more absorptivity.
+     * @param In              The surface's resolved inputs of this step, TSelfC its temperature BEFORE the step.
+     * @param SolarPerAlphaC  Its solar rise per unit of absorptivity, °C.
+     * @param Slope_C         The twin's rise per unit of absorptivity before the step, °C.
+     * @param NewT_C          The surface's own temperature after the step, °C.
+     * @param Dt_s            The step, s.
+     * @param Tau_s           Gives the twin's time constant from its blend's tau scale and total weight.
+     * @param DeepSlope_C     The same rise of its deep temperature; 0 where no ground is read.
+     * @return The twin's rise after the step, °C per unit of absorptivity; 0 when it is not finite (the surface's own
+     *         hold has named the bad input).
+     */
+    float StepAbsorptionSlope(const FThermalEqInputs& In, float SolarPerAlphaC, float Slope_C, float NewT_C, float Dt_s,
+                              TFunctionRef<float(float TauScale, float WeightTotal)> Tau_s, float DeepSlope_C = 0.0f)
+    {
+        const FThermalEqInputs Twin = RS::Thermal::AbsorptionTwinInputs(In, SolarPerAlphaC, Slope_C, DeepSlope_C);
+        float TauScale = 1.0f;
+        FThermalEqDetail Detail;
+        const float TEq_C = ComputeEquilibrium_C(Twin, &TauScale, &Detail);
+        const float TwinT_C = StepLevel_C(Twin.TSelfC, TEq_C, Tau_s(TauScale, Detail.WeightTotalWPerM2K), 1.0f, Dt_s);
+        const float Next_C = (TwinT_C - NewT_C) / RS::Thermal::AbsorptionTwinStep;
+        return FMath::IsFinite(Next_C) ? Next_C : 0.0f;
+    }
+
+    /**
+     * An absorption twin's settled rise at an hour, for a seed: its own fixed point T <- T_eq(T), taken as the
+     * surface's seed takes its own.
+     * @param In              The surface's inputs at its seeded temperature.
+     * @param SolarPerAlphaC  Its solar rise per unit of absorptivity, °C.
+     * @param DeepSlope_C     The rise of its deep temperature per unit of absorptivity, °C.
+     * @return The rise per unit of absorptivity, °C; 0 when it is not finite.
+     */
+    float SettleAbsorptionSlope(const FThermalEqInputs& In, float SolarPerAlphaC, float DeepSlope_C)
+    {
+        // The seeds' own budget; the tolerance is on the slope, so it is AbsorptionTwinStep times finer on the twin.
+        constexpr int32 MaxPasses = 8;
+        constexpr float ToleranceC = 1.0e-3f;
+        float Slope_C = 0.0f;
+        if (SolarPerAlphaC <= 0.0f && DeepSlope_C == 0.0f) { return Slope_C; }   // no sun: the same surface
+        for (int32 Pass = 0; Pass < MaxPasses; ++Pass)
+        {
+            const float Next_C = (ComputeEquilibrium_C(RS::Thermal::AbsorptionTwinInputs(In, SolarPerAlphaC, Slope_C,
+                                      DeepSlope_C)) - In.TSelfC) / RS::Thermal::AbsorptionTwinStep;
+            if (!FMath::IsFinite(Next_C)) { return 0.0f; }
+            const float Residual = FMath::Abs(Next_C - Slope_C);
+            Slope_C = Next_C;
+            if (Residual < ToleranceC) { break; }
+        }
+        return Slope_C;
+    }
+
+    /**
      * R10 (M3.10.8): forced-convection model. The effective convective coefficient combines a
      * still-air baseline with a wind-driven term:
      *
@@ -505,6 +557,7 @@ namespace
         if (P.EnabledOverride        >= 0)    { Component->bSourceEnabled        = (P.EnabledOverride != 0); }
         // Re-seed so re-tagging visibly resets to the new authored Temperature_C.
         Component->CurrentT_bulk_C = P.Temperature_C;
+        Component->AbsorptionSlope_C = 0.0f;
     }
 }
 
@@ -2332,6 +2385,8 @@ int32 UThermalWorldSubsystem::StepODE(float dt)
         // Set when the step is not taken (the non-finite hold): the input the Error names. A
         // non-finite NewT_bulk_C with this null is held too, as "the step".
         const TCHAR* BadInput = nullptr;
+        // The absorption twin's rise after the step (UThermalObjectComponent::AbsorptionSlope_C).
+        float NewAbsorptionSlope_C = 0.0f;
     };
     TArray<FStepUpdate> Updates;
     Updates.Reserve(RegisteredComponents.Num());
@@ -2387,7 +2442,9 @@ int32 UThermalWorldSubsystem::StepODE(float dt)
             // shift T_eq under wind but ignore the augmented h_c in the rate term
             // (S04 surfaced this).
             float TauScale = 1.0f;
-            const float T_eq  = ComputeEquilibriumTemp_C(A, Env, &TauScale);
+            float SolarPerAlphaC = 0.0f;
+            FThermalEqInputs In;
+            const float T_eq  = ComputeEquilibriumTemp_C(A, Env, &TauScale, &In, &SolarPerAlphaC);
             // ONE relaxation step (contract §4) — the same StepLevel_C the golden
             // test pins; exact solution of dT/dt = (T_eq - T)/tau over the step,
             // stable for ANY dt (the 0.1 s floor lives inside). The old inline
@@ -2397,12 +2454,11 @@ int32 UThermalWorldSubsystem::StepODE(float dt)
             const TCHAR* Bad = nullptr;
             if (!FMath::IsFinite(NewT))
             {
-                // Resolved again only here, on the hold, to name the input: the step itself goes
-                // through ComputeEquilibriumTemp_C, the one resolve-then-evaluate shape.
-                Bad = RS::Thermal::FirstNonFiniteInput(ResolveComponentInputs(A, Env));
+                Bad = RS::Thermal::FirstNonFiniteInput(In);
                 if (!Bad) { Bad = TEXT("the step"); }
             }
-            Updates.Add({ A, NewT, Bad });
+            Updates.Add({ A, NewT, Bad, StepAbsorptionSlope(In, SolarPerAlphaC, A->AbsorptionSlope_C, NewT, dt,
+                [A](float TwinTauScale, float) { return A->GetThermalTimeConstant_s() * TwinTauScale; }) });
             continue;
         }
 
@@ -2524,6 +2580,7 @@ int32 UThermalWorldSubsystem::StepODE(float dt)
         if (!U.BadInput && FMath::IsFinite(U.NewT_bulk_C))
         {
             U.Comp->CurrentT_bulk_C = U.NewT_bulk_C;
+            U.Comp->AbsorptionSlope_C = U.NewAbsorptionSlope_C;
             if (NonFiniteHeldComponents.Num() > 0) { NonFiniteHeldComponents.Remove(U.Comp); }
             continue;
         }
@@ -3484,7 +3541,9 @@ void UThermalWorldSubsystem::DumpSurfaceConditionsDiagnostics() const
 
 float UThermalWorldSubsystem::ComputeEquilibriumTemp_C(const UThermalObjectComponent* A,
                                                        const FThermalEnvironment& Env,
-                                                       float* OutTauScale /*=nullptr*/)
+                                                       float* OutTauScale /*=nullptr*/,
+                                                       FThermalEqInputs* OutInputs /*=nullptr*/,
+                                                       float* OutSolarPerAlphaC /*=nullptr*/)
 {
     if (!A)
     {
@@ -3495,15 +3554,19 @@ float UThermalWorldSubsystem::ComputeEquilibriumTemp_C(const UThermalObjectCompo
     // Resolve, then evaluate — the two halves of contract §4, and the ONLY caller
     // shape either half has. `get_thermal_inputs` reads the same resolver, so the RPC
     // cannot report a resolution the solve did not make.
-    const FThermalEqInputs In = ResolveComponentInputs(A, Env);
+    const FThermalEqInputs In = ResolveComponentInputs(A, Env, nullptr, OutSolarPerAlphaC);
+    if (OutInputs) { *OutInputs = In; }
     return ComputeEquilibrium_C(In, OutTauScale);
 }
 
 FThermalEqInputs UThermalWorldSubsystem::ResolveComponentInputs(
     const UThermalObjectComponent* A,
     const FThermalEnvironment& Env,
-    FThermalInputsProvenance* OutProvenance /*=nullptr*/)
+    FThermalInputsProvenance* OutProvenance /*=nullptr*/,
+    float* OutSolarPerAlphaC /*=nullptr*/)
 {
+    if (OutSolarPerAlphaC) { *OutSolarPerAlphaC = 0.0f; }   // no sun: nothing to take up
+
     // Something thermal is asking for the sun RIGHT NOW — the only moment at which a
     // missing directional source is knowably wrong (at world start it is just early).
     WarnOnceIfSolarResolvedWithoutSun();
@@ -3594,6 +3657,10 @@ FThermalEqInputs UThermalWorldSubsystem::ResolveComponentInputs(
         ShapeM = ComputeActorSunPatternMean(A->GetOwner(), SunDirToward, &bShapeMeas);
         In.DeltaSolarC = Env.SolarBulkGain_C * FMath::Clamp(A->SolarAbsorptivity, 0.0f, 1.0f)
                        * SunVis * ShapeM * GetSolarAtmosphericFactor();
+        if (OutSolarPerAlphaC)
+        {
+            *OutSolarPerAlphaC = Env.SolarBulkGain_C * SunVis * ShapeM * GetSolarAtmosphericFactor();
+        }
     }
 
     // Surface conditions producer (slice 3+ output). One producer call feeds both
@@ -3810,6 +3877,7 @@ bool UThermalWorldSubsystem::PinLevel(const FThermalLevelKey& Key, float T_C)
     Level.PinnedT_C = T_C;
     // A pinned level READS its pin — don't make the caller wait for an advance.
     Level.T_C       = T_C;
+    Level.AbsorptionSlope_C = 0.0f;   // held whatever it absorbs: the twin is held at the same value
     // Stamp the clock: a pin is a real, dated state. Without this, pinning and then
     // RELEASING before the first advance leaves LastThermalSeconds < 0, and the next
     // advance takes the cold-start branch — teleporting the level to T_eq instead of
@@ -3987,7 +4055,13 @@ int32 UThermalWorldSubsystem::SeedLevelAtEquilibrium(const FThermalLevelKey& Key
 
         if (Residual < SeedToleranceC) { break; }
     }
-    if (!bHeld) { L.bHoldingNonFinite = false; }
+    if (!bHeld)
+    {
+        L.bHoldingNonFinite = false;
+        float SolarPerAlphaC = 0.0f;
+        const FThermalEqInputs In = ResolveLevelInputs(Key, L, nullptr, &SolarPerAlphaC);
+        L.AbsorptionSlope_C = SettleAbsorptionSlope(In, SolarPerAlphaC, L.DeepAbsorptionSlope_C);
+    }
     if (bOutSurfaceHeld) { *bOutSurfaceHeld = bHeld; }
 
     LastSeedMaxPasses = FMath::Max(LastSeedMaxPasses, Passes);
@@ -4211,6 +4285,9 @@ bool UThermalWorldSubsystem::SeedDeepTemperature(const FThermalLevelKey& Key,
     }
 
     double Sum = 0.0;
+    // The absorption twin's own daily mean, over the same 24 samples; only a level that reads its ground needs it.
+    double SlopeSum = 0.0;
+    const bool bSeedTwin = LevelReadsGround(L.Mat);
     // The non-finite hold: the first sample that is not finite ends the seed, and `T_deep_C` and
     // `bDeepSeeded` stay as they were. A level never seeded therefore stays UNSEEDED — a NaN is not
     // a seed — and AdvanceLevels retries the seed on its next advance (one Error for the episode,
@@ -4297,6 +4374,13 @@ bool UThermalWorldSubsystem::SeedDeepTemperature(const FThermalLevelKey& Key,
             if (Residual < SampleToleranceC) { break; }
         }
         if (!bNonFinite) { Sum += (double)TSample; }
+        if (!bNonFinite && bSeedTwin && SinElevH > 0.0f)
+        {
+            FThermalEqInputs In = MakeLevelInputsFromEnv(L.Mat, Env, TSample);
+            In.DeltaSolarC = DeltaSolarH;
+            SlopeSum += (double)SettleAbsorptionSlope(In, RS::Thermal::SolarDeltaT_C(
+                Env.SolarBulkGain_C, /*SolarAbsorptivity*/ 1.0f, SinElevH, SinElevH, SolarElevationExponent), 0.0f);
+        }
     }
 
     const float Seed = (float)(Sum / (double)HoursPerDay);
@@ -4308,6 +4392,7 @@ bool UThermalWorldSubsystem::SeedDeepTemperature(const FThermalLevelKey& Key,
         return false;
     }
     L.T_deep_C    = Seed;
+    L.DeepAbsorptionSlope_C = (float)(SlopeSum / (double)HoursPerDay);
     L.bDeepSeeded = true;
     L.bDeepHoldingNonFinite = false;
 
@@ -4327,7 +4412,8 @@ bool UThermalWorldSubsystem::SeedDeepTemperature(const FThermalLevelKey& Key,
 FThermalEqInputs UThermalWorldSubsystem::ResolveLevelInputs(
     const FThermalLevelKey& Key,
     const FThermalLevel& L,
-    FThermalInputsProvenance* OutProvenance /*=nullptr*/) const
+    FThermalInputsProvenance* OutProvenance /*=nullptr*/,
+    float* OutSolarPerAlphaC /*=nullptr*/) const
 {
     // The level twin of the same fence — see ResolveComponentInputs. A scene of levels
     // only (no registered components) still has to be told its solar share is zero.
@@ -4362,6 +4448,11 @@ FThermalEqInputs UThermalWorldSubsystem::ResolveLevelInputs(
     In.DeltaSolarC       = RS::Thermal::SolarDeltaT_C(
         Env.SolarBulkGain_C, L.Mat.SolarAbsorptivity, ShapeM, SinElevNow,
         SolarElevationExponent);
+    if (OutSolarPerAlphaC)
+    {
+        *OutSolarPerAlphaC = RS::Thermal::SolarDeltaT_C(
+            Env.SolarBulkGain_C, /*SolarAbsorptivity*/ 1.0f, ShapeM, SinElevNow, SolarElevationExponent);
+    }
 
     // ADR-0028 decision 1, ADR-0029 decision 4: the ground beneath this key, if the key HAS
     // ground. P is an authored per-material property read here for ANY scope — nothing about
@@ -4501,6 +4592,8 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
                 return true;
             }
             L.T_deep_C = Next;
+            // The restore step is linear, so the twin's rise above the level steps by the same rule.
+            L.DeepAbsorptionSlope_C = RS::Thermal::StepDeep_C(L.DeepAbsorptionSlope_C, L.AbsorptionSlope_C, (float)Dt);
             L.bDeepHoldingNonFinite = false;
             return false;
         };
@@ -4572,6 +4665,7 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             else
             {
                 L.T_C = L.PinnedT_C;
+                L.AbsorptionSlope_C = 0.0f;
                 bHeldNow |= PublishBlendState(L.PinnedT_C);
                 bHeldNow |= AdvanceDeep(L.PinnedT_C, Dt);
             }
@@ -4590,6 +4684,7 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             else
             {
                 L.T_C = L.Mat.FixedTemperature_C;
+                L.AbsorptionSlope_C = 0.0f;
                 bHeldNow |= PublishBlendState(L.Mat.FixedTemperature_C);
                 bHeldNow |= AdvanceDeep(L.Mat.FixedTemperature_C, Dt);
             }
@@ -4626,7 +4721,8 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             // The ONE equilibrium (contract §4), through the ONE level resolver — which
             // `get_thermal_inputs` also calls, so the RPC cannot report a resolution this
             // advance did not make.
-            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, L);
+            float SolarPerAlphaC = 0.0f;
+            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, L, nullptr, &SolarPerAlphaC);
 
             float TauScale = 1.0f;
             FThermalEqDetail Detail;
@@ -4674,6 +4770,12 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
                 // idiom `UThermalObjectComponent::LastSolvedSunVisibility` set).
                 L.LastSolvedSolarDilution = Detail.SolarDilution;
                 L.LastSolvedTau_s = StepTau_s;
+                L.AbsorptionSlope_C = StepAbsorptionSlope(In, SolarPerAlphaC, L.AbsorptionSlope_C, NewT_C, (float)Dt,
+                    [&L](float TwinTauScale, float TwinWeight)
+                    {
+                        return RS::Thermal::LevelTau_s(L.Mat.GroundThermalInertia_tiu, L.Mat.GetTauSeconds(),
+                                                       TwinTauScale, TwinWeight);
+                    }, L.DeepAbsorptionSlope_C);
                 L.T_C = NewT_C;
                 L.bHoldingNonFinite = false;
 
@@ -5077,7 +5179,7 @@ FThermalSolveReport UThermalWorldSubsystem::DiurnalSpinup(float TargetHour, floa
         UThermalObjectComponent* C = Weak.Get();
         if (!C || C->bSkipDynamics || C->IsDirectional()) { continue; }
         const float Air_C = GetEnvironmentAt(C->GetComponentLocation()).AirTemperature_C;
-        if (FMath::IsFinite(Air_C)) { C->CurrentT_bulk_C = Air_C; }
+        if (FMath::IsFinite(Air_C)) { C->CurrentT_bulk_C = Air_C; C->AbsorptionSlope_C = 0.0f; }
         else { ++ColdHeld; LogComponentHeldOnce(TEXT("DiurnalSpinup"), C, TEXT("the air temperature")); }
         ++ColdStarted;
     }
@@ -5093,7 +5195,7 @@ FThermalSolveReport UThermalWorldSubsystem::DiurnalSpinup(float TargetHour, floa
         FThermalLevel& L = Pair.Value;
         if (L.bPinned) { continue; }
         const float Air_C = GetEnvironmentAt(L.bHasProbe ? L.EnvProbeLocation : FVector::ZeroVector).AirTemperature_C;
-        if (FMath::IsFinite(Air_C)) { L.T_C = Air_C; }
+        if (FMath::IsFinite(Air_C)) { L.T_C = Air_C; L.AbsorptionSlope_C = 0.0f; }
         else
         {
             ++ColdHeld;

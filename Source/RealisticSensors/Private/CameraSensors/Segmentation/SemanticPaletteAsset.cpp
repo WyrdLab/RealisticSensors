@@ -205,6 +205,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.ThermalInertia = EThermalInertia::Fast;
             Out.Density_kg_per_m3 = 1050.0f; Out.SpecificHeat_J_per_kgK = 3500.0f;
             Out.Conductivity_W_per_mK = 0.30f;
+            Out.AbsorptionDetail = 0.0f;   // its colour misleads: skin reflects much of the near-infrared (ADR-0058)
             break;
 
         case EThermalMaterialPreset::Vegetation:
@@ -265,6 +266,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.AirCouplingScale = 4.0f;
             // Leafy/clumpy → high noise + moderate curvature (ADR-0010 M2/M3).
             Out.CurvatureGain = 0.5f; Out.NoiseScale = 0.04f; Out.NoiseAmplitude_C = 1.5f;
+            Out.AbsorptionDetail = 0.0f;   // its colour misleads: a dark green leaf is bright in near-infrared (ADR-0058)
             break;
 
         case EThermalMaterialPreset::Water:
@@ -279,6 +281,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.ThermalInertia = EThermalInertia::Slow;
             Out.Density_kg_per_m3 = 1000.0f; Out.SpecificHeat_J_per_kgK = 4186.0f;
             Out.Conductivity_W_per_mK = 0.60f;
+            Out.AbsorptionDetail = 0.0f;   // what is seen in it is its bed or a reflection, not its surface (ADR-0058)
             break;
 
         case EThermalMaterialPreset::Ice:
@@ -417,6 +420,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.ThermalInertia = EThermalInertia::Medium;
             Out.Density_kg_per_m3 = 2500.0f; Out.SpecificHeat_J_per_kgK = 840.0f;
             Out.Conductivity_W_per_mK = 1.05f;
+            Out.AbsorptionDetail = 0.0f;   // what is seen through it is not its surface (ADR-0058)
             break;
 
         case EThermalMaterialPreset::Plastic:

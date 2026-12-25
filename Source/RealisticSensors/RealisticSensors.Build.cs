@@ -45,6 +45,14 @@ public class RealisticSensors : ModuleRules
             }
         );
 
+        // The scene tool's measure of a material's mean colour (Private/Thermal/ThermalBranchPins.cpp, MeanOwnColour):
+        // an editor-only module, loaded when first asked for, so nothing is linked to it.
+        if (Target.bBuildEditor)
+        {
+            PrivateIncludePathModuleNames.Add("MaterialBaking");
+            DynamicallyLoadedModuleNames.Add("MaterialBaking");
+        }
+
         // The RPC server loads its schema at start and checks every call against it; without the
         // file it does not start (USensorApiSubsystem::LoadSchema, testbed 2.1d D1). Staged for a
         // packaged build at the same place under the plugin's base dir as in the editor, which is

@@ -27,7 +27,7 @@
 
 namespace RS::Thermal::Branch
 {
-    /** Texels of a line's scalars (the scalars, the written mark; texel 7 unused). */
+    /** Texels of a line's scalars (the scalars, the written mark, the absorption detail). */
     inline constexpr int32 ScalarTexels = 8;
     /** Heat sources a line holds: material mode's UThermalWorldSubsystem::MaxHeatSourceSlots (the sensor asserts it). */
     inline constexpr int32 HeatSourceSlots = 64;
@@ -48,6 +48,11 @@ namespace RS::Thermal::Branch
      *  @return "ThermalColumn". */
     REALISTICSENSORS_API FName ColumnParameterName();
 
+    /** The material's scalar parameter that holds the mean linear luminance of its own BaseColor, measured by the scene
+     *  tool: the colour that absorbs what the surface's table absorptivity says (RS ADR-0058). Below 0 = not measured.
+     *  @return "ThermalColourMean". */
+    REALISTICSENSORS_API FName ColourMeanParameterName();
+
     /**
      * The per-surface scalars a line holds, in line order: scalar k sits in texel k / 4, channel k % 4.
      * They are M_ThermalPass's scalar parameters, read from the pass instance a line stands for.
@@ -57,6 +62,9 @@ namespace RS::Thermal::Branch
 
     /** Float index, in a line, of the "this line is written" mark (1). A line that reads 0 there was never written. */
     inline constexpr int32 LineWrittenFloat = 24;
+
+    /** The texel of a line that holds the absorption detail: (AbsorptionSlope_C, strength, limit, 0). */
+    inline constexpr int32 AbsorptionDetailTexel = 7;
 
     /** One line of the values picture. */
     struct FLine
@@ -84,6 +92,18 @@ namespace RS::Thermal::Branch
      */
     REALISTICSENSORS_API void PackHeatSources(FLine& Line, TConstArrayView<FLinearColor> PosTempK,
                                               TConstArrayView<FLinearColor> Vis);
+
+    /**
+     * Put a value set's absorption detail into its line: how a pixel's own colour shifts the sun it takes up (RS
+     * ADR-0058). The texel stays 0, and the thermal side draws as without it, when the strength is not above 0, when a
+     * value is not finite, and for a line that is fixed or textured (its IsFixed or bUseThermalTexture scalar is set).
+     * @param Line      The line, packed by PackSurfaceLine.
+     * @param Slope_C   How much warmer the surface's level would be per unit of absorptivity, °C.
+     * @param Strength  The change of absorptivity per unit of luminance: the sensor's strength times the material's own
+     *                  multiplier.
+     * @param Limit     The largest change of absorptivity either way.
+     */
+    REALISTICSENSORS_API void PackAbsorptionDetail(FLine& Line, float Slope_C, float Strength, float Limit);
 
     /** The scene-wide values the thermal side reads. */
     struct FSceneValues

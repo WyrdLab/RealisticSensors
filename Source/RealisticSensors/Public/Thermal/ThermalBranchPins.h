@@ -20,6 +20,7 @@
 
 class UMaterial;
 class UMaterialInstanceConstant;
+class UMaterialInterface;
 class UMaterialParameterCollection;
 class UMaterialExpression;
 class UMaterialFunction;
@@ -118,6 +119,26 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API bool IsSideCall(const UMaterialExpression* Expression);
 
     /**
+     * Whether a material's MF_ThermalSide call takes the material's own BaseColor (its OwnBaseColor input is wired), for
+     * the sun each pixel takes up by its colour (RS ADR-0058). A material the scene tool edited before that input was
+     * there does not, and draws one absorptivity.
+     * @param Material  The base material.
+     * @return True when it has such a call, wired.
+     */
+    REALISTICSENSORS_API bool SideTakesOwnColour(const UMaterial& Material);
+
+    /**
+     * The mean linear luminance (Rec. 709 weights) of a baked colour picture over the texels a cut-out leaves.
+     * @param Colours    The colour picture.
+     * @param bLinear    Whether it is stored linear; else sRGB.
+     * @param CutOut     The Opacity Mask picture of the same size (red, stored linear); empty when nothing is cut.
+     * @param ClipValue  A texel whose mask is below this is cut away and does not count.
+     * @return The mean, 0..1; -1 when no texel is left.
+     */
+    REALISTICSENSORS_API float MeanVisibleLuminance(TConstArrayView<FColor> Colours, bool bLinear,
+                                                    TConstArrayView<FColor> CutOut, float ClipValue);
+
+    /**
      * Whether a coloured-transmittance material (thin glass: a thin translucent shading model, which the engine draws
      * with the blend mode BLEND_TranslucentColoredTransmittance under Substrate) lets what is behind it through in the
      * thermal view. Its Opacity 1 is not enough there: the background is scaled by its transmittance colour and its
@@ -133,9 +154,21 @@ namespace RS::Thermal::Branch
 #endif
 }
 
+/** What became of measuring a material's mean colour (URsThermalBranchPinLibrary::MeanOwnColour). */
+UENUM(BlueprintType)
+enum class ERsColourMeasure : uint8
+{
+    /** The mean was measured. */
+    Measured,
+    /** The material's colour cannot be measured: it depends on the surface it is on, or its cut-out leaves nothing. */
+    NotMeasurable,
+    /** The measuring did not work here; nothing is known of the material. */
+    Failed,
+};
+
 /** The scene tool's door to what editor Python cannot reach (Content/Python/thermal_scene_prepare.py): the switched
- *  pins' "use constant" flag, a material's compile errors once its shaders have finished compiling, and an
- *  instance's opacity mask clip value override. */
+ *  pins' "use constant" flag, a material's compile errors once its shaders have finished compiling, an
+ *  instance's opacity mask clip value override, and a material's mean colour. */
 UCLASS()
 class REALISTICSENSORS_API URsThermalBranchPinLibrary : public UBlueprintFunctionLibrary
 {
@@ -270,6 +303,36 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static bool ThinTranslucentBypassesSwitch(UMaterial* Material);
+
+    /**
+     * Wire a material's own BaseColor into its MF_ThermalSide call's OwnBaseColor input: the very output that feeds its
+     * MF_SensorSwitch call's OwnBaseColor. Idempotent: a wired input is left as it is. Recompile and save the material
+     * after.
+     * @param Material  The base material; it must carry both calls, the switch's OwnBaseColor wired (edit it first).
+     * @param OutWired  True when the wire was made now.
+     * @return Empty when it is wired; else why not (nothing is changed then).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static FString WireOwnColourToSide(UMaterial* Material, bool& OutWired);
+
+    /**
+     * The mean linear luminance (Rec. 709 weights) of a material's or an instance's own BaseColor over one tile of its
+     * texture coordinates, drawn by the engine's material baking on a flat square; of a masked material, over the texels
+     * its cut-out leaves (at its own clip value). A mesh's vertex colour is taken as WHITE, which is right for a mesh that
+     * has none and wrong where it paints or blends layers: OutVertexColourAsWhite says so. NOT measurable: a colour or a
+     * cut-out that depends on where or on what the surface is, or on how it is looked at (world position, per-object or
+     * per-instance data, a parameter taken from custom primitive data, a landscape layer, a Fresnel term, the screen),
+     * which a flat square cannot show; the whole graph is read for that, called functions and material layers included.
+     * @param Material                A material the scene tool has edited, or an instance of one.
+     * @param OutMean                 The mean, 0..1; -1 unless Measured.
+     * @param OutVertexColourAsWhite  True when the mesh's vertex colour is part of the colour and was taken as white.
+     * @param OutWhy                  Empty when Measured; else why not.
+     * @return Measured; NotMeasurable, which is true of the material itself; or Failed: the measuring did not work here
+     *         (an editor that draws nothing, the baking module not there), which says nothing about the material.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static ERsColourMeasure MeanOwnColour(UMaterialInterface* Material, float& OutMean, bool& OutVertexColourAsWhite,
+                                          FString& OutWhy);
 
     /**
      * The material slots some section of a mesh component draws (RS::Thermal::Branch::DrawnSlots): what the scene

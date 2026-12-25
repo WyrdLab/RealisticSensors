@@ -35,6 +35,7 @@ WRITABLE = {
     "SolarAbsorptivity":        float,
     "SkyViewFactor":            float,
     "BulkTempOffset_C":         float,
+    "AbsorptionDetail":         float,
 }
 
 # What every PRINTOUT shows, whether or not it is being written — the level-consumed set
@@ -49,6 +50,7 @@ REPORT_FIELDS = [
     "AirCouplingScale",
     "bFixedTemperature",
     "FixedTemperature_C",
+    "AbsorptionDetail",
 ]
 
 

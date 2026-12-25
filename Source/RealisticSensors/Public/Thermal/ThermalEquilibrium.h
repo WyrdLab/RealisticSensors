@@ -416,6 +416,33 @@ REALISTICSENSORS_API float StepLevel_C(float T_C, float TEq_C, float TauPreset_s
 
 namespace RS::Thermal
 {
+    /** How much more of the sun the absorption twin takes up than the surface it belongs to (ADR-0058). */
+    inline constexpr float AbsorptionTwinStep = 0.05f;
+
+    /**
+     * The inputs of a surface's absorption twin (ADR-0058): the same surface with AbsorptionTwinStep more absorptivity,
+     * at the temperatures the twin has reached. A solve evaluates its one equilibrium a second time with these.
+     * NOTE: the absorptivity is not clamped at 1: the solar rise is linear in it, and a twin of a black surface needs
+     * the same step as any other.
+     * @param In              The surface's own resolved inputs, TSelfC and TDeepC its temperatures.
+     * @param SolarPerAlphaC  The surface's solar rise per unit of absorptivity, °C (the resolver's).
+     * @param Slope_C         The twin's surface temperature above the surface's, per unit of absorptivity, °C.
+     * @param DeepSlope_C     The same for the deep temperature, °C.
+     * @return The twin's inputs.
+     */
+    FORCEINLINE FThermalEqInputs AbsorptionTwinInputs(const FThermalEqInputs& In, float SolarPerAlphaC, float Slope_C,
+                                                      float DeepSlope_C)
+    {
+        FThermalEqInputs Twin = In;
+        Twin.TSelfC      += AbsorptionTwinStep * Slope_C;
+        Twin.TDeepC      += AbsorptionTwinStep * DeepSlope_C;
+        Twin.DeltaSolarC += AbsorptionTwinStep * SolarPerAlphaC;
+        return Twin;
+    }
+}
+
+namespace RS::Thermal
+{
     /**
      * Which input made an equilibrium non-finite — the name UThermalWorldSubsystem's hold Error
      * gives. Every float field of FThermalEqInputs is checked, in declaration order, whether or

@@ -2571,10 +2571,15 @@ protected:
      * blend (wind-augmented h_c + h_r + sum of per-source w_i). Under default
      * conditions the ratio is 1.0 and τ is unchanged; under wind or near a hot
      * source, ratio < 1.0 and τ shrinks. See M3.10.8 follow-up notes.
+     * `OutInputs` and `OutSolarPerAlphaC`, when non-null, receive the resolved inputs it evaluated and
+     * ResolveComponentInputs' solar rise per unit of absorptivity: what the step makes the absorption
+     * twin from (ADR-0058).
      */
     float ComputeEquilibriumTemp_C(const UThermalObjectComponent* A,
                                    const FThermalEnvironment& Env,
-                                   float* OutTauScale = nullptr);
+                                   float* OutTauScale = nullptr,
+                                   FThermalEqInputs* OutInputs = nullptr,
+                                   float* OutSolarPerAlphaC = nullptr);
 
     /**
      * Effective sky-view factor F_sky ∈ [0..1] for component `A` in environment
@@ -2611,11 +2616,14 @@ public:
      * @param A              The component; null returns default inputs.
      * @param Env            The environment at A.
      * @param OutProvenance  Optional; as above.
+     * @param OutSolarPerAlphaC  Optional; receives the solar rise per unit of absorptivity, °C (0 without a sun),
+     *                       from which the solve makes the absorption twin (ADR-0058).
      * @return The resolved equilibrium inputs.
      */
     FThermalEqInputs ResolveComponentInputs(const UThermalObjectComponent* A,
                                             const FThermalEnvironment& Env,
-                                            FThermalInputsProvenance* OutProvenance = nullptr);
+                                            FThermalInputsProvenance* OutProvenance = nullptr,
+                                            float* OutSolarPerAlphaC = nullptr);
 
     /**
      * THE level resolver (surface-state contract §4) — the level twin of
@@ -2636,10 +2644,12 @@ public:
      * @param Key            The level key: decides the solar share's surface.
      * @param L              The level: its material, probe and current temperature.
      * @param OutProvenance  Optional; as above.
+     * @param OutSolarPerAlphaC  Optional; as ResolveComponentInputs gives it.
      * @return The resolved equilibrium inputs.
      */
     FThermalEqInputs ResolveLevelInputs(const FThermalLevelKey& Key, const FThermalLevel& L,
-                                        FThermalInputsProvenance* OutProvenance = nullptr) const;
+                                        FThermalInputsProvenance* OutProvenance = nullptr,
+                                        float* OutSolarPerAlphaC = nullptr) const;
 
     /**
      * Per-actor surface-condition evaluator (R14 / M3.10.12; ADR-0006). Returns the list of

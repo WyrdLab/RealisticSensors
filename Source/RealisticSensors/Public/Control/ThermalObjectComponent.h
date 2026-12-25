@@ -482,6 +482,11 @@ public:
     UPROPERTY(BlueprintReadOnly, Transient, Category = "Realistic Sensors|Thermal|Runtime")
     float LastSolvedSunVisibility = 1.0f;
 
+    /** How much warmer this object would be per unit of solar absorptivity, °C: the component's
+     *  `FThermalLevel::AbsorptionSlope_C`, advanced with `CurrentT_bulk_C` by the same step (ADR-0058).
+     *  0 for a `bSkipDynamics` source and in the Tier-2 solve, whose balance has no solar term. */
+    float AbsorptionSlope_C = 0.0f;
+
     // ========================================================================
     // Helpers
     // ========================================================================

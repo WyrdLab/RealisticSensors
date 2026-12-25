@@ -228,6 +228,21 @@ struct REALISTICSENSORS_API FThermalLevel
     float LastSolvedTau_s = 0.0f;
 
     // ========================================================================
+    // Absorption twin (ADR-0058): what one more unit of absorptivity would have done
+    // ========================================================================
+
+    /** How much warmer this level would read per unit of solar absorptivity, °C: the difference between the level
+     *  and its twin, which absorbs RS::Thermal::AbsorptionTwinStep more and has lived the same history (the same
+     *  seeds, steps, tau, dilution and ground), over that step. So it lags the sun and fades after sunset as the
+     *  level itself does. 0 at a pinned or fixed level. Read by the thermal camera for the colour of each pixel
+     *  (FThermalConfig::AbsorptionDetailStrength); no solve reads it. */
+    float AbsorptionSlope_C = 0.0f;
+
+    /** The same slope of `T_deep_C`, °C per unit of absorptivity: the twin's own ground. Seeded only for a level with
+     *  a ground term, the only one that reads it. */
+    float DeepAbsorptionSlope_C = 0.0f;
+
+    // ========================================================================
     // Non-finite hold (testbed 2.1i, the owner's decision 2026-11-01)
     // ========================================================================
     //

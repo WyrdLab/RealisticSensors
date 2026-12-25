@@ -56,7 +56,7 @@ def test_a_failed_edit_is_put_back_refused_and_the_run_goes_on(tool, monkeypatch
     unreal.EditorAssetLibrary.load_asset.side_effect = lambda p: mats[p.split(".")[0]]
     order = []
 
-    def edit_base(target, column, entry, see_through, usage):
+    def edit_base(target, column, entry, see_through, usage, report):
         order.append(target.path)
         if target.path == "/Game/B_Bad":
             entry.update(state="edited", nodes_added=12)
@@ -73,7 +73,7 @@ def test_a_failed_edit_is_put_back_refused_and_the_run_goes_on(tool, monkeypatch
     libs = mock.MagicMock()
     libs.column.return_value = 3
     libs.bound.return_value = []
-    report = {"swept": {}, "materials": {}}
+    report = scene.new_report()
     scene.run_sweep({"materials": sorted(mats), "backup_dir": "unused"}, libs, report)
 
     assert order == ["/Game/A_Good", "/Game/B_Bad", "/Game/C_Good"], "the run goes on after a failed edit"
@@ -111,3 +111,41 @@ def test_the_report_is_written_when_the_run_dies(tool, monkeypatch):
     result = json.loads((tool.out / "scene_result.json").read_text())
     assert result["status"] == "error" and "half-way" in result["traceback"]
     assert result["materials"] == {"/Game/Done": {"state": "edited"}}, "what the run had done is in the report"
+
+
+def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, monkeypatch):
+    scene, unreal = tool.scene, tool.unreal
+    stored = {}
+    unreal.MaterialEditingLibrary.get_material_instance_scalar_parameter_value.side_effect = \
+        lambda i, n: stored.get(i.path, -1.0)
+    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value.side_effect = \
+        lambda i, n, v: stored.__setitem__(i.path, v)
+    answer = unreal.RsColourMeasure
+    measured = {"/Game/Paint": (answer.MEASURED, 0.41237, False, ""), "/Game/Car": (answer.MEASURED, 0.2, True, ""),
+                "/Game/Moss": (answer.NOT_MEASURABLE, -1.0, False, "it reads the world position")}
+    unreal.RsThermalBranchPinLibrary.mean_own_colour.side_effect = lambda i: measured[i.path]
+    paint, car, moss, engine = (_Instance(p) for p in ("/Game/Paint", "/Game/Car", "/Game/Moss", "/Engine/Fixed"))
+
+    first, changed = scene.new_report(), []
+    scene.measure_instances([paint, car, moss, engine, paint], first, changed)
+    assert [p.get_name() for p in changed] == ["/Game/Car", "/Game/Paint"]
+    assert stored == {"/Game/Paint": 0.4124, "/Game/Car": 0.2}
+    assert sorted(first["colour_measured"]) == ["/Game/Paint"]
+    assert sorted(first["colour_vertex_white"]) == ["/Game/Car"], "vertex colour taken as white is listed apart"
+    assert sorted(first["colour_unmeasured"]) == ["/Engine/Fixed", "/Game/Moss"]
+
+    second, changed = scene.new_report(), []
+    measured["/Game/Paint"] = (answer.MEASURED, 0.414, False, "")   # another run's bake: within the step
+    scene.measure_instances([paint, car, moss, engine], second, changed)
+    assert changed == [] and stored["/Game/Paint"] == 0.4124, "a second run changes nothing"
+
+    third, changed = scene.new_report(), []
+    for path in measured:
+        measured[path] = (answer.FAILED, -1.0, False, "this editor draws nothing")
+    scene.measure_instances([paint, car, moss], third, changed)
+    assert changed == [] and stored == {"/Game/Paint": 0.4124, "/Game/Car": 0.2}, "a failed measuring keeps the values"
+    assert sorted(third["colour_failed"]) == ["/Game/Car", "/Game/Moss", "/Game/Paint"] and not third["colour_unmeasured"]
+
+    measured["/Game/Paint"] = (answer.NOT_MEASURABLE, -1.0, False, "it reads the world position now")
+    scene.measure_instances([paint], scene.new_report(), changed)
+    assert stored["/Game/Paint"] == -1.0, "a colour that cannot be measured is said in the material"

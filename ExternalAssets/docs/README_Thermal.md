@@ -370,6 +370,12 @@ happens: read the result file. In short, the tool:
   libraries), the thermal side, and the switch between the material's own colour, metal, specular, roughness,
   emissive and opacity and its pins. Everything else of the material (normal, cut-out, vertex and depth offsets) stays
   as it is;
+- wires the material's own colour into the thermal side and measures its mean (`ThermalColourMean`), for "Detail from
+  the surface's own colour" below; an instance with a mean of its own carries it as its own parameter value.
+  The result names each material and instance under what became of its mean: `colour_measured`,
+  `colour_vertex_white` (measured, with the mesh's vertex colour taken as white), `colour_unmeasured` (it cannot be
+  measured, with why) and `colour_failed` (the measuring itself failed, for instance the engine's baking module did not
+  load: the value already there is kept). A material prepared by an earlier version gets that parameter and the two wires, and nothing else, at the next run;
 - copies into `copy_folder` a base material the project cannot edit (the engine's, another plugin's) and points the
   maps' slots at the copy;
 - sets the usage flags each edited material needs, so a packaged game has the shaders it draws;
@@ -547,6 +553,53 @@ equilibrium.
 - **Shade:** a level traces no shadow of its own. Shade enters per pixel, through `saturate(N·Sun)` and
   `ShadowVis` in the pattern, so a shaded pixel reads below its level. The landscape is the exception: its level
   counts the share of terrain in cast shadow. A thermal component (not a level) traces its own sun visibility.
+
+### Detail from the surface's own colour
+
+By default a surface has one absorptivity (`α_s`, the share of sunlight it takes up), so lane paint, a tar patch and
+the bricks of a wall all read their surface's one temperature. With `Config.AbsorptionDetailStrength` above 0, each
+pixel's own colour moves its absorptivity: darker than the material's mean takes up more and runs warmer in the sun,
+paler less. The difference follows the sun with the surface's own lag and fades after sunset; over heavy ground a
+little of it lasts into the night (RS ADR-0058).
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `Config.AbsorptionDetailStrength` | Change of absorptivity per unit of linear luminance, 0 to 1. 1 = a pixel absorbs what its colour does not reflect | 0 (off) |
+| `Config.AbsorptionDetailLimit` | The largest change either way | 0.25 |
+| `AbsorptionDetail` of a thermal type (a library type, a palette class, an actor's component) | A multiplier on the strength for that material | 1; 0 in the presets `Vegetation`, `Skin`, `Glass` and `Water` |
+
+```python
+rs.attach_sensor(actor, "ThermalSensor", config={
+    "Config.SourceMode": "Material", "Config.AbsorptionDetailStrength": 0.8})
+```
+
+- **Off is the picture of before**, byte for byte. `sensor_config.json` names the two settings
+  (`absorption_detail_strength`, `absorption_detail_limit`) only when the strength is above 0; a file without them was
+  recorded with it off.
+- **Materials must be prepared by a scene tool of this version.** One prepared earlier is drawn as before, and the
+  sensor says once how many it met (editor runs; a packaged game cannot tell).
+- **The surface keeps its average over one tile of its texture:** the shift is counted from the material's measured
+  mean colour, of a masked material over what its cut-out leaves. A view, or a mesh that shows only a part of the
+  texture, can be darker or paler than that mean, and then runs warmer or colder as a whole, by the limit at most.
+- **A colour that cannot be measured** (it depends on world position, on each object's own data, on the screen) is
+  counted from one minus the absorptivity, so such a surface too can shift as a whole, by the limit at most.
+- **Vertex colour is taken as white** when the mean is measured. That is right for a mesh that has none (every
+  material imported from glTF multiplies its colour by it, whether or not the mesh has any). Where vertex colour paints a mesh or blends
+  its layers the mean is wrong, and the surface can shift as a whole: look at `colour_vertex_white` for the materials
+  this can touch, and set the type's `AbsorptionDetail` to 0 where it does.
+- **A colour changed while the game runs** on a dynamic material instance keeps the mean of the material or instance
+  it was made from: painted darker, the surface runs warmer as a whole. Set the instance's scalar parameter
+  `ThermalColourMean` to the new mean luminance (linear) with it.
+- **No detail** on a surface whose temperature is given: fixed, textured, pinned, a heat source.
+- **Leaves, skin, glass and water** have it off because their visible colour says little about the sun they absorb. A
+  library or palette saved before this setting existed reads 1 for every type: set those types to 0 by hand
+  (`ExternalAssets/rs_client/scripts/edit_thermal_library.py --set <Type>.AbsorptionDetail=0`).
+- **A frozen clock has no history.** Set to an hour after sunset with no march there (`thermal_diurnal_spinup`,
+  `advance_thermal_seconds`), a level starts at that hour's balance: a surface without ground has no detail then, and
+  one on ground only the little that its ground gives, which starts at the mean of the day.
+- **Landscapes** whose material calls the plugin's own function `MF_Thermalize` have no such detail in this version. A
+  landscape drawn by an ordinary prepared material has it, counted from one minus the absorptivity (a paint layer's
+  colour cannot be measured).
 
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 
