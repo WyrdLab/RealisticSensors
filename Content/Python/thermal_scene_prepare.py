@@ -47,7 +47,9 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      but for its column, a pin an earlier version of the switch did not carry (Opacity), which is wired through it
      now, and its colour: every edited material carries a scalar parameter ThermalColourMean, wired with the material's
      own BaseColor (the same source the switch takes) into MF_ThermalSide (RS ADR-0058: the thermal camera's absorption
-     detail). A material that lacks them gets the node and the two wires, and nothing else. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
+     detail), and its own Roughness, from the switch's source too (RS ADR-0060: how far it mirrors; -1, no mirror,
+     where nothing is on that pin). A material that
+     lacks them gets the node and the three wires, and nothing else. Refused, with the reason: a material that is not a surface material, a sky material (the sky model
      fills the sky), one that is not opaque, masked, translucent or alpha composite (additive and modulated blends
      cannot be drawn solid), that uses material attributes with nothing wired to them, or that has no editor graph;
   4. sets each material's column from the libraries' bindings, the way the sensor reads them (column 0 = no type,
@@ -147,6 +149,7 @@ COLOUR_MEAN_STEP = 0.005   # a stored mean this near the measured one stands
 # The report's lists of what became of each mean colour, in the order the log counts them.
 COLOUR_LISTS = ("colour_measured", "colour_vertex_white", "colour_unmeasured", "colour_failed")
 MARK = "RS sensor switch:"      # the Desc of every node this tool adds: how an edited material is recognised
+UNCONNECTED = "unconnected %s"          # the rest of it on the constant that stands for a pin with nothing on it (wire_pin)
 
 MEL = unreal.MaterialEditingLibrary
 EAL = unreal.EditorAssetLibrary
@@ -505,10 +508,10 @@ def wire_pin(mat, sw, make, k, prop, name, default, x0):
     else:
         y = -1000 + 100 * k
         if isinstance(default, tuple):
-            c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, y, "unconnected " + name)
+            c = expr(mat, unreal.MaterialExpressionConstant3Vector, x0 + 300, y, UNCONNECTED % name)
             c.set_editor_property("constant", unreal.LinearColor(default[0], default[1], default[2], 1.0))
         else:
-            c = expr(mat, unreal.MaterialExpressionConstant, x0 + 300, y, "unconnected " + name)
+            c = expr(mat, unreal.MaterialExpressionConstant, x0 + 300, y, UNCONNECTED % name)
             c.set_editor_property("r", float(default))
         wire(c, sw, "Own" + name)
         added += 1
@@ -565,10 +568,12 @@ def edit(mat, column):
         if why:
             raise RuntimeError("%s: %s" % (path_of(mat), why))
         wire_own_colour(mat)
+        wire_own_roughness(mat)
         return added + 2
     for k, (prop, name, default) in enumerate(PINS):
         added += wire_pin(mat, sw, make, k, prop, name, default, x0)
     wire_own_colour(mat)
+    wire_own_roughness(mat)
     return added
 
 
@@ -587,6 +592,38 @@ def wire_own_colour(mat):
     if why:
         raise RuntimeError("%s: its colour cannot be wired into MF_ThermalSide: %s" % (path_of(mat), why))
     return wired
+
+
+def wire_own_roughness(mat):
+    """The material's own Roughness into its MF_ThermalSide call, from the source its switch takes; True when wired
+    now. A material with nothing on its Roughness pin gets -1 there: nobody said how smooth it is, so it mirrors nothing
+    (RS ADR-0060), though the switch hands on the 0.5 the engine draws such a pin with (wire_pin)."""
+    source = switch_source(mat, "OwnRoughness")
+    if source is not None and str(source.get_editor_property("desc")) == "%s %s" % (MARK, UNCONNECTED % "Roughness"):
+        return wire_no_roughness(mat)
+    why, wired = unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side(mat)
+    if why:
+        raise RuntimeError("%s: its roughness cannot be wired into MF_ThermalSide: %s" % (path_of(mat), why))
+    return wired
+
+
+def switch_source(mat, pin):
+    """The node wired into an input of the material's MF_SensorSwitch call, or None."""
+    sw = function_call(mat, build_mod.P_SWITCH)
+    names = [str(n) for n in MEL.get_material_expression_input_names(sw)] if sw is not None else []
+    return list(MEL.get_inputs_for_material_expression(mat, sw))[names.index(pin)] if pin in names else None
+
+
+def wire_no_roughness(mat):
+    """The constant -1 (no roughness known) into the MF_ThermalSide call's OwnRoughness; True when wired now."""
+    side = function_call(mat, build_mod.P_SIDE)
+    names = [str(n) for n in MEL.get_material_expression_input_names(side)]
+    if list(MEL.get_inputs_for_material_expression(mat, side))[names.index("OwnRoughness")] is not None:
+        return False
+    node = expr(mat, unreal.MaterialExpressionConstant, -1600, -1000, "no roughness of its own: it mirrors nothing")
+    node.set_editor_property("r", -1.0)
+    wire(node, side, "OwnRoughness")
+    return True
 
 
 def add_missing_colour(mat):
@@ -666,6 +703,9 @@ def edit_base(target, column, entry, see_through_users, usage_flags, report):
         if coloured:
             entry["colour_added"] = coloured
             target_changed = True
+        if wire_own_roughness(target):   # after add_missing_colour, which refreshes the call's inputs
+            entry["roughness_added"] = True
+            target_changed = True
     else:
         entry.update(state="edited", column=column, nodes_added=edit(target, column))
         target_changed = True
@@ -716,7 +756,8 @@ def put_back_failed_edit(target, entry, error):
         reloaded, err = unreal.EditorLoadingAndSavingUtils.reload_packages(
             [target.get_package()], unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
         back = "read again from its file" if reloaded else "NOT read again from its file: %s" % err
-    for k in ("nodes_added", "pins_added", "colour_added", "constant_pins_cleared", "nearest_surface_set", "usage_set",
+    for k in ("nodes_added", "pins_added", "colour_added", "roughness_added", "constant_pins_cleared",
+              "nearest_surface_set", "usage_set",
               "thin_glass_routed", "pixel_instructions", "samplers", "copy", "copied"):
         entry.pop(k, None)
     entry.update(state="refused", why="its edit failed the check and was put back (%s): %s" % (back, error),

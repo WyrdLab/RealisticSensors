@@ -24,6 +24,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Thermal/ThermalSky.h"   // TiltTableEntries, SkyDirectionEntries
 
 namespace RS::Thermal::Branch
 {
@@ -78,6 +79,12 @@ namespace RS::Thermal::Branch
     /** The scene line's past suns: texel PastSunTexel = (how many, the point their matrices count from, cm); then
      *  four texels each (PackPastSuns). */
     inline constexpr int32 PastSunTexel = 11;
+
+    /** The scene line's surroundings, for a surface that mirrors (RS ADR-0060): texel ShineTexel = (the ground, 0, 0, 0);
+     *  then the sky by tilt and by direction (FShineValues), four entries to a texel. */
+    inline constexpr int32 ShineTexel = PastSunTexel + 1 + 4 * (MaxSuns - 1);
+    inline constexpr int32 ShineTiltTexel = ShineTexel + 1;
+    inline constexpr int32 ShineDirectionTexel = ShineTiltTexel + (TiltTableEntries + 3) / 4;
 
     /** One line of the values picture. */
     struct FLine
@@ -159,6 +166,24 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API void PackPastSuns(FLine& Line, TConstArrayView<FPastSun> Suns, double Width_cm,
                                            double BackDist_cm, int32 TileTexels);
 
+    /** What a mirroring surface can reflect in one picture (RS ADR-0060): each value is a radiance's place between the
+     *  picture's coldest (0) and warmest (1) surroundings, linear in radiance (RS::Thermal::ResolveShine). */
+    struct FShineValues
+    {
+        /** FThermalConfig::ShineStrength in force; 0: no surface mirrors, and the rest is not packed. */
+        float Strength = 0.0f;
+        float Ground = 0.0f;
+        /** The part of the sky a surface leaning by j * TiltTableStepDeg sees (RS ADR-0032). */
+        float SkyByTilt[TiltTableEntries] = {};
+        /** The sky in the direction j * SkyDirectionStepDeg above the horizon. */
+        float SkyByDirection[SkyDirectionEntries] = {};
+        /** The radiances of place 0 and 1, in the sensor's radiance model's units; ReflectedWarm 0: not worked out yet. */
+        float ReflectedCold = 0.0f;
+        float ReflectedWarm = 0.0f;
+        /** The environment, ground and spectral band all of it was worked out from: it holds until one of them changes. */
+        float From[8] = {};
+    };
+
     /** The scene-wide values the thermal side reads. */
     struct FSceneValues
     {
@@ -182,13 +207,15 @@ namespace RS::Thermal::Branch
         FVector2f LandEnvFieldMin  = FVector2f::ZeroVector;
         FVector2f LandEnvFieldSize = FVector2f::ZeroVector;
         float LandEnvFieldActive = 0.0f;
+        FShineValues Shine;
     };
 
     /**
      * Pack the scene line (line 0). Layout, texel by texel: 0 = (SunDirectionToward.xyz, SunVisibility);
-     * 1 = (SunShadowEnabled, EmitMaterialId, 0, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias;
+     * 1 = (SunShadowEnabled, EmitMaterialId, Shine.Strength, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias;
      * 8 = (LandBaseT_C, LandSolarGain_C, LandSkyView, LandPatternMean); 9 = (LandEnvFieldMin.xy, LandEnvFieldSize.xy);
-     * 10 = (LandEnvFieldActive, 0, 0, 0). MF_ThermalScene (Content/Python/thermal_scene_build.py) reads these
+     * 10 = (LandEnvFieldActive, 0, 0, 0); from ShineTexel on, the surroundings, 0 unless Shine.Strength is above 0 and
+     * the id pass is not the one drawn (its strength is then packed as 0 too). MF_ThermalScene (Content/Python/thermal_scene_build.py) reads these
      * positions.
      * @param Scene  The scene-wide values of this capture.
      * @return The scene line.

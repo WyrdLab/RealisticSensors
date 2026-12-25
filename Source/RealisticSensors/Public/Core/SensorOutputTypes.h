@@ -770,7 +770,8 @@ enum class EThermalOutputType : uint8
 //
 //   ApparentTemperature  - what the LWIR camera sees, °C (default — the original behaviour).
 //   SurfaceTemperature   - the physical surface temperature before the (1-ε) reflected-sky mix, °C.
-//   Emissivity           - per-pixel IR emissivity ε [0..1].
+//   Emissivity           - per-pixel IR emissivity ε [0..1]: the one in force, which on a mirroring pixel falls
+//                          toward a grazing view (RS ADR-0060).
 //   SkyViewFactor        - per-pixel sky-view factor F_sky [0..1] (material mode: min((1+n·up)/2, env SkyOpenness)).
 //                          MEANING UNCHANGED by ADR-0032 — no graph edit was made, so this is still the
 //                          CLAMPED value, not a purely geometric one. What is new is that the CPU also
@@ -784,7 +785,7 @@ enum class EThermalOutputType : uint8
 //                          NaN on the first frame, while physics is frozen, or where the previous frame was NaN.
 /** Which per-pixel quantity a thermal output writes: the apparent temperature (the default), the
  *  surface temperature, emissivity, sky-view factor, the reflected-sky shift, the heating rate, the
- *  measured temperature or the material-type id. */
+ *  measured temperature, the material-type id or the temperature of what the surface reflects. */
 UENUM(BlueprintType)
 enum class EThermalDebugChannel : uint8
 {
@@ -792,17 +793,22 @@ enum class EThermalDebugChannel : uint8
     SurfaceTemperature    UMETA(DisplayName = "Surface Temperature (°C, pre-reflection)"),
     Emissivity            UMETA(DisplayName = "Emissivity (0..1)"),
     /** The F_sky the render used, not a purely geometric one: in material mode min((1 + n·up)/2,
-     *  the environment's sky openness); in stencil mode the openness alone (0 where unlabeled). */
+     *  the environment's sky openness); in stencil mode the openness alone (0 where unlabeled). NaN on
+     *  a mirroring pixel (RS ADR-0060), whose reflection it does not describe: ReflectedTemperature does. */
     SkyViewFactor         UMETA(DisplayName = "Sky-View Factor (0..1)"),
     ApparentMinusSurface  UMETA(DisplayName = "Apparent − Surface (°C, reflected-sky shift)"),
     /** d(apparent temperature)/dt per minute of thermal-clock time. NaN on the first frame, while the
      *  thermal clock has not moved since the last frame, and where either frame is NaN. */
     HeatingRate           UMETA(DisplayName = "Heating Rate (°C / simulated minute)"),
     MeasuredTemperature   UMETA(DisplayName = "Measured Temperature (°C, after DetectorStack)"),
-    //~ MUST stay LAST (UENUM serialized by value; inserting mid-list would shift
-    //~ existing FThermalOutputConfig.DebugChannel values in saved assets). Appended here
-    //~ per ADR-0023 — categorical per-pixel material-type id (rides the G-buffer A channel).
-    MaterialType          UMETA(DisplayName = "Material Type (categorical id, ADR-0023)")
+    //~ A new channel goes LAST (UENUM serialized by value; inserting mid-list would shift
+    //~ existing FThermalOutputConfig.DebugChannel values in saved assets).
+    /** The material-type id: 0 background, 1 untyped, 2 + index a library type (ADR-0023). */
+    MaterialType          UMETA(DisplayName = "Material Type (categorical id, ADR-0023)"),
+    /** The temperature of the radiance each surface reflects, T_env in
+     *  L = emissivity * B(T_surface) + (1 - emissivity) * B(T_env), a mirroring surface's too (RS ADR-0060). NaN where there is
+     *  no surface. */
+    ReflectedTemperature  UMETA(DisplayName = "Reflected Environment Temperature (°C)")
 };
 
 /** One output of a thermal sensor: one per-pixel quantity (DebugChannel), written raw or as an
@@ -878,6 +884,7 @@ struct REALISTICSENSORS_API FThermalOutputConfig
             case EThermalDebugChannel::HeatingRate:          return TEXT("heating_rate");
             case EThermalDebugChannel::MeasuredTemperature:  return TEXT("measured_temp");
             case EThermalDebugChannel::MaterialType:         return TEXT("material_type");
+            case EThermalDebugChannel::ReflectedTemperature: return TEXT("reflected_env_temp");
             case EThermalDebugChannel::ApparentTemperature:  default: return TEXT("apparent_temp");
         }
     }
@@ -885,13 +892,14 @@ struct REALISTICSENSORS_API FThermalOutputConfig
     /** The channel's values are degrees Celsius (an absolute temperature, not a difference):
      *  what a raw EXR of it is tagged as for sinks (ESensorPixelEncoding::FloatCelsius).
      *  @param Channel  The channel.
-     *  @return true for ApparentTemperature, SurfaceTemperature and MeasuredTemperature; false for
-     *          the rest (ApparentMinusSurface is a difference, HeatingRate a rate). */
+     *  @return true for ApparentTemperature, SurfaceTemperature, MeasuredTemperature and
+     *          ReflectedTemperature; false for the rest (ApparentMinusSurface is a difference, HeatingRate a rate). */
     static bool IsCelsiusChannel(EThermalDebugChannel Channel)
     {
         return Channel == EThermalDebugChannel::ApparentTemperature
             || Channel == EThermalDebugChannel::SurfaceTemperature
-            || Channel == EThermalDebugChannel::MeasuredTemperature;
+            || Channel == EThermalDebugChannel::MeasuredTemperature
+            || Channel == EThermalDebugChannel::ReflectedTemperature;
     }
 
     /** The file extension of this output.

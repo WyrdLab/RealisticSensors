@@ -91,22 +91,36 @@ struct FThermalRadianceModel
             return Out;
         }
 
-        const float P_env = Fsky * SkyEndpoint + (1.0f - Fsky) * AirEndpoint;
+        return Balance(T_surfaceC, Eps, Fsky * SkyEndpoint + (1.0f - Fsky) * AirEndpoint);
+    }
+
+    // The balance itself, with no opaque shortcut: L = ε·P(T_surf) + (1−ε)·P_env. A mirroring pixel (RS ADR-0060) comes
+    // here directly: its ε moves with the view through 0.99, and the shortcut's step (up to 1 % of the environment's
+    // difference) would draw an edge across a smooth surface.
+    FThermalRadianceResult Balance(float T_surfaceC, float Eps, float P_env) const
+    {
+        FThermalRadianceResult Out;
+        const float T_surfK = T_surfaceC + 273.15f;
 
         if (bRBand)
         {
             const float P_surf = BandLUT.RadianceAtK(T_surfK);
             Out.Radiance      = Eps * P_surf + (1.0f - Eps) * P_env;
-            Out.ApparentTempC = BandLUT.ApparentTempK(Out.Radiance) - 273.15f;
         }
         else
         {
             const float T_surfK4 = T_surfK * T_surfK * T_surfK * T_surfK;
             Out.Radiance      = Eps * T_surfK4 + (1.0f - Eps) * P_env;
-            Out.ApparentTempC = FMath::Pow(Out.Radiance, 0.25f) - 273.15f;
         }
 
+        Out.ApparentTempC = ApparentTempC(Out.Radiance);
         return Out;
+    }
+
+    // The blackbody temperature, °C, that gives a radiance in the mode's native units.
+    float ApparentTempC(float Radiance) const
+    {
+        return bRBand ? BandLUT.ApparentTempK(Radiance) - 273.15f : FMath::Pow(Radiance, 0.25f) - 273.15f;
     }
 };
 

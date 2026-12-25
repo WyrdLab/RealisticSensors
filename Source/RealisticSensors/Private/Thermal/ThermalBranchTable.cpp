@@ -145,7 +145,9 @@ namespace RS::Thermal::Branch
         };
         Put(0, FLinearColor(Scene.SunDirectionToward.R, Scene.SunDirectionToward.G, Scene.SunDirectionToward.B,
                             Scene.SunVisibility));
-        Put(1, FLinearColor(Scene.SunShadowEnabled, Scene.EmitMaterialId, 0.0f, 1.0f));
+        const FShineValues& Shine = Scene.Shine;
+        const bool bShine = Shine.Strength > 0.0f && Scene.EmitMaterialId == 0.0f;   // the id picture mirrors nothing
+        Put(1, FLinearColor(Scene.SunShadowEnabled, Scene.EmitMaterialId, bShine ? Shine.Strength : 0.0f, 1.0f));
         Put(2, Scene.SunShadowCenter);
         Put(3, Scene.SunShadowRight);
         Put(4, Scene.SunShadowUp);
@@ -156,6 +158,14 @@ namespace RS::Thermal::Branch
         Put(9, FLinearColor(Scene.LandEnvFieldMin.X, Scene.LandEnvFieldMin.Y, Scene.LandEnvFieldSize.X,
                             Scene.LandEnvFieldSize.Y));
         Put(10, FLinearColor(Scene.LandEnvFieldActive, 0.0f, 0.0f, 0.0f));
+        if (bShine)
+        {
+            static_assert(ShineDirectionTexel + (SkyDirectionEntries + 3) / 4 <= LineTexels,
+                          "the surroundings end inside the scene line, after the past suns");
+            Line.V[ShineTexel * 4] = Shine.Ground;
+            FMemory::Memcpy(&Line.V[ShineTiltTexel * 4], Shine.SkyByTilt, sizeof(Shine.SkyByTilt));
+            FMemory::Memcpy(&Line.V[ShineDirectionTexel * 4], Shine.SkyByDirection, sizeof(Shine.SkyByDirection));
+        }
         return Line;
     }
 

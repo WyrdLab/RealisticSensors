@@ -27,13 +27,18 @@ namespace
                                               //   while the thermal clock stands
         TArray<float> MaterialType;           // ADR-0023: the material-type id (0 background, 1 untyped, 2 + index a
                                               //   library type); empty in stencil mode and without an id pass
+        TArray<float> Reflected;              // RS ADR-0060: a mirroring pixel's reflected radiance, by its place between
+                                              //   the picture's coldest and warmest surroundings, NaN at any other; empty
+                                              //   when no surface mirrors
+        TArray<float> ReflectedTemperature;   // the temperature of the reflected radiance, deg C; empty when no output asks
 
         FThermalPicture() = default;
         FThermalPicture(const FThermalPicture&) = delete;
         FThermalPicture& operator=(const FThermalPicture&) = delete;
         ~FThermalPicture()
         {
-            for (TArray<float>* Array : { &Eps, &T_surface, &SkyView, &Temperature, &Measured, &ApparentMinusSurface, &HeatingRate, &MaterialType })
+            for (TArray<float>* Array : { &Eps, &T_surface, &SkyView, &Temperature, &Measured, &ApparentMinusSurface, &HeatingRate, &MaterialType,
+                                          &Reflected, &ReflectedTemperature })
             {
                 RS::RecycledArrays::Give(MoveTemp(*Array));
             }
@@ -51,6 +56,7 @@ namespace
                 case EThermalDebugChannel::HeatingRate:          return HeatingRate;
                 case EThermalDebugChannel::MeasuredTemperature:  return Measured;
                 case EThermalDebugChannel::MaterialType:         return MaterialType;
+                case EThermalDebugChannel::ReflectedTemperature: return ReflectedTemperature;
                 case EThermalDebugChannel::ApparentTemperature:
                 default:                                         return Temperature;
             }
@@ -174,6 +180,7 @@ namespace
 //     debug_sky_view_factor        0       (no surface)
 //     debug_apparent_minus_surface NaN     (no surface to take a difference against)
 //     debug_material_type          0       (unchanged — the id pass clears to 0)
+//     debug_reflected_env_temp     NaN     (no surface to reflect anything)
 //     raw / debug_measured_temp    T_sky   (Frame.Env.SkyTemperatureInband_C —
 //                                           the 8-14 µm sky since ADR-0031, because this is
 //                                           what the CAMERA sees, not what the balance uses)
@@ -204,7 +211,9 @@ bool DecodeFrame(const RS::Thermal::FFrameInput& In, FThermalPicture& P, FFrameM
     RS::RecycledArrays::TakeInto(P.Eps, PixelCount);
     RS::RecycledArrays::TakeInto(P.T_surface, PixelCount);
     RS::RecycledArrays::TakeInto(P.SkyView, PixelCount);
-    RS::Thermal::DecodeMaterialPassPicture(RGBA, P.Eps, P.T_surface, P.SkyView, Memory.Background);
+    const bool bShine = In.Settings.ShineStrength > 0.0f;
+    if (bShine) { RS::RecycledArrays::TakeInto(P.Reflected, PixelCount); }
+    RS::Thermal::DecodeMaterialPassPicture(RGBA, P.Eps, P.T_surface, P.SkyView, Memory.Background, bShine ? &P.Reflected : nullptr);
 
     // ADR-0023: decode the gated material-id pass. In that pass the thermal side floods
     // emissive with its MaterialTypeId (bEmitMaterialId=1 in the values table), so every channel carries
@@ -227,6 +236,43 @@ bool DecodeFrame(const RS::Thermal::FFrameInput& In, FThermalPicture& P, FFrameM
 // Stefan-Boltzmann radiance balance into the clean P.Temperature, then the detector stack
 // (MTF, FPN, NETD, dead pixels) into the P.Measured copy only (RS ADR-0048 decision 13).
 
+/** Whether bExportAllDebugChannels writes a channel: the reflected temperature only while surfaces mirror, so a recording
+ *  with FThermalConfig::ShineStrength 0 has the files it had before RS ADR-0060; an output of its own always writes it. */
+bool InDebugDump(const FThermalFrameSettings& Frame, EThermalDebugChannel Channel)
+{
+    return Channel != EThermalDebugChannel::ReflectedTemperature || Frame.ShineStrength > 0.0f;
+}
+
+FThermalRadianceModel RadianceModelOf(const FThermalFrameSettings& Frame)
+{
+    FThermalRadianceModel Radiance;
+    if (Frame.SpectralMode == EThermalSpectralMode::RBand)
+    {
+        Radiance.InitRBand(Frame.BandLowMicrons, Frame.BandHighMicrons);
+    }
+    else
+    {
+        Radiance.InitRGrey();
+    }
+    return Radiance;
+}
+
+/** The frame's sky by tilt (ADR-0032), from its captured environment. */
+RS::Thermal::FSkyTiltTable SkyTiltOf(const FThermalFrameSettings& Frame)
+{
+    return RS::Thermal::BuildSkyTiltTable(
+        Frame.Env.SkyInbandTotalEmissivityLBL,
+        Frame.Env.SkyInbandClearEmissivity,
+        Frame.Env.CloudFractionEffective,
+        Frame.Env.AirTemperature_C);
+}
+
+/** A sky of this in-band window emissivity, in the radiance model's units. */
+float SkyEndpointOf(const FThermalRadianceModel& Radiance, const FThermalFrameSettings& Frame, float WindowEmissivity)
+{
+    return Radiance.EnvEndpoint(RS::Thermal::SkyTemperatureInbandFromEmissivity(WindowEmissivity, Frame.Env.AirTemperature_C));
+}
+
 void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raster, FThermalPicture& P, FFrameMemory& Memory,
     RS::Thermal::FSkyTiltTable& SkyTilt)
 {
@@ -244,15 +290,7 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     // (P.Temperature, no detector effects) + a valid mask; the DetectorStack
     // then runs as a whole-image pass into P.Measured (the measured_temp
     // channel). MTF needs neighbours, so it cannot live in the per-pixel loop.
-    FThermalRadianceModel Radiance;
-    if (Frame.SpectralMode == EThermalSpectralMode::RBand)
-    {
-        Radiance.InitRBand(Frame.BandLowMicrons, Frame.BandHighMicrons);
-    }
-    else
-    {
-        Radiance.InitRGrey();
-    }
+    const FThermalRadianceModel Radiance = RadianceModelOf(Frame);
 
     // Resolve the frame's detector settings into the stack. Dead-pixel stuck value
     // is resolved here (the struct stays UE-Config-free so it g++-compiles offline).
@@ -310,8 +348,9 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     // sky ITS OWN TILT sees, recovered from the same F_sky channel, and the `(1 − F_sky)` partner
     // is the GROUND rather than the air. What ADR-0031 left as a DEBT here — "right only for a
     // HORIZONTAL DIFFUSE reflector", a vertical surface ~28-39 K too cold — is what the table
-    // below pays. SPECULAR is still deferred (decision 4): the reflected direction needs the
-    // normal's AZIMUTH and no channel carries it.
+    // below pays. A SMOOTH surface's mirrored direction needs the normal's azimuth, which no channel
+    // carries: the thermal pass works its reflected radiance out itself and the pixel carries that
+    // (ADR-0060, FThermalConfig::ShineStrength).
     //
     // TODO(test): NO UNIT TEST GUARDS THIS LINE. The automation suite's
     // `Sky.Inband.ApparentTemperatureError` proves the SIZE of the change by running the same
@@ -336,11 +375,7 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     // an invalid table, and the code below falls back to the single hemispherical endpoint, i.e.
     // to ADR-0031 exactly. That is the honest degenerate: with no resolve there is no eps_s and
     // therefore no angular law to apply.
-    SkyTilt = RS::Thermal::BuildSkyTiltTable(
-        Frame.Env.SkyInbandTotalEmissivityLBL,
-        Frame.Env.SkyInbandClearEmissivity,
-        Frame.Env.CloudFractionEffective,
-        Frame.Env.AirTemperature_C);
+    SkyTilt = SkyTiltOf(Frame);
     const bool bHaveTiltTable = SkyTilt.IsValid();
 
     // The table in the RADIANCE MODEL's own units, resolved once here rather than per pixel.
@@ -359,9 +394,7 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     Setup.FallbackSkyView = FMath::Clamp(Frame.Env.SkyOpenness, 0.0f, 1.0f);
     for (int32 j = 0; j < RS::Thermal::TiltTableEntries; ++j)
     {
-        Setup.SkyEndpointByTilt[j] = Radiance.EnvEndpoint(
-            RS::Thermal::SkyTemperatureInbandFromEmissivity(
-                SkyTilt.WindowEmissivity[j], Frame.Env.AirTemperature_C));
+        Setup.SkyEndpointByTilt[j] = SkyEndpointOf(Radiance, Frame, SkyTilt.WindowEmissivity[j]);
     }
 
     // ADR-0032 decision 2. The `(1 − F_sky)` partner is the GROUND the surface faces, not the air
@@ -375,10 +408,19 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     // a surface, and the render is the one that is right.
     Setup.GroundEndpoint = Radiance.EnvEndpoint(Frame.GroundTemperature_C);
 
+    // ADR-0060: what the thermal pass measured a mirroring pixel's reflected radiance between (ResolveShine).
+    Setup.ReflectedCold = Frame.ReflectedCold;
+    Setup.ReflectedWarm = Frame.ReflectedWarm;
+    const bool bWantsReflected = (Frame.bExportAllDebugChannels && InDebugDump(Frame, EThermalDebugChannel::ReflectedTemperature))
+        || Frame.Outputs.ContainsByPredicate([](const FThermalOutputConfig& O)
+            { return O.IsValid() && O.DebugChannel == EThermalDebugChannel::ReflectedTemperature; });
+    if (bWantsReflected) { RS::RecycledArrays::TakeInto(P.ReflectedTemperature, PixelCount); }
+
     // The per-pixel balance (background, no data, or a surface): RS::Thermal::TemperatureFieldPixel.
     RS::Thermal::TemperatureFieldPixels(Setup, RS::Thermal::FTemperatureFieldArrays{
         P.T_surface, P.Eps, P.SkyView, Memory.Background,
-        P.Temperature, P.ApparentMinusSurface, Memory.Valid});
+        P.Temperature, P.ApparentMinusSurface, Memory.Valid,
+        P.Reflected.Num() == PixelCount ? &P.Reflected : nullptr, bWantsReflected ? &P.ReflectedTemperature : nullptr});
 
     // DetectorStack (Plan 2 Slice 2): measured_temp = clean apparent-T + the ordered
     // hardware stages (MTF → gain/offset → NETD → dead pixels). When no stage is
@@ -436,6 +478,66 @@ void DetectTemperatureRange(const TArray<float>& Temperature, FFrameResult& Resu
     Result.MinTemperature = DetectedMin;
     Result.MaxTemperature = DetectedMax;
 }
+
+/** What ResolveShine works out from the frame's copy: every place, and the two ends. False: no resolved sky. */
+bool ResolveSurroundings(const FThermalFrameSettings& Frame, RS::Thermal::Branch::FShineValues& Out)
+{
+    const RS::Thermal::FSkyTiltTable Tilt = SkyTiltOf(Frame);
+    if (!Tilt.IsValid()) { return false; }
+
+    const FThermalRadianceModel Radiance = RadianceModelOf(Frame);
+    const RS::Thermal::FSkyDirectionTable Direction = RS::Thermal::BuildSkyDirectionTable(Frame.Env.SkyInbandTotalEmissivityLBL,
+        Frame.Env.SkyInbandClearEmissivity, Frame.Env.CloudFractionEffective, Frame.Env.AirTemperature_C);
+    Out.Ground = Radiance.EnvEndpoint(Frame.GroundTemperature_C);
+    // The two ends: over everything a pixel can reflect, so no place falls outside 0..1. Mostly the zenith and the warmer of
+    // the ground and the air; a frozen ground under a warm cloud, or an indoor ceiling, may be an end too.
+    float Cold = FMath::Min(Out.Ground, Radiance.EnvEndpoint(Frame.Env.AirTemperature_C));
+    float Warm = FMath::Max(Out.Ground, Radiance.EnvEndpoint(Frame.Env.AirTemperature_C));
+    auto Fill = [&Radiance, &Frame, &Cold, &Warm](const float* Emissivity, float* Endpoint, int32 Num)
+    {
+        for (int32 j = 0; j < Num; ++j)
+        {
+            Endpoint[j] = SkyEndpointOf(Radiance, Frame, Emissivity[j]);
+            Cold = FMath::Min(Cold, Endpoint[j]);
+            Warm = FMath::Max(Warm, Endpoint[j]);
+        }
+    };
+    Fill(Tilt.WindowEmissivity, Out.SkyByTilt, RS::Thermal::TiltTableEntries);
+    Fill(Direction.WindowEmissivity, Out.SkyByDirection, RS::Thermal::SkyDirectionEntries);
+    if (!FMath::IsFinite(Cold) || !FMath::IsFinite(Warm) || !(Warm > 0.0f)) { return false; }
+
+    // One temperature all round (an indoor room at its air's): a span of nothing would divide by 0.
+    const float Span = FMath::Max(Warm - Cold, 1.0e-6f * Warm);
+    auto Place = [Cold, Span](float& Value) { Value = FMath::Clamp((Value - Cold) / Span, 0.0f, 1.0f); };
+    Place(Out.Ground);
+    for (float& Value : Out.SkyByTilt) { Place(Value); }
+    for (float& Value : Out.SkyByDirection) { Place(Value); }
+    Out.ReflectedCold = Cold;
+    Out.ReflectedWarm = Cold + Span;
+    return true;
+}
+}
+
+bool RS::Thermal::ResolveShine(FThermalFrameSettings& Frame, float Strength, Branch::FShineValues& Out)
+{
+    Frame.ShineStrength = Frame.ReflectedCold = Frame.ReflectedWarm = 0.0f;
+    if (!FMath::IsFinite(Strength) || !(Strength > 0.0f)) { Out.Strength = 0.0f; return true; }
+
+    // About 1 ms of the game thread, so only when something it reads has changed since the last capture.
+    const float From[] = { Frame.Env.SkyInbandTotalEmissivityLBL, Frame.Env.SkyInbandClearEmissivity,
+        Frame.Env.CloudFractionEffective, Frame.Env.AirTemperature_C, Frame.GroundTemperature_C,
+        (float)Frame.SpectralMode, Frame.BandLowMicrons, Frame.BandHighMicrons };
+    static_assert(sizeof(From) == sizeof(Out.From));
+    if (!(Out.ReflectedWarm > 0.0f) || FMemory::Memcmp(From, Out.From, sizeof(From)) != 0)
+    {
+        if (!ResolveSurroundings(Frame, Out)) { Out = Branch::FShineValues(); return false; }
+        FMemory::Memcpy(Out.From, From, sizeof(From));
+    }
+    Out.Strength = FMath::Min(Strength, 1.0f);
+    Frame.ShineStrength = Out.Strength;
+    Frame.ReflectedCold = Out.ReflectedCold;
+    Frame.ReflectedWarm = Out.ReflectedWarm;
+    return true;
 }
 
 // ============================================================================
@@ -463,6 +565,7 @@ void RS::Thermal::GetDisplayRange(EThermalDebugChannel Channel, const TArray<flo
             OutMin = 0.0f; OutMax = (float)(Frame.NumMaterialTypes + RS::MaterialTypeId::FirstType); return;   // 0..Types+2, not a Display quantity
         case EThermalDebugChannel::SurfaceTemperature:                                             // temperature channels →
         case EThermalDebugChannel::MeasuredTemperature:                                            //   Display leg (rung b):
+        case EThermalDebugChannel::ReflectedTemperature:
         case EThermalDebugChannel::ApparentTemperature:                                            //   Manual window or AGC.
         default:                                         break;
     }
@@ -782,9 +885,11 @@ void AddOutputs(const FThermalFrameSettings& Frame, FThermalEncoder& Encoder)
         EThermalDebugChannel::HeatingRate,
         EThermalDebugChannel::MeasuredTemperature,   // Plan 2 Slice 2 — measured_temp
         EThermalDebugChannel::MaterialType,          // ADR-0023 — material_type (categorical GT mask)
+        EThermalDebugChannel::ReflectedTemperature,  // ADR-0060 — reflected_env_temp, while surfaces mirror
     };
     for (EThermalDebugChannel Ch : AllDebugChannels)
     {
+        if (!InDebugDump(Frame, Ch)) { continue; }
         const FString DebugSub = FString::Printf(TEXT("debug_%s"), *FThermalOutputConfig::GetDebugChannelLabel(Ch));
 
         // EXR: raw float field, deterministic, what test.py asserts against.

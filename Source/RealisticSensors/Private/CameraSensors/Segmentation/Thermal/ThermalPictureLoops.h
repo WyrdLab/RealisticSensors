@@ -40,6 +40,10 @@ namespace RS::Thermal
 
         /** The sky-view factor of a pixel past the end of the sky-view array: the environment's openness in [0, 1]. */
         float FallbackSkyView = 0.0f;
+
+        /** What a mirroring pixel's place 0 and 1 stand for, in the radiance model's units (RS ADR-0060). */
+        float ReflectedCold = 0.0f;
+        float ReflectedWarm = 0.0f;
     };
 
     /** The arrays of one picture's radiance balance. The outputs are sized by the caller to T_surface.Num(). */
@@ -60,6 +64,12 @@ namespace RS::Thermal
         TArray<float>& ApparentMinusSurface;
         /** Out: whether the pixel carries thermal data (the detector stack's valid mask). */
         TArray<bool>& Valid;
+
+        /** The reflected radiance's place between the setup's ReflectedCold and ReflectedWarm; NaN at a pixel that does not
+         *  mirror. Null: no pixel does. */
+        const TArray<float>* Reflected = nullptr;
+        /** Out, when not null: the temperature of the reflected radiance, deg C (NaN where there is no surface). */
+        TArray<float>* ReflectedTemperature = nullptr;
     };
 
     /**
@@ -110,10 +120,12 @@ namespace RS::Thermal
      * @param OutT_surface   Out, sized here: surface temperature, deg C (NaN on background).
      * @param OutSkyView     Out, sized here: sky-view factor.
      * @param OutBackground  Out, sized here: true where the pass drew no geometry.
+     * @param OutReflected   Out when not null, sized here: a mirroring pixel's reflected radiance, as
+     *                       FDecodedPixel::Reflected (NaN at any other).
      */
     REALISTICSENSORS_API void DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TArray<float>& OutEps,
                                                         TArray<float>& OutT_surface, TArray<float>& OutSkyView,
-                                                        TArray<bool>& OutBackground);
+                                                        TArray<bool>& OutBackground, TArray<float>* OutReflected = nullptr);
 
     /**
      * Decode the material-id pass over the whole picture (RS::MaterialTypeId::DecodeIdSample of R at every pixel).

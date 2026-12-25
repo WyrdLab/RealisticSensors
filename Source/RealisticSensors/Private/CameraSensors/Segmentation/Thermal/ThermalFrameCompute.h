@@ -10,6 +10,7 @@
 #include "CameraSensors/Segmentation/ThermalSensor.h"   // FThermalFrameSettings: the frame's capture-time copy
 #include "Core/SensorAsyncReadback.h"
 #include "Math/RandomStream.h"
+#include "Thermal/ThermalBranchTable.h"   // Branch::FShineValues
 #include "Thermal/ThermalSky.h"
 #include "Thermal/ThermalStageTiming.h"
 
@@ -95,6 +96,22 @@ namespace RS::Thermal
      */
     REALISTICSENSORS_API FSensorFrameOutput ComputeFrame(FFrameInput&& In);
 
+    /**
+     * What mirroring surfaces reflect in one picture (RS ADR-0060), from the frame's own copy: the ground, the sky by tilt and
+     * the sky by direction, each as a radiance's place between the coldest and the warmest of them. One function of the copy
+     * the frame's computing reads, called when the copy is made, so what the thermal pass draws with and what the picture is
+     * decoded with cannot come from two moments.
+     * Test: RealisticSensors.Thermal.Shine.SurroundingsAreTheCaptures.
+     * @param Frame     The frame's copy, its environment and ground filled in; its ShineStrength, ReflectedCold and
+     *                  ReflectedWarm are set here (all 0 when no surface mirrors).
+     * @param Strength  FThermalConfig::ShineStrength; clamped to 0..1, not finite reads 0.
+     * @param Out       In: the sensor's last ones, kept while what they were worked out from is unchanged. Out: the values
+     *                  for the thermal pass's scene line; Strength 0 when no surface mirrors.
+     * @return False when the strength is above 0 and the environment has no resolved sky: nothing says what a mirror would
+     *         show, so none does.
+     */
+    REALISTICSENSORS_API bool ResolveShine(FThermalFrameSettings& Frame, float Strength, Branch::FShineValues& Out);
+
     // ---- The steps the automation tests also call ----------------------------------------------------------------
 
     /**
@@ -111,8 +128,8 @@ namespace RS::Thermal
         TArray<float>& OutEps, TArray<float>& OutT_surface, TArray<float>& OutSkyView, TArray<bool>& OutBackground);
 
     /**
-     * The display range of a channel's 8-bit, 16-bit and colorized outputs. Temperature channels use the frame's display
-     * window (Manual, or AGC on the channel's own field); Emissivity and SkyViewFactor are 0..1, ApparentMinusSurface
+     * The display range of a channel's 8-bit, 16-bit and colorized outputs. Temperature channels, the reflected one too, use the
+     * frame's display window (Manual, or AGC on the channel's own field); Emissivity and SkyViewFactor are 0..1, ApparentMinusSurface
      * -5..+5 deg C, HeatingRate -2..+2 deg C per simulated minute, MaterialType 0 to the library's types + 2.
      * @param Channel  The channel.
      * @param Field    Its picture (read under AGC alone).

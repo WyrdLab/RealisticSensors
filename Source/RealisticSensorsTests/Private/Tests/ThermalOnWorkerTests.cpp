@@ -70,7 +70,7 @@ namespace ThermalOnWorker
     TArray<FThermalOutputConfig> EveryOutput(bool bMaterialType)
     {
         TArray<FThermalOutputConfig> Out;
-        for (int32 c = 0; c <= static_cast<int32>(EThermalDebugChannel::MaterialType); ++c)
+        for (int32 c = 0; c <= static_cast<int32>(EThermalDebugChannel::ReflectedTemperature); ++c)
         {
             const EThermalDebugChannel Channel = static_cast<EThermalDebugChannel>(c);
             if (Channel == EThermalDebugChannel::MaterialType && !bMaterialType) { continue; }
@@ -87,7 +87,7 @@ namespace ThermalOnWorker
     struct FMaterialKit
     {
         using FSensor = UTestQueuedThermalSensor;
-        static constexpr int32 LdrArrays = 10, HdrArrays = 9, FloatArrays = 8;
+        static constexpr int32 LdrArrays = 11, HdrArrays = 10, FloatArrays = 9;
         static const TCHAR* Name() { return TEXT("ThermalMaterial"); }
         static const TCHAR* NoCopyError() { return TEXT("frame 1 has no capture-time settings and environment; not exported"); }
 
@@ -120,7 +120,7 @@ namespace ThermalOnWorker
     struct FStencilKit
     {
         using FSensor = UTestQueuedThermalSensor;
-        static constexpr int32 LdrArrays = 9, HdrArrays = 8, FloatArrays = 7;
+        static constexpr int32 LdrArrays = 10, HdrArrays = 9, FloatArrays = 8;
         static const TCHAR* Name() { return TEXT("ThermalStencil"); }
         static const TCHAR* NoCopyError() { return FMaterialKit::NoCopyError(); }
 

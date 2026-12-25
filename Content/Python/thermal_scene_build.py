@@ -149,7 +149,7 @@ SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "#endif\n"
              "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, HistoryTex, Column, Row,\n"
              "                                   WorldPos, ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR, OwnColour,\n"
-             "                                   ColourMean);\n"
+             "                                   ColourMean, OwnRoughness, Parameters.CameraVector);\n"
              "#if MATERIALBLENDING_TRANSLUCENT\n"
              "    RsPixel *= 1.00006103515625;\n"
              "#endif\n"
@@ -343,6 +343,10 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     colour = optional(fn_input(fn, "OwnBaseColor", unreal.FunctionInputType.FUNCTION_INPUT_VECTOR3, 1, 1200),
                       (-1.0, -1.0, -1.0))
     mean = optional(fn_input(fn, "ColourMean", unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, 2, 1300), -1.0)
+    # The material's own Roughness, for how far it mirrors (RS ADR-0060); unwired reads below 0: it mirrors nothing.
+    # NOTE: the way to the camera is no input: Parameters.CameraVector in SIDE_CODE is the unit vector toward it, right
+    # in an orthographic view too.
+    roughness = optional(fn_input(fn, "OwnRoughness", unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, 3, 1500), -1.0)
     row = fn_expr(fn, unreal.MaterialExpressionScalarParameter, -1200, 150)
     row.set_editor_property("parameter_name", "ThermalRow")
     row.set_editor_property("default_value", 0.0)
@@ -384,12 +388,13 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
     pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "HistoryTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
-            "TexR", "OwnColour", "ColourMean")
+            "TexR", "OwnColour", "ColourMean", "OwnRoughness")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
                      (t_history, "HistoryTex"), (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
-                     (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean")):
+                     (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean"),
+                     (roughness, "OwnRoughness")):
         wire(src, side, pin)
     wire(t_sample, side, "TexR", "R")
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
@@ -399,8 +404,8 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 18:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 18" % nodes)
+    if nodes != 19:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 19" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 

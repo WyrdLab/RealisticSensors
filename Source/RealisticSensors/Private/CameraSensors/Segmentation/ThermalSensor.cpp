@@ -4772,6 +4772,15 @@ void UThermalSensor::PrepareCapture(const FSensorTimingInfo& TimingInfo)
         {
             Captured.StencilTable = RefreshStencilTable();
         }
+        // ADR-0060: from this very copy, so the pass draws with the surroundings the frame is decoded with.
+        const bool bMaterial = Captured.SourceMode == EThermalSourceMode::Material;
+        if (!RS::Thermal::ResolveShine(Captured, bMaterial ? Config.ShineStrength : 0.0f, BranchShine) && !bSaidNoSkyToMirror)
+        {
+            bSaidNoSkyToMirror = true;
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: ShineStrength is %.2f, but the environment here has no resolved sky, so no ")
+                TEXT("surface mirrors (ADR-0060). Give the world a climate."), *GetName(), Config.ShineStrength);
+        }
         // The render set is not known yet — the resolve walk runs inside CapturePasses, which
         // the base calls right after this. `CapturePasses` writes it into this same copy afterwards.
     });
@@ -5678,6 +5687,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     TMap<const UMaterial*, TArray<EMaterialProperty>> UnfedPins;      // switched pins the switch does not feed
     TMap<const UMaterial*, FString> LandscapeDirectReads;              // a landscape material's direct collection read
     TMap<const UMaterial*, bool> TakesOwnColour;                       // asked only while the absorption detail is on
+    TMap<const UMaterial*, bool> TakesOwnRoughness;                    // asked only while the shine is on
 #endif
     // A left-out component is off the drawn list (BranchDrawn), so on the capture's hidden list (BranchHidden), and on
     // the left-out list with its material and why
@@ -6030,6 +6040,12 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                                 && !RS::Thermal::IsLightLikeMaterial(*SlotMat))
                             {
                                 TakesOwnColour.Add(BaseMat, RS::Thermal::Branch::SideTakesOwnColour(*BaseMat));
+                            }
+                            // Likewise one edited before its thermal side took its roughness mirrors nothing (ADR-0060).
+                            if (bDrawable && Config.ShineStrength > 0.0f && !TakesOwnRoughness.Contains(BaseMat)
+                                && !RS::Thermal::IsLightLikeMaterial(*SlotMat))
+                            {
+                                TakesOwnRoughness.Add(BaseMat, RS::Thermal::Branch::SideTakesOwnRoughness(*BaseMat));
                             }
                         }
 #else
@@ -6587,26 +6603,29 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 TEXT("clears the flag."), *GetName(), *Pair.Key->GetPathName(), *Joined);
         }
     }
-    TArray<FString> WithoutColour;
-    for (const TPair<const UMaterial*, bool>& Pair : TakesOwnColour)
+    // NOTE: a cooked build carries no graph to ask, so a packaged game says neither of these.
+    auto SayUnwired = [this](const TMap<const UMaterial*, bool>& Takes, const TCHAR* Key, const TCHAR* Effect, const TCHAR* Own)
     {
-        const FString Path = Pair.Key->GetPathName();
-        if (Pair.Value || BranchReported.Contains(TEXT("owncolour:") + Path)) { continue; }
-        BranchReported.Add(TEXT("owncolour:") + Path);
-        WithoutColour.Add(Path);
-    }
-    if (WithoutColour.Num() > 0)
-    {
-        // NOTE: a cooked build carries no graph to ask, so a packaged game does not say this.
-        WithoutColour.Sort();
-        const int32 Count = WithoutColour.Num();
-        WithoutColour.SetNum(FMath::Min(Count, 8));
+        TArray<FString> Without;
+        for (const TPair<const UMaterial*, bool>& Pair : Takes)
+        {
+            const FString Path = Pair.Key->GetPathName();
+            if (Pair.Value || BranchReported.Contains(Key + Path)) { continue; }
+            BranchReported.Add(Key + Path);
+            Without.Add(Path);
+        }
+        if (Without.Num() == 0) { return; }
+        Without.Sort();
+        const int32 Count = Without.Num();
+        Without.SetNum(FMath::Min(Count, 8));
         UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor[material] %s: the absorption detail is on, and %d material(s) were prepared before their ")
-            TEXT("thermal side took their own colour: they are drawn without it. Run the scene tool ")
-            TEXT("(Content/Python/thermal_scene_prepare.py) again. The first ones: %s"), *GetName(), Count,
-            *FString::Join(WithoutColour, TEXT(", ")));
-    }
+            TEXT("ThermalSensor[material] %s: %s is on, and %d material(s) were prepared before their ")
+            TEXT("thermal side took their own %s: they are drawn without it. Run the scene tool ")
+            TEXT("(Content/Python/thermal_scene_prepare.py) again. The first ones: %s"), *GetName(), Effect, Count, Own,
+            *FString::Join(Without, TEXT(", ")));
+    };
+    SayUnwired(TakesOwnColour, TEXT("owncolour:"), TEXT("the absorption detail"), TEXT("colour"));
+    SayUnwired(TakesOwnRoughness, TEXT("ownroughness:"), TEXT("the shine"), TEXT("roughness"));
 #endif
     // A table saved before AbsorptionDetail existed reads 1 for every type (ADR-0058).
     auto SayMisleading = [this](const UObject* Table, const TArray<FString>& Names)
@@ -6874,6 +6893,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     // The scene line: the sun's values, read back from the collection they were just written to, and the
     // terrain's values of this capture (CaptureBranchPass).
     FSceneValues Scene = BranchLand;
+    Scene.Shine = BranchShine;
     Scene.EmitMaterialId = EmitMaterialId;
     if (UMaterialParameterCollectionInstance* MPCI =
             (World && Config.ThermalSceneMPC) ? World->GetParameterCollectionInstance(Config.ThermalSceneMPC) : nullptr)
@@ -7654,6 +7674,9 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
         // Config field: without the sun's shadow map, or without the atlas, the shadows of the instant are drawn.
         ThermalObj->SetBoolField(TEXT("shadow_memory"),
             CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasAtlasFor(*GetWorld()));
+        // ADR-0060: smooth surfaces mirror, at the strength ResolveShine uses. Written always, 0 = off.
+        ThermalObj->SetNumberField(TEXT("shine_strength"),
+            FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f);
     }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);
@@ -7757,7 +7780,9 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
     //     eps_w   = lerp of this table at β = acos(cos β), 5° cells
     //     T_sky   = B⁻¹(eps_w·B(air_temp_c))                 [8-14 µm band Planck]
     //     L       = eps·B(T_surf) + (1−eps)·[F·B(T_sky) + (1−F)·B(t_ground_reflected_c)]
-    // which is exactly what S13's `_closure` predictor does. The table is on the wire rather
+    // which is exactly what S13's `_closure` predictor does. A mirroring pixel (ADR-0060) has no sky view (NaN):
+    // there L = eps·B(T_surf) + (1−eps)·B(debug_reflected_env_temp), which holds at every other pixel too, but for a matt
+    // one of emissivity 0.99 or more: it reads T_surf (FThermalRadianceModel::Evaluate). The table is on the wire rather
     // than the two angular coefficients because the integral behind it is not a closed form,
     // and a consumer re-deriving it would be re-implementing the physics rather than reading it.
     {

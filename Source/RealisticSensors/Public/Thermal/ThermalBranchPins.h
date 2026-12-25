@@ -128,6 +128,15 @@ namespace RS::Thermal::Branch
     REALISTICSENSORS_API bool SideTakesOwnColour(const UMaterial& Material);
 
     /**
+     * Whether a material's MF_ThermalSide call takes the material's own Roughness (its OwnRoughness input is wired), for how
+     * far a surface mirrors (RS ADR-0060). A material the scene tool edited before that input was there does not, and
+     * mirrors nothing.
+     * @param Material  The base material.
+     * @return True when it has such a call, wired.
+     */
+    REALISTICSENSORS_API bool SideTakesOwnRoughness(const UMaterial& Material);
+
+    /**
      * The mean linear luminance (Rec. 709 weights) of a baked colour picture over the texels a cut-out leaves.
      * @param Colours    The colour picture.
      * @param bLinear    Whether it is stored linear; else sRGB.
@@ -314,6 +323,16 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static FString WireOwnColourToSide(UMaterial* Material, bool& OutWired);
+
+    /**
+     * WireOwnColourToSide for the material's own Roughness: the output that feeds its MF_SensorSwitch call's OwnRoughness
+     * goes into its MF_ThermalSide call's OwnRoughness input (RS ADR-0060).
+     * @param Material  The base material; it must carry both calls, the switch's OwnRoughness wired (edit it first).
+     * @param OutWired  True when the wire was made now.
+     * @return Empty when it is wired; else why not (nothing is changed then).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static FString WireOwnRoughnessToSide(UMaterial* Material, bool& OutWired);
 
     /**
      * The mean linear luminance (Rec. 709 weights) of a material's or an instance's own BaseColor over one tile of its

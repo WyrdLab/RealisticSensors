@@ -159,6 +159,8 @@ leans away from straight up.
    capture pass or a channel repack carrying the world normal, then `ε_s(θ_r)` per pixel from the
    angular equation with `θ_r` clamped at 80°. Bare, polished metal is the case that wants it;
    weathered metal (ε ≈ 0.5) is well served by the diffuse model.
+   *(2026-12-25: built, by ADR-0060, in a third way: the thermal pass works the reflection out itself and channel B
+   carries its radiance on a mirroring pixel. Off by default.)*
 5. **Wire:** `thermal_stats` gains `sky_inband_tilt_table` (the 19 `ε_w(β)` values),
    `sky_inband_tilt_c` (the same 19 rows as reflected sky TEMPERATURES, °C),
    `sky_inband_tilt_step_deg`, `t_ground_reflected_c` and `t_ground_is_landscape`, plus I018's

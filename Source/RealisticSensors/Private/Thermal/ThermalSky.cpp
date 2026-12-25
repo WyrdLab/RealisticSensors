@@ -474,6 +474,25 @@ RS::Thermal::FSkyTiltTable RS::Thermal::BuildSkyTiltTable(float TotalEmissivityL
     return T;
 }
 
+RS::Thermal::FSkyDirectionTable RS::Thermal::BuildSkyDirectionTable(float TotalEmissivityLBL, float ClearWindowEmissivity,
+                                                                    float CloudCover, float AirTemperature_C)
+{
+    // BuildSkyTiltTable's rule with one direction in place of a tilted surface's half sky: the same level, the same
+    // ceiling, the same cloud on the clear part.
+    FSkyDirectionTable T;
+    const float Es      = Finite(TotalEmissivityLBL, 1.0f);
+    const float EwClear = FMath::Max(KINDA_SMALL_NUMBER, Finite(ClearWindowEmissivity, 1.0f));
+    const float Ceiling = FMath::Max(1.0f, EwClear);
+    const float Shape0  = TiltSkyPartShape(Es, 0.0f);
+    for (int32 j = 0; j < SkyDirectionEntries; ++j)
+    {
+        const float SinElevation = FMath::Sin(FMath::DegreesToRadians(float(j) * SkyDirectionStepDeg));
+        const float Ratio = (Shape0 > KINDA_SMALL_NUMBER) ? SkyAngularEmissivity(Es, SinElevation) / Shape0 : 1.0f;
+        T.WindowEmissivity[j] = ApplyCloudCoverInband(FMath::Min(EwClear * Ratio, Ceiling), CloudCover, AirTemperature_C);
+    }
+    return T;
+}
+
 float RS::Thermal::FixedClearSkyTotalEmissivityLBL(float ClearSkyTemperature_C,
                                                     float ReferenceAirTemperature_C)
 {

@@ -15,8 +15,10 @@
 //   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal; Quit"
 
+#include "Interfaces/IPluginManager.h"
 #include "Math/Float16.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "Thermal/ThermalPixelDecode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -142,6 +144,60 @@ bool FRSThermalPixelDecodeBelowZeroTest::RunTest(const FString& Parameters)
         const RS::Thermal::FDecodedPixel D = Decode(0.95f, 0.0f, 0.7f);
         TestEqual(TEXT("an old-layout pixel cut at 0 reads 0"), D.T_C, 0.0f, 0.0f);
         TestEqual(TEXT("an old-layout pixel: F_sky passes through"), D.FSky, 0.7f, 0.001f);
+    }
+    return true;
+}
+
+// A mirroring pixel (RS ADR-0060): B carries the reflected radiance's place in 4..8 (T >= 0) or 8..16 (T < 0).
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalPixelDecodeMirrorTest,
+    "RealisticSensors.Thermal.PixelDecode.Mirror",
+    TestFlags)
+bool FRSThermalPixelDecodeMirrorTest::RunTest(const FString& Parameters)
+{
+    // RsThermalEncodeMirrorPixel, held to its text below, through the 16-bit float the render target holds; Fog is what a
+    // see-through surface's colour is multiplied by on its way out (Content/Python/thermal_scene_build.py).
+    constexpr float Step = 0.0009765625f;
+    const auto Through = [](const float T, const float Place, const float Fog = 1.0f)
+    {
+        const float X = FMath::Clamp(Place, Step, 1.0f - Step);
+        return RS::Thermal::DecodeMaterialPassPixel(FLinearColor(FFloat16(0.6f * Fog).GetFloat(),
+            FFloat16(FMath::Abs(T) * Fog).GetFloat(), FFloat16((T < 0.0f ? 8.0f + 8.0f * X : 4.0f + 4.0f * X) * Fog).GetFloat(), 1.0f));
+    };
+    int32 Wrong = 0;
+    float Worst = 0.0f;
+    for (const float T : { -45.0f, -0.01f, 0.0f, 0.01f, 21.5f, 80.0f })
+    {
+        for (const float Fog : { 1.0f, 1.00006103515625f, 0.9999f })
+        {
+            for (int32 i = 0; i <= 4096; ++i)
+            {
+                const float Place = static_cast<float>(i) / 4096.0f;
+                const RS::Thermal::FDecodedPixel D = Through(T, Place, Fog);
+                Wrong += D.bBackground || !FMath::IsNaN(D.FSky) || FMath::Abs(D.T_C - T) > 0.07f || (T < 0.0f) != (D.T_C < 0.0f)
+                    || FMath::Abs(D.Eps - 0.6f) > 0.001f ? 1 : 0;
+                Worst = FMath::Max(Worst, FMath::Abs(D.Reflected - Place));
+            }
+        }
+    }
+    TestEqual(TEXT("every place, on both sides of 0 C and through the fog factor: a mirroring surface, its temperature's sign kept"), Wrong, 0);
+    TestTrue(*FString::Printf(TEXT("the place to two steps of 1/1024 (worst %.5f)"), Worst), Worst < 2.0f * Step);
+
+    // The other layouts read no place, up to the top of theirs.
+    for (const float B : { 0.0f, 0.5f, 1.0f, 2.0f, 2.5f, 3.0f })
+    {
+        TestTrue(*FString::Printf(TEXT("B = %.1f is a sky view"), B),
+            FMath::IsNaN(RS::Thermal::DecodeMaterialPassPixel(FLinearColor(0.6f, 5.0f, B, 1.0f)).Reflected));
+    }
+
+    const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("RealisticSensors"));
+    FString Shader;
+    TestTrue(TEXT("ThermalPixelEncode.ush was read"), Plugin.IsValid()
+        && FFileHelper::LoadFileToString(Shader, *(Plugin->GetBaseDir() / TEXT("Shaders/Private/ThermalPixelEncode.ush"))));
+    for (const TCHAR* Want : { TEXT("const float Step = 0.0009765625;"), TEXT("clamp(Reflected, Step, 1.0 - Step)"),
+                               TEXT("T_C < 0.0 ? 8.0 + 8.0 * X : 4.0 + 4.0 * X") })
+    {
+        TestTrue(*FString::Printf(TEXT("the shader says '%s'"), Want), Shader.Contains(Want, ESearchCase::CaseSensitive));
     }
     return true;
 }

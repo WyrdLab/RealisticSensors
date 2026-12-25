@@ -34,6 +34,7 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
 {
     const int32 i = Index;
     const float T_surface = Arrays.T_surface[i];
+    if (Arrays.ReflectedTemperature) { (*Arrays.ReflectedTemperature)[i] = std::numeric_limits<float>::quiet_NaN(); }
 
     if (Arrays.Background.Num() == Arrays.T_surface.Num() && Arrays.Background[i])
     {
@@ -84,12 +85,26 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
     // version — exact wherever the effective openness is 1, which is every outdoor stage and
     // all of M1; biased toward "leaning" (too warm a reflected sky) on S06's `svf=`-tagged
     // content, which is the DEBT(physics) recorded there.
-    const float CosBeta = RS::Thermal::CosTiltFromSkyViewFactor(Fsv);
-    const FThermalRadianceResult Rad = Setup.bHaveTiltTable
-        ? Setup.Radiance->Evaluate(T_surface, Eps, Fsv, SkyEndpointAtCosTilt(Setup.SkyEndpointByTilt, CosBeta),
-                                   Setup.GroundEndpoint)
+    //
+    // ADR-0060: a mirroring pixel carries the radiance it reflects (its sky view reads NaN), and none of this applies to it.
+    const float Place = Arrays.Reflected ? (*Arrays.Reflected)[i] : std::numeric_limits<float>::quiet_NaN();
+    FThermalRadianceResult Rad;
+    float Environment;   // the reflected radiance, in the radiance model's units
+    if (!FMath::IsNaN(Place))
+    {
+        Environment = FMath::Lerp(Setup.ReflectedCold, Setup.ReflectedWarm, Place);
+        Rad = Setup.Radiance->Balance(T_surface, Eps, Environment);
+    }
+    else
+    {
+        const float CosBeta = RS::Thermal::CosTiltFromSkyViewFactor(Fsv);
         // No resolve behind this environment → no eps_s → no angular law. ADR-0031 exactly.
-        : Setup.Radiance->Evaluate(T_surface, Eps, Fsv, Setup.SkyEndpoint, Setup.AirEndpoint);
+        const float Sky = Setup.bHaveTiltTable ? SkyEndpointAtCosTilt(Setup.SkyEndpointByTilt, CosBeta) : Setup.SkyEndpoint;
+        const float Rest = Setup.bHaveTiltTable ? Setup.GroundEndpoint : Setup.AirEndpoint;
+        Rad = Setup.Radiance->Evaluate(T_surface, Eps, Fsv, Sky, Rest);
+        Environment = Fsv * Sky + (1.0f - Fsv) * Rest;
+    }
+    if (Arrays.ReflectedTemperature) { (*Arrays.ReflectedTemperature)[i] = Setup.Radiance->ApparentTempC(Environment); }
 
     // Display (view layer): native channel = clean apparent T; apparent-minus-surface debug.
     // TODO(refactor): Display is an inline section, not yet an FThermalDisplay struct —
@@ -137,15 +152,16 @@ void RS::Thermal::HeatingRatePixels(const TArray<float>& Temperature, const TArr
 
 void RS::Thermal::DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TArray<float>& OutEps,
                                             TArray<float>& OutT_surface, TArray<float>& OutSkyView,
-                                            TArray<bool>& OutBackground)
+                                            TArray<bool>& OutBackground, TArray<float>* OutReflected)
 {
     const int32 PixelCount = RGBA.Num();
     OutEps.SetNumUninitialized(PixelCount);
     OutT_surface.SetNumUninitialized(PixelCount);
     OutSkyView.SetNumUninitialized(PixelCount);
     OutBackground.SetNumUninitialized(PixelCount);
+    if (OutReflected) { OutReflected->SetNumUninitialized(PixelCount); }
 
-    RS::ForEachPixelParallel(PixelCount, [&RGBA, &OutEps, &OutT_surface, &OutSkyView, &OutBackground](int32 i)
+    RS::ForEachPixelParallel(PixelCount, [&RGBA, &OutEps, &OutT_surface, &OutSkyView, &OutBackground, OutReflected](int32 i)
     {
         const FDecodedPixel D = DecodeMaterialPassPixel(RGBA[i]);
         OutEps[i]        = D.Eps;
@@ -154,6 +170,7 @@ void RS::Thermal::DecodeMaterialPassPicture(const TArray<FLinearColor>& RGBA, TA
         // TemperatureFieldPixel turns this into the blackbody-sky apparent T; the
         // surface channels above stay at their no-surface sentinels.
         OutBackground[i] = D.bBackground;
+        if (OutReflected) { (*OutReflected)[i] = D.Reflected; }
     });
 }
 

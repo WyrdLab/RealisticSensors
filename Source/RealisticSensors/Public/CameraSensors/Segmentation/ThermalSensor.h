@@ -268,6 +268,17 @@ struct REALISTICSENSORS_API FThermalConfig
         meta = (DisplayName = "Shadow Memory", EditCondition = "SourceMode == EThermalSourceMode::Material"))
     bool bShadowMemory = false;
 
+    /** How strongly smooth surfaces mirror (material mode): a wet road, a windscreen or a polished bonnet seen at a low
+     *  angle reflects the cold sky, or the ground, of the one direction it mirrors, and reflects more of it than from
+     *  above. How smooth a surface is, is its material's own roughness: the mirrored share is this times (1 - roughness)
+     *  squared, so 1 = by the surface law alone. 0 (the default) = off: every surface reflects as a matt one. Surface
+     *  temperatures do not change. A mirror shows sky and ground, not the objects beside it. Needs materials prepared by a
+     *  scene tool of this version or later; the log counts the others. (RS ADR-0060.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Shine (Mirrored Sky)",
+                EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    float ShineStrength = 0.0f;
+
     // ========================================================================
     // Display / Normalization
     // ========================================================================
@@ -530,7 +541,8 @@ struct REALISTICSENSORS_API FThermalConfig
     /** When true, *in addition to* the configured `Outputs`, the sensor writes both an EXR
      *  (raw °C / unitless float) and a colorized PNG for every debug channel
      *  (`SurfaceTemperature`, `Emissivity`, `SkyViewFactor`, `ApparentMinusSurface`,
-     *  `HeatingRate`, `MeasuredTemperature`, and in material mode `MaterialType`) into
+     *  `HeatingRate`, `MeasuredTemperature`, in material mode `MaterialType`, and while
+     *  `ShineStrength` is above 0 `ReflectedTemperature`) into
      *  `debug_<label>/` and `debug_<label>_colorized/` subfolders each
      *  frame — mirrors the `raw/` ↔ `raw_colorized/` convention. A one-shot dump of
      *  everything for verifying the model, and (since 2026-05-13) the channel test.py
@@ -996,6 +1008,13 @@ struct FThermalFrameSettings
      *  only the RENDER moved. Copied with the rest because the level integrates between a capture and its readback. */
     float  GroundTemperature_C = 20.0f;
     bool   bHaveLandscapeLevel = false;
+    /** RS ADR-0060: the shine strength in force (FThermalConfig::ShineStrength; 0 without a resolved sky, and in stencil
+     *  mode), and the radiances, in the radiance model's units, of the coldest and the warmest surroundings, between which
+     *  a mirroring pixel's reflected radiance lies. Set from Env and GroundTemperature_C, together with what the thermal
+     *  pass draws with (RS::Thermal::ResolveShine). */
+    float  ShineStrength = 0.0f;
+    float  ReflectedCold = 0.0f;
+    float  ReflectedWarm = 0.0f;
     /** Stencil mode: the stencil table in force at the capture (RS ADR-0051), so a label or override changed
      *  between the capture and its computing does not reach the frame. Unset in material mode. */
     TSharedPtr<const FThermalStencilTable> StencilTable;
@@ -1872,6 +1891,8 @@ private:
     friend class FRSPackedWorldKindThermalFollowsTheModeTest;
     friend class FRSThermalBranchLeavesOutConstantPinsTest;
     friend class FRSThermalAbsorptionDetailOwnColourWireTest;
+    friend class FRSThermalShineOwnRoughnessWireTest;
+    friend class FRSThermalShineSurroundingsTest;   // the scene line's surroundings beside the frame's copy
     friend class FRSThermalAbsorptionDetailOldTablesTest;
     /** RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier mints inline value sets as the resolve walk does, pushes
      *  them as a capture does, and reads their scalars. */
@@ -2270,6 +2291,10 @@ private:
     TOptional<uint32> BranchIndexGeneration;
     /** True while BranchIndexTexels has not been written to the index table since it was built. */
     bool bBranchIndexUnwritten = true;
+    /** This capture's surroundings for the surfaces that mirror (RS ADR-0060): PrepareCapture, from the frame's copy. */
+    RS::Thermal::Branch::FShineValues BranchShine;
+    /** True once the Warning that nothing mirrors without a resolved sky was given. */
+    bool bSaidNoSkyToMirror = false;
     /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
     TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
     /** True once the Warning that shadow memory needs the sun's shadow map was given. */

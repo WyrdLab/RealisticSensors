@@ -513,16 +513,24 @@ namespace RS::Thermal::Branch
         return Call && Call->MaterialFunction && Call->MaterialFunction->GetPathName() == SidePath;
     }
 
-    bool SideTakesOwnColour(const UMaterial& Material)
+    namespace
     {
-        for (UMaterialExpression* E : Material.GetExpressions())
+        /** Whether a material's MF_ThermalSide call has this input wired. */
+        bool SideTakes(const UMaterial& Material, const TCHAR* InputName)
         {
-            if (!IsSideCall(E)) { continue; }
-            const FExpressionInput* const Own = InputNamed(*E, TEXT("OwnBaseColor"));
-            return Own && Own->Expression;
+            for (UMaterialExpression* E : Material.GetExpressions())
+            {
+                if (!IsSideCall(E)) { continue; }
+                const FExpressionInput* const Own = InputNamed(*E, InputName);
+                return Own && Own->Expression;
+            }
+            return false;
         }
-        return false;
     }
+
+    bool SideTakesOwnColour(const UMaterial& Material) { return SideTakes(Material, TEXT("OwnBaseColor")); }
+
+    bool SideTakesOwnRoughness(const UMaterial& Material) { return SideTakes(Material, TEXT("OwnRoughness")); }
 
     namespace
     {
@@ -617,16 +625,43 @@ FString URsThermalBranchPinLibrary::WireThinTranslucentThroughSwitch(UMaterial* 
 
 namespace
 {
-    /** What feeds MF_SensorSwitch's OwnBaseColor in a material's graph, or null. */
-    const FExpressionInput* OwnColourOf(const UMaterial& Material)
+    /** What feeds one own input of MF_SensorSwitch ("OwnBaseColor") in a material's graph, or null. */
+    const FExpressionInput* SwitchInputOf(const UMaterial& Material, const TCHAR* InputName)
     {
         for (UMaterialExpression* E : Material.GetExpressions())
         {
             if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
-            const FExpressionInput* const Own = InputNamed(*E, TEXT("OwnBaseColor"));
+            const FExpressionInput* const Own = InputNamed(*E, InputName);
             return Own && Own->Expression ? Own : nullptr;
         }
         return nullptr;
+    }
+
+    /** What feeds MF_SensorSwitch's OwnBaseColor in a material's graph, or null. */
+    const FExpressionInput* OwnColourOf(const UMaterial& Material) { return SwitchInputOf(Material, TEXT("OwnBaseColor")); }
+
+    /** Wire what feeds one own input of a material's MF_SensorSwitch call into the MF_ThermalSide call's input of the same
+     *  name (URsThermalBranchPinLibrary::WireOwnColourToSide). */
+    FString WireSwitchInputToSide(UMaterial& Material, const TCHAR* InputName, bool& OutWired)
+    {
+        const FExpressionInput* const Own = SwitchInputOf(Material, InputName);
+        if (!Own) { return FString::Printf(TEXT("no MF_SensorSwitch call with its %s wired (edit the material first)"), InputName); }
+        for (UMaterialExpression* E : Material.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSideCall(E)) { continue; }
+            FExpressionInput* const In = InputNamed(*E, InputName);
+            if (!In)
+            {
+                return FString::Printf(TEXT("its MF_ThermalSide call has no %s input (build the thermal side's assets again)"),
+                                       InputName);
+            }
+            if (In->Expression) { return FString(); }
+            Material.Modify();
+            In->Connect(Own->OutputIndex, Own->Expression);
+            OutWired = true;
+            return FString();
+        }
+        return TEXT("no MF_ThermalSide call (edit the material first)");
     }
 
     /** Whether a flat square cannot show an expression's value: it reads where or what the surface is, or how it is
@@ -817,19 +852,15 @@ FString URsThermalBranchPinLibrary::WireOwnColourToSide(UMaterial* Material, boo
     OutWired = false;
     if (!Material) { return TEXT("no material"); }
     if (RS::Thermal::Branch::SideTakesOwnColour(*Material)) { return FString(); }
-    const FExpressionInput* const Own = OwnColourOf(*Material);
-    if (!Own) { return TEXT("no MF_SensorSwitch call with its OwnBaseColor wired (edit the material first)"); }
-    for (UMaterialExpression* E : Material->GetExpressions())
-    {
-        if (!RS::Thermal::Branch::IsSideCall(E)) { continue; }
-        FExpressionInput* const In = InputNamed(*E, TEXT("OwnBaseColor"));
-        if (!In) { return TEXT("its MF_ThermalSide call has no OwnBaseColor input (build the thermal side's assets again)"); }
-        Material->Modify();
-        In->Connect(Own->OutputIndex, Own->Expression);
-        OutWired = true;
-        return FString();
-    }
-    return TEXT("no MF_ThermalSide call (edit the material first)");
+    return WireSwitchInputToSide(*Material, TEXT("OwnBaseColor"), OutWired);
+}
+
+FString URsThermalBranchPinLibrary::WireOwnRoughnessToSide(UMaterial* Material, bool& OutWired)
+{
+    OutWired = false;
+    if (!Material) { return TEXT("no material"); }
+    if (RS::Thermal::Branch::SideTakesOwnRoughness(*Material)) { return FString(); }
+    return WireSwitchInputToSide(*Material, TEXT("OwnRoughness"), OutWired);
 }
 
 ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* Material, float& OutMean,

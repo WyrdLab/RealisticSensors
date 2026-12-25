@@ -18,4 +18,15 @@ float3 RsThermalEncodePixel(float Eps, float T_C, float SkyView)
     return float3(Eps, abs(T_C), T_C < 0.0 ? SkyView + 2.0 : SkyView);
 }
 
+// A pixel that mirrors (RS ADR-0060): B carries the radiance it reflects instead of its sky view.
+//   Eps        the emissivity in force
+//   Reflected  that radiance's place between the picture's coldest (0) and warmest (1) surroundings, linear in radiance
+float3 RsThermalEncodeMirrorPixel(float Eps, float T_C, float Reflected)
+{
+    // One half-float step inside each end: 1 would read as 0 C below zero, and a step lost at 8 as above it.
+    const float Step = 0.0009765625;   // 1 / 1024
+    float X = clamp(Reflected, Step, 1.0 - Step);
+    return float3(Eps, abs(T_C), T_C < 0.0 ? 8.0 + 8.0 * X : 4.0 + 4.0 * X);
+}
+
 #endif // RS_THERMAL_PIXEL_ENCODE_USH

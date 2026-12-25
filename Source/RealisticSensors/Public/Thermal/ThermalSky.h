@@ -625,8 +625,8 @@ namespace RS::Thermal
      *  DEBT(physics): tilt and authored occlusion are two quantities sharing one channel and this
      *  cannot separate them — the CPU has no per-pixel actor id to look the openness up with (the
      *  gated id pass carries a material-TYPE id, not an actor). The proper version gives tilt its
-     *  own channel: a freed G-buffer channel or the second capture pass ADR-0032 decision 4
-     *  already defers the specular model to. Until then an `svf=`-tagged surface renders a
+     *  own channel: a freed G-buffer channel or a second capture pass. (A mirroring pixel has the
+     *  openness taken in the shader: ADR-0060.) Until then an `svf=`-tagged surface renders a
      *  reflected sky that is too warm by the bias above — in the same direction as, and smaller
      *  than, the ADR-0031 error this replaces. Ref: ADR-0032 decision 3 (WITHDRAWN) and its
      *  "the real rule".
@@ -709,6 +709,33 @@ namespace RS::Thermal
                                                           float ClearWindowEmissivity,
                                                           float CloudCover,
                                                           float AirTemperature_C);
+
+    /** The directions the sky is tabulated over for a mirroring surface (RS ADR-0060): elevation 0 to 90 deg above the
+     *  horizon in half-degree steps. The step is set by the fall just above the horizon, steeper the drier the
+     *  air: for a perfect mirror, before the horizon blend, at most 0.3 C off at a dew point of -12 deg C or above, and
+     *  up to 3.6 C off, 0.2 deg above the horizon, at the driest sky the model takes (dew point -20 deg C). */
+    constexpr int32 SkyDirectionEntries = 181;
+    constexpr float SkyDirectionStepDeg = 0.5f;
+
+    /** The sky's in-band window emissivity by direction: entry j is that of the direction j * SkyDirectionStepDeg above
+     *  the horizon, cloud included (RS ADR-0060). */
+    struct FSkyDirectionTable
+    {
+        float WindowEmissivity[SkyDirectionEntries] = {};
+    };
+
+    /** Build the sky by direction, what a mirror sees: BuildSkyTiltTable's own level, angular law, ceiling and cloud, for
+     *  one direction in place of the half sky a tilted surface faces. Its mean over the hemisphere, weighted by the cosine
+     *  from the zenith, is that table's entry 0 where the ceiling does not cut.
+     *  Ref: Martin & Berdahl 1984 (SkyAngularEmissivity). NOTE: the law is warm near the horizon by its authors' own word.
+     *  Test: RealisticSensors.Thermal.Shine.SkyByDirection.
+     *  @param TotalEmissivityLBL     eps_s, the angular law's input, as BuildSkyTiltTable takes it.
+     *  @param ClearWindowEmissivity  The clear-sky eps_w, the level.
+     *  @param CloudCover             n, applied per entry through ApplyCloudCoverInband.
+     *  @param AirTemperature_C       The live air, deg C, for the cloud term.
+     *  @return The table. */
+    REALISTICSENSORS_API FSkyDirectionTable BuildSkyDirectionTable(float TotalEmissivityLBL, float ClearWindowEmissivity,
+                                                                   float CloudCover, float AirTemperature_C);
 
     /** The LBL-scale TOTAL emissivity behind a `Fixed` profile's pinned in-band sky — the `eps_s`
      *  the angular equation needs, produced by the same chain `FixedClearSkyInbandTemperature_C`

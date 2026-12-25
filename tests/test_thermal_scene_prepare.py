@@ -149,3 +149,61 @@ def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, m
     measured["/Game/Paint"] = (answer.NOT_MEASURABLE, -1.0, False, "it reads the world position now")
     scene.measure_instances([paint], scene.new_report(), changed)
     assert stored["/Game/Paint"] == -1.0, "a colour that cannot be measured is said in the material"
+
+
+def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(tool, monkeypatch):
+    scene, unreal = tool.scene, tool.unreal
+    mat = _Material("/Game/Paint")
+    wired = []
+    unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side.side_effect = \
+        lambda m: (wired.append(m.path), ("", len(wired) == 1))[1]
+    for name, value in (("is_edited", True), ("set_column", False), ("add_missing_pins", []), ("add_missing_colour", []),
+                        ("switch_source", None), ("clear_constant_pins", []), ("nearest_surface_settings", []), ("is_thin_glass", False),
+                        ("check_edit", None), ("measure_colour", False)):
+        monkeypatch.setattr(scene, name, lambda *a, value=value: value)
+
+    first, second = {}, {}
+    assert scene.edit_base(mat, 3, first, [], [], scene.new_report())
+    assert first["roughness_added"] is True and "colour_added" not in first and "pins_added" not in first
+    assert not scene.edit_base(mat, 3, second, [], [], scene.new_report()), "a second run changes nothing"
+    assert "roughness_added" not in second
+
+    unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side.side_effect = lambda m: ("no input", False)
+    with pytest.raises(RuntimeError, match="roughness cannot be wired"):
+        scene.edit_base(mat, 3, {}, [], [], scene.new_report())
+
+
+def test_a_material_with_nothing_on_its_roughness_pin_mirrors_nothing(tool, monkeypatch):
+    """The switch hands on the engine's 0.5 for such a pin; the thermal side gets -1, once, and never that 0.5."""
+    scene, unreal = tool.scene, tool.unreal
+
+    class _Node:
+        def __init__(self, **properties):
+            self.properties, self.inputs = properties, {}
+
+        def get_editor_property(self, name):
+            return self.properties.get(name, "")
+
+        def set_editor_property(self, name, value):
+            self.properties[name] = value
+
+    default, own = _Node(desc="RS sensor switch: unconnected Roughness", r=0.5), _Node(desc="", r=0.1)
+    switch, side = _Node(), _Node()
+    scene.build_mod.P_SWITCH, scene.build_mod.P_SIDE = "switch", "side"
+    monkeypatch.setattr(scene, "function_call", lambda mat, path: {"switch": switch, "side": side}[path])
+    monkeypatch.setattr(scene.MEL, "get_material_expression_input_names", lambda node: ["Other", "OwnRoughness"])
+    monkeypatch.setattr(scene.MEL, "get_inputs_for_material_expression", lambda mat, node: [None, node.inputs.get("OwnRoughness")])
+    monkeypatch.setattr(scene.MEL, "create_material_expression", lambda *a: _Node())
+    monkeypatch.setattr(scene.MEL, "connect_material_expressions",
+                        lambda src, out, dst, pin: dst.inputs.__setitem__(pin, src) or True)
+    copied = unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side
+    copied.return_value = ("", True)
+
+    switch.inputs["OwnRoughness"] = default
+    assert scene.wire_own_roughness(_Material("/Game/Plain")) is True
+    assert side.inputs["OwnRoughness"].properties["r"] == -1.0 and not copied.called
+    assert scene.wire_own_roughness(_Material("/Game/Plain")) is False, "a second run changes nothing"
+
+    switch.inputs["OwnRoughness"] = own
+    assert scene.wire_own_roughness(_Material("/Game/Paint")) is True
+    assert copied.called, "a roughness somebody gave is wired as it is"

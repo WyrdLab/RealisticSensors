@@ -227,7 +227,7 @@ bool FRSThermalPictureLoopsDecodeTest::RunTest(const FString& Parameters)
     const float IdSamples[] = { -1.0f, 0.0f, 0.4f, 1.0f, 2.6f, 7.0f, NaN, std::numeric_limits<float>::infinity() };
     for (int32 i = 0; i < PicN; ++i)
     {
-        const int32 Kind = int32(Hash01(i, 9) * 5.0f);
+        const int32 Kind = int32(Hash01(i, 9) * 7.0f);
         const float E = Hash01(i, 10), T = 60.0f * Hash01(i, 11), F = Hash01(i, 12);
         switch (Kind)
         {
@@ -235,13 +235,15 @@ bool FRSThermalPictureLoopsDecodeTest::RunTest(const FString& Parameters)
             case 1:  Pass[i] = FLinearColor(0.0f, 0.0f, 0.0f, 1.0f); break;  // the all-zero sky
             case 2:  Pass[i] = FLinearColor(E, T, F, 1.0f); break;           // a surface above zero
             case 3:  Pass[i] = FLinearColor(E, T, F + 2.0f, 1.0f); break;    // a surface below zero
+            case 4:  Pass[i] = FLinearColor(E, T, 4.0f + 4.0f * F, 1.0f); break;   // a mirroring surface above zero
+            case 5:  Pass[i] = FLinearColor(E, T, 8.0f + 8.0f * F, 1.0f); break;   // one below zero
             default: Pass[i] = FLinearColor(NaN, T, F, 1.0f); break;         // a NaN channel
         }
         const float S = IdSamples[int32(Hash01(i, 13) * float(UE_ARRAY_COUNT(IdSamples)))];
         IdPass[i] = FLinearColor(S, S, S, 1.0f);
     }
 
-    TArray<float> SerialEps = Filled(1.0f), SerialT = Filled(1.0f), SerialF = Filled(1.0f);
+    TArray<float> SerialEps = Filled(1.0f), SerialT = Filled(1.0f), SerialF = Filled(1.0f), SerialR = Filled(1.0f);
     TArray<bool> SerialB = Filled(false);
     TArray<float> SerialId = Filled(1.0f);
     for (int32 i = 0; i < PicN; ++i)
@@ -250,13 +252,14 @@ bool FRSThermalPictureLoopsDecodeTest::RunTest(const FString& Parameters)
         SerialEps[i] = D.Eps;
         SerialT[i] = D.T_C;
         SerialF[i] = D.FSky;
+        SerialR[i] = D.Reflected;
         SerialB[i] = D.bBackground;
         SerialId[i] = (float)RS::MaterialTypeId::DecodeIdSample(IdPass[i].R);
     }
 
-    TArray<float> WalkEps = Filled(2.0f), WalkT = Filled(2.0f), WalkF = Filled(2.0f);
+    TArray<float> WalkEps = Filled(2.0f), WalkT = Filled(2.0f), WalkF = Filled(2.0f), WalkR = Filled(2.0f);
     TArray<bool> WalkB = Filled(true);
-    RS::Thermal::DecodeMaterialPassPicture(Pass, WalkEps, WalkT, WalkF, WalkB);
+    RS::Thermal::DecodeMaterialPassPicture(Pass, WalkEps, WalkT, WalkF, WalkB, &WalkR);
     TestTrue(TEXT("material pass: the walk took the engine's path"),
              RS::PixelLoop::GetLastPathOnThisThread() == RS::PixelLoop::EPath::Engine);
     TArray<float> WalkId = Filled(2.0f);
@@ -267,6 +270,7 @@ bool FRSThermalPictureLoopsDecodeTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("emissivity, same bytes"), SameBytes(SerialEps, WalkEps));
     TestTrue(TEXT("surface temperature, same bytes"), SameBytes(SerialT, WalkT));
     TestTrue(TEXT("sky-view factor, same bytes"), SameBytes(SerialF, WalkF));
+    TestTrue(TEXT("reflected radiance's place, same bytes"), SameBytes(SerialR, WalkR));
     TestTrue(TEXT("background mask, same values"), SerialB == WalkB);
     TestTrue(TEXT("material id, same bytes"), SameBytes(SerialId, WalkId));
 

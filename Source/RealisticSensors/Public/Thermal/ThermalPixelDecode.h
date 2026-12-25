@@ -15,7 +15,10 @@ namespace RS::Thermal
     {
         float Eps   = 0.0f;   // longwave emissivity, [0,1]
         float T_C   = 0.0f;   // surface temperature, deg C; NaN when there is no surface
-        float FSky  = 0.0f;   // per-pixel sky-view factor, [0,1]
+        float FSky  = 0.0f;   // per-pixel sky-view factor, [0,1]; NaN on a mirroring pixel, which carries Reflected instead
+        /** A mirroring pixel's reflected radiance (RS ADR-0060): its place between the picture's coldest (0) and warmest (1)
+         *  surroundings, linear in radiance (FThermalFrameSettings::ReflectedCold, ReflectedWarm); NaN on any other. */
+        float Reflected = std::numeric_limits<float>::quiet_NaN();
         bool  bBackground = false;  // no geometry here — this pixel IS the sky
     };
 
@@ -25,7 +28,9 @@ namespace RS::Thermal
      * THE LAYOUT, stated here only (the material writes it with Shaders/Private/ThermalPixelEncode.ush):
      *   R = emissivity
      *   G = |T_surface|, deg C
-     *   B = per-pixel F_sky where T_surface >= 0; F_sky + 2 where T_surface < 0
+     *   B = per-pixel F_sky where T_surface >= 0; F_sky + 2 where T_surface < 0.
+     *       On a mirroring pixel (RS ADR-0060): 4 + 4x where T_surface >= 0, 8 + 8x where T_surface < 0, x in (0, 1) the
+     *       reflected radiance's place between the picture's coldest and warmest surroundings
      *   A = validity
      * The temperature cannot carry its own sign: the engine cuts a material's emissive colour at 0
      * (MaterialTemplate.ush, GetMaterialEmissive), so a negative G arrived as 0 and every surface below
@@ -37,9 +42,13 @@ namespace RS::Thermal
      * The decode takes the sign at B >= 1.5, the middle of the gap between the two ranges (F_sky is at most
      * 1, F_sky + 2 at least 2), and not at 2.0: a landscape's material blends its own look with the thermal
      * one, and a 2.0 that comes out of a blend or a half float a step low would read as a surface above 0.
+     * The mirroring ranges are one half-float octave each, 1024 steps of x. The encode keeps x one step inside both ends:
+     * x = 1 above 0 deg C would be the 8 that means below, and a see-through surface may lose a step (the fog factor,
+     * Content/Python/thermal_scene_build.py), which at x = 0 below 0 deg C would read as above. The first range is taken from
+     * B >= 3.5, the middle of the gap to F_sky + 2; the second from B >= 8.
      * A material that writes the channels without that encode keeps the engine's cut: its surfaces below
      * 0 deg C read 0.
-     * Test: RealisticSensors.Thermal.PixelDecode.BelowZero.
+     * Tests: RealisticSensors.Thermal.PixelDecode.BelowZero, .Mirror.
      *
      * BACKGROUND TEST — both halves are load-bearing:
      *   A < 0.5                     : nothing was rendered into this texel at all.
@@ -69,7 +78,8 @@ namespace RS::Thermal
      * @param Px  One texel of the material-pass readback.
      * @return Background (bBackground true, Eps 0, T_C NaN, FSky 0) when A < 0.5 or R, G
      *         and B are all 0. Otherwise Eps = R; where B >= 1.5, T_C = -G and FSky = B - 2; else
-     *         T_C = G and FSky = B. Eps and FSky are clamped to [0, 1] (a NaN channel reads 1: UE's
+     *         T_C = G and FSky = B; where B >= 3.5, FSky = NaN and Reflected = (B - 4) / 4 with T_C = G, or from
+     *         B >= 8 (B - 8) / 8 with T_C = -G, clamped to [0, 1]. Eps and FSky are clamped to [0, 1] (a NaN channel reads 1: UE's
      *         Clamp returns the maximum for NaN), T_C in °C is not clamped. A NaN A is not < 0.5, so
      *         it decodes as a surface.
      */
@@ -85,8 +95,16 @@ namespace RS::Thermal
             Out.FSky = 0.0f;
             return Out;
         }
-        const bool bBelowZero = (Px.B >= 1.5f);
         Out.Eps  = FMath::Clamp(Px.R, 0.0f, 1.0f);
+        if (Px.B >= 3.5f)
+        {
+            const bool bMirrorBelowZero = (Px.B >= 8.0f);
+            Out.T_C  = bMirrorBelowZero ? -Px.G : Px.G;
+            Out.FSky = std::numeric_limits<float>::quiet_NaN();
+            Out.Reflected = FMath::Clamp(bMirrorBelowZero ? (Px.B - 8.0f) / 8.0f : (Px.B - 4.0f) / 4.0f, 0.0f, 1.0f);
+            return Out;
+        }
+        const bool bBelowZero = (Px.B >= 1.5f);
         Out.T_C  = bBelowZero ? -Px.G : Px.G;
         Out.FSky = FMath::Clamp(bBelowZero ? Px.B - 2.0f : Px.B, 0.0f, 1.0f);
         return Out;

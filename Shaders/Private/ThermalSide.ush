@@ -16,6 +16,8 @@
 // FThermalConfig::AbsorptionDetailStrength is above 0; RS ADR-0058), T is shifted by RsThermalAbsorptionDetail.
 // Where the value set carries a memory (texel 6's second channel, written only while FThermalConfig::bShadowMemory is on;
 // RS ADR-0059), SunPattern is the remembered one, RsThermalSunMemory.
+// Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
+// material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060).
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -188,6 +190,64 @@ float RsThermalSunMemory(Texture2D ValuesTex, Texture2D HistoryTex, int Line, fl
     return Sum + TailGain * (saturate(dot(N, OldestSun)) * TailLit) - MeanSum + Back;
 }
 
+// One entry of a table of the scene line, four to a texel from texel First on, at the fractional position Pos.
+float RsThermalSceneTable(Texture2D ValuesTex, int First, float Pos, int Entries)
+{
+    int Lo = clamp((int)floor(Pos), 0, Entries - 2);
+    int Hi = Lo + 1;
+    float4 A = ValuesTex.Load(int3(First + (Lo >> 2), 0, 0));
+    float4 B = ValuesTex.Load(int3(First + (Hi >> 2), 0, 0));
+    return lerp(A[Lo & 3], B[Hi & 3], saturate(Pos - (float)Lo));
+}
+
+// How a smooth surface mirrors its surroundings (RS ADR-0060).
+//   Strength      the sensor's shine strength
+//   Roughness     the material's own, 0..1. NOTE: it is the VISIBLE roughness; how it maps to one at 10 um is a choice
+//                 without data (a surface is smoother to the longer wave, so this is on the careful side).
+//   Eps, FSky     the emissivity and the sky view of the pixel as without shine
+//   Openness      the surface's sky openness: below 1 it is sheltered, and that share of its mirrored sky is ground
+//   N, V          the mesh's normal and the unit vector toward the camera
+// Returns (the emissivity in force, the reflected radiance's place between the picture's coldest and warmest surroundings,
+// 1 = it mirrors). Every surrounding is a place on that same scale, so mixing places mixes radiances: mixing sky shares
+// instead was up to 4.5 C wrong.
+// Test: RealisticSensors.Thermal.Shine.ShaderNumbers holds the numbers here to the C++ copy its formula is tested with.
+float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, float Eps, float FSky, float Openness, float3 N,
+                      float3 V)
+{
+    const int ShineTexel = 56;            // ThermalBranchTable.h
+    const int ShineTiltTexel = 57;        // ThermalBranchTable.h
+    const int ShineDirectionTexel = 67;   // ThermalBranchTable.h
+    const int TiltEntries = 37;           // ThermalSky.h
+    const float TiltStepDeg = 5.0;        // ThermalSky.h
+    const int DirectionEntries = 181;     // ThermalSky.h
+    const float DirectionStepDeg = 0.5;   // ThermalSky.h
+    const float HorizonHalfWidthDeg = 2.0;
+    const float HorizonRoughWidthDeg = 30.0;
+
+    float R = saturate(Roughness);
+    float Gloss = Strength * (1.0 - R) * (1.0 - R);
+    // Schlick's rise of the reflected share toward a grazing view, from the surface's own 1 - Eps.
+    // Ref: Schlick 1994, "An inexpensive BRDF model for physically-based rendering".
+    float Grazing = 1.0 - saturate(abs(dot(N, V)));
+    float S = Grazing * Grazing * Grazing * Grazing * Grazing;
+    float Rho0 = 1.0 - Eps;
+    float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;
+    float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
+
+    float Ground = ValuesTex.Load(int3(ShineTexel, 0, 0)).x;
+    float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
+    float Diffuse = lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
+
+    float3 M = 2.0 * dot(N, V) * N - V;
+    float ElevationDeg = degrees(asin(clamp(M.z, -1.0, 1.0)));
+    float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;
+    float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);
+    float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);
+    float Mirror = lerp(Ground, Sky, Above * saturate(Openness));
+
+    return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);
+}
+
 //   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
 //   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
 //   HistoryTex    the past sun shadow maps' atlas, read only where the value set carries a memory
@@ -202,10 +262,12 @@ float RsThermalSunMemory(Texture2D ValuesTex, Texture2D HistoryTex, int Line, fl
 //                 node; the engine's default texture where the object has none, and then not used)
 //   OwnColour     the scene material's own BaseColor, linear; below 0 = not wired
 //   ColourMean    the material's ThermalColourMean: the mean luminance of that colour, below 0 = not measured
+//   OwnRoughness  the scene material's own Roughness; below 0 = not wired, or nothing on the material's pin: no mirror
+//   ToCamera      the unit vector from the surface toward the camera
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
 float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
                      Texture2D HistoryTex, float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
-                     float TexR, float3 OwnColour, float ColourMean)
+                     float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera)
 {
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
     // replaces the scene material, so the scene's normal map never reaches it there. Here the scene material's own normal
@@ -220,7 +282,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     if (Cell.x < 0 || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
 
     float4 S0 = ValuesTex.Load(int3(0, 0, 0));   // Sun_Direction_Toward.xyz, Sun_Visibility
-    float4 S1 = ValuesTex.Load(int3(1, 0, 0));   // SunShadow_Enabled, EmitMaterialId, 0, written
+    float4 S1 = ValuesTex.Load(int3(1, 0, 0));   // SunShadow_Enabled, EmitMaterialId, shine strength, written
     float4 V0 = ValuesTex.Load(int3(0, Line, 0));   // Emissivity, SolarAbsorptivity, FixedTemperature_C, IsFixed
     float4 V1 = ValuesTex.Load(int3(1, Line, 0));   // BaseT_C, SolarGain_C, SkyOpenness, PatternMean
     float4 V2 = ValuesTex.Load(int3(2, Line, 0));   // CurvatureGain, NoiseScale, NoiseAmplitude_C, SurfaceVariationStrength
@@ -262,6 +324,12 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float FSky = min(V1.z, 1.0 * FSkyPixel);
 
     float3 Encoded = RsThermalEncodePixel(saturate(V0.x), T_C, saturate(FSky));
+    // OwnRoughness below 0: how smooth the surface is was never said. It mirrors nothing.
+    [branch] if (S1.z > 0.0 && OwnRoughness >= 0.0)
+    {
+        float3 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera);
+        if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y); }
+    }
     return lerp(Encoded, V5.x, S1.y);
 }
 
