@@ -1,8 +1,9 @@
 # 0060 — A smooth surface mirrors the sky
 
-> **Status: Proposed 2026-12-25 — off by default.** The physics and the packing were given to the building session by the
-> session that planned it; where a choice below is the building session's it says so. Pays the debt of ADR-0032
-> decision 4, for the sky and the ground (not for the objects around a mirror).
+> **Status: Accepted 2026-12-25 (owner) — on by default**; until then it was proposed and off. The physics and the
+> packing were given to the building session by the session that planned it; where a choice below is the building
+> session's it says so. Pays the debt of ADR-0032 decision 4, for the sky and the ground (not for the objects around a
+> mirror).
 
 ## In plain terms
 
@@ -12,8 +13,9 @@ direction, and it reflects more the flatter you look at it. What it mirrors is m
 cold to a thermal camera: -20 °C and less overhead. So a windscreen, a bonnet or a wet strip of road looks colder than
 it is, by several degrees, and the more so the lower the camera stands.
 
-Until now every surface of the thermal picture was matt. With `Config.ShineStrength` above 0 a smooth one mirrors. How
-smooth it is, is read from its own material. Its temperature does not change, only what the camera sees of it.
+Until now every surface of the thermal picture was matt. With `Config.ShineStrength` above 0 a smooth one mirrors, and
+the default is 1. How smooth it is, is read from its own material. Its temperature does not change, only what the camera
+sees of it.
 
 ## Decision
 
@@ -57,6 +59,7 @@ smooth it is, is read from its own material. Its temperature does not change, on
    the picture with `L = eps · B(T) + (1 − eps) · B(T_env)`. A matt pixel of emissivity 0.99 or more is the exception: it
    reads its surface temperature, with no reflected part, as before. `sensor_config.json` of a material-mode sensor always
    carries `shine_strength`.
+   A reader takes a missing `shine_strength` as 0: the recording was made before this.
    Building session's choice: `bExportAllDebugChannels` includes the new channel only while the strength is above 0, so
    a recording without shine keeps the set of files it had. An output that names the channel gets it always.
 7. **Off (strength 0) is the picture of before, byte for byte**, and so is every pixel that does not mirror. The
@@ -78,6 +81,10 @@ smooth it is, is read from its own material. Its temperature does not change, on
   does, so turning shine on moves even a nearly rough such surface by up to about 0.5 °C.
 - **Landscapes** whose material calls `MF_Thermalize` do not mirror.
 - A material prepared by an earlier scene tool does not mirror until the tool has run again; it is drawn as before.
+- **Cost**, on one desktop computer: 0.8 ms of the game thread per sensor and capture while the thermal clock runs, none while
+  it stands (four runs each way with it running, three standing, with one sensor and with four).
+- **A world without a climate** has a default profile's sky, and mirrors it. The refusal for a missing sky in decision 3 is
+  a guard for a sky with no usable numbers.
 
 ## Considered
 

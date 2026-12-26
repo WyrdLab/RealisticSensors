@@ -271,13 +271,13 @@ struct REALISTICSENSORS_API FThermalConfig
     /** How strongly smooth surfaces mirror (material mode): a wet road, a windscreen or a polished bonnet seen at a low
      *  angle reflects the cold sky, or the ground, of the one direction it mirrors, and reflects more of it than from
      *  above. How smooth a surface is, is its material's own roughness: the mirrored share is this times (1 - roughness)
-     *  squared, so 1 = by the surface law alone. 0 (the default) = off: every surface reflects as a matt one. Surface
+     *  squared, so 1 (the default) = by the surface law alone. 0 = off: every surface reflects as a matt one. Surface
      *  temperatures do not change. A mirror shows sky and ground, not the objects beside it. Needs materials prepared by a
      *  scene tool of this version or later; the log counts the others. (RS ADR-0060.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Shine (Mirrored Sky)",
                 EditCondition = "SourceMode == EThermalSourceMode::Material"))
-    float ShineStrength = 0.0f;
+    float ShineStrength = 1.0f;
 
     // ========================================================================
     // Display / Normalization

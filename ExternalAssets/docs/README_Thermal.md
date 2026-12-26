@@ -27,6 +27,9 @@ Measured copy (debug_measured_temp only):
     T_measured = DetectorStack(T_apparent)                (MTF → FPN gain/offset → NETD → dead pixels)
 ```
 
+That is a matt surface. In material mode a smooth one mirrors: its ε falls toward a flat view and `T_env` is what lies in
+the mirrored direction ("Smooth surfaces that mirror" below).
+
 Fixed-temperature surfaces (e.g., skin at 37°C, sky at -40°C) bypass the surface temperature calculation entirely.
 
 ### Physical Effects Modeled
@@ -278,7 +281,7 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "absorption_detail_strength": 1.0,   // these three in material mode only: "Detail from the surface's own colour"
     "absorption_detail_limit": 0.25,
     "shadow_memory": false,              // whether it is in force: "Shadows that fade"
-    "shine_strength": 0.0,               // material mode only: "Smooth surfaces that mirror"
+    "shine_strength": 1.0,               // material mode only: "Smooth surfaces that mirror"
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
         "solar_absorptivity": 0.85, "fixed_temperature": false,
@@ -331,7 +334,7 @@ This sensor is designed to produce *physically plausible* LWIR imagery for ML tr
 | **No transient heat transfer** (stencil mode) | A surface is air plus a solar term at every frame, with no memory of earlier frames | Material mode: a surface's level moves toward its equilibrium over time and keeps its heat (see "Levels" below), and an actor with a thermal component steps its own temperature. Neither mode conducts heat between bodies |
 | **Class-level thermal properties** | All pixels of the same class share ε/α_s unless overridden per-actor | Use `RS_Thermal` tags for actor-specific variation |
 | **No atmospheric transmission** | No range-dependent attenuation | Negligible impact below ~1km; acceptable for most scene scales |
-| **No angle-dependent emissivity** (by default) | Every surface reflects as a matt one, the same from every side | Material mode: `Config.ShineStrength`, "Smooth surfaces that mirror" below (RS ADR-0060) |
+| **No angle-dependent emissivity** (stencil mode) | Every surface reflects as a matt one, the same from every side | Material mode: a smooth surface mirrors the sky, "Smooth surfaces that mirror" below (RS ADR-0060) |
 | **No spectral integration** | Broadband Stefan-Boltzmann, not wavelength-resolved Planck | Appropriate for LWIR band (8–14μm) at typical scene temperatures |
 | **255 stencil ID limit** | Shared with segmentation; auto-allocation uses IDs from 255 downward | Sufficient for most scenes; logs error if pool exhausted |
 | **Solar reflection invisible to LWIR** | Sun heats surfaces (modeled) but reflected sunlight is shortwave, not LWIR | Physically correct — LWIR cameras do not see solar specular |
@@ -679,14 +682,14 @@ rs.attach_sensor(actor, "ThermalSensor", config={
 
 ### Smooth surfaces that mirror: shine
 
-By default every surface reflects as a matt one. With `Config.ShineStrength` above 0 a smooth surface mirrors: it
-reflects more the flatter it is seen, and what it reflects is the sky, or the ground, of one direction. A clear sky is
-cold, so a windscreen, a bonnet or a wet road looks colder than it is (RS ADR-0060). How smooth a surface is, is the
-roughness of its own material.
+In material mode a smooth surface mirrors: it reflects more the flatter it is seen, and what it reflects is the sky, or
+the ground, of one direction. A clear sky is cold, so a windscreen, a bonnet or a wet road looks colder than it is (RS
+ADR-0060). How smooth a surface is, is the roughness of its own material. It is on by default; `Config.ShineStrength` 0
+turns it off, and every surface then reflects as a matt one.
 
 ```python
 rs.attach_sensor(actor, "ThermalSensor", config={
-    "Config.SourceMode": "Material", "Config.ShineStrength": 1.0})      # 0 = off (the default), 1 = the surface law alone
+    "Config.SourceMode": "Material", "Config.ShineStrength": 0.0})      # off; 1 (the default) = the surface law alone
 ```
 
 On the test street, camera at 1.6 m, clear sky, the temperature the camera sees (its mean) without and with shine:
@@ -707,7 +710,8 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   before; the sensor says once how many it met (editor runs; a packaged game cannot tell).
 - **It needs a roughness.** A material with nothing on its Roughness pin does not mirror, though the engine draws it as 0.5:
   put a value on the pin to say how smooth it is.
-- **It needs a resolved sky.** Without one nothing mirrors, whatever `shine_strength` says, and the log says so once.
+- **A world without a climate** mirrors the sky of a default climate profile, and its log says once that nothing sets a
+  climate (`[NoClimate]`): give the world a climate profile.
 - **To close a pixel's radiance** use `debug_reflected_env_temp`, the temperature of what the pixel reflects:
   `L = eps · B(T) + (1 − eps) · B(T_env)`, with `eps` from `debug_emissivity` (the emissivity in force: lower at a flat
   angle on a mirroring pixel), `T` from `debug_surface_temp` and `B` the radiance of the sensor's spectral mode. (A
@@ -720,9 +724,10 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   camera; car paint with a clear coat mirrors by the roughness of the layer under it; the sky model is warm near the
   horizon, where a flat view mirrors; landscapes whose material calls the plugin's
   own function `MF_Thermalize` do not mirror.
-- **Cost**, on the test street at 1920 × 1080 (one desktop card, three runs each way): no difference in GPU time beyond the
-  spread between runs (7.1 ms with and without). About 1 ms of the game thread per sensor in a capture before which the air, the
-  sky or the ground's temperature changed, so in every capture while the thermal clock runs; none under a still one.
+- **Cost**, on one desktop computer: no difference in GPU time beyond the spread between runs (7.1 ms with and without, the
+  test street at 1920 × 1080, three runs each way). About 0.8 ms of the game thread per sensor in a capture before which the
+  air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
+  work does not depend on the picture size); none under a still one.
 
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 

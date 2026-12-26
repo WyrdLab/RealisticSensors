@@ -16,7 +16,7 @@
 //     the scene line is the one of strength 0, float for float.
 //   .OwnRoughnessWire — WireOwnRoughnessToSide wires the very output the switch takes into the thermal side, once; while
 //     the strength is above 0 the walk counts the materials without that wire in one Warning, once, and still draws them.
-//     The strength is 0 by default, and sensor_config.json carries it always.
+//     The strength is 1 by default, and sensor_config.json carries it always.
 // What the shader itself draws needs a GPU, and no test here has one: it was read off rendered frames of the testbed's map
 // Content/Scratch/ThermalStreet/L_ThermalShine by a recount in Python (2026-12-25, largest difference 0.054 C).
 //
@@ -505,7 +505,8 @@ bool FRSThermalShineOwnRoughnessWireTest::RunTest(const FString& Parameters)
     };
     AddExpectedMessagePlain(TEXT("the shine is on, and 1 material(s) were prepared before their thermal side took their own roughness"),
                             ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
-    TestEqual(TEXT("off by default"), Sensor->Config.ShineStrength, 0.0f);
+    TestEqual(TEXT("on by default"), Sensor->Config.ShineStrength, 1.0f);
+    Sensor->Config.ShineStrength = 0.0f;
     TestTrue(TEXT("sensor_config.json says that it is off"), ConfigText().Contains(TEXT("\"shine_strength\": 0")));
     Sensor->ResolveBranchRows(*Fx.World);
     TestFalse(TEXT("at strength 0 the walk says nothing"), Sensor->BranchReported.Contains(Said));

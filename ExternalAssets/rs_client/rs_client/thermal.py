@@ -326,10 +326,11 @@ class ThermalOps:
 
         the testbed's ``stages/S13_MultiMaterial/test.py`` ``_closure`` is the worked example.
 
-        A pixel that mirrors (``Config.ShineStrength`` above 0, ADR-0060) has NaN in
-        ``debug_sky_view_factor``: there ``L_env`` is ``B(debug_reflected_env_temp)``, a
-        channel that holds the same for every other surface pixel. (A matt pixel of
-        emissivity 0.99 or more reads its surface temperature, with no reflected part.)
+        A pixel that mirrors (``Config.ShineStrength`` above 0, and it is 1 by default,
+        ADR-0060) has NaN in ``debug_sky_view_factor``: there ``L_env`` is
+        ``B(debug_reflected_env_temp)``, a channel that holds the same for every other surface
+        pixel. (A matt pixel of emissivity 0.99 or more reads its surface temperature, with no
+        reflected part.)
 
         ONE CAVEAT, on the wire because it cannot be seen from it: the tilt is recovered
         from ``debug_sky_view_factor``, which carries ``min(geometric tilt, the actor's
