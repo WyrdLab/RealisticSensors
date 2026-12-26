@@ -344,6 +344,8 @@ TArray<FDrawnSpot> UThermalUseComponent::DrawnSpots(TFunctionRef<int32(FName)> C
         Drawn.Hollow = Spot.Hollow;
         Drawn.Rise_C = static_cast<float>(Live[i].State.Rise_C);
         Drawn.OnlyColumn = Spot.OnlyType.IsNone() ? INDEX_NONE : ColumnOf(Spot.OnlyType);
+        Drawn.Place = i;
+        Drawn.Picture = Spot.Shape == EThermalUseShape::Picture ? Spot.Picture.Get() : nullptr;
     }
     return Out;
 }

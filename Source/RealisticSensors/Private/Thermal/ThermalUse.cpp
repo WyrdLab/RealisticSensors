@@ -1,5 +1,6 @@
 // ThermalUse.cpp — see Thermal/ThermalUse.h.
 #include "Thermal/ThermalUse.h"
+#include "Thermal/ThermalPictures.h"
 
 namespace RS::Thermal::Use
 {
@@ -294,7 +295,7 @@ namespace RS::Thermal::Use
             const int32 Quadrant = QuadrantOf(Wheel.Center);
             int32 Empty = 0;
             for (int32 q = 0; q < 4; ++q) { Empty += q != Quadrant && !Quadrants.Contains(q); }
-            if (bSame || Wheels.Num() + 1 + Empty > (MaxSpots - 5) / 2) { continue; }
+            if (bSame || Wheels.Num() + 1 + Empty > (MaxSpotsPerLine - 5) / 2) { continue; }
             Wheels.Add(Wheel);
             Quadrants.Add(Quadrant);
             OutWheels.Add(FString::Printf(TEXT("%s: %s '%s'"), Corner[Quadrants.Last()], Part.Kind, *Part.Name.ToString()));
@@ -357,21 +358,55 @@ namespace RS::Thermal::Use
                 Spots[k].Local.SetRotation(ToActor * Axle);
             }
         }
-        check(Spots.Num() <= MaxSpots);
+        check(Spots.Num() <= MaxSpotsPerLine);
         return Spots;
     }
 
-    Branch::FLine PackHeatLine(TConstArrayView<FDrawnSpot> Spots, const FVector& Origin)
+    namespace
     {
-        Branch::FLine Line;
-        int32 Num = 0;
-        for (const FDrawnSpot& Spot : Spots)
+        /** Whether a heat line can hold a spot. */
+        bool IsDrawable(const FDrawnSpot& Spot)
         {
-            if (Num == MaxSpots) { break; }
-            if (!(Spot.Rise_C > 0.0f) || !FMath::IsFinite(Spot.Rise_C) || Spot.World.ContainsNaN()
-                || Spot.HalfExtent_cm.ContainsNaN() || !(Spot.HalfExtent_cm.GetMin() > 0.0)) { continue; }
+            return Spot.Rise_C > 0.0f && FMath::IsFinite(Spot.Rise_C) && !Spot.World.ContainsNaN()
+                && !Spot.HalfExtent_cm.ContainsNaN() && Spot.HalfExtent_cm.GetMin() > 0.0
+                && (Spot.Shape != EThermalUseShape::Picture || Spot.Tile >= 0);
+        }
+
+        /** The radius of a ball around a spot, cm. */
+        double Reach_cm(const FDrawnSpot& Spot)
+        {
+            const FVector& H = Spot.HalfExtent_cm;
+            switch (Spot.Shape)
+            {
+            case EThermalUseShape::Ellipsoid: return H.GetMax();
+            case EThermalUseShape::Cylinder:  return FMath::Sqrt(FMath::Square(FMath::Max(H.X, H.Y)) + H.Z * H.Z);
+            default:                          return H.Size();
+            }
+        }
+
+        /** Split the spots by place into groups that hold MaxSpotsPerLine at most: across the longest side, in two halves of as
+         *  equal a share as the groups allow. NOTE: a plain median would leave 240 spots in 16 groups of 15. */
+        void SplitByPlace(TConstArrayView<const FDrawnSpot*> Spots, TArrayView<int32> Which, int32 Groups, TArray<TArrayView<int32>>& Out)
+        {
+            if (Groups <= 1) { Out.Add(Which); return; }
+            FBox Box(ForceInit);
+            for (const int32 i : Which) { Box += Spots[i]->World.GetLocation(); }
+            const FVector Size = Box.GetSize();
+            const int32 Axis = Size.X >= Size.Y && Size.X >= Size.Z ? 0 : Size.Y >= Size.Z ? 1 : 2;
+            Which.Sort([&Spots, Axis](const int32 A, const int32 B)
+            {
+                const double PA = Spots[A]->World.GetLocation()[Axis], PB = Spots[B]->World.GetLocation()[Axis];
+                return PA != PB ? PA < PB : A < B;
+            });
+            const int32 Left = Groups / 2, Cut = Which.Num() * Left / Groups;
+            SplitByPlace(Spots, Which.Left(Cut), Left, Out);
+            SplitByPlace(Spots, Which.RightChop(Cut), Groups - Left, Out);
+        }
+
+        /** Put a spot into its four texels. */
+        void PackSpot(float* Texel, const FDrawnSpot& Spot, const FVector& Origin)
+        {
             const FVector FromCenter = Origin - Spot.World.GetLocation();
-            float* Texel = &Line.V[(1 + Num * SpotTexels) * 4];
             for (int32 Axis = 0; Axis < 3; ++Axis)
             {
                 const FVector Row = Spot.World.GetUnitAxis(static_cast<EAxis::Type>(EAxis::X + Axis)) / Spot.HalfExtent_cm[Axis];
@@ -383,42 +418,117 @@ namespace RS::Thermal::Use
             Texel[12] = Spot.Rise_C;
             Texel[13] = FMath::Clamp(Spot.SoftEdge, 0.001f, 1.0f);
             Texel[14] = static_cast<float>(Spot.Shape)
-                      + (Spot.Shape == EThermalUseShape::Cylinder ? FMath::Clamp(Spot.Hollow, 0.0f, 0.9f) : 0.0f);
+                      + (Spot.Shape == EThermalUseShape::Cylinder ? FMath::Clamp(Spot.Hollow, 0.0f, 0.9f) : 0.0f)
+                      + (Spot.Shape == EThermalUseShape::Picture ? static_cast<float>(ShapeNumbers * Spot.Tile) : 0.0f);
             Texel[15] = static_cast<float>(Spot.OnlyColumn);
-            ++Num;
         }
-        Line.V[0] = static_cast<float>(Num);
-        Line.V[1] = static_cast<float>(Origin.X);
-        Line.V[2] = static_cast<float>(Origin.Y);
-        Line.V[3] = static_cast<float>(Origin.Z);
-        return Line;
     }
 
-    float HeatAt_C(const Branch::FLine& Line, const FVector3f& WorldPos, const int32 Column)
+    TArray<Branch::FLine> PackHeatLines(TConstArrayView<FDrawnSpot> Spots, const FVector& Origin, TConstArrayView<int32> Numbers)
     {
-        auto Texel = [&Line](int32 i) { return FVector4f(Line.V[i * 4], Line.V[i * 4 + 1], Line.V[i * 4 + 2], Line.V[i * 4 + 3]); };
-        auto Smooth = [](float t) { t = FMath::Clamp(t, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); };
-        const FVector4f Head = Texel(0);
-        const FVector4f P(WorldPos - FVector3f(Head.Y, Head.Z, Head.W), 1.0f);
-        float Rise_C = 0.0f;
-        const int32 Num = FMath::Min(static_cast<int32>(Head.X), MaxSpots);
-        for (int32 i = 0; i < Num; ++i)
+        check(Numbers.Num() >= 1 && Numbers.Num() <= MaxLinesPerObject);
+        TArray<const FDrawnSpot*> Drawn;
+        for (const FDrawnSpot& Spot : Spots)
         {
-            const int32 First = 1 + i * SpotTexels;
-            const FVector4f Law = Texel(First + 3);
-            if (Law.W >= 0.0f && FMath::RoundToInt(Law.W) != Column) { continue; }
-            const FVector3f q(Dot4(Texel(First), P), Dot4(Texel(First + 1), P), Dot4(Texel(First + 2), P));
-            float d = q.Size();
-            float Bore = 1.0f;
-            if (Law.Z >= 2.0f)
+            if (Drawn.Num() == Numbers.Num() * MaxSpotsPerLine) { break; }
+            if (IsDrawable(Spot)) { Drawn.Add(&Spot); }
+        }
+        TArray<int32> Order;
+        for (int32 i = 0; i < Drawn.Num(); ++i) { Order.Add(i); }
+        TArray<TArrayView<int32>> Groups;
+        SplitByPlace(Drawn, Order, LinesFor(Drawn.Num()), Groups);
+
+        TArray<Branch::FLine> Lines;
+        Lines.SetNum(Numbers.Num());
+        for (Branch::FLine& Line : Lines)
+        {
+            Line.V[1] = static_cast<float>(Origin.X);
+            Line.V[2] = static_cast<float>(Origin.Y);
+            Line.V[3] = static_cast<float>(Origin.Z);
+        }
+        for (int32 g = 0; g < Groups.Num(); ++g)
+        {
+            if (Groups[g].Num() == 0) { continue; }   // no spot at all: its ball stays 0, and ends the groups
+            FBox Around(ForceInit);
+            for (int32 i = 0; i < Groups[g].Num(); ++i)
             {
-                const float Across = FVector2f(q.X, q.Y).Size();
-                d = FMath::Max(Across, FMath::Abs(q.Z));
-                const float Hollow = Law.Z - 2.0f;
-                if (Hollow > 0.0f) { Bore = Smooth((Across - Hollow) / Law.Y); }
+                const FDrawnSpot& Spot = *Drawn[Groups[g][i]];
+                PackSpot(&Lines[g].V[(1 + i * SpotTexels) * 4], Spot, Origin);
+                Around += FBox::BuildAABB(Spot.World.GetLocation(), FVector(Reach_cm(Spot)));
             }
-            else if (Law.Z >= 1.0f) { d = q.GetAbsMax(); }
-            Rise_C = FMath::Max(Rise_C, Law.X * Smooth((1.0f - d) / Law.Y) * Bore);
+            Lines[g].V[0] = static_cast<float>(Groups[g].Num());
+            const FVector Center = Around.GetCenter();
+            double Radius = 0.0;
+            for (const int32 i : Groups[g])
+            {
+                Radius = FMath::Max(Radius, FVector::Dist(Center, Drawn[i]->World.GetLocation()) + Reach_cm(*Drawn[i]));
+            }
+            float* const Ball = &Lines[0].V[(GroupTexel + 2 * g) * 4];
+            const FVector Off = Center - Origin;
+            Ball[0] = static_cast<float>(Off.X);
+            Ball[1] = static_cast<float>(Off.Y);
+            Ball[2] = static_cast<float>(Off.Z);
+            Ball[3] = static_cast<float>(Radius) + BallMargin_cm;
+            Ball[4] = static_cast<float>(Numbers[g]);
+        }
+        return Lines;
+    }
+
+    float HeatAt_C(TFunctionRef<const Branch::FLine&(int32 Line)> LineAt, const int32 First, const FSurfacePoint& At,
+                   TFunctionRef<float(int32 Tile, FVector2f UV, float Mip)> PictureAt)
+    {
+        auto Texel = [](const Branch::FLine& Line, int32 i) { return FVector4f(Line.V[i * 4], Line.V[i * 4 + 1], Line.V[i * 4 + 2], Line.V[i * 4 + 3]); };
+        auto Smooth = [](float t) { t = FMath::Clamp(t, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); };
+        const Branch::FLine& Own = LineAt(First);
+        const FVector4f Head = Texel(Own, 0);
+        const FVector4f P(At.WorldPos - FVector3f(Head.Y, Head.Z, Head.W), 1.0f);
+        float Rise_C = 0.0f;
+        for (int32 g = 0; g < MaxLinesPerObject; ++g)
+        {
+            const FVector4f Ball = Texel(Own, GroupTexel + 2 * g);
+            if (!(Ball.W > 0.0f)) { break; }
+            const FVector3f Off = FVector3f(P.X, P.Y, P.Z) - FVector3f(Ball.X, Ball.Y, Ball.Z);
+            if (Off.Dot(Off) > Ball.W * Ball.W) { continue; }
+            const Branch::FLine& Line = LineAt(FMath::RoundToInt(Texel(Own, GroupTexel + 2 * g + 1).X));
+            const int32 Num = FMath::Min(static_cast<int32>(Texel(Line, 0).X), MaxSpotsPerLine);
+            for (int32 i = 0; i < Num; ++i)
+            {
+                const int32 T = 1 + i * SpotTexels;
+                const FVector4f RowX = Texel(Line, T);
+                FVector3f q;
+                q.X = Dot4(RowX, P);
+                if (FMath::Abs(q.X) >= 1.0f) { continue; }
+                const FVector4f RowY = Texel(Line, T + 1);
+                q.Y = Dot4(RowY, P);
+                if (FMath::Abs(q.Y) >= 1.0f) { continue; }
+                const FVector4f RowZ = Texel(Line, T + 2);
+                const FVector4f Law = Texel(Line, T + 3);
+                if (Law.W >= 0.0f && FMath::RoundToInt(Law.W) != At.Column) { continue; }
+                q.Z = Dot4(RowZ, P);
+                float d = q.Size();
+                float Share = 1.0f;
+                if (Law.Z >= 3.0f)
+                {
+                    d = FMath::Abs(q.Z);
+                    const FVector3f Z(RowZ.X, RowZ.Y, RowZ.Z);
+                    Share = d < 1.0f ? Smooth(At.Normal.Dot(Z) / Z.Size() / PictureFacing) : 0.0f;
+                    if (Share > 0.0f)
+                    {
+                        const float PerCm = 0.5f * Pictures::TileTexels * FMath::Max(FVector3f(RowX.X, RowX.Y, RowX.Z).Size(), FVector3f(RowY.X, RowY.Y, RowY.Z).Size());
+                        Share *= PictureAt(static_cast<int32>(Law.Z) / ShapeNumbers, FVector2f(q.X, q.Y) * 0.5f + 0.5f,
+                                           FMath::Clamp(FMath::Log2(FMath::Max(At.Pixel_cm * PerCm, 1.0f)), 0.0f, static_cast<float>(Pictures::NumMips - 1)));
+                    }
+                }
+                else if (Law.Z >= 2.0f)
+                {
+                    const float Across = FVector2f(q.X, q.Y).Size();
+                    d = FMath::Max(Across, FMath::Abs(q.Z));
+                    const float Hollow = Law.Z - 2.0f;
+                    if (Hollow > 0.0f) { Share = Smooth((Across - Hollow) / Law.Y); }
+                }
+                else if (Law.Z >= 1.0f) { d = q.GetAbsMax(); }
+                Rise_C = FMath::Max(Rise_C, Law.X * Smooth((1.0f - d) / Law.Y) * Share);
+            }
         }
         return Rise_C;
     }

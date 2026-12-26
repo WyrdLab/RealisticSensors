@@ -328,7 +328,8 @@ HLOD instancing meshes) are excluded by design and not counted. 0 is the only he
 
 `heat_from_use` (RS ADR-0061): in a world that holds an object in use, and only there, a material-mode sensor lists each one it draws
 warm, by the name `TrackedActors` gives it: `[{"actor": "Car_1", "engine": true, "speed_kmh": 40, "spots_rise_c": {"bonnet_rear": 10, ...}}]`:
-the degrees at the spot's warmest point above the same surface unused.
+the degrees at the spot's warmest point above the same surface unused. A spot that is not drawn is not listed: its part is gone, or it has
+the shape of a picture that is missing, still loading or one too many.
 
 ## Limitations
 
@@ -788,13 +789,27 @@ a star is a placeholder, for which no measurement was found (the sources: RS ADR
 - **Spots of your own:** put a `UThermalUseComponent` on the actor by hand, `Preset` = Custom, and list them: a place, a size, a shape, three
   rises, the time constants, what the spot rides on, and `OnlyType` for the slots of one library type alone. The list can change while the
   game runs: a spot whose name stays keeps its warmth. A spot whose part is gone (a wheel that came off) is not drawn until it is back.
+- **A picture as a spot's shape:** `Shape` = Picture and a texture in `Picture`, a hand's outline say: its red channel, 0 to 1 and not
+  sRGB, times the rise. It is thrown flat onto the surface, as a slide projector does: the spot's X points to the picture's right, its Y
+  down, its Z from the surface to where it is thrown from. It fills the spot's X and Y, warms only what faces it (never the back of a
+  thin wall) and only as deep as the spot's Z reaches; `SoftEdge` is then the share of that depth over which it fades. On a round
+  surface it stretches towards the sides. A render target works too: it is read again at every capture, at its full size (its own mips
+  are not used, so they need not be filled). A sensor uses at most 64 different pictures at a time, each at 256 x 256; the spots of any
+  more are not drawn, with one Warning. A texture is first streamed in at full size, so the first frames can lack its spot; one
+  that is still not there after 300 captures gets one Warning, which says why that may be.
+- **What many spots cost** (one sensor of 1920 x 1080, a wall that fills the frame, on an RTX 4090): 240 pictures side by side add 0.6 ms
+  to a capture on the graphics card while it idles at a low clock, 0.15 ms at its full clock, and 0.8 ms on the game thread, of which
+  0.6 ms are their lines in the metadata. Spots that lie on one another cost far more: 240 on one place, each filling the frame, 3 to
+  5 ms on the card.
+- **Where spots overlap** the warmest counts; they are never added up.
 - **A tag counts more than a component made by hand:** its settings replace the component's when the tags are read (at the start of play, by
   `set_actor_tags`, by a rescan); an actor spawned later keeps its component as it is. Of several good tags the first counts.
 - **`debug_surface_temp` contains the rise**, so do the temperatures the camera sees. It is not added to a surface with a fixed
   temperature or a temperature texture.
 - **Each frame's metadata** says what was drawn: `heat_from_use` ("Per-frame metadata" above).
-- **Limits.** Stencil mode does not draw it (one Warning). At most 24 spots an object and 64 objects a sensor, the nearest to
-  the camera (one that is drawn warm stays so until another is a tenth nearer). Wheels that are actors of their own get no heat from the
+- **Limits.** Stencil mode does not draw it (one Warning). At most 240 spots an object. One sensor has room for 256 objects of up to 24 spots each; an
+  object with more takes the room of one for every 24. Where the room runs out the objects nearest to the camera are drawn, each whole,
+  and the others as unused, with one Warning (one that is drawn warm stays so until another is a tenth nearer). Wheels that are actors of their own get no heat from the
   car's tag. A car whose meshes have no height, length or width is not drawn warm (one Warning). Not modelled: the warm patch on the road under a car, tyre tracks, hot air, the ribs of a bonnet, wind on a parked
   car, brakes heated by the car's real braking, a warm person or building. A car without the tag is unused, whatever its label.
   The exhaust sits at the rear on the left. On a model whose windscreen reaches far forward, part of the bonnet's warmth lies on
@@ -872,6 +887,8 @@ brakes, exhaust) tag its actor `RS_ThermalUse=Car` ("An object in use: heat from
 - **`RT_ThermalBranchIndex`** and **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the two tables (the
   layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load them, or finds them the wrong size, logs an Error
   and draws no thermal picture.
+- **`RT_ThermalPictures`** at `/RealisticSensors/Rendering/`: the pictures of warm spots, 64 tiles of 256 x 256 (`Thermal/ThermalPictures.h`).
+  Filled by the sensors; the same Error without it.
 - **`M_ThermalPass`** at `/RealisticSensors/Materials/M_ThermalPass`: the parent of the instances that hold the value
   sets. It is not drawn.
 - **`MPC_ThermalScene`** at `/RealisticSensors/Materials/MPC_ThermalScene`: the sun (`Sun_Direction_Toward`,

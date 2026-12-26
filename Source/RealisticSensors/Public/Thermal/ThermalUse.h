@@ -9,12 +9,17 @@
 //
 // A bonnet that gets warmer after the car stops needs no rule of its own: the engine is still hot and the curve of a
 // standing car is the higher one. UThermalUseComponent holds the state and the clock, the thermal sensor packs the
-// spots into a HEAT LINE of its table (ThermalBranchTable.h), and ThermalSide.ush adds the largest rise at each pixel.
+// spots into HEAT LINES of its table (ThermalBranchTable.h), and ThermalSide.ush adds the largest rise at each pixel.
+//
+// A line holds 24 spots. An object with more has several lines, each a GROUP of spots that lie close together; its first
+// line also holds a ball around each group, and a pixel reads only the groups whose ball reaches it.
 #pragma once
 
 #include "CoreMinimal.h"
 #include "Thermal/ThermalBranchTable.h"
 #include "ThermalUse.generated.h"
+
+class UTexture;
 
 /** The shape of a warm spot, in its own space where it reaches from -1 to 1 on each axis. */
 UENUM(BlueprintType)
@@ -24,6 +29,9 @@ enum class EThermalUseShape : uint8
     Box,
     /** Its axis is the spot's own Z. */
     Cylinder,
+    /** The outline of a picture (Picture), thrown flat onto the surface as a slide projector does: the spot's X is the
+     *  picture's right, its Y the picture's down, and its Z points from the surface to where it is thrown from. */
+    Picture,
 };
 
 /** Which spots a use component carries. */
@@ -75,7 +83,14 @@ struct REALISTICSENSORS_API FThermalUseSpot
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     EThermalUseShape Shape = EThermalUseShape::Ellipsoid;
 
-    /** The outer share of the shape over which the rise falls smoothly to 0. 0: a hard edge. */
+    /** The picture of a Picture spot: its red channel, linear, 0 to 1, times the rise. It fills the spot's X and Y, and warms
+     *  only what faces it, as deep as the spot's Z reaches. A render target is read again at every capture. A 2D texture; not a
+     *  virtual one. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Shape == EThermalUseShape::Picture"))
+    TObjectPtr<UTexture> Picture;
+
+    /** The outer share of the shape over which the rise falls smoothly to 0. 0: a hard edge. A picture has an edge of its
+     *  own: there it is the share of the spot's depth. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0", ClampMax = "1.0"))
     float SoftEdge = 0.5f;
 
@@ -126,13 +141,26 @@ namespace RS::Thermal::Use
     /** The speeds the three rises of a spot stand for, km/h. */
     inline constexpr float TownSpeed_kmh = 40.0f;
     inline constexpr float MotorwaySpeed_kmh = 110.0f;
+    /** The most spots a heat line holds. */
+    inline constexpr int32 MaxSpotsPerLine = 24;
+    /** The most heat lines an object has. */
+    inline constexpr int32 MaxLinesPerObject = 10;
     /** The most spots one object carries. */
-    inline constexpr int32 MaxSpots = 24;
+    inline constexpr int32 MaxSpots = MaxSpotsPerLine * MaxLinesPerObject;
     /** The shortest side of a box a preset is placed on, cm: a flat mesh that is turned measures a hair above 0. */
     inline constexpr double MinSide_cm = 1.0;
     /** Texels of one spot in a heat line. */
     inline constexpr int32 SpotTexels = 4;
-    static_assert(1 + MaxSpots * SpotTexels <= Branch::LineTexels, "a full list of spots fits a line of the values picture");
+    /** The first texel of an object's groups, in its first line after the spots; two texels a group. */
+    inline constexpr int32 GroupTexel = 1 + MaxSpotsPerLine * SpotTexels;
+    static_assert(GroupTexel + 2 * MaxLinesPerObject <= Branch::LineTexels, "the spots and the groups fit a line of the values picture");
+    /** Added to a group's ball, cm: more than the rounding of a world position in floats. */
+    inline constexpr float BallMargin_cm = 0.1f;
+    /** What a picture's place in the shape number stands for: shape + this many times its tile of the picture sheet. The
+     *  numbers between Picture and this are for other ways to lay a picture on (round an axis, by the mesh's own UVs). */
+    inline constexpr int32 ShapeNumbers = 8;
+    /** A picture is as warm as it says where the surface turns to it with this cosine or more, and cold edge-on. */
+    inline constexpr float PictureFacing = 0.3f;
 
     /** Where a spot is in its two steps. */
     struct FState
@@ -265,26 +293,61 @@ namespace RS::Thermal::Use
         float Rise_C = 0.0f;
         /** The one column of the index picture it warms, or -1 for all. */
         int32 OnlyColumn = INDEX_NONE;
+        /** The picture of a Picture spot, and its tile of the picture sheet (ThermalPictures.h): none, the spot is left out. */
+        UTexture* Picture = nullptr;
+        int32 Tile = INDEX_NONE;
+        /** Its place in its component's list (UThermalUseComponent::GetSpotRises). */
+        int32 Place = INDEX_NONE;
     };
 
     /**
-     * Pack a heat line: texel 0 = (the number of spots, the point their matrices count from, cm); then per spot four
-     * texels: three rows that turn a world position, counted from that point, into the spot's own space (its half size
-     * is 1), then (rise °C, soft edge, shape + bore, the one column it warms or -1).
-     * @param Spots   The spots. Left out: those past MaxSpots, those with a value that is not finite or a size not above
-     *                0, and those with no rise above 0.
-     * @param Origin  The point to count from: near the object, so the numbers stay small.
-     * @return The line.
+     * How many heat lines an object takes.
+     * @param NumSpots  The spots it carries.
+     * @return One for every MaxSpotsPerLine, at least 1 and at most MaxLinesPerObject.
      */
-    REALISTICSENSORS_API Branch::FLine PackHeatLine(TConstArrayView<FDrawnSpot> Spots, const FVector& Origin);
+    constexpr int32 LinesFor(int32 NumSpots) { return FMath::Clamp((NumSpots + MaxSpotsPerLine - 1) / MaxSpotsPerLine, 1, MaxLinesPerObject); }
 
     /**
-     * What the shader adds at a point (ThermalSide.ush, RsThermalHeatFromUse, line for line): the largest rise of a
-     * heat line's spots there, never their sum.
-     * @param Line      A heat line.
-     * @param WorldPos  The point, cm.
-     * @param Column    The column of the pixel's material.
+     * Pack an object's heat lines. Each line: texel 0 = (the number of its spots, the point all positions count from, cm);
+     * then per spot four texels: three rows that turn a world position, counted from that point, into the spot's own space
+     * (its half size is 1), then (rise °C, soft edge, shape + bore, or a picture's shape + ShapeNumbers times its tile, the
+     * one column it warms or -1). In the first line, from GroupTexel on, two texels a group: (its ball's centre, counted from
+     * that point, and radius, cm; 0 ends the groups), then (its line's number, 0, 0, 0).
+     *
+     * Up to MaxSpotsPerLine spots are one group, in their own order. More are split by place, at the middle of the longest
+     * side, again and again.
+     * @param Spots    The spots. Left out: those past what the lines hold, those with a value that is not finite or a size
+     *                 not above 0, those with no rise above 0, and pictures without a tile.
+     * @param Origin   The point to count from: near the object, so the numbers stay small.
+     * @param Numbers  The numbers of the object's lines in the values picture, the first one first; at most
+     *                 MaxLinesPerObject. They need not lie side by side.
+     * @return The lines, one for each number, in their order.
+     */
+    REALISTICSENSORS_API TArray<Branch::FLine> PackHeatLines(TConstArrayView<FDrawnSpot> Spots, const FVector& Origin,
+                                                             TConstArrayView<int32> Numbers);
+
+    /** The surface at a pixel, as the shader knows it. */
+    struct FSurfacePoint
+    {
+        /** World position, cm. */
+        FVector3f WorldPos = FVector3f::ZeroVector;
+        /** The mesh's normal, on the side that is seen. */
+        FVector3f Normal = FVector3f::UpVector;
+        /** How much of the surface the pixel covers across, cm: it says how far a picture is blurred. */
+        float Pixel_cm = 0.0f;
+        /** The column of the pixel's material. */
+        int32 Column = 0;
+    };
+
+    /**
+     * What the shader adds at a point (ThermalSide.ush, RsThermalHeatFromUse, line for line): the largest rise of an
+     * object's spots there, never their sum.
+     * @param LineAt     Gives a line of the values picture by its number.
+     * @param First      The number of the object's first heat line.
+     * @param At         The point.
+     * @param PictureAt  Gives a picture's value by its tile, the place in it (0 to 1 to the right and down) and the mip.
      * @return The rise, °C; 0 where no spot reaches.
      */
-    REALISTICSENSORS_API float HeatAt_C(const Branch::FLine& Line, const FVector3f& WorldPos, int32 Column);
+    REALISTICSENSORS_API float HeatAt_C(TFunctionRef<const Branch::FLine&(int32 Line)> LineAt, int32 First, const FSurfacePoint& At,
+                                        TFunctionRef<float(int32 Tile, FVector2f UV, float Mip)> PictureAt);
 }

@@ -1,7 +1,8 @@
 # 0061 — An object in use is warm where it is used
 
 > **Status: Accepted 2026-12-25.** Only an object that carries the tag or the component is
-> drawn warm; whether a car is to be so by its label is not decided here.
+> drawn warm; whether a car is to be so by its label is not decided here. Amended 2026-12-26: more spots, in groups of 24, and a
+> picture as a spot's shape (decisions 1, 7 and 9, and the limits).
 
 ## In plain terms
 
@@ -16,7 +17,7 @@ An object without the tag is drawn as before, to the byte.
 ## Decision
 
 1. **Warm places, not a warm object.** A component (`UThermalUseComponent`) holds the state of use (engine on or off, the
-   speed, a factor on every rise) and a list of **spots**. A spot is a soft-edged ellipsoid, box or cylinder that warms
+   speed, a factor on every rise) and a list of **spots**. A spot is a soft-edged ellipsoid, box or cylinder, or a picture, that warms
    the surface inside it by so many degrees. It rides on the actor, or on a named component, bone or socket of it, so a wheel
    that turns or a bonnet that opens carries its spot; while that part is gone the spot is not drawn. A spot can be told to warm the slots of one library type only.
 2. **Where spots overlap, the largest rise counts, never the sum.** Each rise is a measured temperature of a surface over
@@ -40,15 +41,21 @@ An object without the tag is drawn as before, to the byte.
    socket whose name holds wheel, tire or tyre), else by the proportions of an ordinary car in the box of the actor's
    meshes. One log line says which way each wheel was found. The front is +X unless the tag says otherwise.
 7. **To the pixel through the table of ADR-0057.** The index picture's last column (63) names an object's **heat line**, so a
-   library holds 62 types at most, one fewer than before. Heat lines are the last 64 lines of the values picture; the lines of
+   library holds 62 types at most, one fewer than before. Heat lines are the last 256 lines of the values picture; the lines of
    value sets never move for them. An object in use names one more cell, so it takes a row of its own by the rules
    that were there; the key of every other object is what it was. The shader reads that cell, and only where it names a
    line does it read more. The rise is added to the surface's own temperature before the encoding, so what a camera makes of
    it (emissivity, mirroring) is as for any warm surface. It is not added where a temperature is given: a
    fixed one, or a temperature texture.
+   - *Amended 2026-12-26, groups of 24:* a heat line holds 24 spots, and an object has up to ten lines. More than 24 spots are split by
+     place, a line for each group, and the first line holds a ball around each group, so a pixel reads only the groups that reach it.
+   - *Amended 2026-12-26, the picture shape:* a spot can have the outline of a picture (a hand), thrown flat onto the surface along the spot's Z; only
+     what faces it is warmed. The pictures in use are drawn into the tiles of one sheet, `RT_ThermalPictures`, 64 at most.
+   - *Amended 2026-12-26, the sheet is read by Load,* with a filter of the shader's own: every scene material carries this code, and a sampler would take
+     one of the 16 slots each of them has.
 8. **Material mode only.** Stencil mode has one value for each stencil number and no place for a spot. It says so once.
 9. **Records.** `thermal_stats.heat_from_use` in the frame metadata names each object in use, by the name `TrackedActors` gives
-   it, with its engine, speed and each drawn spot's rise. It is written only in a world that has one, so every other recording keeps its fields.
+   it, with its engine, speed and each drawn spot's rise (a picture that has no tile is not drawn, and not named). It is written only in a world that has one, so every other recording keeps its fields.
 10. **An actor that comes late is read too.** The tags of an actor spawned while the world plays, or loaded with a streamed level, are read
     before the next picture, once it has begun play (`UThermalWorldSubsystem::ReadLateActorTags`): this one and every other tag that makes a
     thermal component (`RS_ThermalSource=`, `RS_ThermalOccluder=`, ...). Before, only the start of play and `set_actor_tags`
@@ -97,8 +104,8 @@ Degrees above the same surface of an unused car. A star is a **placeholder**: no
   its warmth lies on the glass. The preset cannot know it; spots of one's own can.
 - **The exhaust is at the rear on the left** in the preset: where a pipe sits differs from car to car, and a model does
   not say.
-- **At most 24 spots an object and 64 objects a sensor**: the nearest to the camera are drawn warm, the others unused, with one
-  Warning. A car that is drawn warm stays so until another is a tenth nearer.
+- **At most 240 spots an object and 256 heat lines a sensor** (amended 2026-12-26; 24 and 64 before), one line for every 24 spots of an object: the
+  objects nearest to the camera are drawn warm, each whole, the others unused, with one Warning. A car that is drawn warm stays so until another is a tenth nearer.
 - **A shape's edge can show** where a part of the model does not follow it, such as a grille's box on a smooth bumper.
 - **One component per actor** is read, the first, and of several good tags the first.
 - **A tag on a component made by hand overrides its settings** when the tags are read: at the start of play, by `set_actor_tags` and by

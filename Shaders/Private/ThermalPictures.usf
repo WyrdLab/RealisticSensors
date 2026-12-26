@@ -1,0 +1,33 @@
+// ThermalPictures.usf — draws the pictures of warm spots into the tiles of the picture sheet (Private/Thermal/ThermalPictures.cpp).
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D Source;
+SamplerState SourceSampler;
+float2 TileCorner;
+float TileSize;
+int Taps;
+float SourceMip;
+
+// The red channel of the source over the texel, averaged over Taps x Taps places at one of the source's mips.
+float4 TilePS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    float2 Corner = floor(SvPosition.xy) - TileCorner;
+    float Sum = 0.0;
+    [loop] for (int y = 0; y < Taps; ++y)
+    [loop] for (int x = 0; x < Taps; ++x)
+    {
+        float2 At = (Corner + (float2(x, y) + 0.5) / (float)Taps) / TileSize;
+        Sum += saturate(Source.SampleLevel(SourceSampler, At, SourceMip).r);
+    }
+    return Sum / (float)(Taps * Taps);
+}
+
+Texture2D Above;
+
+float4 MipPS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    int2 At = int2(SvPosition.xy) * 2;
+    return 0.25 * (Above.Load(int3(At, 0)).r + Above.Load(int3(At + int2(1, 0), 0)).r
+                   + Above.Load(int3(At + int2(0, 1), 0)).r + Above.Load(int3(At + int2(1, 1), 0)).r);
+}

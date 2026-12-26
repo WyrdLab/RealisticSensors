@@ -4885,6 +4885,7 @@ void UThermalSensor::RecordHeatFromUse(TArray<FThermalUseRecord>& Out)
             if (AActor* const Actor = Slot.Actor.Get()) { NoteBranchActorChanged(Actor); }
         }
         BranchHeatSlots.Reset();
+        RS::Thermal::Pictures::SetUsesPictures(*this, false);
         return;
     }
     for (const FBranchHeatSlot& Slot : BranchHeatSlots)
@@ -4892,8 +4893,12 @@ void UThermalSensor::RecordHeatFromUse(TArray<FThermalUseRecord>& Out)
         UThermalUseComponent* const Use = Slot.Use.Get();
         const AActor* const Actor = Slot.Actor.Get();
         if (!Use || !Actor) { continue; }
-        TArray<FThermalUseReading> Drawn = Use->GetSpotRises().FilterByPredicate([](const FThermalUseReading& R) { return R.bOnItsPart; });
-        if (Drawn.Num() == 0) { continue; }   // nothing of it has a place: no mesh, or one without a size
+        TArray<FThermalUseReading> Drawn = Use->GetSpotRises();
+        for (int32 i = Drawn.Num() - 1; i >= 0; --i)
+        {
+            if (!Drawn[i].bOnItsPart || Slot.LeftOut.Contains(i)) { Drawn.RemoveAt(i, EAllowShrinking::No); }
+        }
+        if (Drawn.Num() == 0) { continue; }   // nothing of it is drawn: no mesh, one without a size, or pictures without a tile
         FThermalUseRecord& Record = Out.AddDefaulted_GetRef();
         Record.Actor = FRsNameRegistry::NameForLookup(Actor);   // the name TrackedActors writes it under
         Record.bEngineOn = Use->bEngineOn;
@@ -5323,6 +5328,7 @@ namespace
 
     const TCHAR* const BranchIndexPath  = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchIndex.RT_ThermalBranchIndex");
     const TCHAR* const BranchValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
+    const TCHAR* const PictureSheetPath = TEXT("/RealisticSensors/Rendering/RT_ThermalPictures.RT_ThermalPictures");
 
     /** The user flags a view at At takes from the world's post-process volumes, before a capture's own settings:
      *  the engine's blend sets the field from each volume whose weight at the view is above 0 and that overrides it, in
@@ -5400,6 +5406,7 @@ void UThermalSensor::ResetBranchRows()
     BranchLeftOutList.Reset();
     BranchHeatTexels.Reset();
     BranchHeatSlots.Reset();
+    RS::Thermal::Pictures::SetUsesPictures(*this, false);
     BranchStates.Reset();
     BranchActorStates.Reset();
     BranchActorHashes.Reset();
@@ -5546,11 +5553,12 @@ bool UThermalSensor::LoadBranchTables()
     using namespace RS::Thermal::Branch;
     BranchIndexRT  = LoadObject<UTextureRenderTarget2D>(nullptr, BranchIndexPath);
     BranchValuesRT = LoadObject<UTextureRenderTarget2D>(nullptr, BranchValuesPath);
+    PictureSheetRT = LoadObject<UTextureRenderTarget2D>(nullptr, PictureSheetPath);
     // NOTE: the size is read back, never assumed: an unattended editor clamped a render target above 2048 silently when
     // it was made, and a table resized at runtime read zero everywhere (the material keeps the old
     // size), so a wrong one is refused here and the tables are never resized.
     FString Why;
-    if (!BranchIndexRT || !BranchValuesRT)
+    if (!BranchIndexRT || !BranchValuesRT || !PictureSheetRT)
     {
         Why = TEXT("a table asset is missing (run Content/Python/thermal_scene_build.py)");
     }
@@ -5567,7 +5575,15 @@ bool UThermalSensor::LoadBranchTables()
                               BranchValuesRT->SizeY, GetPixelFormatString(BranchValuesRT->GetFormat()), LineTexels,
                               TableRows);
     }
-    else if (!BranchIndexRT->GameThread_GetRenderTargetResource() || !BranchValuesRT->GameThread_GetRenderTargetResource())
+    else if (PictureSheetRT->SizeX != RS::Thermal::Pictures::SheetTexels || PictureSheetRT->SizeY != RS::Thermal::Pictures::SheetTexels
+             || PictureSheetRT->GetFormat() != PF_G8 || !PictureSheetRT->bAutoGenerateMips)
+    {
+        Why = FString::Printf(TEXT("the picture sheet is %dx%d %s with%s mips, not %dx%d G8 with mips"), PictureSheetRT->SizeX,
+                              PictureSheetRT->SizeY, GetPixelFormatString(PictureSheetRT->GetFormat()), PictureSheetRT->bAutoGenerateMips ? TEXT("") : TEXT("out"),
+                              RS::Thermal::Pictures::SheetTexels, RS::Thermal::Pictures::SheetTexels);
+    }
+    else if (!BranchIndexRT->GameThread_GetRenderTargetResource() || !BranchValuesRT->GameThread_GetRenderTargetResource()
+             || !PictureSheetRT->GameThread_GetRenderTargetResource())
     {
         Why = TEXT("a table has no render resource");
     }
@@ -6306,7 +6322,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 // follows, and no other object's key changes.
                 if (const int32 HeatSlot = BranchHeatSlotOf(**It); HeatSlot != INDEX_NONE)
                 {
-                    Cells.Add(FCell{ HeatColumn, HeatLine(HeatSlot) });
+                    Cells.Add(FCell{ HeatColumn, HeatLine(BranchHeatSlots[HeatSlot].Lines[0]) });
                 }
                 bool bConflict = false;
                 FString Key = Index.KeyFor(Cells, bConflict);
@@ -6987,22 +7003,35 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 
     if (EmitMaterialId == 0.0f && ShadowHistory.IsValid()) { PackShadowMemory(Values, NumLines); }   // the id picture has no temperature
 
-    // The heat lines (RS ADR-0061), at this capture's poses: the slots' lines lie from the picture's last line down, so
-    // the region starts at the highest slot in use. The id picture has no temperature and reads none.
+    // The heat lines (RS ADR-0061), at this capture's poses: they lie from the picture's last line down, so the region
+    // starts at the highest place in use. The id picture has no temperature and reads none.
     TArray<float> Heat;
+    bool bPictures = false;
     if (EmitMaterialId == 0.0f && BranchHeatSlots.Num() > 0)
     {
-        Heat.SetNumZeroed(BranchHeatSlots.Num() * LineFloats);
-        for (int32 Slot = 0; Slot < BranchHeatSlots.Num(); ++Slot)
+        int32 HeatLines = 0;
+        for (const FBranchHeatSlot& Slot : BranchHeatSlots) { for (const int32 Place : Slot.Lines) { HeatLines = FMath::Max(HeatLines, Place + 1); } }
+        Heat.SetNumZeroed(HeatLines * LineFloats);   // one that no object holds: a line of no spots, which no row names
+        RS::Thermal::Pictures::Book().BeginCapture();
+        TArray<RS::Thermal::Pictures::FTileDraw> Pictures;
+        for (FBranchHeatSlot& Slot : BranchHeatSlots)
         {
-            UThermalUseComponent* const Use = BranchHeatSlots[Slot].Use.Get();
-            const AActor* const Actor = BranchHeatSlots[Slot].Actor.Get();
-            if (!Use || !Actor) { continue; }   // free: a line of no spots, which no row names
-            const FLine Line = RS::Thermal::Use::PackHeatLine(
-                Use->DrawnSpots([this, Use](FName Type) { return BranchColumnOfType(Type, *Use); }), Actor->GetActorLocation());
-            FMemory::Memcpy(Heat.GetData() + (BranchHeatSlots.Num() - 1 - Slot) * LineFloats, Line.V, sizeof(float) * LineFloats);
+            UThermalUseComponent* const Use = Slot.Use.Get();
+            const AActor* const Actor = Slot.Actor.Get();
+            if (!Use || !Actor) { continue; }
+            TArray<RS::Thermal::Use::FDrawnSpot> Spots = Use->DrawnSpots([this, Use](FName Type) { return BranchColumnOfType(Type, *Use); });
+            bPictures |= PlaceBranchPictures(Slot, Spots, Pictures);
+            TArray<int32, TInlineAllocator<RS::Thermal::Use::MaxLinesPerObject>> Numbers;
+            for (const int32 Place : Slot.Lines) { Numbers.Add(HeatLine(Place)); }
+            const TArray<FLine> Lines = RS::Thermal::Use::PackHeatLines(Spots, Actor->GetActorLocation(), Numbers);
+            for (int32 i = 0; i < Lines.Num(); ++i)
+            {
+                FMemory::Memcpy(Heat.GetData() + (HeatLines - 1 - Slot.Lines[i]) * LineFloats, Lines[i].V, sizeof(float) * LineFloats);
+            }
         }
+        RS::Thermal::Pictures::EnqueueDraws(*PictureSheetRT, MoveTemp(Pictures));
     }
+    if (EmitMaterialId == 0.0f) { RS::Thermal::Pictures::SetUsesPictures(*this, bPictures); }
 
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
     TArray<float> IndexTexels;
@@ -7194,9 +7223,9 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
     const UThermalWorldSubsystem* const Subsystem = World.GetSubsystem<UThermalWorldSubsystem>();
     if (!Subsystem || (Subsystem->GetThermalUses().Num() == 0 && BranchHeatSlots.Num() == 0)) { return; }
 
-    // The objects in use, one component an actor (the first registered); with more than there are lines, the nearest. One
-    // that has a line keeps it unless another is at least a tenth nearer, or two cars at one distance would take turns
-    // and blink; so its distance counts nine tenths here.
+    // The objects in use, one component an actor (the first registered); where they need more lines than there are, the
+    // nearest. One that has a slot keeps it unless another is at least a tenth nearer, or two cars at one distance would take
+    // turns and blink; so its distance counts nine tenths here.
     constexpr double Holding = 0.9 * 0.9;
     TArray<TPair<double, UThermalUseComponent*>> Wanted;
     TSet<const AActor*> Seen;
@@ -7209,21 +7238,28 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
         const bool bHolds = BranchHeatSlots.ContainsByPredicate([Use](const FBranchHeatSlot& Slot) { return Slot.Use.Get() == Use; });
         Wanted.Emplace(FVector::DistSquared(Actor->GetActorLocation(), GetComponentLocation()) * (bHolds ? Holding : 1.0), Use);
     }
-    if (Wanted.Num() > MaxHeatLines)
+    auto LinesOf = [](const UThermalUseComponent& Use) { return RS::Thermal::Use::LinesFor(Use.NumSpots()); };
+    int32 Needed = 0;
+    for (const TPair<double, UThermalUseComponent*>& W : Wanted) { Needed += LinesOf(*W.Value); }
+    if (Needed > MaxHeatLines)
     {
+        Wanted.StableSort([](const TPair<double, UThermalUseComponent*>& A, const TPair<double, UThermalUseComponent*>& B) { return A.Key < B.Key; });
+        // The first that does not fit ends it: a farther one with fewer spots does not go before it.
+        int32 Fit = 0;
+        for (int32 Taken = 0; Taken + LinesOf(*Wanted[Fit].Value) <= MaxHeatLines; ++Fit) { Taken += LinesOf(*Wanted[Fit].Value); }
         if (!BranchReported.Contains(TEXT("heatlines")))
         {
             BranchReported.Add(TEXT("heatlines"));
             UE_LOG(LogRealisticSensors, Warning,
-                TEXT("ThermalSensor[material] %s: %d objects carry heat from use, and one sensor draws %d of them: the nearest to ")
-                TEXT("the camera. The others are drawn as unused."), *GetName(), Wanted.Num(), MaxHeatLines);
+                TEXT("ThermalSensor[material] %s: %d objects carry heat from use and need %d heat lines (one for every %d spots); one ")
+                TEXT("sensor has %d: it draws the %d objects nearest to the camera. The others are drawn as unused."),
+                *GetName(), Wanted.Num(), Needed, RS::Thermal::Use::MaxSpotsPerLine, MaxHeatLines, Fit);
         }
-        Wanted.StableSort([](const TPair<double, UThermalUseComponent*>& A, const TPair<double, UThermalUseComponent*>& B) { return A.Key < B.Key; });
-        Wanted.SetNum(MaxHeatLines);
+        Wanted.SetNum(Fit);
     }
 
-    // A slot stays with its object while that one is drawn, so its row stands; an object that comes or goes is resolved
-    // again before this picture.
+    // A slot and its first line stay with the object while that one is drawn, so its row stands; an object that comes or goes
+    // is resolved again before this picture. Lines are given back before any is taken: then there are enough.
     TSet<const UThermalUseComponent*> Placed;
     for (FBranchHeatSlot& Slot : BranchHeatSlots)
     {
@@ -7231,6 +7267,7 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
         if (Use && Wanted.ContainsByPredicate([Use](const TPair<double, UThermalUseComponent*>& W) { return W.Value == Use; }))
         {
             Placed.Add(Use);
+            Slot.Lines.SetNum(FMath::Min(Slot.Lines.Num(), LinesOf(*Use)));
             continue;
         }
         if (AActor* const Actor = Slot.Actor.Get()) { NoteBranchActorChanged(Actor); }
@@ -7242,10 +7279,62 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
         int32 Free = BranchHeatSlots.IndexOfByPredicate([](const FBranchHeatSlot& Slot) { return !Slot.Actor.IsValid(); });
         if (Free == INDEX_NONE) { Free = BranchHeatSlots.AddDefaulted(); }
         AActor* const Actor = W.Value->GetOwner();
-        BranchHeatSlots[Free] = FBranchHeatSlot{ W.Value, Actor };
+        BranchHeatSlots[Free] = FBranchHeatSlot{ W.Value, Actor, {}, {} };
         NoteBranchActorChanged(Actor);
     }
+    TBitArray<> Taken(false, MaxHeatLines);
+    for (const FBranchHeatSlot& Slot : BranchHeatSlots) { for (const int32 Place : Slot.Lines) { Taken[Place] = true; } }
+    for (FBranchHeatSlot& Slot : BranchHeatSlots)
+    {
+        const UThermalUseComponent* const Use = Slot.Use.Get();
+        while (Use && Slot.Lines.Num() < LinesOf(*Use)) { Slot.Lines.Add(Taken.FindAndSetFirstZeroBit()); }
+    }
     while (BranchHeatSlots.Num() > 0 && !BranchHeatSlots.Last().Actor.IsValid()) { BranchHeatSlots.Pop(); }
+}
+
+bool UThermalSensor::PlaceBranchPictures(FBranchHeatSlot& Slot, TArray<RS::Thermal::Use::FDrawnSpot>& Spots,
+                                         TArray<RS::Thermal::Pictures::FTileDraw>& Draws)
+{
+    using namespace RS::Thermal::Pictures;
+    bool bPictures = false;
+    Slot.LeftOut.Reset();
+    for (RS::Thermal::Use::FDrawnSpot& Spot : Spots)
+    {
+        if (Spot.Shape != EThermalUseShape::Picture) { continue; }
+        bPictures = true;
+        ENoTile Why = ENoTile::NotReady;
+        Spot.Tile = TileToDraw(Spot.Picture, PictureSheetRT, Draws, Why);
+        if (Spot.Tile != INDEX_NONE) { continue; }
+        Slot.LeftOut.Add(Spot.Place);
+        if (Why == ENoTile::NotReady) { continue; }
+        const bool bFull = Why == ENoTile::SheetFull;
+        const FString Key = bFull ? FString(TEXT("heatpictures")) : TEXT("heatpicture:") + GetPathNameSafe(Spot.Picture);
+        const FString Owner = GetNameSafe(Slot.Actor.Get());
+        if (BranchReported.Contains(Key)) { continue; }
+        BranchReported.Add(Key);
+        if (bFull)
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: its warm spots use more than %d pictures; the spots of the others are not drawn ('%s' ")
+                TEXT("of '%s' is the first)."), *GetName(), NumTiles, *GetNameSafe(Spot.Picture), *Owner);
+        }
+        else if (Why == ENoTile::StillNotReady)
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: the picture '%s' of a warm spot of '%s' is not ready after %d captures, so the spot is not ")
+                TEXT("drawn until it is. The texture may have failed to build, be a render target without a size, or never be streamed in ")
+                TEXT("at full size (the texture pool is too small for it, or its largest mips are not there: set Never Stream on it)."),
+                *GetName(), *Spot.Picture->GetName(), *Owner, MaxWaits);
+        }
+        else
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: a warm spot of '%s' has the shape of a picture and its picture is %s; it is not drawn."),
+                *GetName(), *Owner, !Spot.Picture ? TEXT("not given") : *FString::Printf(TEXT("'%s', which is %s"), *Spot.Picture->GetName(),
+                    Spot.Picture == PictureSheetRT ? TEXT("the picture sheet itself") : TEXT("no plain 2D texture")));
+        }
+    }
+    return bPictures;
 }
 
 void UThermalSensor::NoteBranchActorChanged(AActor* Actor)

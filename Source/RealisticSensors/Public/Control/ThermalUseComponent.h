@@ -75,7 +75,7 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realistic Sensors|Thermal|Use")
     float StartParked_min = -1.0f;
 
-    /** The spots of EThermalUsePreset::Custom, at most 24 (RS::Thermal::Use::MaxSpots). A preset does not read them.
+    /** The spots of EThermalUsePreset::Custom, at most 240 (RS::Thermal::Use::MaxSpots). A preset does not read them.
      *  The list may change at any time: a spot whose name stays keeps its warmth, a new name starts settled. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Preset == EThermalUsePreset::Custom"))
     TArray<FThermalUseSpot> Spots;
@@ -150,6 +150,9 @@ public:
      * @return The spots with their world transforms.
      */
     TArray<RS::Thermal::Use::FDrawnSpot> DrawnSpots(TFunctionRef<int32(FName)> ColumnOf);
+
+    /** @return How many spots it carries, drawn now or not. */
+    int32 NumSpots() const { return Active().Num(); }
 
     virtual void OnRegister() override;
     virtual void OnUnregister() override;

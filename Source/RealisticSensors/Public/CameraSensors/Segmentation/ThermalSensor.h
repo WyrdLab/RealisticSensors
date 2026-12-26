@@ -10,6 +10,8 @@
 #include "Core/CapturedFrameStore.h"      // each frame's capture-time copy (RecordFrameSettings)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
 #include "Thermal/ThermalBranchTable.h"       // material mode's index rows (FIndexBuilder)
+#include "Thermal/ThermalPictures.h"          // the pictures of warm spots
+#include "Thermal/ThermalUse.h"               // an object's heat lines
 #include "Thermal/ThermalEquilibrium.h"       // IsotropicPatternMean
 #include "Thermal/ThermalLevelRegistry.h"     // FThermalLevelKey — the world-side level each MID reads
 #include "Thermal/ThermalShadowMemory.h"      // FAnswer: how a surface answers the sun of a while ago
@@ -2355,21 +2357,28 @@ private:
      *  the instance's line. */
     TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>> BranchHeatTexels;
 
-    /** An object in use this sensor draws warm (RS ADR-0061), by its slot: slot s has heat line HeatLine(s). */
+    /** An object in use this sensor draws warm (RS ADR-0061). */
     struct FBranchHeatSlot
     {
         TWeakObjectPtr<UThermalUseComponent> Use;
         /** Its actor: gone or none = the slot is free. */
         TWeakObjectPtr<AActor> Actor;
+        /** Its heat lines, by their places (RS::Thermal::Branch::HeatLine). Its row names the first, which stays while it
+         *  holds the slot; the others come and go with the number of its spots. */
+        TArray<int32, TInlineAllocator<RS::Thermal::Use::MaxLinesPerObject>> Lines;
+        /** Its picture spots that this capture leaves out, having no tile (PlaceBranchPictures): their places in the
+         *  component's list, in rising order. */
+        TArray<int32> LeftOut;
     };
     TArray<FBranchHeatSlot> BranchHeatSlots;
-    /** Give each object in use of the world a slot, at most MaxHeatLines (the nearest; one that
-     *  holds a slot keeps it unless another is a tenth nearer), before the rows: an object that takes or loses one is
-     *  walked again.
+    /** Give each object in use of the world a slot and the heat lines its spots need, while there are lines (the nearest
+     *  objects, each whole; one that holds a slot keeps it unless another is a tenth nearer), before the rows: an object that
+     *  takes or loses a slot is walked again.
      *  @param World  The sensor's world. */
     void UpdateBranchHeatSlots(UWorld& World);
     /** What this capture's picture draws warm, for its metadata; in stencil mode nothing, and every slot is given up.
-     *  @param Out  Gets one record for each object that holds a slot and has a spot in its place. */
+     *  @param Out  Gets one record for each object that holds a slot and has a spot that is drawn: on its part, and with a
+     *              tile where it is a picture. */
     void RecordHeatFromUse(TArray<FThermalUseRecord>& Out);
     /** An actor's slot.
      *  @param Actor  The actor.
@@ -2394,6 +2403,17 @@ private:
     /** The instances that hold them, kept alive. */
     UPROPERTY(Transient)
     TArray<TObjectPtr<UMaterialInstanceDynamic>> BranchTerrainSetMIDs;
+    /** Give the pictures among an object's spots their tiles of the picture sheet (Thermal/ThermalPictures.h). One without a
+     *  tile is not drawn: one Warning where the sheet is full, it is no picture, or it is not ready after many captures.
+     *  @param Slot   The object's slot; gets the spots left out.
+     *  @param Spots  The object's spots.
+     *  @param Draws  Gets what has to be drawn into the sheet before this capture.
+     *  @return Whether one of them has the shape of a picture. */
+    bool PlaceBranchPictures(FBranchHeatSlot& Slot, TArray<RS::Thermal::Use::FDrawnSpot>& Spots,
+                             TArray<RS::Thermal::Pictures::FTileDraw>& Draws);
+    /** The picture sheet asset (/RealisticSensors/Rendering/RT_ThermalPictures), loaded by LoadBranchTables. */
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> PictureSheetRT;
     /** The index table asset (/RealisticSensors/Rendering/RT_ThermalBranchIndex), loaded by LoadBranchTables. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> BranchIndexRT;

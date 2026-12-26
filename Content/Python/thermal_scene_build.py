@@ -1,7 +1,7 @@
 r"""thermal_scene_build.py — builds the plugin assets of the thermal camera's material mode (EThermalSourceMode::Material).
 
 Material mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
-switch on for its own view with one bit of the view's post-process user flags. This script makes the six plugin assets
+switch on for its own view with one bit of the view's post-process user flags. This script makes the seven plugin assets
 that needs (the scene tool, thermal_scene_prepare.py, puts them into a project's materials):
 
   /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
@@ -12,6 +12,8 @@ that needs (the scene tool, thermal_scene_prepare.py, puts them into a project's
   /RealisticSensors/Rendering/RT_SunShadowHistory     R32F: the past sun shadow maps of shadow memory (RS ADR-0059), in
       squares of 1024 texels, 4 x 3. Saved at one texel a square; it takes its full size (48 MB) while a sensor has shadow
       memory on (Control/ThermalShadowHistory.h).
+  /RealisticSensors/Rendering/RT_ThermalPictures      R8, 2048 x 2048 with mips: the pictures of an object's warm spots, 64
+      tiles of 256 texels (Thermal/ThermalPictures.h). The sensor draws a picture into it when a spot first needs it.
   /RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide
       in:  Column (scalar; the material's ThermalColumn parameter)
       out: Flag (1 in a view whose user flags carry the bit, else 0), Emissive (the thermal pixel where Flag is 1,
@@ -69,6 +71,7 @@ P_INDEX = P_RENDER + "/RT_ThermalBranchIndex"
 P_VALUES = P_RENDER + "/RT_ThermalBranchValues"
 P_SHADOW = P_RENDER + "/RT_SunShadowDepth"
 P_HISTORY = P_RENDER + "/RT_SunShadowHistory"
+P_PICTURES = P_RENDER + "/RT_ThermalPictures"
 DEFAULT_TEXTURE = "/Engine/EngineResources/DefaultTexture"   # M_ThermalPass's ThermalDataTex default
 P_SIDE = P_FUNCS + "/MF_ThermalSide"
 P_SWITCH = P_FUNCS + "/MF_SensorSwitch"
@@ -117,6 +120,7 @@ MATERIAL_PINS = ("MP_BASE_COLOR", "MP_METALLIC", "MP_SPECULAR", "MP_ROUGHNESS", 
 INDEX_SIZE = (64, 4096)
 VALUES_SIZE = (136, 4096)
 HISTORY_SIZE = (4, 3)   # URsThermalShadowHistory's TilesX, TilesY
+PICTURES_SIZE = (2048, 2048)   # Thermal/ThermalPictures.h's SheetTexels
 
 INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
 # A see-through surface draws in the translucency pass, which keeps no depth between its surfaces: two see-through
@@ -141,15 +145,20 @@ INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
 # view's +2 for a temperature below 0 C keeps its place (S15's pane read -10 and -0.3 C exactly with it). An alpha
 # composite (premultiplied) material takes both guards: the engine compiles it with MATERIALBLENDING_TRANSLUCENT set
 # beside MATERIALBLENDING_ALPHACOMPOSITE (MaterialShared.cpp, the blend mode defines), and fogs it the same way.
+# How wide a pixel is at the surface, for the mip a warm spot's picture is read at: from the view's scale and the distance along
+# it (an orthographic view has one width everywhere). Not by ddx: the read lies inside branches and loops, where a derivative
+# is undefined, and Nanite's base pass is a compute shader, which has none of its own.
 SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "{\n"
              "#if defined(IS_BASE_PASS) && MATERIALBLENDING_TRANSLUCENT\n"
              "    float RsNearestZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Parameters.SvPosition.xy, 0)).r;\n"
              "    clip(Parameters.SvPosition.z - RsNearestZ * 0.9999);\n"
              "#endif\n"
+             "    float RsAlong = ResolvedView.ViewToClip[3][3] < 1.0 ? GetScreenPosition(Parameters).w : 1.0;\n"
+             "    float RsPixelCm = 2.0 * RsAlong / (abs(ResolvedView.ViewToClip[0][0]) * ResolvedView.ViewSizeAndInvSize.x);\n"
              "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, HistoryTex, Column, Row,\n"
              "                                   WorldPos, ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR, OwnColour,\n"
-             "                                   ColourMean, OwnRoughness, Parameters.CameraVector);\n"
+             "                                   ColourMean, OwnRoughness, Parameters.CameraVector, PictureTex, RsPixelCm);\n"
              "#if MATERIALBLENDING_TRANSLUCENT\n"
              "    RsPixel *= 1.00006103515625;\n"
              "#endif\n"
@@ -183,13 +192,13 @@ def make_or_load(path, cls, factory):
     return asset, True
 
 
-def make_table(path, fmt, size):
+def make_table(path, fmt, size, mips=False):
     rt, made = make_or_load(path, unreal.TextureRenderTarget2D, unreal.TextureRenderTargetFactoryNew())
     rt.set_editor_property("render_target_format", fmt)
     rt.set_editor_property("filter", unreal.TextureFilter.TF_NEAREST)
     rt.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
     rt.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
-    rt.set_editor_property("auto_generate_mips", False)
+    rt.set_editor_property("auto_generate_mips", mips)   # it then HAS mips; what fills them is the caller's own
     rt.set_editor_property("clear_color", unreal.LinearColor(0.0, 0.0, 0.0, 0.0))
     # NOTE: set_editor_property on the size runs PostEditChangeProperty, whose "larger than 2048?" question an
     # unattended editor answers No: the size is clamped to 2048. The resize sets it directly.
@@ -267,6 +276,15 @@ def texture_object(fn, tex, x, y):
     return t
 
 
+def delete_node(fn, e):
+    """Delete one node of a function."""
+    # NOTE: not MEL.delete_material_expression_in_function: it asserts on a function the engine keeps rooted
+    # (MF_ThermalCore and MF_SunShadowVis, called by the thermal pass material a class default object loads, and
+    # MF_ThermalScene, which those two call).
+    if not unreal.RsThermalBranchPinLibrary.delete_expression_in_function(fn, e):
+        raise RuntimeError("could not delete a node from %s" % fn.get_path_name())
+
+
 def is_pin_node(e):
     return isinstance(e, (unreal.MaterialExpressionFunctionInput, unreal.MaterialExpressionFunctionOutput))
 
@@ -286,14 +304,14 @@ def fresh_function(path, desc):
             if not left:
                 break
             for e in left:
-                MEL.delete_material_expression_in_function(fn, e)
+                delete_node(fn, e)
         for e in MEL.get_material_function_expressions(fn):
             if not is_pin_node(e):
                 raise RuntimeError("could not clear %s" % path)
             key = ("in", str(e.get_editor_property("input_name"))) if isinstance(
                 e, unreal.MaterialExpressionFunctionInput) else ("out", str(e.get_editor_property("output_name")))
             if key in kept:   # a duplicate (an earlier broken build): goes
-                MEL.delete_material_expression_in_function(fn, e)
+                delete_node(fn, e)
             else:
                 kept[key] = e
     fn.set_editor_property("description", desc)
@@ -304,7 +322,7 @@ def fresh_function(path, desc):
 def drop_unused_pins(fn):
     """Delete the kept input and output nodes the build did not take back."""
     for e in KEPT.pop(fn.get_path_name(), {}).values():
-        MEL.delete_material_expression_in_function(fn, e)
+        delete_node(fn, e)
 
 
 def dump_nodes(fn, label):
@@ -329,7 +347,7 @@ def dump_nodes(fn, label):
     return len(lines)
 
 
-def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
+def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, bit):
     fn = fresh_function(P_SIDE, "Material mode: the thermal side of a scene material. Built by "
                                 "Content/Python/thermal_scene_build.py; do not edit by hand.")
     shadow = EAL.load_asset(P_SHADOW)
@@ -365,6 +383,7 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     t_values = texture_object(fn, values_rt, -1200, 800)
     t_shadow = texture_object(fn, shadow, -1200, 900)
     t_history = texture_object(fn, history_rt, -1200, 1400)
+    t_pictures = texture_object(fn, pictures_rt, -1200, 1600)
     # The heat-pattern texture, as M_ThermalPass samples it (ThermalDataTex at UV 0, colour sampler); its R is the
     # texture's term. The sample sits outside the branch, so the engine takes its UV derivatives as for any sample.
     # Its sampler is the view's shared one (wrap, the world group's filter), not the texture's own: a sampler of its own
@@ -372,7 +391,7 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     # limit then fails to compile and draws the engine's default material. The shared one takes no slot in a material
     # that already samples through it, one in a material that does not (measured 2026-12-15 on a copy of the engine's
     # BasicShapeMaterial with one texture: 2 slots before the edit, 4 after it with the texture's own sampler, 3 with
-    # the shared one). The index and values tables are read by Load and take none; the shadow table's own sampler is
+    # the shared one). The index and values tables and the picture sheet are read by Load and take none; the shadow table's own sampler is
     # the one slot the thermal side always adds.
     t_heat = fn_expr(fn, unreal.MaterialExpressionTextureObjectParameter, -1600, 1000)
     t_heat.set_editor_property("parameter_name", "ThermalDataTex")
@@ -388,13 +407,13 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
     pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "HistoryTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
-            "TexR", "OwnColour", "ColourMean", "OwnRoughness")
+            "TexR", "OwnColour", "ColourMean", "OwnRoughness", "PictureTex")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
                      (t_history, "HistoryTex"), (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
                      (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean"),
-                     (roughness, "OwnRoughness")):
+                     (roughness, "OwnRoughness"), (t_pictures, "PictureTex")):
         wire(src, side, pin)
     wire(t_sample, side, "TexR", "R")
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
@@ -404,8 +423,8 @@ def build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit):
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 19:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 19" % nodes)
+    if nodes != 20:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 20" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 
@@ -544,10 +563,7 @@ def route_scene_reads(graph):
                 raise RuntimeError("could not connect MF_ThermalScene.%s to %s" % (read_name(src), prop))
     for r in reads:
         if is_fn:
-            # NOTE: not MEL.delete_material_expression_in_function: it asserts on a function the engine keeps rooted
-            # (MF_ThermalCore and MF_SunShadowVis, called by the thermal pass material a class default object loads).
-            if not unreal.RsThermalBranchPinLibrary.delete_expression_in_function(graph, r):
-                raise RuntimeError("could not delete a read from %s" % graph.get_path_name())
+            delete_node(graph, r)
         else:
             MEL.delete_material_expression(graph, r)
     return sorted({n for _, n in named})
@@ -576,18 +592,19 @@ def route_landscape_functions():
 
 
 def build():
-    """Make or rebuild the six assets, and route the landscape functions. Returns a dict for the result file; raises
+    """Make or rebuild the seven assets, and route the landscape functions. Returns a dict for the result file; raises
     on any failure."""
     os.makedirs(OUT_DIR, exist_ok=True)
     row_slot, bit = settings()
     index_rt = make_table(P_INDEX, unreal.TextureRenderTargetFormat.RTF_R32F, INDEX_SIZE)
     values_rt = make_table(P_VALUES, unreal.TextureRenderTargetFormat.RTF_RGBA32F, VALUES_SIZE)
     history_rt = make_table(P_HISTORY, unreal.TextureRenderTargetFormat.RTF_R32F, HISTORY_SIZE)
-    build_thermal_side(index_rt, values_rt, history_rt, row_slot, bit)
+    pictures_rt = make_table(P_PICTURES, unreal.TextureRenderTargetFormat.RTF_R8, PICTURES_SIZE, mips=True)
+    build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, bit)
     build_sensor_switch()
     build_thermal_scene(values_rt, bit)
     routed = route_landscape_functions()
-    return {"row_slot": row_slot, "view_user_flag_bit": bit, "index": P_INDEX, "values": P_VALUES, "history": P_HISTORY,
+    return {"row_slot": row_slot, "view_user_flag_bit": bit, "index": P_INDEX, "values": P_VALUES, "history": P_HISTORY, "pictures": P_PICTURES,
             "functions": [P_SIDE, P_SWITCH, P_SCENE], "routed": routed}
 
 

@@ -19,7 +19,8 @@
 // Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
 // material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060).
 // Where the object's row names a heat line (the index picture's last column; an object in use, RS ADR-0061), T is raised
-// by the warmest of its spots at the pixel, RsThermalHeatFromUse.
+// by the warmest of its spots at the pixel, RsThermalHeatFromUse; a spot's shape can be a picture, a tile of the picture
+// sheet (ThermalPictures.h).
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -250,40 +251,100 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);
 }
 
-// How much warmer an object in use is at a point than it would be unused, °C: the largest rise of its spots there, never
-// their sum. Layout and arithmetic: RS::Thermal::Use::PackHeatLine and HeatAt_C (ThermalUse.cpp); change both together.
-static const int HeatColumn = 63;       // RS::Thermal::Branch::HeatColumn
-static const int MaxHeatSpots = 24;     // RS::Thermal::Use::MaxSpots
+static const int PictureTileTexels = 256;   // RS::Thermal::Pictures::TileTexels
+static const int PictureTilesX = 8;         // RS::Thermal::Pictures::TilesX
+static const int PictureMips = 6;           // RS::Thermal::Pictures::NumMips
 
-float RsThermalHeatFromUse(Texture2D ValuesTex, int Line, float3 WorldPos, int Column)
+// One mip of a tile of the picture sheet at a place of the picture (0..1 to the right and down): the four nearest texels,
+// mixed. By Load, so it takes no sampler slot; no read leaves the tile, so its neighbour never shows.
+float RsThermalPictureMip(Texture2D PictureTex, int Tile, float2 UV, int Mip)
 {
-    float4 Head = ValuesTex.Load(int3(0, Line, 0));   // the number of spots, the point their matrices count from
+    int Size = PictureTileTexels >> Mip;
+    int2 Corner = int2(Tile % PictureTilesX, Tile / PictureTilesX) * Size;
+    float2 At = UV * (float)Size - 0.5;
+    int2 A = clamp((int2)floor(At), 0, Size - 1), B = min(A + 1, Size - 1);
+    float2 F = saturate(At - (float2)A);
+    return lerp(lerp(PictureTex.Load(int3(Corner + A, Mip)).r, PictureTex.Load(int3(Corner + int2(B.x, A.y), Mip)).r, F.x),
+                lerp(PictureTex.Load(int3(Corner + int2(A.x, B.y), Mip)).r, PictureTex.Load(int3(Corner + B, Mip)).r, F.x), F.y);
+}
+
+float RsThermalPicture(Texture2D PictureTex, int Tile, float2 UV, float Mip)
+{
+    int Lo = min((int)Mip, PictureMips - 1);
+    float V = RsThermalPictureMip(PictureTex, Tile, UV, Lo);
+    [branch] if (Mip > (float)Lo) { V = lerp(V, RsThermalPictureMip(PictureTex, Tile, UV, Lo + 1), Mip - (float)Lo); }
+    return V;
+}
+
+// How much warmer an object in use is at a point than it would be unused, °C: the largest rise of its spots there, never
+// their sum. Layout and arithmetic: RS::Thermal::Use::PackHeatLines and HeatAt_C (ThermalUse.cpp); change them together.
+//   Line       the object's first heat line: its groups' balls, and the line of each group
+//   N          the mesh's normal, on the side that is seen
+//   PixelCm    how much of the surface the pixel covers across
+// A spot reaches from -1 to 1 on each of its axes, so one row or two of its matrix tell most pixels that it is not there.
+static const int HeatColumn = 63;           // RS::Thermal::Branch::HeatColumn
+static const int MaxHeatSpots = 24;         // RS::Thermal::Use::MaxSpotsPerLine
+static const int MaxHeatGroups = 10;        // RS::Thermal::Use::MaxLinesPerObject
+static const int HeatGroupTexel = 97;       // RS::Thermal::Use::GroupTexel
+static const int HeatShapeNumbers = 8;      // RS::Thermal::Use::ShapeNumbers
+static const float HeatPictureFacing = 0.3; // RS::Thermal::Use::PictureFacing
+
+float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, float3 WorldPos, float3 N, float PixelCm, int Column)
+{
+    float4 Head = ValuesTex.Load(int3(0, Line, 0));   // the number of spots, the point all positions count from
     float4 P = float4(WorldPos - Head.yzw, 1.0);
     float RiseC = 0.0;
-    int Num = min((int)Head.x, MaxHeatSpots);
-    [loop] for (int i = 0; i < Num; ++i)
+    [loop] for (int g = 0; g < MaxHeatGroups; ++g)
     {
-        int First = 1 + i * 4;
-        float4 Law = ValuesTex.Load(int3(First + 3, Line, 0));   // rise °C, soft edge, shape + bore, the one column or -1
-        if (Law.w >= 0.0 && (int)floor(Law.w + 0.5) != Column) { continue; }
-        float3 q = float3(dot(ValuesTex.Load(int3(First, Line, 0)), P), dot(ValuesTex.Load(int3(First + 1, Line, 0)), P),
-                          dot(ValuesTex.Load(int3(First + 2, Line, 0)), P));
-        float d = length(q);                      // an ellipsoid
-        float Bore = 1.0;
-        if (Law.z >= 2.0)                         // a cylinder along z, its bore left alone
+        float4 Ball = ValuesTex.Load(int3(HeatGroupTexel + 2 * g, Line, 0));
+        if (!(Ball.w > 0.0)) { break; }                                 // no more groups
+        float3 Off = P.xyz - Ball.xyz;
+        if (dot(Off, Off) > Ball.w * Ball.w) { continue; }
+        int L = (int)floor(ValuesTex.Load(int3(HeatGroupTexel + 2 * g + 1, Line, 0)).x + 0.5);
+        int Num = min((int)ValuesTex.Load(int3(0, L, 0)).x, MaxHeatSpots);
+        [loop] for (int i = 0; i < Num; ++i)
         {
-            float Across = length(q.xy);
-            d = max(Across, abs(q.z));
-            float Hollow = Law.z - 2.0;
-            if (Hollow > 0.0)
+            int First = 1 + i * 4;
+            float4 RowX = ValuesTex.Load(int3(First, L, 0));
+            float3 q;
+            q.x = dot(RowX, P);
+            if (abs(q.x) >= 1.0) { continue; }
+            float4 RowY = ValuesTex.Load(int3(First + 1, L, 0));
+            q.y = dot(RowY, P);
+            if (abs(q.y) >= 1.0) { continue; }
+            float4 RowZ = ValuesTex.Load(int3(First + 2, L, 0));
+            float4 Law = ValuesTex.Load(int3(First + 3, L, 0));   // rise °C, soft edge, shape + bore or tile, the one column or -1
+            if (Law.w >= 0.0 && (int)floor(Law.w + 0.5) != Column) { continue; }
+            q.z = dot(RowZ, P);
+            float d = length(q);                      // an ellipsoid
+            float Share = 1.0;
+            [branch] if (Law.z >= 3.0)                // a picture, thrown flat along z: only onto what faces it
             {
-                float b = saturate((Across - Hollow) / Law.y);
-                Bore = b * b * (3.0 - 2.0 * b);
+                d = abs(q.z);
+                float f = saturate(dot(N, RowZ.xyz) / length(RowZ.xyz) / HeatPictureFacing);
+                Share = d < 1.0 ? f * f * (3.0 - 2.0 * f) : 0.0;
+                [branch] if (Share > 0.0)
+                {
+                    float PerCm = 0.5 * (float)PictureTileTexels * max(length(RowX.xyz), length(RowY.xyz));   // texels a cm
+                    Share *= RsThermalPicture(PictureTex, (int)Law.z / HeatShapeNumbers, q.xy * 0.5 + 0.5,
+                                              clamp(log2(max(PixelCm * PerCm, 1.0)), 0.0, (float)(PictureMips - 1)));
+                }
             }
+            else if (Law.z >= 2.0)                    // a cylinder along z, its bore left alone
+            {
+                float Across = length(q.xy);
+                d = max(Across, abs(q.z));
+                float Hollow = Law.z - 2.0;
+                if (Hollow > 0.0)
+                {
+                    float b = saturate((Across - Hollow) / Law.y);
+                    Share = b * b * (3.0 - 2.0 * b);
+                }
+            }
+            else if (Law.z >= 1.0) { d = max(abs(q.x), max(abs(q.y), abs(q.z))); }   // a box
+            float t = saturate((1.0 - d) / Law.y);
+            RiseC = max(RiseC, Law.x * (t * t * (3.0 - 2.0 * t)) * Share);
         }
-        else if (Law.z >= 1.0) { d = max(abs(q.x), max(abs(q.y), abs(q.z))); }   // a box
-        float t = saturate((1.0 - d) / Law.y);
-        RiseC = max(RiseC, Law.x * (t * t * (3.0 - 2.0 * t)) * Bore);
     }
     return RiseC;
 }
@@ -304,10 +365,13 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, int Line, float3 WorldPos, int C
 //   ColourMean    the material's ThermalColourMean: the mean luminance of that colour, below 0 = not measured
 //   OwnRoughness  the scene material's own Roughness; below 0 = not wired, or nothing on the material's pin: no mirror
 //   ToCamera      the unit vector from the surface toward the camera
+//   PictureTex    the picture sheet: the outlines of an object's warm spots, 64 tiles with mips (ThermalPictures.h)
+//   PixelCm       how wide the pixel is at the surface's distance, cm, across the line of sight
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
 float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
                      Texture2D HistoryTex, float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
-                     float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera)
+                     float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera,
+                     Texture2D PictureTex, float PixelCm)
 {
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
     // replaces the scene material, so the scene's normal map never reaches it there. Here the scene material's own normal
@@ -363,7 +427,13 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     [branch] if (Cell.y > 0 && V0.w < 0.5 && V3.x < 0.5)
     {
         int HeatLine = (int)floor(IndexTex.Load(int3(HeatColumn, Cell.y, 0)).r + 0.5);
-        [branch] if (HeatLine > 0) { T_C += RsThermalHeatFromUse(ValuesTex, HeatLine, WorldPos, Cell.x); }
+        [branch] if (HeatLine > 0)
+        {
+            // A pixel covers more of a surface that leans away from the camera, as a texture's own mips take it; held at four
+            // times, or a picture seen along its wall would be a smear.
+            float Leaning = max(abs(dot(N, ToCamera)), 0.25);
+            T_C += RsThermalHeatFromUse(ValuesTex, PictureTex, HeatLine, WorldPos, N, PixelCm / Leaning, Cell.x);
+        }
     }
 
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);
