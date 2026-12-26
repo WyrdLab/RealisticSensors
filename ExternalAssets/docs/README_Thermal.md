@@ -725,7 +725,7 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   horizon, where a flat view mirrors; landscapes whose material calls the plugin's
   own function `MF_Thermalize` do not mirror.
 - **Cost**, on one desktop computer: no difference in GPU time beyond the spread between runs (7.1 ms with and without, the
-  test street at 1920 × 1080, three runs each way). About 0.8 ms of the game thread per sensor in a capture before which the
+  test street at 1920 × 1080, three runs each way). About 0.2 ms of the game thread per sensor in a capture before which the
   air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
   work does not depend on the picture size); none under a still one.
 

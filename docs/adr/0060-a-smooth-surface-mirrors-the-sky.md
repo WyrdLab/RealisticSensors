@@ -49,7 +49,7 @@ sees of it.
 5. **One set of surroundings per picture.** `ResolveShine` works out the two ends and the tables once at the capture,
    from the environment kept with that frame, and the decode reads the ends from the same copy. A picture decoded some
    ticks later, when the sky has moved on, still gives what was drawn. The sensor keeps the tables while nothing they
-   come from has changed (about 1 ms of the game thread to work out).
+   come from has changed (about 0.2 ms of the game thread to work out).
    Building session's choices: the ends are the least and the greatest of everything in the tables, the ground and the air, so
    nothing is cut off; the sky by direction is held every 0.5° of elevation. What that costs grows with the dryness of the
    air, not with cold: for a perfect mirror it is at most 0.3 °C at a dew point of −12 °C or above. At the driest sky the
@@ -81,7 +81,7 @@ sees of it.
   does, so turning shine on moves even a nearly rough such surface by up to about 0.5 °C.
 - **Landscapes** whose material calls `MF_Thermalize` do not mirror.
 - A material prepared by an earlier scene tool does not mirror until the tool has run again; it is drawn as before.
-- **Cost**, on one desktop computer: 0.8 ms of the game thread per sensor and capture while the thermal clock runs, none while
+- **Cost**, on one desktop computer: 0.2 ms of the game thread per sensor and capture while the thermal clock runs, none while
   it stands (four runs each way with it running, three standing, with one sensor and with four).
 - **A world without a climate** has a default profile's sky, and mirrors it. The refusal for a missing sky in decision 3 is
   a guard for a sky with no usable numbers.

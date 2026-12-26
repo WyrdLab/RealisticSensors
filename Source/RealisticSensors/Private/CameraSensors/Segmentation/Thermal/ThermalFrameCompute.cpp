@@ -523,7 +523,7 @@ bool RS::Thermal::ResolveShine(FThermalFrameSettings& Frame, float Strength, Bra
     Frame.ShineStrength = Frame.ReflectedCold = Frame.ReflectedWarm = 0.0f;
     if (!FMath::IsFinite(Strength) || !(Strength > 0.0f)) { Out.Strength = 0.0f; return true; }
 
-    // About 1 ms of the game thread, so only when something it reads has changed since the last capture.
+    // About 0.2 ms of the game thread, so only when something it reads has changed since the last capture.
     const float From[] = { Frame.Env.SkyInbandTotalEmissivityLBL, Frame.Env.SkyInbandClearEmissivity,
         Frame.Env.CloudFractionEffective, Frame.Env.AirTemperature_C, Frame.GroundTemperature_C,
         (float)Frame.SpectralMode, Frame.BandLowMicrons, Frame.BandHighMicrons };

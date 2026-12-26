@@ -49,6 +49,135 @@ namespace
         0.2223810344533745, 0.2223810344533745,
         0.1012285362903763, 0.1012285362903763
     };
+
+    /** BandTemperatureK's bracket, K. */
+    constexpr double BandInverseLow_K = 150.0, BandInverseHigh_K = 700.0;
+
+    /** BandRadiance every quarter kelvin over that bracket, worked out once: where a radiance's temperature about is. */
+    struct FBandInverseGuide
+    {
+        static constexpr int32 PerKelvin = 4;
+        static constexpr int32 Entries = int32(BandInverseHigh_K - BandInverseLow_K) * PerKelvin + 1;
+        float Radiance[Entries];
+
+        FBandInverseGuide()
+        {
+            for (int32 i = 0; i < Entries; ++i)
+            {
+                Radiance[i] = RS::Thermal::BandRadiance(float(BandInverseLow_K + double(i) / PerKelvin));
+            }
+        }
+
+        /** The temperature of a radiance between the first and the last entry, by a straight line between its two
+         *  neighbours: within 0.0004 K of the true one, the most at 150 K (a cell's square / 8 times B''/B'). */
+        double About_K(float L) const
+        {
+            int32 Lo = 0, Hi = Entries - 1;
+            while (Hi - Lo > 1)
+            {
+                const int32 Mid = (Lo + Hi) / 2;
+                if (Radiance[Mid] <= L) { Lo = Mid; } else { Hi = Mid; }
+            }
+            const double Within = double(L - Radiance[Lo]) / double(Radiance[Hi] - Radiance[Lo]);
+            return BandInverseLow_K + (double(Lo) + Within) / PerKelvin;
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // TiltSkyPartShape's quadrature over the zenith angle (ADR-0032). 256 midpoint nodes: the integrand is smooth in θ
+    // apart from the `1/cos θ` tail, and against a 4096-node reference the 256-node value agrees
+    // to better than 1e-5 in eps_w — two orders inside the 5°-cell interpolation error, which is
+    // itself three inside the chain's ±5 K. Midpoint (not endpoint) so no node sits ON θ = 90°.
+    // ------------------------------------------------------------------------
+
+    constexpr int32 ZenithNodes = 256;
+    constexpr double ZenithStep = double(HALF_PI) / double(ZenithNodes);
+
+    /** One tilt's node weights: `sinθ dθ` times the closed-form azimuth integral of `(ω·n)` over the visible azimuths (see
+     *  the header), 0 where none is visible. They depend on the tilt alone, not on the air.
+     *  @param Beta        The tilt, radians.
+     *  @param OutWeight   The weights.
+     *  @return Their sum. */
+    double TiltNodeWeights(float Beta, double (&OutWeight)[ZenithNodes])
+    {
+        const float SinB = FMath::Sin(Beta), CosB = FMath::Cos(Beta);
+        double Den = 0.0;
+        for (int32 i = 0; i < ZenithNodes; ++i)
+        {
+            const double Th = (double(i) + 0.5) * ZenithStep;
+            const double St = FMath::Sin(Th), Ct = FMath::Cos(Th);
+            const double A  = St * double(SinB);              // a = sinθ·sinβ
+            const double B  = Ct * double(CosB);              // b = cosθ·cosβ
+            const double AbsA = FMath::Abs(A);
+
+            double Ring;
+            if (B >= AbsA)        { Ring = 2.0 * PI * B; }                       // whole ring visible
+            else if (B <= -AbsA)  { Ring = 0.0; }                                // none of it visible
+            else
+            {
+                const double Phi0 = FMath::Acos(FMath::Clamp(-B / A, -1.0, 1.0));
+                Ring = 2.0 * B * Phi0 + 2.0 * A * FMath::Sin(Phi0);
+            }
+            OutWeight[i] = Ring > 0.0 ? Ring * St * ZenithStep : 0.0;
+            Den += OutWeight[i];
+        }
+        return Den;
+    }
+
+    /** The clear sky's emissivity at every node (SkyAngularEmissivity). */
+    void ZenithNodeEmissivity(float Es, double (&Out)[ZenithNodes])
+    {
+        for (int32 i = 0; i < ZenithNodes; ++i)
+        {
+            Out[i] = double(RS::Thermal::SkyAngularEmissivity(Es, float(FMath::Cos((double(i) + 0.5) * ZenithStep))));
+        }
+    }
+
+    /** The weighted mean of the nodes, for one tilt. */
+    float TiltMean(float Es, const double (&Emissivity)[ZenithNodes], const double (&Weight)[ZenithNodes], double Den)
+    {
+        // Den is `π·(1+cos β)/2` analytically; it vanishes only at β = 180° (facing straight down),
+        // where the visible sky has shrunk to nothing AT THE HORIZON. The limit of the cosine-weighted
+        // mean as that cap closes is therefore the GRAZING value, not the hemispherical one — and
+        // returning the hemispherical one (as this first did) put a cliff at the last table entry:
+        // 1.0000 at β = 175° dropping to 0.5328 at β = 180°, which the monotonicity test caught.
+        // `F_sky` is 0 there so the row is multiplied by zero and cannot reach a pixel, but a table
+        // that is not monotone is a table no reader can trust, and the cliff would also have been
+        // interpolated into the 175-180° cell.
+        if (Den <= 0.0) { return RS::Thermal::SkyAngularEmissivity(Es, 0.0f); }
+        double Num = 0.0;
+        for (int32 i = 0; i < ZenithNodes; ++i) { Num += Emissivity[i] * Weight[i]; }
+        return float(Num / Den);
+    }
+
+    /** The node weights of every entry of the tilt table, worked out once. */
+    struct FTiltTableWeights
+    {
+        double Weight[RS::Thermal::TiltTableEntries][ZenithNodes];
+        double Den[RS::Thermal::TiltTableEntries];
+
+        FTiltTableWeights()
+        {
+            for (int32 j = 0; j < RS::Thermal::TiltTableEntries; ++j)
+            {
+                Den[j] = TiltNodeWeights(FMath::DegreesToRadians(float(j) * RS::Thermal::TiltTableStepDeg), Weight[j]);
+            }
+        }
+    };
+
+    /** TiltSkyPartShape at the first Num entries of the tilt table, the same floats (in a build with precise maths, as the
+     *  editor's; a build with fast maths may order a sum anew and move a last bit): the sky's emissivity is worked out once
+     *  for all tilts and the weights once per process. Es finite. */
+    void TiltTableShapes(float Es, float* Out, int32 Num)
+    {
+        static const FTiltTableWeights Weights;
+        double Emissivity[ZenithNodes];
+        if (Es < 1.0f) { ZenithNodeEmissivity(Es, Emissivity); }
+        for (int32 j = 0; j < Num; ++j)
+        {
+            Out[j] = Es < 1.0f ? TiltMean(Es, Emissivity, Weights.Weight[j], Weights.Den[j]) : 1.0f;   // grey: flat in β
+        }
+    }
 }
 
 float RS::Thermal::VapourPressure_hPa(float AirTemperature_C, float Humidity_pct)
@@ -212,16 +341,22 @@ float RS::Thermal::BandTemperatureK(float Radiance)
     // it can produce is ~210 K) and 700 K is above any surface it renders. Outside it, return
     // the end rather than extrapolate — a saturated answer is inspectable, an extrapolated one
     // is not.
-    double Lo = 150.0, Hi = 700.0;
+    double Lo = BandInverseLow_K, Hi = BandInverseHigh_K;
     if (L <= (double)BandRadiance((float)Lo)) { return (float)Lo; }
     if (L >= (double)BandRadiance((float)Hi)) { return (float)Hi; }
     // Bisection, not Newton: monotonicity is the only property this relies on (the header says
     // why), and 23 halvings of a 550 K bracket already reach 6.6e-5 K. 64 is the never-hit cap
     // that makes the loop terminate on its own terms rather than on the tolerance alone.
+    // A midpoint further from the guide's answer than the margin needs no radiance: which side it lies on is known, for
+    // the radiance only rises with temperature. The halvings, and so the answer, are those of a loop that asks every time.
+    static const FBandInverseGuide Guide;
+    constexpr double Margin_K = 0.002;   // 5 times the guide's error; the floats of a radiance and a midpoint blur it by under 1e-4 K
+    const double About = Guide.About_K(L);
     for (int32 Iter = 0; Iter < 64 && (Hi - Lo) > 1e-4; ++Iter)
     {
         const double Mid = 0.5 * (Lo + Hi);
-        if ((double)BandRadiance((float)Mid) < (double)L) { Lo = Mid; } else { Hi = Mid; }
+        const bool bBelow = FMath::Abs(Mid - About) > Margin_K ? Mid < About : (double)BandRadiance((float)Mid) < (double)L;
+        if (bBelow) { Lo = Mid; } else { Hi = Mid; }
     }
     return (float)(0.5 * (Lo + Hi));
 }
@@ -356,49 +491,13 @@ float RS::Thermal::TiltSkyPartShape(float TotalEmissivity, float TiltBeta_rad)
     const float Es = Finite(TotalEmissivity, 1.0f);
     if (Es >= 1.0f) { return 1.0f; }                       // grey: flat in β
     const float Beta = FMath::Clamp(Finite(TiltBeta_rad, 0.0f), 0.0f, PI);
-    const float SinB = FMath::Sin(Beta), CosB = FMath::Cos(Beta);
 
     // 1-D quadrature over the zenith angle; the azimuth integral of `(ω·n)` over the VISIBLE
-    // azimuths is closed-form (see the header). 256 midpoint nodes: the integrand is smooth in θ
-    // apart from the `1/cos θ` tail, and against a 4096-node reference the 256-node value agrees
-    // to better than 1e-5 in eps_w — two orders inside the 5°-cell interpolation error, which is
-    // itself three inside the chain's ±5 K. Midpoint (not endpoint) so no node sits ON θ = 90°.
-    constexpr int32 Nodes = 256;
-    const double Step = (double(HALF_PI)) / double(Nodes);
-    double Num = 0.0, Den = 0.0;
-    for (int32 i = 0; i < Nodes; ++i)
-    {
-        const double Th = (double(i) + 0.5) * Step;
-        const double St = FMath::Sin(Th), Ct = FMath::Cos(Th);
-        const double A  = St * double(SinB);              // a = sinθ·sinβ
-        const double B  = Ct * double(CosB);              // b = cosθ·cosβ
-        const double AbsA = FMath::Abs(A);
-
-        // Inner integral of (ω·n) over the azimuths where it is positive.
-        double Ring;
-        if (B >= AbsA)        { Ring = 2.0 * PI * B; }                       // whole ring visible
-        else if (B <= -AbsA)  { Ring = 0.0; }                                // none of it visible
-        else
-        {
-            const double Phi0 = FMath::Acos(FMath::Clamp(-B / A, -1.0, 1.0));
-            Ring = 2.0 * B * Phi0 + 2.0 * A * FMath::Sin(Phi0);
-        }
-        if (Ring <= 0.0) { continue; }
-
-        const double W = Ring * St * Step;                 // sinθ dθ × the azimuth integral
-        Num += double(SkyAngularEmissivity(Es, float(Ct))) * W;
-        Den += W;
-    }
-    // Den is `π·(1+cos β)/2` analytically; it vanishes only at β = 180° (facing straight down),
-    // where the visible sky has shrunk to nothing AT THE HORIZON. The limit of the cosine-weighted
-    // mean as that cap closes is therefore the GRAZING value, not the hemispherical one — and
-    // returning the hemispherical one (as this first did) put a cliff at the last table entry:
-    // 1.0000 at β = 175° dropping to 0.5328 at β = 180°, which the monotonicity test caught.
-    // `F_sky` is 0 there so the row is multiplied by zero and cannot reach a pixel, but a table
-    // that is not monotone is a table no reader can trust, and the cliff would also have been
-    // interpolated into the 175-180° cell.
-    if (Den <= 0.0) { return SkyAngularEmissivity(Es, 0.0f); }
-    return float(Num / Den);
+    // azimuths is closed-form (see the header).
+    double Weight[ZenithNodes], Emissivity[ZenithNodes];
+    const double Den = TiltNodeWeights(Beta, Weight);
+    ZenithNodeEmissivity(Es, Emissivity);
+    return TiltMean(Es, Emissivity, Weight, Den);
 }
 
 float RS::Thermal::SkyViewFactorFromTilt(float CosTiltBeta)
@@ -450,13 +549,12 @@ RS::Thermal::FSkyTiltTable RS::Thermal::BuildSkyTiltTable(float TotalEmissivityL
     // OWN beta = 0 value is what makes entry 0 exact: the integral and Eq. 11 differ by the
     // `2E₃(b) ≈ e^(−1.7b)` approximation (~0.002, ~0.3 K), and taking the ratio cancels it
     // identically instead of leaving it as a silent shift on every face-up pixel in the suite.
-    const float Shape0 = TiltSkyPartShape(Es, 0.0f);
+    float Shape[TiltTableEntries];
+    TiltTableShapes(Es, Shape, TiltTableEntries);
+    const float Shape0 = Shape[0];
     for (int32 j = 0; j < TiltTableEntries; ++j)
     {
-        const float BetaDeg = float(j) * TiltTableStepDeg;
-        const float Ratio   = (Shape0 > KINDA_SMALL_NUMBER)
-            ? (TiltSkyPartShape(Es, FMath::DegreesToRadians(BetaDeg)) / Shape0)
-            : 1.0f;
+        const float Ratio = (Shape0 > KINDA_SMALL_NUMBER) ? (Shape[j] / Shape0) : 1.0f;
         // Cloud is applied PER ENTRY to the CLEAR part only — see the header for why the deck
         // does not get the vapour's angular law.
         //
@@ -483,7 +581,8 @@ RS::Thermal::FSkyDirectionTable RS::Thermal::BuildSkyDirectionTable(float TotalE
     const float Es      = Finite(TotalEmissivityLBL, 1.0f);
     const float EwClear = FMath::Max(KINDA_SMALL_NUMBER, Finite(ClearWindowEmissivity, 1.0f));
     const float Ceiling = FMath::Max(1.0f, EwClear);
-    const float Shape0  = TiltSkyPartShape(Es, 0.0f);
+    float Shape0;
+    TiltTableShapes(Es, &Shape0, 1);
     for (int32 j = 0; j < SkyDirectionEntries; ++j)
     {
         const float SinElevation = FMath::Sin(FMath::DegreesToRadians(float(j) * SkyDirectionStepDeg));

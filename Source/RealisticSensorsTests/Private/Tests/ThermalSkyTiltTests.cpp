@@ -527,6 +527,86 @@ bool FRSThermalSkyTiltValidityTest::RunTest(const FString& Parameters)
 }
 
 // ============================================================================
+// 9b. The shortcuts of the tilt table and of the band inverse give the floats of the long way
+// ============================================================================
+namespace
+{
+    /** TiltSkyPartShape's sum with nothing kept: every node's angle, weight and emissivity worked out in one loop. */
+    float LongTiltShape(float Es, float Beta)
+    {
+        const float SinB = FMath::Sin(Beta), CosB = FMath::Cos(Beta);
+        const double Step = double(HALF_PI) / 256.0;
+        double Num = 0.0, Den = 0.0;
+        for (int32 i = 0; i < 256; ++i)
+        {
+            const double Th = (double(i) + 0.5) * Step, St = FMath::Sin(Th), Ct = FMath::Cos(Th);
+            const double A = St * double(SinB), B = Ct * double(CosB), AbsA = FMath::Abs(A);
+            double Ring = 0.0;
+            if (B >= AbsA) { Ring = 2.0 * PI * B; }
+            else if (B > -AbsA)
+            {
+                const double Phi0 = FMath::Acos(FMath::Clamp(-B / A, -1.0, 1.0));
+                Ring = 2.0 * B * Phi0 + 2.0 * A * FMath::Sin(Phi0);
+            }
+            if (Ring <= 0.0) { continue; }
+            const double W = Ring * St * Step;
+            Num += double(RS::Thermal::SkyAngularEmissivity(Es, float(Ct))) * W;
+            Den += W;
+        }
+        return Den <= 0.0 ? RS::Thermal::SkyAngularEmissivity(Es, 0.0f) : float(Num / Den);
+    }
+
+    /** BandTemperatureK asking the radiance at every halving. */
+    float LongBandTemperatureK(float L)
+    {
+        double Lo = 150.0, Hi = 700.0;
+        if (L <= RS::Thermal::BandRadiance(float(Lo))) { return float(Lo); }
+        if (L >= RS::Thermal::BandRadiance(float(Hi))) { return float(Hi); }
+        while (Hi - Lo > 1e-4)
+        {
+            const double Mid = 0.5 * (Lo + Hi);
+            if (RS::Thermal::BandRadiance(float(Mid)) < L) { Lo = Mid; } else { Hi = Mid; }
+        }
+        return float(0.5 * (Lo + Hi));
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalSkyShortcutsExactTest,
+    "RealisticSensors.Thermal.Sky.Tilt.ShortcutsAreExact",
+    TiltTestFlags)
+
+bool FRSThermalSkyShortcutsExactTest::RunTest(const FString& Parameters)
+{
+    using namespace RS::Thermal;
+    int32 WrongRows = 0, WrongShapes = 0, WrongTemperatures = 0;
+    for (float Es = 0.30f; Es < 1.05f; Es += 0.0171f)
+    {
+        const float Ew = 0.55f;
+        const FSkyTiltTable Table = BuildSkyTiltTable(Es, Ew, 0.0f, 20.0f);   // no cloud: the row is the shape's share of Ew
+        const auto Long = [Es](float Beta) { return Es >= 1.0f ? 1.0f : LongTiltShape(Es, Beta); };
+        const float Shape0 = Long(0.0f);
+        for (int32 j = 0; j < TiltTableEntries; ++j)
+        {
+            const float Beta = FMath::DegreesToRadians(float(j) * TiltTableStepDeg), Shape = Long(Beta);
+            WrongRows += Table.WindowEmissivity[j] != FMath::Min(Ew * (Shape / Shape0), 1.0f);
+            WrongShapes += TiltSkyPartShape(Es, Beta) != Shape;
+        }
+    }
+    TestEqual(TEXT("every row of the tilt table"), WrongRows, 0);
+    TestEqual(TEXT("and TiltSkyPartShape itself"), WrongShapes, 0);
+    // A step that is no round part of the guide's quarter kelvin or of a halving; the ends and beyond them too.
+    for (float T = 148.0f; T < 702.0f; T += 0.0371f)
+    {
+        const float L = BandRadiance(T);
+        WrongTemperatures += BandTemperatureK(L) != LongBandTemperatureK(L);
+    }
+    TestEqual(TEXT("every temperature of a band radiance"), WrongTemperatures, 0);
+    TestEqual(TEXT("no radiance"), BandTemperatureK(0.0f), 150.0f);
+    return true;
+}
+
+// ============================================================================
 // 10. Round 2 — the table runs past 90 deg, so an UNDERSIDE is not clamped
 // ============================================================================
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
