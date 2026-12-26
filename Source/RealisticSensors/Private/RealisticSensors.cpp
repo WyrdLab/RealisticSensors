@@ -3,6 +3,7 @@
 #include "ShaderCore.h"
 #include "Interfaces/IPluginManager.h"
 #include "Control/ThermalEnvRunFile.h"
+#include "Control/ThermalWorldSubsystem.h"   // UseRecipePaths
 #include "Core/LogCategories.h"
 #include "Core/MainViewportSwitch.h"
 #include "Core/SensorCoreTypes.h"
@@ -11,6 +12,24 @@
 #include "Core/SensorFrameWorker.h"
 #include "Core/RecycledArrays.h"
 #include "Utilities/RsActorNames.h"
+#if WITH_EDITOR
+#include "UObject/ICookInfo.h"
+
+namespace
+{
+    FDelegateHandle GCookRecipesHandle;
+
+    /** Every cook takes the recipes for objects in use along (RS ADR-0062): they are named by a path, and what is only named by
+     *  one no cook finds. */
+    void CookUseRecipes(UE::Cook::ICookInfo&, TArray<UE::Cook::FPackageCookRule>& Rules)
+    {
+        for (const FSoftObjectPath& Path : UThermalWorldSubsystem::UseRecipePaths())
+        {
+            Rules.Add(UE::Cook::FPackageCookRule{ Path.GetLongPackageFName(), FName(TEXT("RealisticSensors")), UE::Cook::EPackageCookRule::AddToCook });
+        }
+    }
+}
+#endif
 
 void FRealisticSensorsModule::StartupModule()
 {
@@ -64,6 +83,9 @@ void FRealisticSensorsModule::StartupModule()
     // Actor names (ADR-0024), editor builds: a level's dropped sublevels are looked for as its
     // world is initialized, before the editor's map load collects the only trace of them.
     FRsActorNames::StartupEditorHooks();
+#if WITH_EDITOR
+    GCookRecipesHandle = UE::Cook::FDelegates::ModifyCook.AddStatic(&CookUseRecipes);
+#endif
 
     // The run file `-RSEnvironment=<path>` (RS ADR-0048 decision 8), read once per process, here: a
     // missing file or bad JSON is known before any world exists, and quits the engine with a failure code.
@@ -77,6 +99,9 @@ void FRealisticSensorsModule::ShutdownModule()
 {
     FRsMainViewportSwitch::Shutdown();
     FRsActorNames::ShutdownEditorHooks();
+#if WITH_EDITOR
+    UE::Cook::FDelegates::ModifyCook.Remove(GCookRecipesHandle);
+#endif
 
     // The frame worker pool's threads are this module's too: the frames they had not started are
     // computed first, then they are taken down (before the export pool: nothing is lost either way,

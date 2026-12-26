@@ -960,7 +960,11 @@ struct FThermalUseRecord
     FString Actor;
     bool bEngineOn = false;
     float Speed_kmh = 0.0f;
+    /** The spots that are drawn; empty where they are too many to name one by one (RS::Thermal::Use::MaxSpotsPerLine). */
     TArray<FThermalUseReading> Spots;
+    int32 NumSpots = 0;
+    /** The largest rise of any of them, °C. */
+    float Warmest_C = 0.0f;
 };
 
 /** Everything a thermal frame's computing and metadata read of the sensor and of the world, copied at the frame's CAPTURE
@@ -2380,6 +2384,9 @@ private:
      *  @param Out  Gets one record for each object that holds a slot and has a spot that is drawn: on its part, and with a
      *              tile where it is a picture. */
     void RecordHeatFromUse(TArray<FThermalUseRecord>& Out);
+    /** The pictures of the world's warm spots, built, streamed in and on the card before a recording's first frame is drawn
+     *  (RS ADR-0062); a Warning names those that are not in time. Material mode only. */
+    virtual void WaitForAssetsAtRecordingStart() override;
     /** An actor's slot.
      *  @param Actor  The actor.
      *  @return The slot, or INDEX_NONE for an actor drawn as unused. */

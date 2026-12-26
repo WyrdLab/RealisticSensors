@@ -1,5 +1,6 @@
 #include "Control/ThermalUseComponent.h"
 
+#include "Components/ArrowComponent.h"
 #include "Components/MeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
 #include "Control/ThermalWorldSubsystem.h"
@@ -7,6 +8,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Thermal/ThermalUseRecipes.h"
 
 using namespace RS::Thermal::Use;
 
@@ -57,6 +59,36 @@ void UThermalUseComponent::OnUnregister()
     Super::OnUnregister();
 }
 
+#if WITH_EDITOR
+void UThermalUseComponent::PostEditChangeProperty(FPropertyChangedEvent& Event)
+{
+    Super::PostEditChangeProperty(Event);
+    const FName Changed = Event.GetPropertyName();
+    if (Changed == GET_MEMBER_NAME_CHECKED(UThermalUseComponent, Recipe) || Changed == GET_MEMBER_NAME_CHECKED(UThermalUseComponent, Front)) { StartOver(); }
+}
+
+bool UThermalUseComponent::CanEditChange(const FProperty* Property) const
+{
+    if (!Super::CanEditChange(Property)) { return false; }
+    // NOTE: in place of an EditCondition, whose expressions cannot compare a name.
+    return !Property || Property->GetFName() != GET_MEMBER_NAME_CHECKED(UThermalUseComponent, Spots) || Recipe.IsNone();
+}
+#endif
+
+TArray<FName> UThermalUseComponent::RecipeOptions() const
+{
+    TArray<FName> Names{NAME_None};
+    Names.Append(UThermalWorldSubsystem::UseRecipeNames());
+    return Names;
+}
+
+void UThermalUseComponent::StartOver()
+{
+    Placed.Reset();
+    bPlaced = false;
+    bStarted = false;
+}
+
 float UThermalUseComponent::GetSpeed_kmh() const
 {
     return SpeedOverride_kmh >= 0.0f ? SpeedOverride_kmh : MeasuredSpeed_kmh;
@@ -69,18 +101,23 @@ FDrive UThermalUseComponent::Drive() const
 
 TConstArrayView<FThermalUseSpot> UThermalUseComponent::Active() const
 {
-    if (Preset != EThermalUsePreset::Custom) { return Placed; }
+    if (!Recipe.IsNone()) { return Placed; }
     return MakeArrayView(Spots.GetData(), FMath::Min(Spots.Num(), MaxSpots));
 }
 
 bool UThermalUseComponent::EnsureStarted()
 {
-    if (Preset != EThermalUsePreset::Custom && Placed.Num() == 0 && !Place()) { return false; }
+    if (!Recipe.IsNone())
+    {
+        if (bPlaced && RecipesAtEdit != UThermalUseRecipes::Edits) { StartOver(); }   // an editor changed a recipe
+        if (bPlaced && Placed.Num() == 0 && PartsKey() != NothingOn) { StartOver(); }   // the part it looks for may have come
+        if (!bPlaced && !Place()) { return false; }
+    }
     const TConstArrayView<FThermalUseSpot> Now = Active();
     bool bSame = bStarted && Live.Num() == Now.Num();
     for (int32 i = 0; bSame && i < Now.Num(); ++i) { bSame = Live[i].Name == Now[i].Name && Live[i].RidesOn == Now[i].RidesOn; }
     if (bSame) { return true; }
-    if (Preset == EThermalUsePreset::Custom && Spots.Num() > MaxSpots)
+    if (Recipe.IsNone() && Spots.Num() > MaxSpots)
     {
         UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': %d spots, and an object carries at most %d; the rest are not drawn."),
             *GetNameSafe(GetOwner()), Spots.Num(), MaxSpots);
@@ -106,10 +143,40 @@ bool UThermalUseComponent::EnsureStarted()
     return true;
 }
 
+int32 UThermalUseComponent::NumSpots()
+{
+    return EnsureStarted() ? Active().Num() : 0;
+}
+
+uint32 UThermalUseComponent::PartsKey() const
+{
+    uint32 Key = 0;
+    TInlineComponentArray<USceneComponent*> Scene(GetOwner());
+    for (const USceneComponent* Component : Scene) { if (Component->IsRegistered()) { Key = HashCombine(Key, 2 * Component->GetUniqueID() + Component->IsVisible()); } }
+    return Key;
+}
+
 bool UThermalUseComponent::Place()
 {
     const AActor* Owner = GetOwner();
     if (!Owner) { return false; }
+    if (RecipesAtEdit != UThermalUseRecipes::Edits)   // held from here on: this is asked several times a picture until it can be placed
+    {
+        RecipesInUse = ObjectPtrWrap(UThermalWorldSubsystem::LoadUseRecipes());
+        RecipesAtEdit = UThermalUseRecipes::Edits;
+    }
+    const FThermalUseRecipe* const Which = UThermalWorldSubsystem::FindUseRecipe(ObjectPtrDecay(RecipesInUse), Recipe);
+    if (!Which)
+    {
+        if (SaidNoRecipe != Recipe)
+        {
+            SaidNoRecipe = Recipe;
+            UE_LOG(LogRealisticSensors, Error, TEXT("Heat from use on '%s': there is no recipe '%s' (known: %s); nothing of it is drawn warm."),
+                *GetNameSafe(Owner), *Recipe.ToString(),
+                *FString::JoinBy(UThermalWorldSubsystem::UseRecipeNames(), TEXT(", "), [](const FName Known) { return Known.ToString(); }));
+        }
+        return false;
+    }
     const FTransform Frame = NoScale(Owner->GetActorTransform());
     TInlineComponentArray<USceneComponent*> Scene(Owner);
     FBox Box(ForceInit);
@@ -134,25 +201,35 @@ bool UThermalUseComponent::Place()
         {
             bSaidNoSize = true;
             const FVector Size = Box.GetSize();
-            UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': its meshes measure %.2f x %.2f x %.2f m, and a car has no side of 0; ")
+            UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': its meshes measure %.2f x %.2f x %.2f m, and spots need a side above 0; ")
                 TEXT("nothing of it is drawn warm until its meshes change."), *GetNameSafe(Owner), Size.X / 100.0, Size.Y / 100.0, Size.Z / 100.0);
         }
         return false;
     }
     RefusedBox.Reset();
 
-    // What the model itself calls a wheel: its components, then the bones, then the sockets of its meshes.
-    TArray<FWheelPart> Parts;
+    // What the model itself may name a part by: its components, then the bones, then the sockets of its meshes. A hidden mesh
+    // names nothing, as it does not count for the box, nor do its bones and sockets.
+    Scene.RemoveAll([](const USceneComponent* Component) { return !Component->IsRegistered() || (Component->IsA<UMeshComponent>() && !Component->IsVisible()); });
+    TArray<FModelPart> Parts;
+    auto Take = [&](const FName Name, const TCHAR* Kind, const FTransform& At, const FVector& Scale) -> FModelPart*
+    {
+        const FString Text = Name.ToString();
+        if (!Which->Parts.ContainsByPredicate([&Text](const FThermalUsePart& Part) { return GoesBy(Part, Text); })) { return nullptr; }
+        FModelPart& Part = Parts.AddDefaulted_GetRef();
+        Part.Name = Name;
+        Part.Kind = Kind;
+        Part.Center = Frame.InverseTransformPosition(At.GetLocation());
+        Part.Turn = Frame.GetRotation().Inverse() * At.GetRotation();
+        Part.Scale = Scale;
+        return &Part;
+    };
     for (const USceneComponent* Component : Scene)
     {
-        if (!Component->IsRegistered() || !IsWheelName(Component->GetName())) { continue; }
-        FWheelPart& Part = Parts.AddDefaulted_GetRef();
-        Part.Name = Component->GetFName();
-        Part.Center = Frame.InverseTransformPosition(Component->GetComponentLocation());
-        if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Component))
-        {
-            BoxIn(*Mesh, Frame).GetCenterAndExtents(Part.Center, Part.HalfExtent);
-        }
+        FModelPart* const Part = Take(Component->GetFName(), TEXT("component"), Component->GetComponentTransform(), Component->GetRelativeScale3D());
+        if (!Part) { continue; }
+        if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Component)) { BoxIn(*Mesh, Frame).GetCenterAndExtents(Part->Center, Part->HalfExtent); }
+        else { Part->bOther = Component->GetClass() != USceneComponent::StaticClass() && !Component->IsA<UArrowComponent>(); }
     }
     for (const bool bBones : { true, false })
     {
@@ -162,32 +239,45 @@ bool UThermalUseComponent::Place()
             for (const FName& Name : Component->GetAllSocketNames())
             {
                 const bool bBone = Skinned && Skinned->GetBoneIndex(Name) != INDEX_NONE;
-                if (bBone != bBones || !IsWheelName(Name.ToString())) { continue; }
-                FWheelPart& Part = Parts.AddDefaulted_GetRef();
-                Part.Name = Name;
-                Part.Kind = bBone ? TEXT("bone") : TEXT("socket");
-                Part.Center = Frame.InverseTransformPosition(Component->GetSocketLocation(Name));
+                if (bBone != bBones) { continue; }
+                // Its own scale, not that of the bones above it: a root bone scaled by 100 is common. A static mesh's socket has none above.
+                const ERelativeTransformSpace Own = Skinned ? RTS_ParentBoneSpace : RTS_Component;
+                Take(Name, bBone ? TEXT("bone") : TEXT("socket"), Component->GetSocketTransform(Name), Component->GetSocketTransform(Name, Own).GetScale3D());
             }
         }
     }
 
-    TArray<FString> Wheels;
-    Placed = PlacePreset(Preset, Box, Front, Parts, Wheels);
+    TArray<FString> Places;
+    Placed = PlaceRecipe(*Which, Box, Front, Parts, Places);
+    bPlaced = true;
+    if (Placed.Num() == 0)   // no part of it: tried again when the actor's components change, and told once
+    {
+        NothingOn = PartsKey();
+        if (SaidNothing == Recipe) { return true; }
+        SaidNothing = Recipe;
+    }
+    if (Placed.Num() > MaxSpots)
+    {
+        UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': %d spots, and an object carries at most %d; the rest are not drawn."),
+            *GetNameSafe(Owner), Placed.Num(), MaxSpots);
+        Placed.SetNum(MaxSpots);
+    }
     for (FThermalUseSpot& Spot : Placed)   // from the actor's axes into those of what it rides on
     {
         FRide Ride;
         if (FindRide(Spot.RidesOn, Ride)) { Spot.Local = Spot.Local * Frame * Ride.Transform().Inverse(); }
     }
     const FVector Size = Box.GetSize();
-    UE_LOG(LogRealisticSensors, Log, TEXT("Heat from use on '%s': %d spots on %.2f x %.2f x %.2f m; wheels: %s."),
-        *GetNameSafe(Owner), Placed.Num(), Size.X / 100.0, Size.Y / 100.0, Size.Z / 100.0, *FString::Join(Wheels, TEXT("; ")));
+    UE_LOG(LogRealisticSensors, Log, TEXT("Heat from use on '%s': %s, %d spots on %.2f x %.2f x %.2f m; %s."),
+        *GetNameSafe(Owner), *Recipe.ToString(), Placed.Num(), Size.X / 100.0, Size.Y / 100.0, Size.Z / 100.0, *FString::Join(Places, TEXT("; ")));
     const bool bAlongY = Front == EThermalUseFront::PlusY || Front == EThermalUseFront::MinusY;
-    if (bAlongY ? Size.X > Size.Y : Size.Y > Size.X)
+    constexpr double Wider = 1.05;   // a round thing's box is as wide as it is long, but for its corners
+    if (bAlongY ? Size.X > Wider * Size.Y : Size.Y > Wider * Size.X)
     {
         UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': it is wider than it is long along the front it was given; ")
             TEXT("say which way it points (front=+x, -x, +y or -y in its RS_ThermalUse= tag)."), *GetNameSafe(Owner));
     }
-    return Placed.Num() > 0;
+    return true;
 }
 
 bool UThermalUseComponent::FindRide(const FName Name, FRide& Out) const
@@ -314,16 +404,24 @@ bool UThermalUseComponent::ApplyTag(const FUseTag& Tag, const FString& Text)
 {
     if (Text == AppliedTag) { return false; }
     AppliedTag = Text;
-    Preset = Tag.Preset;
+    Recipe = Tag.Recipe;
     Front = Tag.Front;
     bEngineOn = Tag.bEngineOn;
     SpeedOverride_kmh = Tag.Speed_kmh;
     RiseScale = Tag.Rise;
     StartParked_min = Tag.Parked_min;
-    Placed.Reset();
-    bStarted = false;
+    StartOver();
     StepsToSettle = SettlingSteps;
     return true;
+}
+
+void UThermalUseComponent::AddPictures(TArray<UTexture*>& Out)
+{
+    if (!EnsureStarted()) { return; }
+    for (const FThermalUseSpot& Spot : Active())
+    {
+        if (Spot.Shape == EThermalUseShape::Picture && Spot.Picture) { Out.AddUnique(Spot.Picture); }
+    }
 }
 
 TArray<FDrawnSpot> UThermalUseComponent::DrawnSpots(TFunctionRef<int32(FName)> ColumnOf)
@@ -346,6 +444,9 @@ TArray<FDrawnSpot> UThermalUseComponent::DrawnSpots(TFunctionRef<int32(FName)> C
         Drawn.OnlyColumn = Spot.OnlyType.IsNone() ? INDEX_NONE : ColumnOf(Spot.OnlyType);
         Drawn.Place = i;
         Drawn.Picture = Spot.Shape == EThermalUseShape::Picture ? Spot.Picture.Get() : nullptr;
+        Drawn.Lay = Spot.PictureLay;
+        Drawn.LayoutFrom = Spot.LayoutFrom;
+        Drawn.LayoutTo = Spot.LayoutTo;
     }
     return Out;
 }

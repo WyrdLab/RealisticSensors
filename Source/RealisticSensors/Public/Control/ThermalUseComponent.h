@@ -6,6 +6,8 @@
 #include "ThermalUseComponent.generated.h"
 
 class USceneComponent;
+class UTexture;
+class UThermalUseRecipes;
 class UThermalWorldSubsystem;
 
 /** One spot of a use component as it is now. */
@@ -29,7 +31,8 @@ struct FThermalUseReading
 
 /**
  * UThermalUseComponent — an object in use looks warm to the thermal camera (RS ADR-0061): a car's bonnet, grille, tyres,
- * wheel centres, exhaust and underbody, each a soft warm spot on the object's own surface.
+ * wheel centres, exhaust and underbody, each a soft warm spot on the object's own surface. Which spots, and where on the
+ * model, a recipe says (RS ADR-0062; UThermalUseRecipes).
  *
  * It holds the state of use (engine on or off, speed) and how far each spot has followed it. The spots move on the
  * world's THERMAL clock (UThermalWorldSubsystem): with that clock frozen nothing changes after the start, which is a
@@ -38,7 +41,7 @@ struct FThermalUseReading
  * Material mode draws the spots; stencil mode does not.
  *
  * One tag on the actor makes one (UThermalWorldSubsystem::RescanActorForThermalTags):
- *   RS_ThermalUse=Car[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]
+ *   RS_ThermalUse=<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]
  * An actor carries one component; a second one on the same actor is not read. Of several good tags the first counts,
  * and a tag on an actor whose component was made by hand overrides that component's settings.
  */
@@ -50,11 +53,12 @@ class REALISTICSENSORS_API UThermalUseComponent : public UActorComponent
 public:
     UThermalUseComponent();
 
-    /** Which spots it carries, and where: a preset places its own on the actor's meshes when it is first needed. */
-    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realistic Sensors|Thermal|Use")
-    EThermalUsePreset Preset = EThermalUsePreset::Car;
+    /** The recipe whose spots it carries, by name (UThermalUseRecipes): Car, ElectricCar, or one of the project's own. They
+     *  are placed on the actor's meshes when they are first needed. None: the Spots below. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realistic Sensors|Thermal|Use", meta = (GetOptions = "RecipeOptions"))
+    FName Recipe = TEXT("Car");
 
-    /** Which way of the actor's own axes the vehicle's front points; read by the presets. */
+    /** Which way of the actor's own axes the vehicle's front points; read when a recipe is placed. */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realistic Sensors|Thermal|Use")
     EThermalUseFront Front = EThermalUseFront::PlusX;
 
@@ -75,9 +79,10 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realistic Sensors|Thermal|Use")
     float StartParked_min = -1.0f;
 
-    /** The spots of EThermalUsePreset::Custom, at most 240 (RS::Thermal::Use::MaxSpots). A preset does not read them.
+    /** Its spots when Recipe is None, at most 240 (RS::Thermal::Use::MaxSpots). A recipe does not read them, and the
+     *  editor does not let them be changed then (CanEditChange).
      *  The list may change at any time: a spot whose name stays keeps its warmth, a new name starts settled. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Preset == EThermalUsePreset::Custom"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     TArray<FThermalUseSpot> Spots;
 
     /**
@@ -108,7 +113,7 @@ public:
 
     /**
      * Each spot's rise now.
-     * @return One reading per spot; empty while a preset finds no visible mesh to place its spots on.
+     * @return One reading per spot; empty while a recipe finds no visible mesh to place its spots on.
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal|Use")
     TArray<FThermalUseReading> GetSpotRises();
@@ -151,22 +156,41 @@ public:
      */
     TArray<RS::Thermal::Use::FDrawnSpot> DrawnSpots(TFunctionRef<int32(FName)> ColumnOf);
 
-    /** @return How many spots it carries, drawn now or not. */
-    int32 NumSpots() const { return Active().Num(); }
+    /**
+     * The pictures its spots have for a shape.
+     * @param Out  Gets each, once.
+     */
+    void AddPictures(TArray<UTexture*>& Out);
+
+    /** @return How many spots it carries, drawn now or not. A recipe is placed first, or the first picture of an object would
+     *  be given room for none. */
+    int32 NumSpots();
 
     virtual void OnRegister() override;
     virtual void OnUnregister() override;
+#if WITH_EDITOR
+    virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;
+    virtual bool CanEditChange(const FProperty* Property) const override;
+#endif
 
 private:
-    /** Place a preset's spots and give every spot its first state, once. When the list in force changed since, a spot
+    /** @return None and the names of the recipes there are: the choices of Recipe in the editor. */
+    UFUNCTION()
+    TArray<FName> RecipeOptions() const;
+
+    /** Place a recipe's spots and give every spot its first state, once. When the list in force changed since, a spot
      *  whose name stays keeps its state, and a new one starts settled.
      *  @return False while there is nothing to place them on. */
     bool EnsureStarted();
-    /** Place the preset's spots on the actor's meshes (Placed). A box they cannot be placed on (none, or without a size)
+    /** Place the recipe's spots on the actor's meshes (Placed). A box they cannot be placed on (none, or without a size)
      *  is judged once, and again when it is another box.
-     *  @return False with no visible mesh or one without a size. */
+     *  @return False with no recipe of that name, no visible mesh or one without a size. */
     bool Place();
-    /** The spots in force: the preset's, or the hand-made list's first MaxSpots. */
+    /** What the actor's components are now, as one number: another when one comes, goes, is hidden or shown. */
+    uint32 PartsKey() const;
+    /** Let the recipe be placed again, and every spot start over, at the next need. */
+    void StartOver();
+    /** The spots in force: the recipe's, or the hand-made list's first MaxSpots. */
     TConstArrayView<FThermalUseSpot> Active() const;
     RS::Thermal::Use::FDrive Drive() const;
 
@@ -195,7 +219,21 @@ private:
     /** Find the spot's part, again when it is gone. @return False while the actor has none of that name. */
     bool FollowPart(FLive& Spot);
 
+    /** The recipe's spots on this actor, once bPlaced. A UPROPERTY for their pictures. */
+    UPROPERTY(Transient)
     TArray<FThermalUseSpot> Placed;
+    bool bPlaced = false;
+    /** The assets with the recipes, held from the first try to place one: neither the next car nor the next try waits for the disk. */
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UThermalUseRecipes>> RecipesInUse;
+    /** UThermalUseRecipes::Edits when they were loaded; none yet: INDEX_NONE. */
+    int32 RecipesAtEdit = INDEX_NONE;
+    /** PartsKey when the recipe found no part at all on the actor. */
+    uint32 NothingOn = 0;
+    /** The recipe the log has said that of. */
+    FName SaidNothing;
+    /** The recipe a line has said there is none of. */
+    FName SaidNoRecipe;
     /** One for each spot in force (Active), in its order. */
     TArray<FLive> Live;
     bool bStarted = false;

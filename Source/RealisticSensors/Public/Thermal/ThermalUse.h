@@ -10,6 +10,7 @@
 // A bonnet that gets warmer after the car stops needs no rule of its own: the engine is still hot and the curve of a
 // standing car is the higher one. UThermalUseComponent holds the state and the clock, the thermal sensor packs the
 // spots into HEAT LINES of its table (ThermalBranchTable.h), and ThermalSide.ush adds the largest rise at each pixel.
+// Which spots a kind of object has, and where, is data: ThermalUseRecipes.h (RS ADR-0062).
 //
 // A line holds 24 spots. An object with more has several lines, each a GROUP of spots that lie close together; its first
 // line also holds a ball around each group, and a pixel reads only the groups whose ball reaches it.
@@ -29,21 +30,24 @@ enum class EThermalUseShape : uint8
     Box,
     /** Its axis is the spot's own Z. */
     Cylinder,
-    /** The outline of a picture (Picture), thrown flat onto the surface as a slide projector does: the spot's X is the
-     *  picture's right, its Y the picture's down, and its Z points from the surface to where it is thrown from. */
+    /** The outline of a picture (Picture), laid onto the surface as PictureLay says. The spot's X is the picture's right and
+     *  its Y the picture's down. */
     Picture,
 };
 
-/** Which spots a use component carries. */
+/** How a spot's picture is laid onto the surface. */
 UENUM(BlueprintType)
-enum class EThermalUsePreset : uint8
+enum class EThermalPictureLay : uint8
 {
-    /** An ordinary petrol or diesel car. */
-    Car,
-    /** A battery car: tyres, brakes and a faint bonnet. */
-    ElectricCar,
-    /** The component's own Spots list, made by hand. */
-    Custom,
+    /** Thrown flat, as a slide projector does: the spot's Z points from the surface to where it is thrown from. */
+    Flat,
+    /** Wrapped round a pipe or an arm: the spot sits on the axis of the pipe, which is its Y, and its Z points to where the
+     *  middle of the picture lies. Half its size: X = half the picture's width measured along the surface, Y = half its
+     *  height, Z = the pipe's radius. */
+    Wrapped,
+    /** By the model's own texture layout (UV 0): the picture fills the rectangle LayoutFrom to LayoutTo of it. The spot's box
+     *  only bounds where: nothing outside it is warm. */
+    ByTexture,
 };
 
 /** Which way of the actor's own axes a vehicle's front points. */
@@ -56,9 +60,9 @@ enum class EThermalUseFront : uint8
     MinusY UMETA(DisplayName = "-Y"),
 };
 
-/** One warm spot. A time constant of 0 means at once. */
+/** What a warm spot is like, wherever it lies. A time constant of 0 means at once. */
 USTRUCT(BlueprintType)
-struct REALISTICSENSORS_API FThermalUseSpot
+struct REALISTICSENSORS_API FThermalUseLaw
 {
     GENERATED_BODY()
 
@@ -66,31 +70,31 @@ struct REALISTICSENSORS_API FThermalUseSpot
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     FName Name;
 
-    /** What it rides on: the name of one of the actor's components, or of a bone or socket of its meshes. Empty: the
-     *  actor's root. While the actor has no part of that name the spot is not drawn, and a line of the log says so. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
-    FName RidesOn;
-
-    /** Where it sits on that, cm and degrees. Scale is not read: neither this one nor the actor's. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
-    FTransform Local;
-
-    /** Half its size along its own axes, cm. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
-    FVector HalfExtent_cm = FVector(20.0);
-
     /** The shape the spot warms the surface inside of. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     EThermalUseShape Shape = EThermalUseShape::Ellipsoid;
 
-    /** The picture of a Picture spot: its red channel, linear, 0 to 1, times the rise. It fills the spot's X and Y, and warms
-     *  only what faces it, as deep as the spot's Z reaches. A render target is read again at every capture. A 2D texture; not a
-     *  virtual one. */
+    /** The picture of a Picture spot: its red channel, linear, 0 to 1, times the rise. A render target is read again at every
+     *  capture. A 2D texture; not a virtual one. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Shape == EThermalUseShape::Picture"))
     TObjectPtr<UTexture> Picture;
 
+    /** How the picture is laid on. Flat and wrapped it warms only what faces it. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Shape == EThermalUseShape::Picture"))
+    EThermalPictureLay PictureLay = EThermalPictureLay::Flat;
+
+    /** The place in the model's texture layout (UV 0, each 0 to 1) of the picture's left and upper edge. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Shape == EThermalUseShape::Picture && PictureLay == EThermalPictureLay::ByTexture"))
+    FVector2D LayoutFrom = FVector2D(0.0, 0.0);
+
+    /** The place in the model's texture layout of the picture's right and lower edge; above LayoutFrom in both, or nothing
+     *  is drawn. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Shape == EThermalUseShape::Picture && PictureLay == EThermalPictureLay::ByTexture"))
+    FVector2D LayoutTo = FVector2D(1.0, 1.0);
+
     /** The outer share of the shape over which the rise falls smoothly to 0. 0: a hard edge. A picture has an edge of its
-     *  own: there it is the share of the spot's depth. */
+     *  own: flat it is the share of the spot's depth, wrapped that of how far a surface may lie from the pipe's radius, and by
+     *  the texture layout it is not read. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0", ClampMax = "1.0"))
     float SoftEdge = 0.5f;
 
@@ -136,6 +140,26 @@ struct REALISTICSENSORS_API FThermalUseSpot
     FName OnlyType;
 };
 
+/** One warm spot on an actor. */
+USTRUCT(BlueprintType)
+struct REALISTICSENSORS_API FThermalUseSpot : public FThermalUseLaw
+{
+    GENERATED_BODY()
+
+    /** What it rides on: the name of one of the actor's components, or of a bone or socket of its meshes. Empty: the
+     *  actor's root. While the actor has no part of that name the spot is not drawn, and a line of the log says so. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FName RidesOn;
+
+    /** Where it sits on that, cm and degrees. Scale is not read: neither this one nor the actor's. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FTransform Local;
+
+    /** Half its size along its own axes, cm. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FVector HalfExtent_cm = FVector(20.0);
+};
+
 namespace RS::Thermal::Use
 {
     /** The speeds the three rises of a spot stand for, km/h. */
@@ -147,8 +171,6 @@ namespace RS::Thermal::Use
     inline constexpr int32 MaxLinesPerObject = 10;
     /** The most spots one object carries. */
     inline constexpr int32 MaxSpots = MaxSpotsPerLine * MaxLinesPerObject;
-    /** The shortest side of a box a preset is placed on, cm: a flat mesh that is turned measures a hair above 0. */
-    inline constexpr double MinSide_cm = 1.0;
     /** Texels of one spot in a heat line. */
     inline constexpr int32 SpotTexels = 4;
     /** The first texel of an object's groups, in its first line after the spots; two texels a group. */
@@ -156,11 +178,15 @@ namespace RS::Thermal::Use
     static_assert(GroupTexel + 2 * MaxLinesPerObject <= Branch::LineTexels, "the spots and the groups fit a line of the values picture");
     /** Added to a group's ball, cm: more than the rounding of a world position in floats. */
     inline constexpr float BallMargin_cm = 0.1f;
-    /** What a picture's place in the shape number stands for: shape + this many times its tile of the picture sheet. The
-     *  numbers between Picture and this are for other ways to lay a picture on (round an axis, by the mesh's own UVs). */
+    /** What a picture's place in the shape number stands for: Picture + its lay (EThermalPictureLay) + this many times its
+     *  tile of the picture sheet. */
     inline constexpr int32 ShapeNumbers = 8;
     /** A picture is as warm as it says where the surface turns to it with this cosine or more, and cold edge-on. */
     inline constexpr float PictureFacing = 0.3f;
+    /** How far a surface may lie from the radius a wrapped picture is meant for, as a share of that radius. */
+    inline constexpr float WrapReach = 0.5f;
+    /** Steps of a texture layout from 0 to 1 that a picture's rectangle is written in, two numbers to a float. */
+    inline constexpr float LayoutSteps = 4095.0f;
 
     /** Where a spot is in its two steps. */
     struct FState
@@ -218,7 +244,8 @@ namespace RS::Thermal::Use
     /** What an `RS_ThermalUse=` tag asks for. */
     struct FUseTag
     {
-        EThermalUsePreset Preset = EThermalUsePreset::Car;
+        /** The recipe, as the list of known ones spells it. */
+        FName Recipe;
         bool bEngineOn = true;
         /** km/h; below 0: the speed the actor is seen to move at. */
         float Speed_kmh = -1.0f;
@@ -230,56 +257,15 @@ namespace RS::Thermal::Use
 
     /**
      * Read the value of an `RS_ThermalUse=` tag:
-     * `Car|ElectricCar[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]`.
+     * `<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]`.
      * @param Value     The text after the `=`; upper and lower case are the same.
+     * @param Recipes   The names of the recipes there are (UThermalWorldSubsystem::UseRecipeNames).
      * @param Out       What it asks for; written only on success.
      * @param OutError  What is wrong with it, in words.
      * @return False when any part is unknown, given twice, out of range or against another part: nothing of the tag
      *         is to be applied then.
      */
-    REALISTICSENSORS_API bool ParseTag(const FString& Value, FUseTag& Out, FString& OutError);
-
-    /**
-     * Turn a vehicle's own directions (X to its front, Y to its right, Z up) into the actor's.
-     * @param Front  Where the front points in the actor's axes.
-     * @return The rotation.
-     */
-    REALISTICSENSORS_API FQuat FrontRotation(EThermalUseFront Front);
-
-    /** A part of the actor that looks like a wheel by its name. */
-    struct FWheelPart
-    {
-        /** The component, bone or socket. */
-        FName Name;
-        /** "component", "bone" or "socket", for the log. */
-        const TCHAR* Kind = TEXT("component");
-        /** Its centre in the actor's axes, cm. */
-        FVector Center = FVector::ZeroVector;
-        /** Its bounds' half size in the actor's axes, cm; 0 where it has none (a bone, a socket). */
-        FVector HalfExtent = FVector::ZeroVector;
-    };
-
-    /**
-     * Whether a part's name says it is a wheel or a tyre.
-     * @param Name  The name of a component, bone or socket.
-     * @return True for a name that holds "wheel", "tire" or "tyre" and does not say it is a part that only goes with
-     *         one ("steer", "arch", "well", "house", "base").
-     */
-    REALISTICSENSORS_API bool IsWheelName(const FString& Name);
-
-    /**
-     * The spots of a preset, placed on a vehicle.
-     * @param Preset     Car or ElectricCar; Custom gives none.
-     * @param Box        The bounds of the actor's visible meshes in the actor's own axes (no scale), cm.
-     * @param Front      Where the vehicle's front points.
-     * @param Parts      The parts whose name says wheel (IsWheelName), in the order they are to be preferred.
-     * @param OutWheels  How each wheel was found, in words for the log.
-     * @return The spots, Local in the ACTOR's axes for every one; a wheel's spots name the part they ride on, and the
-     *         caller turns their Local into that part's. Empty when the box is empty or a side of it is below
-     *         MinSide_cm.
-     */
-    REALISTICSENSORS_API TArray<FThermalUseSpot> PlacePreset(EThermalUsePreset Preset, const FBox& Box, EThermalUseFront Front,
-                                                             TConstArrayView<FWheelPart> Parts, TArray<FString>& OutWheels);
+    REALISTICSENSORS_API bool ParseTag(const FString& Value, TConstArrayView<FName> Recipes, FUseTag& Out, FString& OutError);
 
     /** A spot as one picture draws it. */
     struct FDrawnSpot
@@ -298,7 +284,26 @@ namespace RS::Thermal::Use
         int32 Tile = INDEX_NONE;
         /** Its place in its component's list (UThermalUseComponent::GetSpotRises). */
         int32 Place = INDEX_NONE;
+        /** How a picture lies, and its rectangle of the texture layout (EThermalPictureLay). */
+        EThermalPictureLay Lay = EThermalPictureLay::Flat;
+        FVector2D LayoutFrom = FVector2D(0.0, 0.0);
+        FVector2D LayoutTo = FVector2D(1.0, 1.0);
     };
+
+    /**
+     * Whether a picture by the texture layout has a rectangle that holds nothing: it is not drawn.
+     * @param Spot  The spot.
+     * @return True where LayoutTo is not beyond LayoutFrom both ways; false for any other kind of spot.
+     */
+    REALISTICSENSORS_API bool HasEmptyLayout(const FDrawnSpot& Spot);
+
+    /**
+     * A spot's name as JSON has it (a frame's metadata, set_thermal_use). In lower case, always: a packaged game keeps no
+     * letter case of a name, it gives whichever spelling the process met first.
+     * @param Spot  The spot's name.
+     * @return The name in lower case.
+     */
+    REALISTICSENSORS_API FString WrittenName(FName Spot);
 
     /**
      * How many heat lines an object takes.
@@ -310,14 +315,18 @@ namespace RS::Thermal::Use
     /**
      * Pack an object's heat lines. Each line: texel 0 = (the number of its spots, the point all positions count from, cm);
      * then per spot four texels: three rows that turn a world position, counted from that point, into the spot's own space
-     * (its half size is 1), then (rise °C, soft edge, shape + bore, or a picture's shape + ShapeNumbers times its tile, the
-     * one column it warms or -1). In the first line, from GroupTexel on, two texels a group: (its ball's centre, counted from
+     * (its half size is 1), then (rise °C, soft edge, shape + bore, or a picture's number (ShapeNumbers), the one column it
+     * warms or -1). Two lays of a picture write other rows. Wrapped: x counts 1 + WrapReach radii and z half the picture's
+     * width, so that the first row still tells most pixels that they are too far. By the texture layout: the third row is
+     * (1 / half the box's z, the box's z of the point all positions count from, the rectangle's from and to, two numbers
+     * each); the box's z direction follows from the other two rows. In the first line, from GroupTexel on, two texels a group: (its ball's centre, counted from
      * that point, and radius, cm; 0 ends the groups), then (its line's number, 0, 0, 0).
      *
      * Up to MaxSpotsPerLine spots are one group, in their own order. More are split by place, at the middle of the longest
      * side, again and again.
      * @param Spots    The spots. Left out: those past what the lines hold, those with a value that is not finite or a size
-     *                 not above 0, those with no rise above 0, and pictures without a tile.
+     *                 not above 0, those with no rise above 0, pictures without a tile, and those with an empty rectangle
+     *                 of the texture layout.
      * @param Origin   The point to count from: near the object, so the numbers stay small.
      * @param Numbers  The numbers of the object's lines in the values picture, the first one first; at most
      *                 MaxLinesPerObject. They need not lie side by side.
@@ -337,6 +346,11 @@ namespace RS::Thermal::Use
         float Pixel_cm = 0.0f;
         /** The column of the pixel's material. */
         int32 Column = 0;
+        /** The place in the mesh's texture layout (UV 0), and how far it moves from this pixel to the one beside it and to the
+         *  one below it. */
+        FVector2f UV = FVector2f::ZeroVector;
+        FVector2f UVBeside = FVector2f::ZeroVector;
+        FVector2f UVBelow = FVector2f::ZeroVector;
     };
 
     /**

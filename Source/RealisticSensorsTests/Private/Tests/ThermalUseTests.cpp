@@ -1,22 +1,37 @@
-// ThermalUseTests.cpp — heat from use (RS ADR-0061; Thermal/ThermalUse.h, UThermalUseComponent, set_thermal_use).
+// ThermalUseTests.cpp — heat from use (RS ADR-0061, ADR-0062; Thermal/ThermalUse.h, ThermalUseRecipes.h, UThermalUseComponent,
+// set_thermal_use).
 //
 //   .Curve        the settled rise at the three speeds, between them and beyond.
 //   .TimeLaw      a settled start stays; one long step gives what many small ones give, whatever the constants are to one
 //                 another (equal, a lag of 0, a warm lag unlike the cool one and the target crossed on the way); the step
 //                 agrees with a plain integration; a car that stops has a bonnet that warms for minutes and then cools,
 //                 a tyre that fades at its constant, and is as unused after a day.
-//   .Tag          the whole grammar; one bad part refuses the tag, with the reason.
-//   .Places       a preset on a box: every spot on the vehicle, the front turned by front=, a wheel the model names taken
-//                 over the proportions, the 24 spots of a heat line never passed.
+//   .Tag          the whole grammar; one bad part refuses the tag, with the reason; an unknown recipe names the known ones.
+//   .Recipes      the plugin's asset: every figure of Car and ElectricCar, and where they lie on a car that names nothing.
+//   .Places       Car on a box: every spot on the vehicle, the front turned by front=, a wheel the model names taken over the
+//                 guess, nine wheels at most.
+//   .Named        a part the model names: a mesh gives its box, a marker the guessed size with its own turn and scale; two
+//                 exhausts are two; words that rule a name out; what is no mesh and no marker; a part that is never guessed.
+//   .OnActor      the same from an actor's own components and a mesh's socket, spots in the world, the log line; a camera
+//                 called HoodCam is no hood, nor is a hidden mesh.
+//   .Bones        a bone or a skeletal mesh's socket gives the guessed size by its own scale, not by those of the bones above it.
+//   .ProjectRecipes  a project's asset beside the plugin's: its recipe of the same name goes first, a new one is known to the
+//                 tag; an unknown one is one Error; an edit of the asset is taken; a path that does not load is one Error; an
+//                 object without a mesh holds the assets; the editor opens the list of own spots where no recipe is named.
 //   .HeatLine     the packed line, read as the shader reads it, against each shape worked out by itself: the largest rise
 //                 of the spots at a point, never their sum; a spot for one column alone; the bore of a tyre; the limit.
 //   .Groups       240 spots in ten lines that do not lie side by side: at every point the heat is the one of a plain loop over
 //                 all of them; every group's ball holds its spots; 24 spots stay one group in their own order.
 //   .Picture      a picture as a shape: which way it lies, that only what faces it is warm and only as deep as it reaches,
 //                 the mip a far pixel reads, no tile no spot.
+//   .Lays         a picture wrapped round a pipe: its place by the length along the surface, only what faces out and lies near
+//                 the pipe's radius; one laid on by the mesh's own UVs: its rectangle, its box, its blur.
+//   .Wait         the wait at a recording's start: a picture that is there costs none, one that never comes is given up once and told
+//                 each time, one that has come since is waited for again (on a real card); without a card nothing is waited for.
 //   .Tiles        the picture sheet's book: a texture keeps its tile, a 65th in one capture gets none, a tile is free when
 //                 its texture has gone, else the one asked for longest ago goes; what is no 2D texture is refused.
-//   .Sheet        on a real card alone: what is drawn into the sheet stays there through the clear a new render target gets
+//   .Sheet        ON A REAL CARD ALONE: under -nullrhi, as the fast lane runs, it does nothing and passes. The full lane's C++
+//                 run has a card, and stage S19 looks at drawn pictures. It checks: what is drawn into the sheet stays there through the clear a new render target gets
 //                 at the next scene render; a render target is read at its full size, never by its stale mips; no texture is
 //                 held once the last sensor that draws pictures has stopped.
 //   .ShaderNumbers  the numbers ThermalSide.ush states again are the C++ ones.
@@ -25,18 +40,21 @@
 //                 gains joins, an object no longer in use reads as before; with more objects than lines the farthest is drawn
 //                 unused, and takes a slot only when it is a tenth nearer; an object that gains spots gains lines and keeps
 //                 its first; one is drawn whole or not at all; what a frame's metadata names: no picture that is missing, no
-//                 2D texture, the sheet itself or not ready yet (one Warning each, the last after many captures), and nothing
-//                 once the mode is stencil.
+//                 2D texture, the sheet itself, laid into an empty rectangle or not ready yet (one Warning each, the last after many
+//                 captures), and nothing once the mode is stencil; a recipe of 60 spots has its three lines in the first
+//                 picture.
 //   .Component    the tag makes, starts over, leaves alone and removes the component; RS_Thermal= and RS_ThermalUse= do
 //                 not read each other; the thermal clock moves the spots, a solve does not; the measured speed, a jump
 //                 left out; the stage clear takes it.
 //   .FirstState   what the first picture shows: a car that moves is as driven, the thermal clock standing, and not where a
 //                 speed or a parking time was given; a change before the first picture starts from the state before it.
 //   .Parts        a wheel that is gone takes its spots with it until it is back; a car without a size is looked at once; a
-//                 hand-made list that changes keeps the state of each name that stays.
+//                 recipe that finds no part is tried again when a component comes; a hand-made list that changes keeps the
+//                 state of each name that stays.
 //   .LateActors   an actor spawned while the world plays, and one of a streamed level, are read for every thermal tag,
-//                 once, and a component that is there already is left alone.
-//   .Rpc          set_thermal_use reads, sets, returns to the measured speed, parks, and refuses.
+//                 once, and a component that is there already is left alone; the first question for its spots gets them all.
+//   .Rpc          set_thermal_use reads, sets, returns to the measured speed, parks, and refuses; it writes a
+//                 spot's name in lower case.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -50,6 +68,8 @@
 #include "../TestWorldHelpers.h"
 #include "Api/SensorApiSubsystem.h"
 #include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/PoseableMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Control/SensorWorldSubsystem.h"
 #include "Control/ThermalObjectComponent.h"
@@ -58,7 +78,10 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Dom/JsonObject.h"
 #include "Algo/Count.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -66,6 +89,7 @@
 #include "Misc/FileHelper.h"
 #include "Thermal/ThermalPictures.h"
 #include "Thermal/ThermalUse.h"
+#include "Thermal/ThermalUseRecipes.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
@@ -79,11 +103,53 @@ namespace
 
     const FBox CarBox(FVector(-225.0, -90.0, 0.0), FVector(225.0, 90.0, 150.0));
 
-    TArray<FThermalUseSpot> CarSpots()
+    /** A recipe of the plugin's own asset, whatever a project sets beside it. */
+    const FThermalUseRecipe* PluginRecipe(const TCHAR* Name)
     {
-        TArray<FString> Wheels;
-        return PlacePreset(EThermalUsePreset::Car, CarBox, EThermalUseFront::PlusX, {}, Wheels);
+        const UThermalUseRecipes* const Asset = LoadObject<UThermalUseRecipes>(nullptr, *UThermalWorldSubsystem::UseRecipePaths().Last().ToString());
+        return Asset ? Asset->Find(Name) : nullptr;
     }
+
+    /** The project's asset of recipes, for as long as it lives; without recipes: the plugin's alone. */
+    struct FOwnRecipes
+    {
+        explicit FOwnRecipes(TArray<FThermalUseRecipe> Recipes = {})
+            : Restore(GetMutableDefault<UThermalWorldSubsystem>()->UseRecipes, FSoftObjectPath())
+        {
+            if (Recipes.Num() == 0) { return; }
+            Asset.Reset(NewObject<UThermalUseRecipes>());
+            Asset->Recipes = MoveTemp(Recipes);
+            GetMutableDefault<UThermalWorldSubsystem>()->UseRecipes = FSoftObjectPath(Asset.Get());
+        }
+        TGuardValue<FSoftObjectPath> Restore;
+        TStrongObjectPtr<UThermalUseRecipes> Asset;
+    };
+
+    /** A recipe of one part with some spots, all alike: Lamp_1, Lamp_2 and so on. */
+    FThermalUseRecipe Lamps(const TCHAR* Name, int32 NumSpots, const TCHAR* Word = nullptr)
+    {
+        FThermalUseRecipe Recipe;
+        Recipe.Name = FName(Name);
+        FThermalUsePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+        Part.Name = FName("lamps");
+        if (Word) { Part.Words = { Word }; Part.bGuess = false; }
+        for (int32 i = 1; i <= NumSpots; ++i) { Part.Spots.AddDefaulted_GetRef().Name = FName(*FString::Printf(TEXT("Lamp_%d"), i)); }
+        return Recipe;
+    }
+
+    /** A recipe of the plugin's on a box. */
+    TArray<FThermalUseSpot> PlaceNamed(const TCHAR* Recipe, const FBox& Box = CarBox, EThermalUseFront Front = EThermalUseFront::PlusX,
+                                       TConstArrayView<FModelPart> Parts = {}, TArray<FString>* OutPlaces = nullptr)
+    {
+        TArray<FString> Places;
+        const FThermalUseRecipe* const Which = PluginRecipe(Recipe);
+        TArray<FThermalUseSpot> Spots;
+        if (Which) { Spots = PlaceRecipe(*Which, Box, Front, Parts, Places); }
+        if (OutPlaces) { *OutPlaces = Places; }
+        return Spots;
+    }
+
+    TArray<FThermalUseSpot> CarSpots() { return PlaceNamed(TEXT("Car")); }
 
     const FThermalUseSpot* Named(const TArray<FThermalUseSpot>& Spots, const TCHAR* Name)
     {
@@ -212,24 +278,86 @@ bool FRSThermalUseTagTest::RunTest(const FString& Parameters)
 {
     FUseTag Tag;
     FString Error;
-    TestTrue(TEXT("the preset alone"), ParseTag(TEXT("Car"), Tag, Error));
-    TestTrue(TEXT("...engine on, measured speed, not parked"), Tag.Preset == EThermalUsePreset::Car && Tag.bEngineOn && Tag.Speed_kmh < 0.0f
+    const FName Known[] = { FName("Car"), FName("ElectricCar"), FName("Generator") };
+    auto Parse = [&](const TCHAR* Text) { return ParseTag(Text, Known, Tag, Error); };
+    TestTrue(TEXT("the recipe alone"), Parse(TEXT("Car")));
+    TestTrue(TEXT("...engine on, measured speed, not parked"), Tag.Recipe == FName("Car") && Tag.bEngineOn && Tag.Speed_kmh < 0.0f
         && Tag.Parked_min < 0.0f && Tag.Rise == 1.0f && Tag.Front == EThermalUseFront::PlusX);
-    TestTrue(TEXT("every key"), ParseTag(TEXT("electriccar, engine=OFF, speed=0, rise=0.5, front=-Y"), Tag, Error));
-    TestTrue(TEXT("...as given"), Tag.Preset == EThermalUsePreset::ElectricCar && !Tag.bEngineOn && Tag.Speed_kmh == 0.0f && Tag.Rise == 0.5f
+    TestTrue(TEXT("every key"), Parse(TEXT("electriccar, engine=OFF, speed=0, rise=0.5, front=-Y")));
+    TestTrue(TEXT("...as given"), Tag.Recipe.ToString().Equals(TEXT("ElectricCar"), ESearchCase::CaseSensitive) && !Tag.bEngineOn && Tag.Speed_kmh == 0.0f && Tag.Rise == 0.5f
         && Tag.Front == EThermalUseFront::MinusY);
-    TestTrue(TEXT("parked"), ParseTag(TEXT("Car,parked=5"), Tag, Error) && !Tag.bEngineOn && Tag.Parked_min == 5.0f);
+    TestTrue(TEXT("parked"), Parse(TEXT("Car,parked=5")) && !Tag.bEngineOn && Tag.Parked_min == 5.0f);
 
     const FUseTag Before = Tag;
-    for (const TCHAR* Bad : { TEXT(""), TEXT("Lorry"), TEXT("Custom"), TEXT("Car,"), TEXT("Car,fast"), TEXT("Car,speed="), TEXT("Car,speed=fast"),
+    for (const TCHAR* Bad : { TEXT(""), TEXT("Lorry"), TEXT("None"), TEXT("Car,"), TEXT("Car,fast"), TEXT("Car,speed="), TEXT("Car,speed=fast"),
         TEXT("Car,speed=-4"), TEXT("Car,speed=1e39"), TEXT("Car,engine=yes"), TEXT("Car,front=x+"), TEXT("Car,speed=40,colour=red"),
         TEXT("Car,speed=40,speed=50"), TEXT("Car,parked=5,engine=on"), TEXT("Car,parked=5,speed=40") })
     {
         Error.Reset();
-        TestFalse(FString::Printf(TEXT("'%s' is refused"), Bad), ParseTag(Bad, Tag, Error));
+        TestFalse(FString::Printf(TEXT("'%s' is refused"), Bad), Parse(Bad));
         TestFalse(FString::Printf(TEXT("'%s': with a reason"), Bad), Error.IsEmpty());
     }
+    Parse(TEXT("Lorry"));
+    TestEqual(TEXT("an unknown recipe names the known ones"), Error, FString(TEXT("'Lorry' is not a recipe (known: Car, ElectricCar, Generator)")));
     TestTrue(TEXT("a refused tag writes nothing"), Tag.Parked_min == Before.Parked_min && Tag.Speed_kmh == Before.Speed_kmh);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseRecipesTest, "RealisticSensors.Thermal.Use.Recipes", TestFlags)
+bool FRSThermalUseRecipesTest::RunTest(const FString& Parameters)
+{
+    // The figures of the asset, as Content/Python/thermal_use_recipes.py makes them; the guide's table and RS ADR-0061 hold them too.
+    struct FWant
+    {
+        const TCHAR* Name;
+        float Standing, Town, Motorway;
+        bool bEngine;
+        float Warm_min, Cool_min, Up_min, Down_min;
+        EThermalUseShape Shape;
+        float Soft, Hollow;
+        FVector At, Half;   // from the nose, the left and the bottom, and half the size: shares of length, width and height
+    };
+    using EShape = EThermalUseShape;
+    const double R = 0.072 * 450.0, W = 0.09 * 180.0;   // a guessed wheel on CarBox, cm
+    const FVector Tyre(1.08 * R / 450.0, 1.1 * W / 180.0, 1.08 * R / 150.0), Centre(0.70 * R / 450.0, 2.0 * W / 180.0, 0.70 * R / 150.0);
+    const FVector FrontLeft(0.195, 0.09, R / 150.0), RearRight(1.0 - 0.215, 1.0 - 0.09, R / 150.0);
+    const FWant Car[] = {
+        { TEXT("bonnet"),      12, 5, 3,    true, 10, 60, 2, 2,      EShape::Box, 0.4f, 0,       FVector(0.15, 0.5, 0.62), FVector(0.14, 0.42, 0.24) },
+        { TEXT("bonnet_rear"), 24, 10, 6,   true, 10, 60, 2, 2,      EShape::Cylinder, 0.9f, 0,  FVector(0.21, 0.40, 0.60), FVector(0.11, 0.29, 0.50) },
+        { TEXT("grille"),      18, 18, 18,  true, 6, 20, 0.5f, 0.5f, EShape::Box, 0.5f, 0,       FVector(0.02, 0.5, 0.36), FVector(0.05, 0.30, 0.13) },
+        { TEXT("exhaust_tip"), 25, 30, 50,  true, 4, 8, 0, 0,        EShape::Ellipsoid, 0.7f, 0, FVector(0.995, 0.22, 0.19), FVector(0.045, 0.07, 0.07) },
+        { TEXT("underbody"),   25, 25, 25,  true, 4, 10, 0, 0,       EShape::Box, 0.4f, 0,       FVector(0.5, 0.5, 0.12), FVector(0.40, 0.32, 0.08) },
+        { TEXT("tyre_front_left"),  0, 12, 22, false, 0, 0, 6, 20,   EShape::Cylinder, 0.06f, 0.60f, FrontLeft, Tyre },
+        { TEXT("wheel_front_left"), 0, 25, 15, false, 0, 0, 6, 20,   EShape::Cylinder, 0.5f, 0,  FrontLeft, Centre },
+        { TEXT("tyre_rear_right"),  0, 12, 22, false, 0, 0, 6, 20,   EShape::Cylinder, 0.06f, 0.60f, RearRight, Tyre },
+        { TEXT("wheel_rear_right"), 0, 25, 15, false, 0, 0, 6, 20,   EShape::Cylinder, 0.5f, 0,  RearRight, Centre } };
+    const FWant Electric[] = {
+        { TEXT("bonnet"),      2, 1, 1,     true, 10, 60, 2, 2,      EShape::Box, 0.4f, 0,       FVector(0.15, 0.5, 0.62), FVector(0.14, 0.42, 0.24) },
+        { TEXT("tyre_front_left"),  0, 12, 22, false, 0, 0, 6, 20,   EShape::Cylinder, 0.06f, 0.60f, FrontLeft, Tyre },
+        { TEXT("wheel_front_left"), 0, 10, 6, false, 0, 0, 6, 20,    EShape::Cylinder, 0.5f, 0,  FrontLeft, Centre } };
+    auto Check = [&](const TCHAR* Recipe, TConstArrayView<FWant> Wants, const int32 Num)
+    {
+        const TArray<FThermalUseSpot> Spots = PlaceNamed(Recipe);
+        TestEqual(FString::Printf(TEXT("%s: its spots"), Recipe), Spots.Num(), Num);
+        for (const FWant& Want : Wants)
+        {
+            const FThermalUseSpot* const S = Named(Spots, Want.Name);
+            const FString What = FString::Printf(TEXT("%s, %s"), Recipe, Want.Name);
+            if (!TestNotNull(*What, S)) { continue; }
+            TestTrue(What + TEXT(": rises"), S->RiseStanding_C == Want.Standing && S->RiseTown_C == Want.Town && S->RiseMotorway_C == Want.Motorway && S->bNeedsEngine == Want.bEngine);
+            TestTrue(What + TEXT(": times"), S->EngineWarm_s == 60 * Want.Warm_min && S->EngineCool_s == 60 * Want.Cool_min && S->LagUp_s == 60 * Want.Up_min && S->LagDown_s == 60 * Want.Down_min);
+            TestTrue(What + TEXT(": shape"), S->Shape == Want.Shape && S->SoftEdge == Want.Soft && S->Hollow == Want.Hollow && S->OnlyType.IsNone() && !S->Picture);
+            const FVector At(225.0 - Want.At.X * 450.0, -90.0 + Want.At.Y * 180.0, Want.At.Z * 150.0);
+            TestTrue(What + FString::Printf(TEXT(": place %s"), *S->Local.GetLocation().ToString()), S->Local.GetLocation().Equals(At, 1e-6));
+            const FVector Half = S->Local.GetRotation().RotateVector(S->HalfExtent_cm).GetAbs();
+            TestTrue(What + FString::Printf(TEXT(": size %s"), *Half.ToString()), Half.Equals(Want.Half * FVector(450.0, 180.0, 150.0), 1e-6));
+        }
+    };
+    Check(TEXT("Car"), Car, 13);
+    Check(TEXT("electriccar"), Electric, 9);
+    const FThermalUseRecipe* const Which = PluginRecipe(TEXT("Car"));
+    TestTrue(TEXT("its note says where the figures come from, and which are guesses"), Which && Which->Note.Contains(TEXT("arXiv 1804.10805"))
+        && Which->Note.Contains(TEXT("SAE 2006-01-1167")) && Which->Note.Contains(TEXT("Placeholders")) && Which->Note.Contains(TEXT("Inferred")));
     return true;
 }
 
@@ -237,9 +365,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUsePlacesTest, "RealisticSensors.Ther
 bool FRSThermalUsePlacesTest::RunTest(const FString& Parameters)
 {
     TArray<FString> Wheels;
-    const TArray<FThermalUseSpot> Car = PlacePreset(EThermalUsePreset::Car, CarBox, EThermalUseFront::PlusX, {}, Wheels);
+    const TArray<FThermalUseSpot> Car = PlaceNamed(TEXT("Car"), CarBox, EThermalUseFront::PlusX, {}, &Wheels);
     TestEqual(TEXT("bonnet, its rear, grille, exhaust, underbody, four tyres, four wheel centres"), Car.Num(), 13);
-    TestEqual(TEXT("each wheel's way is told"), Wheels.Num(), 4);
+    TestTrue(TEXT("each part is told to be a guess, and each wheel"), Wheels.Num() == 8 && !Wheels.ContainsByPredicate([](const FString& S) { return !S.EndsWith(TEXT("guessed")); }));
     for (const FThermalUseSpot& Spot : Car)
     {
         TestTrue(FString::Printf(TEXT("%s lies on the car"), *Spot.Name.ToString()), CarBox.IsInsideOrOn(Spot.Local.GetLocation()));
@@ -252,7 +380,7 @@ bool FRSThermalUsePlacesTest::RunTest(const FString& Parameters)
 
     // The same car modelled along -Y: each spot is the first car's, turned.
     const FQuat Turn = FrontRotation(EThermalUseFront::MinusY);
-    const TArray<FThermalUseSpot> Turned = PlacePreset(EThermalUsePreset::Car, CarBox.TransformBy(FTransform(Turn)), EThermalUseFront::MinusY, {}, Wheels);
+    const TArray<FThermalUseSpot> Turned = PlaceNamed(TEXT("Car"), CarBox.TransformBy(FTransform(Turn)), EThermalUseFront::MinusY);
     for (int32 i = 0; i < Car.Num() && i < Turned.Num(); ++i)
     {
         TestTrue(FString::Printf(TEXT("%s turns with the front"), *Car[i].Name.ToString()),
@@ -261,28 +389,305 @@ bool FRSThermalUsePlacesTest::RunTest(const FString& Parameters)
     }
 
     // Wheels the model names: a component with bounds, a bone without; its nut, the four in one mesh and a double are not taken.
-    const FWheelPart Parts[] = {
+    const FModelPart Parts[] = {
         { FName("WheelFL"), TEXT("component"), FVector(150, -70, 35), FVector(35, 12, 35) },
         { FName("WheelNut"), TEXT("component"), FVector(150, 70, 35), FVector(2, 2, 2) },
         { FName("Wheels"), TEXT("component"), FVector(0, 0, 35), FVector(190, 90, 35) },
         { FName("wheel_fl"), TEXT("bone"), FVector(152, -72, 36), FVector::ZeroVector },
         { FName("wheel_rr"), TEXT("bone"), FVector(-140, 72, 30), FVector::ZeroVector } };
-    const TArray<FThermalUseSpot> Real = PlacePreset(EThermalUsePreset::ElectricCar, CarBox, EThermalUseFront::PlusX, Parts, Wheels);
+    const TArray<FThermalUseSpot> Real = PlaceNamed(TEXT("ElectricCar"), CarBox, EThermalUseFront::PlusX, Parts, &Wheels);
     TestEqual(TEXT("an electric car: a bonnet and eight on its wheels"), Real.Num(), 9);
     TestEqual(TEXT("the component is ridden"), Named(Real, TEXT("tyre_front_left"))->RidesOn, FName("WheelFL"));
     TestTrue(TEXT("...at its place"), At(Real, TEXT("tyre_front_left")).Equals(FVector(150, -70, 35), 0.01));
     TestEqual(TEXT("the bone is ridden"), Named(Real, TEXT("wheel_rear_right"))->RidesOn, FName("wheel_rr"));
-    TestTrue(TEXT("the others go by the proportions"), Named(Real, TEXT("tyre_front_right"))->RidesOn.IsNone()
-        && Wheels.ContainsByPredicate([](const FString& S) { return S.StartsWith(TEXT("front_right: by the proportions")); }));
+    TestTrue(TEXT("the others are guessed"), Named(Real, TEXT("tyre_front_right"))->RidesOn.IsNone()
+        && Wheels.ContainsByPredicate([](const FString& S) { return S == TEXT("wheel front_right guessed"); })
+        && Wheels.Contains(FString(TEXT("wheel front_left by its name 'WheelFL' (component)"))));
 
+    const FThermalUseRecipe* const Which = PluginRecipe(TEXT("Car"));
+    if (!TestNotNull(TEXT("the recipe"), Which)) { return false; }
+    auto IsWheelName = [Which](const TCHAR* Name) { return GoesBy(Which->Parts.Last(), Name); };
     TestTrue(TEXT("names that say wheel"), IsWheelName(TEXT("VisWheel_FR")) && IsWheelName(TEXT("tyre01")) && IsWheelName(TEXT("Tire")));
     TestFalse(TEXT("names that only hold it"), IsWheelName(TEXT("SteeringWheel")) || IsWheelName(TEXT("WheelArch_L")) || IsWheelName(TEXT("Body")));
 
-    TArray<FWheelPart> Many;   // a road train
+    TArray<FModelPart> Many;   // a road train
     for (int32 i = 0; i < 20; ++i) { Many.Add({ FName("wheel", i + 1), TEXT("bone"), FVector(-900 + 200 * (i / 2), i % 2 ? 100 : -100, 40), FVector::ZeroVector }); }
-    TestTrue(TEXT("never more spots than a heat line holds"),
-        PlacePreset(EThermalUsePreset::Car, FBox(FVector(-1000, -125, 0), FVector(1000, 125, 380)), EThermalUseFront::PlusX, Many, Wheels).Num() <= MaxSpotsPerLine);
-    TestEqual(TEXT("no box, no spots"), PlacePreset(EThermalUsePreset::Car, FBox(ForceInit), EThermalUseFront::PlusX, {}, Wheels).Num(), 0);
+    TestEqual(TEXT("nine wheels and no more"), PlaceNamed(TEXT("Car"), FBox(FVector(-1000, -125, 0), FVector(1000, 125, 380)), EThermalUseFront::PlusX, Many).Num(), 5 + 2 * MaxWheels);
+    TestEqual(TEXT("no box, no spots"), PlaceNamed(TEXT("Car"), FBox(ForceInit)).Num(), 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseNamedTest, "RealisticSensors.Thermal.Use.Named", TestFlags)
+bool FRSThermalUseNamedTest::RunTest(const FString& Parameters)
+{
+    // One part of 40 x 20 x 10 cm guessed on CarBox, at its middle, with a spot on its front end, twice as long as the part.
+    FThermalUsePart Part;
+    Part.Name = FName("hood");
+    Part.Words = { TEXT("hood"), TEXT("bonnet") };
+    Part.NotWords = { TEXT("camera") };
+    Part.GuessHalfSize = FVector(20.0 / 450.0, 10.0 / 180.0, 5.0 / 150.0);
+    FThermalUseRecipeSpot& S = Part.Spots.AddDefaulted_GetRef();
+    S.Name = FName("warm");
+    S.Place = FVector(1, 0, 0);
+    S.HalfSize = FVector(2, 1, 1);
+    FThermalUseRecipe Recipe;
+    Recipe.Parts = { Part };
+    TArray<FString> Places;
+    auto Place = [&](TConstArrayView<FModelPart> Parts, EThermalUseFront Front = EThermalUseFront::PlusX, const FBox& Box = CarBox) { return PlaceRecipe(Recipe, Box, Front, Parts, Places); };
+    auto Is = [&](const FThermalUseSpot& Spot, const FVector& At, const FVector& Half) { return Spot.Local.GetLocation().Equals(At, 1e-6) && Spot.HalfExtent_cm.Equals(Half, 1e-6); };
+
+    TArray<FThermalUseSpot> Spots = Place({});
+    TestTrue(TEXT("nothing named: the guess"), Spots.Num() == 1 && Is(Spots[0], FVector(20, 0, 75), FVector(40, 10, 5)) && Spots[0].RidesOn.IsNone() && Places == TArray<FString>{ TEXT("hood guessed") });
+
+    // A mesh: its own box, and a sheet of metal is given some depth.
+    Spots = Place({ FModelPart{ FName("SM_Hood"), TEXT("component"), FVector(-150, 0, 90), FVector(50, 70, 0.1) } });
+    TestTrue(TEXT("a mesh gives its box"), Spots.Num() == 1 && Is(Spots[0], FVector(-100, 0, 90), FVector(100, 70, MinPartHalf_cm)) && Spots[0].RidesOn == FName("SM_Hood"));
+    TestEqual(TEXT("...and is told"), Places[0], FString(TEXT("hood by its name 'SM_Hood' (component)")));
+
+    // A marker: the guessed size at its place, by its own scale and turn.
+    const FQuat Left = FRotator(0, -90, 0).Quaternion();
+    Spots = Place({ FModelPart{ FName("Bonnet_mark"), TEXT("component"), FVector(-150, 0, 90), FVector::ZeroVector, Left, FVector(3, 1, 2) } });
+    TestTrue(TEXT("a marker turned to the left, three times as long and twice as high"), Spots.Num() == 1
+        && Is(Spots[0], FVector(-150, -60, 90), FVector(120, 10, 10)) && Spots[0].Local.GetUnitAxis(EAxis::X).Equals(FVector(0, -1, 0), 1e-6));
+    // On a model whose front is its -Y an unturned marker looks to -Y, and its scale is along its own axes: the length is its Y.
+    const FBox Turned = CarBox.TransformBy(FTransform(FrontRotation(EThermalUseFront::MinusY)));
+    Spots = Place({ FModelPart{ FName("hood"), TEXT("socket"), FVector(0, 150, 90), FVector::ZeroVector, FQuat::Identity, FVector(1, 3, 1) } }, EThermalUseFront::MinusY, Turned);
+    TestTrue(TEXT("an unturned marker looks along the vehicle's front"), Spots.Num() == 1
+        && Is(Spots[0], FVector(0, 90, 90), FVector(120, 10, 5)) && Spots[0].Local.GetUnitAxis(EAxis::X).Equals(FVector(0, -1, 0), 1e-6));
+
+    // Two are two, by two names; what is ruled out, what is another kind of thing, and a name that comes twice.
+    FModelPart Lamp{ FName("HoodLamp"), TEXT("component"), FVector(0, 0, 0) };
+    Lamp.bOther = true;
+    Spots = Place({ FModelPart{ FName("hood_left"), TEXT("component"), FVector(0, -50, 90) }, FModelPart{ FName("hood_right"), TEXT("bone"), FVector(0, 50, 90) },
+        FModelPart{ FName("hood_right"), TEXT("bone"), FVector(0, 50, 200) }, FModelPart{ FName("HoodCamera"), TEXT("component"), FVector(0, 0, 0) }, Lamp,
+        FModelPart{ FName("door"), TEXT("bone"), FVector(0, 0, 0) } });
+    TestTrue(TEXT("two parts of one kind are two"), Spots.Num() == 2 && Spots[0].Name == FName("warm") && Spots[1].Name == FName("warm_2")
+        && Spots[0].Local.GetLocation().Y == -50.0 && Spots[1].Local.GetLocation().Equals(FVector(20, 50, 90), 1e-6) && Places.Num() == 2);
+
+    // A part that is never guessed, and a spot turned within its part: a picture that looks out to the left of an upright box.
+    Recipe.Parts[0].bGuess = false;
+    TestTrue(TEXT("a part that is not named and not guessed is left out"), Place({}).Num() == 0 && Places == TArray<FString>{ TEXT("hood not named, left out") });
+    Recipe.Parts[0].bGuess = true;
+    Recipe.Parts[0].Spots[0].Place = FVector(0, -1, 0);
+    Recipe.Parts[0].Spots[0].HalfSize = FVector(0.5, 0.25, 1);
+    Recipe.Parts[0].Spots[0].Turn = FRotationMatrix::MakeFromXY(FVector(-1, 0, 0), FVector(0, 0, -1)).Rotator();
+    Spots = Place({});
+    TestTrue(FString::Printf(TEXT("its size goes along its own axes (%s)"), *Spots[0].HalfExtent_cm.ToString()), Is(Spots[0], FVector(0, -10, 75), FVector(10, 1.25, 10))
+        && Spots[0].Local.GetUnitAxis(EAxis::Z).Equals(FVector(0, -1, 0), 1e-6));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseOnActorTest, "RealisticSensors.Thermal.Use.OnActor", TestFlags)
+bool FRSThermalUseOnActorTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Thermal = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    if (!TestNotNull(TEXT("the thermal subsystem"), Thermal)) { return false; }
+
+    const FOwnRecipes PluginsAlone;
+
+    // A car that stands turned and away from the origin, with its engine at the back: a marker names the hood there, two name
+    // exhausts, a mesh is the grille, and a mesh with a socket, scaled itself, names the underbody. A hidden mesh names nothing,
+    // nor does its socket.
+    AActor* Car = Fx.World->SpawnActor<AActor>();
+    AddBlock(Car, FVector(450, 180, 150));
+    const FTransform Pose(FRotator(0, 30, 0), FVector(1000, 2000, 75));
+    Car->SetActorTransform(FTransform(Pose.GetRotation(), Pose.GetLocation(), Car->GetActorScale3D()));
+    auto AddAt = [&](USceneComponent* Part, const FVector& At, const FRotator& Turn = FRotator::ZeroRotator)
+    {
+        Part->SetupAttachment(Car->GetRootComponent());
+        Part->RegisterComponent();
+        Part->SetWorldLocationAndRotation(Pose.TransformPosition(At), Pose.GetRotation() * Turn.Quaternion());
+        return Part;
+    };
+    AddAt(NewObject<USceneComponent>(Car, TEXT("hood")), FVector(-160, 0, 20));
+    AddAt(NewObject<USceneComponent>(Car, TEXT("exhaust_left")), FVector(-224, -60, -50));
+    AddAt(NewObject<USceneComponent>(Car, TEXT("exhaust_right")), FVector(-224, 60, -50));
+    AddAt(NewObject<UCameraComponent>(Car, TEXT("HoodCam")), FVector(100, 0, 100));
+    UStaticMeshComponent* Grille = NewObject<UStaticMeshComponent>(Car, TEXT("Front_Grille"));
+    Grille->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    AddAt(Grille, FVector(220, 0, -30));
+    Grille->SetWorldScale3D(FVector(0.08, 1.0, 0.3));
+    UStaticMesh* const Socketed = DuplicateObject<UStaticMesh>(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")), GetTransientPackage());
+    UStaticMeshSocket* const Socket = NewObject<UStaticMeshSocket>(Socketed);
+    Socket->SocketName = FName("underbody_here");
+    Socket->RelativeLocation = FVector(0, 0, -50);
+    Socket->RelativeScale = FVector(1, 1, 2);
+    Socketed->AddSocket(Socket);
+    UStaticMeshComponent* Chassis = NewObject<UStaticMeshComponent>(Car, TEXT("Chassis"));
+    Chassis->SetStaticMesh(Socketed);
+    AddAt(Chassis, FVector(-50, 0, 0));
+    Chassis->SetWorldScale3D(FVector(1.0));
+    UStaticMesh* const Spare = DuplicateObject<UStaticMesh>(Socketed, GetTransientPackage());
+    Spare->Sockets[0]->SocketName = FName("exhaust_spare");
+    UStaticMeshComponent* Hidden = NewObject<UStaticMeshComponent>(Car, TEXT("old_hood"));
+    Hidden->SetStaticMesh(Spare);
+    Hidden->SetVisibility(false);
+    AddAt(Hidden, FVector(100, 0, 20));
+
+    RsNameTestHelpers::FLineCapture Said({ TEXT("hood by its name 'hood' (component)") });
+    Car->Tags = { FName("RS_ThermalUse=Car,speed=40") };
+    Thermal->RescanActorForThermalTags(Car);
+    UThermalUseComponent* Use = LiveUse(Car);
+    if (!TestNotNull(TEXT("the car's component"), Use)) { return false; }
+    const TArray<FThermalUseReading> Readings = Use->GetSpotRises();
+    const TArray<FDrawnSpot> Drawn = Use->DrawnSpots([](FName) { return INDEX_NONE; });
+    TestEqual(TEXT("one exhaust more than a car that names nothing"), Drawn.Num(), 14);
+    if (Drawn.Num() != 14 || Readings.Num() != 14) { return false; }
+    auto At = [&](const TCHAR* Name)
+    {
+        for (int32 i = 0; i < Readings.Num(); ++i) { if (Readings[i].Name == FName(Name)) { return Pose.InverseTransformPosition(Drawn[i].World.GetLocation()); } }
+        return FVector(1e6);
+    };
+    TestTrue(FString::Printf(TEXT("the bonnet's warmth is at the back (%s)"), *At(TEXT("bonnet")).ToString()), At(TEXT("bonnet")).Equals(FVector(-160, 0, 20), 0.01));
+    TestTrue(TEXT("two exhausts, each on its side"), At(TEXT("exhaust_tip")).Equals(FVector(-224, -60, -50), 0.01) && At(TEXT("exhaust_tip_2")).Equals(FVector(-224, 60, -50), 0.01));
+    TestTrue(FString::Printf(TEXT("the grille is the mesh (%s)"), *At(TEXT("grille")).ToString()), At(TEXT("grille")).Equals(FVector(220, 0, -30), 0.01));
+    TestTrue(FString::Printf(TEXT("the underbody is at the socket (%s)"), *At(TEXT("underbody")).ToString()), At(TEXT("underbody")).Equals(FVector(-50, 0, -50), 0.01));
+    for (int32 i = 0; i < Readings.Num(); ++i)
+    {
+        if (Readings[i].Name != FName("underbody")) { continue; }
+        TestTrue(FString::Printf(TEXT("...twice as high, by the socket's own scale (%s)"), *Drawn[i].HalfExtent_cm.ToString()),
+            FMath::IsNearlyEqual(Drawn[i].HalfExtent_cm.Z, 2.0 * 0.08 * 150.0, 0.01));
+    }
+    const FString Line = Said.Lines.Num() == 1 ? Said.Lines[0] : FString();
+    TestTrue(FString::Printf(TEXT("one line tells where each was found: %s"), *Line), Line.Contains(TEXT("grille by its name 'Front_Grille' (component)"))
+        && Line.Contains(TEXT("exhaust by its name 'exhaust_right' (component)")) && Line.Contains(TEXT("underbody by its name 'underbody_here' (socket)"))
+        && Line.Contains(TEXT("wheel rear_left guessed")) && !Line.Contains(TEXT("HoodCam")) && !Line.Contains(TEXT("old_hood")) && !Line.Contains(TEXT("exhaust_spare")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseBonesTest, "RealisticSensors.Thermal.Use.Bones", TestFlags)
+bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Thermal = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    USkeletalMesh* const Figure = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP"));
+    if (!Thermal || !Figure) { AddError(TEXT("the subsystem or the engine's figure is missing")); return false; }
+    const FOwnRecipes Own({ Lamps(TEXT("ByBone"), 1, TEXT("hand_l")), Lamps(TEXT("BySocket"), 1, TEXT("lamp_here")) });
+    for (FThermalUseRecipe& Recipe : Own.Asset->Recipes) { Recipe.Parts[0].GuessHalfSize = FVector(0.1); Recipe.Parts[0].NotWords = { TEXT("ik_") }; }
+    const FVector Guess = 0.1 * Figure->GetImportedBounds().GetBox().GetSize();
+    USkeletalMeshSocket* const Socket = NewObject<USkeletalMeshSocket>(Figure);
+    Socket->SocketName = FName("lamp_here");
+    Socket->BoneName = FName("hand_r");
+    Socket->RelativeScale = FVector(1, 3, 1);
+    TArray<TObjectPtr<USkeletalMeshSocket>>& Sockets = Figure->GetMeshOnlySocketList();
+    Sockets.Add(Socket);
+    Figure->RebuildSocketMap();
+
+    auto SizeOn = [&](const TCHAR* Recipe, const double RootScale, const double HandScale)
+    {
+        AActor* Actor = Fx.World->SpawnActor<AActor>();
+        UPoseableMeshComponent* Mesh = NewObject<UPoseableMeshComponent>(Actor);
+        Mesh->SetSkinnedAssetAndUpdate(Figure);
+        Actor->SetRootComponent(Mesh);
+        Actor->AddInstanceComponent(Mesh);
+        Mesh->RegisterComponent();
+        auto Scale = [Mesh](const FName Bone, const double By)
+        {
+            Mesh->BoneSpaceTransforms[Mesh->GetBoneIndex(Bone)].SetScale3D(FVector(By));
+        };
+        Scale(Mesh->GetBoneName(0), RootScale);
+        Scale(TEXT("hand_l"), HandScale);
+        Mesh->MarkRefreshTransformDirty();
+        Mesh->RefreshBoneTransforms();
+        const double Hand = Mesh->GetSocketTransform(TEXT("hand_l"), RTS_Component).GetScale3D().X;
+        TestTrue(FString::Printf(TEXT("precondition: a hand has the scale of all bones above it (%.2f)"), Hand), FMath::IsNearlyEqual(Hand, RootScale * HandScale, 0.01 * RootScale));
+        Actor->Tags = { FName(*FString::Printf(TEXT("RS_ThermalUse=%s"), Recipe)) };
+        Thermal->RescanActorForThermalTags(Actor);
+        const TArray<FDrawnSpot> Drawn = LiveUse(Actor)->DrawnSpots([](FName) { return INDEX_NONE; });
+        return Drawn.Num() == 1 ? Drawn[0].HalfExtent_cm : FVector(-1.0);
+    };
+    auto Is = [this](const TCHAR* What, const FVector& Got, const FVector& Want) { TestTrue(FString::Printf(TEXT("%s: %s, wanted %s"), What, *Got.ToString(), *Want.ToString()), Got.Equals(Want, 0.001 * Want.GetMax())); };
+    Is(TEXT("a bone: as large as the guess"), SizeOn(TEXT("ByBone"), 1.0, 1.0), Guess);
+    Is(TEXT("...by its own scale"), SizeOn(TEXT("ByBone"), 1.0, 2.0), 2.0 * Guess);
+    Is(TEXT("...and not by the root's"), SizeOn(TEXT("ByBone"), 100.0, 1.0), Guess);
+    Is(TEXT("a skeletal mesh's socket: by its own alone too"), SizeOn(TEXT("BySocket"), 100.0, 1.0), Guess * FVector(1, 3, 1));
+    Sockets.Remove(Socket);
+    Figure->RebuildSocketMap();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseProjectRecipesTest, "RealisticSensors.Thermal.Use.ProjectRecipes", TestFlags)
+bool FRSThermalUseProjectRecipesTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Thermal = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    UThermalWorldSubsystem* const Settings = GetMutableDefault<UThermalWorldSubsystem>();
+    if (!TestNotNull(TEXT("the thermal subsystem"), Thermal)) { return false; }
+    TGuardValue<FSoftObjectPath> Restore(Settings->UseRecipes, FSoftObjectPath());
+    TestTrue(TEXT("the plugin's alone"), UThermalWorldSubsystem::UseRecipeNames() == TArray<FName>{ FName("Car"), FName("ElectricCar") });
+
+    // The project's own: another Car, of one lamp, and a generator.
+    const TStrongObjectPtr<UThermalUseRecipes> Own(NewObject<UThermalUseRecipes>(GetTransientPackage(), TEXT("DA_TestUseRecipes")));
+    auto Lamp = [](const TCHAR* Name, float Rise_C)
+    {
+        FThermalUseRecipe Recipe;
+        Recipe.Name = FName(Name);
+        FThermalUseRecipeSpot& Spot = Recipe.Parts.AddDefaulted_GetRef().Spots.AddDefaulted_GetRef();
+        Spot.Name = FName("lamp");
+        Spot.RiseStanding_C = Rise_C;
+        return Recipe;
+    };
+    Own->Recipes = { Lamp(TEXT("Generator"), 30.0f), Lamp(TEXT("Car"), 40.0f) };
+    Settings->UseRecipes = FSoftObjectPath(Own.Get());
+    TestTrue(TEXT("a project's recipe comes beside them"), UThermalWorldSubsystem::UseRecipeNames() == TArray<FName>{ FName("Car"), FName("ElectricCar"), FName("Generator") });
+    TestTrue(TEXT("one of the plugin's name takes its place"), UThermalWorldSubsystem::FindUseRecipe(UThermalWorldSubsystem::LoadUseRecipes(), TEXT("Car")) == &Own->Recipes[1]);
+    TestTrue(TEXT("the others stay"), UThermalWorldSubsystem::FindUseRecipe(UThermalWorldSubsystem::LoadUseRecipes(), TEXT("ElectricCar")) != nullptr
+        && !UThermalWorldSubsystem::FindUseRecipe(UThermalWorldSubsystem::LoadUseRecipes(), NAME_None));
+
+    AActor* Machine = Fx.World->SpawnActor<AActor>();
+    AddBlock(Machine, FVector(100, 100, 100));
+    Machine->Tags = { FName("RS_ThermalUse=generator,speed=0") };
+    TestTrue(TEXT("the tag knows it"), Thermal->RescanActorForThermalTags(Machine));
+    UThermalUseComponent* Use = LiveUse(Machine);
+    if (!TestNotNull(TEXT("its component"), Use)) { return false; }
+    TestEqual(TEXT("it is as warm as the asset says"), RiseOf(Use, TEXT("lamp")), 30.0f);
+
+    Own->Recipes[0].Parts[0].Spots[0].RiseStanding_C = 33.0f;
+    Own->PostEditChange();
+    TestEqual(TEXT("an edit of the asset is taken"), RiseOf(Use, TEXT("lamp")), 33.0f);
+
+    // A name nobody knows.
+    AddExpectedMessagePlain(TEXT("'Lorry' is not a recipe (known: Car, ElectricCar, Generator); the tag is refused"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 1);
+    AddExpectedMessagePlain(TEXT("there is no recipe 'Lorry' (known: Car, ElectricCar, Generator)"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 1);
+    AActor* Other = Fx.World->SpawnActor<AActor>();
+    AddBlock(Other, FVector(100, 100, 100));
+    Other->Tags = { FName("RS_ThermalUse=Lorry") };
+    TestFalse(TEXT("a tag that asks for it is refused"), Thermal->RescanActorForThermalTags(Other));
+    UThermalUseComponent* ByHand = NewObject<UThermalUseComponent>(Other);
+    ByHand->Recipe = FName("Lorry");
+    ByHand->RegisterComponent();
+    for (int32 i = 0; i < 3; ++i) { TestEqual(TEXT("a component that asks for it draws nothing"), ByHand->GetSpotRises().Num(), 0); }
+
+    // A path that leads nowhere: one Error, and the plugin's own are there.
+    AddExpectedMessage(TEXT("does not load as an asset of recipes"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 1);
+    Settings->UseRecipes = FSoftObjectPath(FString::Printf(TEXT("/Game/DA_NoSuchUseRecipes_%s.X"), *FGuid::NewGuid().ToString()));
+    for (int32 i = 0; i < 3; ++i) { TestEqual(TEXT("the plugin's are known still"), UThermalWorldSubsystem::UseRecipeNames().Num(), 2); }
+
+    // An object with nothing to place a recipe on holds the assets from the first time it is asked: no disk at the next.
+    AddExpectedMessage(TEXT("no visible mesh to place its spots on"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+    AActor* Bare = Fx.World->SpawnActor<AActor>();
+    UThermalUseComponent* Waiting = NewObject<UThermalUseComponent>(Bare);
+    Waiting->Recipe = FName("Lamps");
+    Bare->AddInstanceComponent(Waiting);
+    Waiting->RegisterComponent();
+    TWeakObjectPtr<UThermalUseRecipes> Loaded;
+    {
+        const FOwnRecipes Passing({ Lamps(TEXT("Lamps"), 2) });
+        Loaded = Passing.Asset.Get();
+        TestEqual(TEXT("it has no spots yet"), Waiting->NumSpots(), 0);
+    }
+    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+    TestTrue(TEXT("it holds the asset"), Loaded.IsValid());
+    AddBlock(Bare, FVector(100, 100, 100));
+    TestEqual(TEXT("...and is placed by it once it has a mesh"), Waiting->NumSpots(), 2);
+
+    // Spots of its own are open in the editor where no recipe is named, and there alone.
+    const FProperty* const Spots = UThermalUseComponent::StaticClass()->FindPropertyByName(TEXT("Spots"));
+    const FProperty* const Front = UThermalUseComponent::StaticClass()->FindPropertyByName(TEXT("Front"));
+    TestTrue(TEXT("with a recipe the list is closed"), !Waiting->CanEditChange(Spots) && Waiting->CanEditChange(Front));
+    Waiting->Recipe = NAME_None;
+    TestTrue(TEXT("without one it is open"), Waiting->CanEditChange(Spots));
     return true;
 }
 
@@ -491,6 +896,135 @@ bool FRSThermalUsePictureTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseLaysTest, "RealisticSensors.Thermal.Use.Lays", TestFlags)
+bool FRSThermalUseLaysTest::RunTest(const FString& Parameters)
+{
+    int32 Tile = INDEX_NONE;
+    FVector2f UV(-1.0f);
+    float Mip = -1.0f;
+    auto Ramp = [&](int32 InTile, FVector2f InUV, float InMip) { Tile = InTile; UV = InUV; Mip = InMip; return InUV.X; };
+
+    // ---- wrapped round an upright pipe of 7 cm radius: a picture 20 cm wide along the surface and 30 high, looking to +X ----
+    const FVector Origin(5000.0, 300.0, 100.0);
+    const FQuat Upright = FRotationMatrix::MakeFromXY(FVector(0, -1, 0), FVector(0, 0, -1)).ToQuat();
+    TArray<FDrawnSpot> Spots = { FDrawnSpot{ FTransform(Upright, Origin), FVector(10, 15, 7), EThermalUseShape::Picture, 0.5f, 0.0f, 10.0f, INDEX_NONE, nullptr, 63 } };
+    Spots[0].Lay = EThermalPictureLay::Wrapped;
+    const FHeatLines Pipe(Spots, Origin);
+    // A point so many cm along the surface to the picture's right, up, and out from the axis, by its own normal or another.
+    auto At = [&](double Along, double Up, double Radius = 7.0, double Turned = 0.0, float Pixel_cm = 0.0f)
+    {
+        Tile = INDEX_NONE;
+        const double a = Along / 7.0;
+        const FVector Out(FMath::Cos(a), -FMath::Sin(a), 0), Normal(FMath::Cos(a + Turned), -FMath::Sin(a + Turned), 0);
+        return Pipe.At(FSurfacePoint{ FVector3f(Origin + Out * Radius + FVector(0, 0, Up)), FVector3f(Normal), Pixel_cm, 0 }, Ramp);
+    };
+    for (const double Along : { 0.0, 5.0, -5.0, 9.0, -9.0 })   // 9 cm lie at 74 degrees round: 6.7 cm across
+    {
+        const float Rise = At(Along, 0.0), Want = static_cast<float>(0.5 + Along / 20.0);
+        TestTrue(FString::Printf(TEXT("%.0f cm along the surface reads the picture at %.3f (%.3f)"), Along, Want, UV.X),
+            FMath::IsNearlyEqual(UV.X, Want, 1e-3f) && FMath::IsNearlyEqual(Rise, 10.0f * Want, 0.02f) && Tile == 63);
+    }
+    At(0.0, 7.5);
+    TestTrue(TEXT("up is up"), FMath::IsNearlyEqual(UV.Y, 0.25f, 1e-3f));
+    TestTrue(TEXT("nothing beside, above, or on the far side"), At(10.2, 0) == 0.0f && At(0, 15.2) == 0.0f && At(PI * 7.0, 0) == 0.0f && Tile == INDEX_NONE);
+    TestTrue(TEXT("full to a quarter off its radius, both ways"), FMath::IsNearlyEqual(At(0, 0, 7.0 * 1.24), 5.0f, 0.01f) && FMath::IsNearlyEqual(At(0, 0, 7.0 * 0.76), 5.0f, 0.01f));
+    const float FarOff = At(0, 0, 7.0 * 1.375);
+    TestTrue(FString::Printf(TEXT("half as warm three eighths off (%.3f)"), FarOff), FMath::IsNearlyEqual(FarOff, 2.5f, 0.02f));
+    TestTrue(TEXT("nothing half its radius off"), At(0, 0, 7.0 * 1.51) == 0.0f && At(0, 0, 7.0 * 0.49) == 0.0f);
+    TestTrue(TEXT("the inside of the pipe is cold"), At(0, 0, 7.0, PI) == 0.0f);
+    const float Grazing = At(5.0, 0, 7.0, FMath::Acos(0.15));
+    TestTrue(FString::Printf(TEXT("half as warm near edge-on to its own outside (%.3f)"), Grazing), FMath::IsNearlyEqual(Grazing, 3.75f, 0.03f));
+    At(0, 0, 7.0, 0.0, 4.0f * 20.0f / 256.0f);
+    TestTrue(FString::Printf(TEXT("a pixel over four texels reads the second mip (%.3f)"), Mip), FMath::IsNearlyEqual(Mip, 2.0f, 0.001f));
+    // What a wrapped picture reaches farthest is what a group's ball holds: 24 more spots far off make two groups.
+    TArray<FDrawnSpot> Many = Spots;
+    for (int32 i = 0; i < 24; ++i) { Many.Add(FDrawnSpot{ FTransform(Origin + FVector(0, 2000 + 50 * i, 0)), FVector(10.0), EThermalUseShape::Box, 0.5f, 0.0f, 1.0f }); }
+    const FHeatLines Grouped(Many, Origin, { 4095, 4090 });
+    const FVector Far = Origin + FVector(7.0 * 1.2, 0, 14.5);
+    TestTrue(TEXT("its group's ball holds all it reaches"), Grouped.At(FSurfacePoint{ FVector3f(Far), FVector3f(1, 0, 0), 0.0f, 0 }, Ramp) > 4.9f);
+
+    // ---- by the mesh's own texture layout: the rectangle (0.25, 0.5) to (0.75, 1) of it, in a box of 40 cm ----
+    Spots[0] = FDrawnSpot{ FTransform(FRotator(20, 30, 40), Origin), FVector(20.0), EThermalUseShape::Picture, 0.0f, 0.0f, 10.0f, INDEX_NONE, nullptr, 5 };
+    Spots[0].Lay = EThermalPictureLay::ByTexture;
+    Spots[0].LayoutFrom = FVector2D(0.25, 0.5);
+    Spots[0].LayoutTo = FVector2D(0.75, 1.0);
+    const FHeatLines Mesh(Spots, Origin + FVector(3, -4, 5));   // the line's own origin is the actor's, not the spot's
+    auto On = [&](FVector2f MeshUV, const FVector& Off = FVector::ZeroVector, float Texels = 0.0f, float Below = -1.0f)
+    {
+        Tile = INDEX_NONE;
+        FSurfacePoint P{ FVector3f(Spots[0].World.TransformPosition(Off)), FVector3f(0, 0, -1), 1000.0f, 0 };
+        P.UV = MeshUV;
+        P.UVBeside = FVector2f(Texels / 256.0f * 0.5f, 0.0f);
+        P.UVBelow = FVector2f(0.0f, (Below < 0.0f ? Texels : Below) / 256.0f * 0.5f);
+        return Mesh.At(P, Ramp);
+    };
+    TestTrue(FString::Printf(TEXT("the middle of the rectangle is the picture's (%s)"), *UV.ToString()), FMath::IsNearlyEqual(On(FVector2f(0.5f, 0.75f)), 5.0f, 0.01f) && UV.Equals(FVector2f(0.5f), 1e-3f) && Tile == 5);
+    On(FVector2f(0.7f, 0.55f));
+    TestTrue(TEXT("...and its corners are the picture's"), UV.Equals(FVector2f(0.9f, 0.1f), 1e-3f));
+    TestTrue(TEXT("a layout that repeats repeats it"), FMath::IsNearlyEqual(On(FVector2f(3.5f, -0.25f)), 5.0f, 0.01f));
+    TestTrue(TEXT("nothing outside the rectangle"), On(FVector2f(0.2f, 0.75f)) == 0.0f && On(FVector2f(0.5f, 0.45f)) == 0.0f && Tile == INDEX_NONE);
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        for (const double Side : { -1.0, 1.0 })
+        {
+            FVector Off = FVector::ZeroVector;
+            Off[Axis] = Side * 19.9;
+            const float In = On(FVector2f(0.5f, 0.75f), Off);
+            Off[Axis] = Side * 20.1;
+            TestTrue(FString::Printf(TEXT("its box ends it along %d, side %.0f"), Axis, Side), FMath::IsNearlyEqual(In, 5.0f, 0.01f) && On(FVector2f(0.5f, 0.75f), Off) == 0.0f);
+        }
+    }
+    On(FVector2f(0.5f, 0.75f), FVector::ZeroVector, 4.0f);
+    TestTrue(FString::Printf(TEXT("its blur is the layout's own: four texels a pixel, the second mip (%.3f)"), Mip), FMath::IsNearlyEqual(Mip, 2.0f, 0.001f));
+    On(FVector2f(0.5f, 0.75f), FVector::ZeroVector, 200.0f, 1.0f);
+    TestTrue(FString::Printf(TEXT("...held at four times the finer way (%.3f)"), Mip), FMath::IsNearlyEqual(Mip, 2.0f, 0.001f));
+    Spots[0].LayoutTo.X = 0.25;
+    TestEqual(TEXT("an empty rectangle is left out"), FHeatLines(Spots, Origin).Lines[0].V[0], 0.0f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseWaitTest, "RealisticSensors.Thermal.Use.Wait", TestFlags)
+bool FRSThermalUseWaitTest::RunTest(const FString& Parameters)
+{
+    using namespace RS::Thermal::Pictures;
+    UTexture2D* const There = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+    const TStrongObjectPtr<UTexture2D> Never(NewObject<UTexture2D>());   // it has no texels and no resource
+    const TStrongObjectPtr<UTextureCube> Cube(NewObject<UTextureCube>());
+    if (!TestNotNull(TEXT("a texture of the engine's"), There)) { return false; }
+    TestEqual(TEXT("none given and one that is no picture are not waited for"), WaitFor({ nullptr, Cube.Get() }).Num(), 0);
+    double Waited_s = 0.0;
+    auto Wait = [&Waited_s](std::initializer_list<UTexture*> Which, const double Deadline_s)
+    {
+        const double Start_s = FPlatformTime::Seconds();
+        TArray<UTexture*> Missing = WaitFor(Which, Deadline_s);
+        Waited_s = FPlatformTime::Seconds() - Start_s;
+        return Missing;
+    };
+    if (!FApp::CanEverRender())   // no texture is ever on a card
+    {
+        TestTrue(TEXT("where nothing can be rendered nothing is waited for, and nothing is missing"), Wait({ Never.Get(), There }, 5.0).Num() == 0 && Waited_s < 1.0);
+        return true;
+    }
+    TestEqual(TEXT("one that is there"), WaitFor({ There }).Num(), 0);
+    TestTrue(TEXT("one that never comes is given up at the deadline"), Wait({ Never.Get(), There }, 0.2) == TArray<UTexture*>{ Never.Get() } && Waited_s >= 0.2 && Waited_s < 3.0);
+    TestTrue(TEXT("...and not waited for again, but told"), Wait({ Never.Get(), There }, 5.0) == TArray<UTexture*>{ Never.Get() } && Waited_s < 1.0);
+
+    // One that comes after it was given up on, is seen by a capture, and is made again: it is waited for as at first.
+    const TStrongObjectPtr<UTexture2D> Slow(UTexture2D::CreateTransient(8, 8, PF_G8));   // no resource before UpdateResource
+    TestTrue(TEXT("a slow one is given up"), Wait({ Slow.Get() }, 0.1).Num() == 1 && Book().GivenUp.Contains(Slow.Get()));
+    Slow->UpdateResource();
+    FlushRenderingCommands();
+    Book().BeginCapture();
+    TArray<FTileDraw> Draws;
+    ENoTile Why = ENoTile::NotReady;
+    TestTrue(TEXT("a capture draws it once it is there"), TileToDraw(Slow.Get(), nullptr, Draws, Why) != INDEX_NONE && !Book().GivenUp.Contains(Slow.Get()));
+    Slow->ReleaseResource();
+    TestTrue(TEXT("gone again, it is waited for again"), Wait({ Slow.Get() }, 0.3).Num() == 1 && Waited_s >= 0.3);
+    SetUsesPictures(*Slow, true);
+    SetUsesPictures(*Slow, false);   // the tile is free again
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseTilesTest, "RealisticSensors.Thermal.Use.Tiles", TestFlags)
 bool FRSThermalUseTilesTest::RunTest(const FString& Parameters)
 {
@@ -620,6 +1154,8 @@ bool FRSThermalUseShaderNumbersTest::RunTest(const FString& Parameters)
         FString::Printf(TEXT("static const int HeatGroupTexel = %d;"), GroupTexel),
         FString::Printf(TEXT("static const int HeatShapeNumbers = %d;"), ShapeNumbers),
         FString::Printf(TEXT("static const float HeatPictureFacing = %.1f;"), PictureFacing),
+        FString::Printf(TEXT("static const float HeatWrapReach = %.1f;"), WrapReach),
+        FString::Printf(TEXT("static const float HeatLayoutSteps = %.1f;"), LayoutSteps),
         FString::Printf(TEXT("static const int PictureTileTexels = %d;"), RS::Thermal::Pictures::TileTexels),
         FString::Printf(TEXT("static const int PictureTilesX = %d;"), RS::Thermal::Pictures::TilesX),
         FString::Printf(TEXT("static const int PictureMips = %d;"), RS::Thermal::Pictures::NumMips) })
@@ -744,7 +1280,7 @@ bool FRSThermalUseRowsTest::RunTest(const FString& Parameters)
         if (!Use)
         {
             Use = NewObject<UThermalUseComponent>(Actor);
-            Use->Preset = EThermalUsePreset::Custom;
+            Use->Recipe = NAME_None;
             Actor->AddInstanceComponent(Use);
             Use->RegisterComponent();
         }
@@ -775,9 +1311,30 @@ bool FRSThermalUseRowsTest::RunTest(const FString& Parameters)
     Picture();
     TestEqual(TEXT("and none is held when both are gone"), T->BranchHeatSlots.Num(), 0);
 
+    // ---- a recipe of more spots than a line holds, which nothing placed before the sensor asks ----
+    {
+        const FOwnRecipes Own({ Lamps(TEXT("Many"), 60) });
+        AActor* Late = Spawn(TEXT("RS_ThermalUse=Many"), 3000);
+        Thermal->RescanActorForThermalTags(Late);
+        AActor* Tagged = Spawn(TEXT("RS_ThermalUse=Car"), 3500);
+        Thermal->RescanActorForThermalTags(Tagged);
+        Picture();
+        TestEqual(TEXT("60 spots have three lines in the first picture"), LinesOf(Late).Num(), 3);
+        TArray<FThermalUseRecord> OfLate;
+        T->RecordHeatFromUse(OfLate);
+        TestTrue(TEXT("...as many as the frame says"), OfLate.Num() == 2 && OfLate[0].NumSpots == 60);
+        Tagged->Tags = { FName("RS_ThermalUse=Many") };
+        Thermal->RescanActorForThermalTags(Tagged);
+        Picture();
+        TestEqual(TEXT("so has one that gets another tag"), LinesOf(Tagged).Num(), 3);
+        Late->Destroy();
+        Tagged->Destroy();
+        Picture();
+    }
+
     // ---- what a frame names of an object with pictures ----
     AActor* Door = Spawn(nullptr, 3000);
-    Hand(Door, 6);
+    Hand(Door, 7);
     UThermalUseComponent* const Pictured = Door->FindComponentByClass<UThermalUseComponent>();
     const TStrongObjectPtr<UTexture2D> Empty(NewObject<UTexture2D>());
     T->PictureSheetRT = LoadObject<UTextureRenderTarget2D>(nullptr, TEXT("/RealisticSensors/Rendering/RT_ThermalPictures.RT_ThermalPictures"));   // no capture ran
@@ -789,7 +1346,15 @@ bool FRSThermalUseRowsTest::RunTest(const FString& Parameters)
         Spot.Shape = i == 0 || i == 5 ? EThermalUseShape::Box : EThermalUseShape::Picture;   // the 1st and the last are none
         Spot.Picture = Given[i];
     }
+    FThermalUseSpot& Nowhere = Pictured->Spots[6];   // a good picture, and no place for it
+    Nowhere.Name = FName("nowhere");
+    Nowhere.Shape = EThermalUseShape::Picture;
+    Nowhere.Picture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+    Nowhere.PictureLay = EThermalPictureLay::ByTexture;
+    Nowhere.LayoutFrom = FVector2D(0.5, 0.0);
+    Nowhere.LayoutTo = FVector2D(0.5, 1.0);
     Picture();
+    AddExpectedMessage(TEXT("into a rectangle that holds nothing"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessage(TEXT("its picture is not given"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessage(TEXT("which is no plain 2D texture"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AddExpectedMessage(TEXT("which is the picture sheet itself"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
@@ -867,6 +1432,14 @@ bool FRSThermalUseRowsTest::RunTest(const FString& Parameters)
     AActor* Near = Spawn(nullptr, 300);
     Hand(Near, MaxSpots);
     Picture();
+    Near->FindComponentByClass<UThermalUseComponent>()->Spots[200].Name = FName("warmest");
+    Near->FindComponentByClass<UThermalUseComponent>()->Spots[200].RiseStanding_C = 17.0f;
+    Picture();
+    Records.Reset();
+    T->RecordHeatFromUse(Records);
+    const FThermalUseRecord* const Counted = Records.FindByPredicate([&](const FThermalUseRecord& R) { return R.Actor == FRsNameRegistry::NameForLookup(Near); });
+    TestTrue(TEXT("a frame counts more than 24 spots and tells the largest rise, and does not name them"), Counted && Counted->NumSpots == MaxSpots
+        && Counted->Warmest_C == 17.0f && Counted->Spots.Num() == 0);
     TestTrue(TEXT("240 spots take ten lines"), LinesOf(Near).Num() == MaxLinesPerObject && T->BranchHeatSlots.Num() == MaxHeatLines - MaxLinesPerObject + 1);
     for (int32 i = 1; i < Cars.Num(); ++i) { Cars[i]->Destroy(); }
     TArray<AActor*> Walls;
@@ -931,7 +1504,7 @@ bool FRSThermalUseComponentTest::RunTest(const FString& Parameters)
 
     // ---- made by hand ----
     UThermalUseComponent* Own = NewObject<UThermalUseComponent>(Car);
-    Own->Preset = EThermalUsePreset::Custom;
+    Own->Recipe = NAME_None;
     Own->SpeedOverride_kmh = 0.0f;
     FThermalUseSpot Spot;
     Spot.Name = FName("lamp");
@@ -1081,7 +1654,7 @@ bool FRSThermalUsePartsTest::RunTest(const FString& Parameters)
     }));
 
     // ---- a car without a size: one Warning, however often it is asked, moved and turned ----
-    AddExpectedMessage(TEXT("a car has no side of 0"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+    AddExpectedMessage(TEXT("spots need a side above 0"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
     AActor* Flat = Fx.World->SpawnActor<AActor>();
     UStaticMeshComponent* Card = NewObject<UStaticMeshComponent>(Flat);
     Card->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane")));
@@ -1100,6 +1673,38 @@ bool FRSThermalUsePartsTest::RunTest(const FString& Parameters)
     Card->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
     TestTrue(TEXT("with another mesh it is looked at again"), DrawnOf(FlatUse).Num() > 0);
 
+    // ---- a recipe that finds nothing: tried again when a component comes ----
+    {
+        const FOwnRecipes Own({ Lamps(TEXT("Holder"), 2, TEXT("holder")) });
+        auto Block = [&]()
+        {
+            AActor* Actor = Fx.World->SpawnActor<AActor>();
+            AddBlock(Actor, FVector(100, 100, 100));
+            Actor->Tags = { FName("RS_ThermalUse=Holder,parked=5") };
+            return Actor;
+        };
+        auto AddHolder = [](AActor* Actor)
+        {
+            USceneComponent* Holder = NewObject<USceneComponent>(Actor, TEXT("lamp_holder"));
+            Holder->SetupAttachment(Actor->GetRootComponent());
+            Holder->RegisterComponent();
+        };
+        RsNameTestHelpers::FLineCapture Told({ TEXT("Holder, 0 spots") });
+        AActor* Late = Block();
+        Thermal->RescanActorForThermalTags(Late);
+        for (int32 i = 0; i < 3; ++i) { TestEqual(TEXT("no part of it, no spots"), LiveUse(Late)->NumSpots(), 0); }
+        AddBlock(Late, FVector(10, 10, 10));
+        TestEqual(TEXT("another component is not it"), LiveUse(Late)->NumSpots(), 0);
+        TestEqual(TEXT("one line of the log says so"), Told.Lines.Num(), 1);
+        AddHolder(Late);
+        TestEqual(TEXT("the part has come, and its spots"), DrawnOf(LiveUse(Late)).Num(), 2);
+        AActor* Whole2 = Block();
+        AddHolder(Whole2);
+        Thermal->RescanActorForThermalTags(Whole2);
+        const float Rise_C = RiseOf(LiveUse(Whole2), TEXT("Lamp_1"));
+        TestTrue(FString::Printf(TEXT("...as warm as one that had it from the start (%.2f)"), Rise_C), Rise_C > 0.0f && RiseOf(LiveUse(Late), TEXT("Lamp_1")) == Rise_C);
+    }
+
     // ---- a hand-made list that changes ----
     AActor* Machine = Fx.World->SpawnActor<AActor>();
     AddBlock(Machine, FVector(100, 100, 100));
@@ -1108,7 +1713,7 @@ bool FRSThermalUsePartsTest::RunTest(const FString& Parameters)
     Arm->RegisterComponent();
     Arm->SetWorldLocation(FVector(0, 0, 300));
     UThermalUseComponent* Own = NewObject<UThermalUseComponent>(Machine);
-    Own->Preset = EThermalUsePreset::Custom;
+    Own->Recipe = NAME_None;
     FThermalUseSpot Motor, Lamp;
     Motor.Name = FName("motor");
     Lamp.Name = FName("lamp");
@@ -1162,6 +1767,12 @@ bool FRSThermalUseLateActorsTest::RunTest(const FString& Parameters)
     if (!TestNotNull(TEXT("the next capture's: the car is in use"), Use)) { return false; }
     TestTrue(TEXT("...as its tag says"), RiseOf(Use, TEXT("tyre_front_left")) == 12.0f);
     UThermalObjectComponent* Object = Car->FindComponentByClass<UThermalObjectComponent>();
+    {
+        const FOwnRecipes Own({ Lamps(TEXT("Many"), 60) });
+        AActor* Wall = Spawn(Lv.World, { TEXT("RS_ThermalUse=Many") });
+        Recorder->DispatchPendingRescans();
+        TestTrue(TEXT("the first who asks for the number of its spots is told all of them"), LiveUse(Wall) && LiveUse(Wall)->NumSpots() == 60);
+    }
     TestTrue(TEXT("its other thermal tags are read too"), Object && Car->FindComponentByClass<UThermalOccluderComponent>());
 
     // ---- once: what was done to it since stays, and a bad tag is one Error ----
@@ -1250,6 +1861,17 @@ bool FRSThermalUseRpcTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("with the thermal clock standing the rises stay"), Spot(R, TEXT("tyre_rear_left")), 12.0);
     R = Result(Call(TEXT(R"({"actor": "UseRpcCar", "parked_minutes": 5, "rise": 1})")));
     TestTrue(FString::Printf(TEXT("parked: at once (%.2f)"), Spot(R, TEXT("bonnet_rear"))), Spot(R, TEXT("bonnet_rear")) > 15.0);
+    {
+        const FOwnRecipes Own({ Lamps(TEXT("Lamps"), 1) });
+        AActor* Lamp = Fx.World->SpawnActor<AActor>();
+        AddBlock(Lamp, FVector(100, 100, 100));
+        Lamp->Tags = { FName("RS_Name:UseRpcLamp"), FName("RS_ThermalUse=Lamps") };
+        Thermal->RescanActorForThermalTags(Lamp);
+        R = Result(Call(TEXT(R"({"actor": "UseRpcLamp"})")));
+        const TArray<TSharedPtr<FJsonValue>>* Spots = nullptr;
+        const FString Name = R->TryGetArrayField(TEXT("spots"), Spots) && Spots->Num() == 1 ? (*Spots)[0]->AsObject()->GetStringField(TEXT("name")) : FString();
+        TestTrue(FString::Printf(TEXT("a spot's name is written in lower case (%s)"), *Name), Name.Equals(TEXT("lamp_1"), ESearchCase::CaseSensitive));
+    }
 
     using RealisticSensorsTests::FRpcReply;
     TestTrue(TEXT("a parked car does not run"), Call(TEXT(R"({"actor": "UseRpcCar", "parked_minutes": 5, "engine": true})")).ErrorMessage().Contains(TEXT("parked car")));

@@ -64,6 +64,9 @@ namespace RS::Thermal::Pictures
         /** The capture that asks now. */
         uint64 Capture = 0;
 
+        /** The pictures a wait has given up on (WaitFor): not waited for again until they have been ready. */
+        TSet<TWeakObjectPtr<const UTexture>> GivenUp;
+
         /** The sensors that draw pictures (SetUsesPictures). */
         TSet<TWeakObjectPtr<const UObject>> Users;
     };
@@ -104,6 +107,20 @@ namespace RS::Thermal::Pictures
      * @return The tile, or INDEX_NONE.
      */
     REALISTICSENSORS_API int32 TileToDraw(UTexture* Texture, const UTexture* Sheet, TArray<FTileDraw>& Draws, ENoTile& OutWhy);
+
+    /** How long a recording's start waits for its pictures, s. NOTE: the game thread answers no RPC meanwhile, and the engine's
+     *  web server drops a connection that is idle for 15 s: stay well below that. */
+    inline constexpr double WaitAtStart_s = 10.0;
+
+    /**
+     * Wait until pictures are built, streamed in at full size and on the card, so that a recording's first frame has them
+     * all. One that is not there in time is not waited for again until it has been ready. Where nothing can be rendered
+     * (-nullrhi) nothing is waited for.
+     * @param Textures    The pictures; what is no plain 2D texture is passed over.
+     * @param Deadline_s  How long to wait at most. A read from the disk that has begun is waited for to its end all the same.
+     * @return Those that are still not there, the ones not waited for among them; none where nothing can be rendered.
+     */
+    REALISTICSENSORS_API TArray<UTexture*> WaitFor(TConstArrayView<UTexture*> Textures, double Deadline_s = WaitAtStart_s);
 
     /**
      * Queue the draws: call it before the capture's render is queued.

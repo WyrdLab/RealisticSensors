@@ -430,6 +430,11 @@ bool UCameraSensorBase::PerformCapture(const FSensorTimingInfo& TimingInfo)
         FlushRenderingCommands();
     }
 
+    if (bAssetsBeforeFirstFramePending)
+    {
+        bAssetsBeforeFirstFramePending = false;
+        WaitForAssetsAtRecordingStart();
+    }
 #if WITH_EDITOR
     // THE ROUNDS (RS ADR-0053, decision 2), before the first capture of every recording: the NOTEs at
     // MakeFirstFrameShaderRoundsIfPending. Its own flag, not bFirstCapture: bFirstCapture is set where the frame counter
@@ -684,6 +689,7 @@ FSensorFrameSettings UCameraSensorBase::MakeFrameSettings()
 void UCameraSensorBase::ResetRendezvousSession()
 {
     bSessionStatsFinal = false;
+    bAssetsBeforeFirstFramePending = true;
 #if WITH_EDITOR
     // A recording begins (an init, a session start, a reroute to the next session's folder): its first capture makes
     // the shader rounds (MakeFirstFrameShaderRoundsIfPending; RS ADR-0053).

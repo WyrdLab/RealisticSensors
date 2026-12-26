@@ -13,6 +13,8 @@ struct FEngineShowFlags;
 
 class UThermalObjectComponent;
 class UThermalUseComponent;
+class UThermalUseRecipes;
+struct FThermalUseRecipe;
 class UActorComponent;
 class UStaticMesh;
 class UInstancedStaticMeshComponent;
@@ -680,6 +682,13 @@ public:
         meta = (AllowedClasses = "/Script/RealisticSensors.RsMeshSunTableLibrary"))
     FSoftObjectPath MeshSunTableLibrary = FSoftObjectPath(TEXT("/Game/RealisticSensors/RS_MeshSunTables.RS_MeshSunTables"));
 
+    /** The project's own recipes for objects in use (a UThermalUseRecipes asset; RS ADR-0062), beside the plugin's Car and
+     *  ElectricCar; one of the same name takes the plugin's place. Empty: the plugin's alone. Set it in DefaultGame.ini; it
+     *  is one for the project, read from there and not from a world. A packaged build cooks it without being told. */
+    UPROPERTY(Config, EditAnywhere, Category = "Realistic Sensors|Thermal|Environment",
+        meta = (AllowedClasses = "/Script/RealisticSensors.ThermalUseRecipes"))
+    FSoftObjectPath UseRecipes;
+
     //  ClampMin is 1.0, NOT 0.1, since ADR-0027 split this into `m · sin(elev)^(k-1)`. Below 1
     //  the exponent goes NEGATIVE and sin^(k-1) diverges as the sun reaches the horizon, while `m`
     //  does NOT fall with it for a curved body (a sphere's m is 0.25 at every elevation) — so a
@@ -1145,6 +1154,24 @@ public:
      *  @return The registered use components, in registration order; an entry may be stale. */
     const TArray<TWeakObjectPtr<UThermalUseComponent>>& GetThermalUses() const { return ThermalUses; }
 
+    /** Where recipes for objects in use are kept (RS ADR-0062).
+     *  @return The project's own asset (UseRecipes), where there is one, then the plugin's. */
+    static TArray<FSoftObjectPath> UseRecipePaths();
+
+    /** The assets with the recipes, loaded now if they are not. One that does not load is one Error.
+     *  @return The project's own, then the plugin's; those that load. */
+    static TArray<UThermalUseRecipes*> LoadUseRecipes();
+
+    /** A recipe by its name, the project's before the plugin's.
+     *  @param Assets  What LoadUseRecipes gave.
+     *  @param Name    The name; upper and lower case are the same.
+     *  @return The recipe, or null. Not to be kept: an edit of its asset moves it. */
+    static const FThermalUseRecipe* FindUseRecipe(TConstArrayView<UThermalUseRecipes*> Assets, FName Name);
+
+    /** The recipes there are.
+     *  @return Their names, each once: the plugin's first. */
+    static TArray<FName> UseRecipeNames();
+
 private:
     /**
      * After a thermal-component lifecycle event (or tag re-parse on an existing
@@ -1215,8 +1242,9 @@ public:
      * Shape for tag-synthesised non-directional objects = MeshBounds (so the
      * area/heat-capacity model uses the actor's geometry).
      *
-     * `RS_ThermalUse=Car|ElectricCar[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>]
-     * [,front=+x|-x|+y|-y]` makes a `UThermalUseComponent` (heat from use, RS ADR-0061). A bad part is an Error and
+     * `RS_ThermalUse=<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>]
+     * [,front=+x|-x|+y|-y]` makes a `UThermalUseComponent` (heat from use, RS ADR-0061); the recipe is Car, ElectricCar or
+     * one of the project's own (UseRecipes). A name nobody knows or a bad part is an Error and
      * nothing of the tag is applied. The same text again leaves the component as it is; a changed one starts it over;
      * a tag taken off takes the component it made with it.
      *

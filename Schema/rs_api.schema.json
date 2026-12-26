@@ -1778,7 +1778,7 @@
           "rise": {"type": "number", "description": "The factor on every rise."},
           "spots": {
             "type": "array",
-            "description": "Each warm spot and its rise now. Empty while the actor has no visible mesh to place a preset's spots on.",
+            "description": "Each warm spot, its name in lower case, and its rise now. Empty while the actor has no visible mesh to place a recipe's spots on.",
             "items": {
               "type": "object",
               "required": ["name", "rise_c"],

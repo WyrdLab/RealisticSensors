@@ -538,6 +538,13 @@ protected:
 
 #endif
 
+    /**
+     * Wait for what a recording's first frame needs beside its shaders, in every build: called once, at the first capture
+     * after a recording begins (ResetRendezvousSession), before the shader rounds. It waits wall-clock time inside one
+     * tick, as those do. The base has nothing to wait for; thermal waits for the pictures of its warm spots.
+     */
+    virtual void WaitForAssetsAtRecordingStart() {}
+
     /** Block until every managed readback's in-flight requests are retrievable.
      *  The base's own AsyncReadback is registered as managed, so it is covered. */
     void FlushManagedReadbacks();
@@ -786,6 +793,8 @@ public:
     const FSensorFramePipeline& GetFramePipelineForTest() const { return Pipeline; }
 
 private:
+    /** Set when a recording begins (ResetRendezvousSession), cleared by its first capture (WaitForAssetsAtRecordingStart). */
+    bool bAssetsBeforeFirstFramePending = true;
 #if WITH_EDITOR
     /** A session-fixed field's value when an editor edit began: put back when the edit is refused. */
     FSessionFixedEditorEdit SessionFixedEdit;

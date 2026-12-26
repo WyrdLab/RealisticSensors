@@ -329,7 +329,9 @@ HLOD instancing meshes) are excluded by design and not counted. 0 is the only he
 `heat_from_use` (RS ADR-0061): in a world that holds an object in use, and only there, a material-mode sensor lists each one it draws
 warm, by the name `TrackedActors` gives it: `[{"actor": "Car_1", "engine": true, "speed_kmh": 40, "spots_rise_c": {"bonnet_rear": 10, ...}}]`:
 the degrees at the spot's warmest point above the same surface unused. A spot that is not drawn is not listed: its part is gone, or it has
-the shape of a picture that is missing, still loading or one too many.
+the shape of a picture that is missing, still loading, one too many or laid into an empty rectangle. A spot's name is written in lower case,
+here and in the answer of `set_thermal_use`, whatever its recipe has: a packaged game keeps no letter case of a name. An object with more than 24 drawn spots has their number and the
+largest rise instead of the list: `"spots": 240, "largest_rise_c": 10` (RS ADR-0062).
 
 ## Limitations
 
@@ -749,9 +751,12 @@ RS_ThermalUse=Car,parked=5             its engine went off five minutes ago, aft
 RS_ThermalUse=ElectricCar,rise=0.5     tyres and wheels, hardly any bonnet; every rise halved
 ```
 
+`Car` and `ElectricCar` are **recipes**: which parts are warm, how warm at which speed, how fast. They are data in an asset,
+`/RealisticSensors/SensorPresets/Thermal/Use/DA_ThermalUseRecipes`, and a project adds its own (RS ADR-0062; "Recipes of your own" below).
+
 | Key | Values | Without it |
 |---|---|---|
-| (first) | `Car` or `ElectricCar` | the tag is refused |
+| (first) | the name of a recipe: `Car`, `ElectricCar` or one of the project's own | the tag is refused, and the Error lists the names |
 | `engine=` | `on`, `off` | on |
 | `speed=` | km/h, 0 or more | the actor's own movement, smoothed over about a second; a jump (above 100 m/s) does not count |
 | `parked=` | minutes, 0 or more; not with `engine=on` or a `speed=` above 0 | not parked |
@@ -759,7 +764,7 @@ RS_ThermalUse=ElectricCar,rise=0.5     tyres and wheels, hardly any bonnet; ever
 | `front=` | `+x`, `-x`, `+y`, `-y`: where the model's front points | `+x` |
 
 A tag with a part it does not know is an Error and applies nothing. The rises, in °C above the same surface of an unused car;
-a star is a placeholder, for which no measurement was found (the sources: RS ADR-0061):
+a star is a placeholder, for which no measurement was found (the sources: the recipe's own note in the asset, and RS ADR-0061):
 
 | Spot | standing, engine on | town, 40 km/h | motorway, 110 km/h | takes |
 |---|---|---|---|---|
@@ -780,26 +785,50 @@ a star is a placeholder, for which no measurement was found (the sources: RS ADR
   `advance_thermal_seconds` moves it on. A solve or a spin-up of the scene leaves it as stated.
 - **A car that comes later** is read too: spawned while the game runs, or in a level that is streamed in, it is warm from the next picture
   on. So are the other thermal tags of such an actor (`RS_ThermalSource=` and so on).
-- **Where the spots sit.** On the wheels the model names: a component, bone or socket whose name holds wheel, tire or tyre. Else by
-  the proportions of an ordinary car in the box of the actor's meshes, which on a car with large wheels or a short tail misses the tyres
-  a little. The cure is an empty scene component at each hub (`wheel_front_left` and so on). The log says once per car which way each
-  wheel was found.
+- **Where the spots sit: where the model says, else where they are guessed.** A part is found by its name: a mesh component, an empty scene
+  component, a bone or a socket whose name holds one of the recipe's words (upper and lower case are the same).
+
+  | Part of `Car` | Words | Guessed at |
+  |---|---|---|
+  | hood | hood, bonnet | the front quarter of the length |
+  | grille | grille, grill, radiator | the middle of the front |
+  | exhaust | exhaust, tailpipe | the rear, low on the left |
+  | underbody | underbody, undercarriage | the middle of the bottom |
+  | wheels | wheel, tire, tyre (not steer, arch, well, house, base) | the four corners |
+
+  A name that holds camera or sensor is no part. **A mesh** gives the part its own box. **An empty component, a bone or a socket** has no size: the part is
+  then as large as the guess, times its own scale (not that of the bones above it), and turned as it is turned; one that is not turned looks along the vehicle's
+  front. **Every match counts**: `exhaust_left` and `exhaust_right` are two exhausts; two parts of the same name count once, the first.
+  A mesh that is hidden when the spots are placed names no part, nor do its bones and sockets. What is not named is guessed from the box of all the
+  actor's meshes by the proportions of an ordinary car, which on a car with large wheels or a short tail misses the tyres a little.
+  The log says once for each object how each part was found: `hood by its name 'hood' (component); exhaust guessed; ...`.
+  Parts are looked for once; a recipe that found none at all is tried again when the actor gets another component.
+  A bone lies where the part turns, a bonnet's at its hinge: an empty component in the middle of the bonnet says it better.
 - **At run time:** the RPC `set_thermal_use` (`rs.thermal.set_use(actor, engine=False, speed_kmh=0)`) changes the state and answers with
   each spot's rise; with only the actor it just reads. In Blueprint and C++: `UThermalUseComponent`.
-- **Spots of your own:** put a `UThermalUseComponent` on the actor by hand, `Preset` = Custom, and list them: a place, a size, a shape, three
+- **Spots of your own on one object:** put a `UThermalUseComponent` on the actor by hand, `Recipe` = None, and list them: a place, a size, a shape, three
   rises, the time constants, what the spot rides on, and `OnlyType` for the slots of one library type alone. The list can change while the
   game runs: a spot whose name stays keeps its warmth. A spot whose part is gone (a wheel that came off) is not drawn until it is back.
 - **A picture as a spot's shape:** `Shape` = Picture and a texture in `Picture`, a hand's outline say: its red channel, 0 to 1 and not
-  sRGB, times the rise. It is thrown flat onto the surface, as a slide projector does: the spot's X points to the picture's right, its Y
-  down, its Z from the surface to where it is thrown from. It fills the spot's X and Y, warms only what faces it (never the back of a
-  thin wall) and only as deep as the spot's Z reaches; `SoftEdge` is then the share of that depth over which it fades. On a round
-  surface it stretches towards the sides. A render target works too: it is read again at every capture, at its full size (its own mips
+  sRGB, times the rise. The spot's X points to the picture's right and its Y down. `PictureLay` says how it is laid on:
+
+  | `PictureLay` | What it does | The spot's size (half) | For |
+  |---|---|---|---|
+  | Flat | thrown onto the surface as a slide projector does, along the spot's Z, which points from the surface to where it is thrown from; on a round surface it stretches towards the sides | X, Y: the picture's; Z: how deep it reaches | a wall, a door, a floor |
+  | Wrapped | wrapped round: the spot sits on the axis of the pipe, which is its Y, and its Z points to the picture's middle | X: half its width along the surface; Y: half its height; Z: the pipe's radius | a pipe, an arm, a bottle |
+  | ByTexture | by the model's own texture layout (UV 0): the picture fills the rectangle `LayoutFrom` to `LayoutTo` of it, all of it unless you say otherwise | the box outside which nothing is warm | a shape with a good texture layout of its own |
+
+  Flat and wrapped, a picture warms only what faces it, never the back of a thin wall or the inside of a pipe; wrapped, only a surface within half a
+  radius of the pipe's. `SoftEdge` is then the share of that depth over which it fades; ByTexture does not read it.
+  A render target works too: it is read again at every capture, at its full size (its own mips
   are not used, so they need not be filled). A sensor uses at most 64 different pictures at a time, each at 256 x 256; the spots of any
-  more are not drawn, with one Warning. A texture is first streamed in at full size, so the first frames can lack its spot; one
+  more are not drawn, with one Warning.
+- **The first frame has its pictures.** A recording's start waits until the pictures of the warm spots are streamed in at full size, 10 seconds
+  at most; a read from the disk that has begun by then is still waited for to its end. If one is late, each sensor says so in one Warning, and the
+  next recording does not wait for that picture again until it has been ready. A spot that appears during a recording may still lack its picture for some frames; one
   that is still not there after 300 captures gets one Warning, which says why that may be.
 - **What many spots cost** (one sensor of 1920 x 1080, a wall that fills the frame, on an RTX 4090): 240 pictures side by side add 0.6 ms
-  to a capture on the graphics card while it idles at a low clock, 0.15 ms at its full clock, and 0.8 ms on the game thread, of which
-  0.6 ms are their lines in the metadata. Spots that lie on one another cost far more: 240 on one place, each filling the frame, 3 to
+  to a capture on the graphics card while it idles at a low clock, 0.15 ms at its full clock, and 0.15 ms on the game thread. Spots that lie on one another cost far more: 240 on one place, each filling the frame, 3 to
   5 ms on the card.
 - **Where spots overlap** the warmest counts; they are never added up.
 - **A tag counts more than a component made by hand:** its settings replace the component's when the tags are read (at the start of play, by
@@ -812,9 +841,48 @@ a star is a placeholder, for which no measurement was found (the sources: RS ADR
   and the others as unused, with one Warning (one that is drawn warm stays so until another is a tenth nearer). Wheels that are actors of their own get no heat from the
   car's tag. A car whose meshes have no height, length or width is not drawn warm (one Warning). Not modelled: the warm patch on the road under a car, tyre tracks, hot air, the ribs of a bonnet, wind on a parked
   car, brakes heated by the car's real braking, a warm person or building. A car without the tag is unused, whatever its label.
-  The exhaust sits at the rear on the left. On a model whose windscreen reaches far forward, part of the bonnet's warmth lies on
-  the glass.
+  On a model that names no bonnet and whose windscreen reaches far forward, part of the bonnet's warmth lies on the glass.
 - **Cost:** about 0.3 ms of the game thread for eight cars, per sensor and capture; nothing measurable on the graphics card.
+
+#### Recipes of your own
+
+Make a Data Asset of the class `ThermalUseRecipes` in your project, add your recipes to it, and name it in `Config/DefaultGame.ini`:
+
+```ini
+[/Script/RealisticSensors.ThermalWorldSubsystem]
+UseRecipes=/Game/Thermal/DA_MyRecipes.DA_MyRecipes
+```
+
+A packaged game gets it without another line. To change the car's figures, copy the recipe `Car` from the plugin's asset into yours and change
+it there: a recipe of yours goes before the plugin's of the same name, and an update of the plugin does not undo it. A recipe has **parts**; a
+part has its `Words` and `NotWords`, a guess (`bGuess`, `GuessPlace` from the nose, the left and the bottom, `GuessHalfSize`, all shares of the
+model's length, width and height) and its **spots**. A spot's `Place` and `HalfSize` are shares of half the part's box: `Place` (1, 0, 0) is
+the middle of its front face, `HalfSize` (1, 1, 3) is as long and wide as the part and three times as high. Let a spot reach well past a thin
+part: only what lies inside it is warm. While the editor is open a change of the asset is taken at once.
+
+**An ordinary car.** The model names nothing. Tag it `RS_ThermalUse=Car,speed=40`. Everything is guessed, and the
+log says so; if a wheel is missed, put an empty component at each hub.
+
+**A van with its engine at the back.** The same tag. Put an empty scene component `hood` on the middle of the engine's lid, turned by 180
+degrees so that its X points to the back, and one `exhaust` at the pipe's end. The bonnet's warmth is now there and no longer at the front.
+The grille is not named, so it is still guessed at the nose, which is right for a van with its radiator there. If the radiator is at the back
+too, put a third one, `grille`, where the air comes out of it: then the nose stays cold.
+
+**A generator.** It has a motor in its left half and a pipe on top, and no wheels. A recipe `Generator` with two parts:
+
+| Part | Words | Guess | Spot |
+|---|---|---|---|
+| motor | motor, engine | place (0.5, 0.25, 0.4), half size (0.4, 0.25, 0.35) | Box, `HalfSize` (1.1, 1.1, 1.1), 30 °C at every speed, needs the engine, warms in 600 s and cools in 3600 s |
+| pipe | exhaust, pipe | none (`bGuess` off): a model that names no pipe has none | Ellipsoid, `HalfSize` (1.5, 1.5, 1.5), 80 °C, needs the engine, warms in 120 s and cools in 480 s |
+
+Tag it `RS_ThermalUse=Generator`, or `RS_ThermalUse=Generator,parked=10` for one that was switched off ten minutes ago. (These figures are made
+up for the example.)
+
+**A pipe with a hand on it.** A recipe `HandOnPipe` with one part that has no words, so that it is always guessed, at the whole of the model:
+place (0.5, 0.5, 0.5), half size (0.5, 0.5, 0.5). Its spot has the shape Picture with your picture of a hand and `PictureLay` = Wrapped.
+For a pipe of 14 cm that stands upright and a hand 20 cm wide and high, seen from the model's front: `Turn` so that the spot's Z points to
+the front and its Y down (roll 90, pitch 0, yaw -90), `HalfSize` X = 10 / 7 (half its width, by the pipe's radius), Y = half its height by half
+the pipe's length, Z = 1 (the radius itself).
 
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 

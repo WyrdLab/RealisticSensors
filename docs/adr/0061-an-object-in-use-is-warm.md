@@ -2,7 +2,8 @@
 
 > **Status: Accepted 2026-12-25.** Only an object that carries the tag or the component is
 > drawn warm; whether a car is to be so by its label is not decided here. Amended 2026-12-26: more spots, in groups of 24, and a
-> picture as a spot's shape (decisions 1, 7 and 9, and the limits).
+> picture as a spot's shape (decisions 1, 7 and 9, and the limits). **Amended by ADR-0062** (2026-12-26): the presets of decision 6 are
+> recipes in an asset, and a model says where its parts are.
 
 ## In plain terms
 
@@ -100,10 +101,9 @@ Degrees above the same surface of an unused car. A star is a **placeholder**: no
   the surface is untouched.
 - **A place found by proportions is a guess.** On a car with large wheels or a short tail the tyre's ring then lies beside the tyre. The
   cure is in the model: a component, bone or socket at each hub, named as one (`wheel_front_left`).
-- **The bonnet is a guess too.** It is the front quarter of the car's length: on a model whose windscreen reaches far forward, part of
-  its warmth lies on the glass. The preset cannot know it; spots of one's own can.
-- **The exhaust is at the rear on the left** in the preset: where a pipe sits differs from car to car, and a model does
-  not say.
+- **The bonnet and the exhaust are guesses too, where the model does not name them** (ADR-0062; before it they always were). The
+  bonnet's is the front quarter of the car's length: on a model whose windscreen reaches far forward, part of its warmth lies on the
+  glass. The exhaust's is at the rear on the left.
 - **At most 240 spots an object and 256 heat lines a sensor** (amended 2026-12-26; 24 and 64 before), one line for every 24 spots of an object: the
   objects nearest to the camera are drawn warm, each whole, the others unused, with one Warning. A car that is drawn warm stays so until another is a tenth nearer.
 - **A shape's edge can show** where a part of the model does not follow it, such as a grille's box on a smooth bumper.

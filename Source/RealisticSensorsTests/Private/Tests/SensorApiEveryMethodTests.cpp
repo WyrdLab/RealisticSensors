@@ -81,7 +81,7 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
     Thermal->RegisterComponent();
     // set_thermal_use: an object in use with one spot of its own (a preset would need a mesh to sit on).
     UThermalUseComponent* Use = NewObject<UThermalUseComponent>(Warm);
-    Use->Preset = EThermalUsePreset::Custom;
+    Use->Recipe = NAME_None;
     Use->Spots.AddDefaulted();
     Warm->AddInstanceComponent(Use);
     Use->RegisterComponent();

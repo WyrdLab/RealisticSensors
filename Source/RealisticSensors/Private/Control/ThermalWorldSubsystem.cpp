@@ -4,6 +4,7 @@
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalOccluderComponent.h"
 #include "Control/ThermalUseComponent.h"
+#include "Thermal/ThermalUseRecipes.h"
 #include "Control/ThermalShadowHistory.h"
 #include "Control/RsSunDriverComponent.h"   // FindSunDriver
 #include "Control/WeatherEnvironmentVolume.h"
@@ -784,6 +785,54 @@ void UThermalWorldSubsystem::AdvanceThermalUses(const double Dt_s)
     }
 }
 
+TArray<FSoftObjectPath> UThermalWorldSubsystem::UseRecipePaths()
+{
+    TArray<FSoftObjectPath> Paths;
+    const FSoftObjectPath& Own = GetDefault<UThermalWorldSubsystem>()->UseRecipes;
+    if (!Own.IsNull()) { Paths.Add(Own); }
+    Paths.Add(FSoftObjectPath(TEXT("/RealisticSensors/SensorPresets/Thermal/Use/DA_ThermalUseRecipes.DA_ThermalUseRecipes")));
+    return Paths;
+}
+
+TArray<UThermalUseRecipes*> UThermalWorldSubsystem::LoadUseRecipes()
+{
+    check(IsInGameThread());
+    static TSet<FSoftObjectPath> Said;   // once a path, not at every car
+    TArray<UThermalUseRecipes*> Assets;
+    for (const FSoftObjectPath& Path : UseRecipePaths())
+    {
+        if (UThermalUseRecipes* const Asset = Cast<UThermalUseRecipes>(Path.TryLoad())) { Assets.Add(Asset); continue; }
+        bool bSaid = false;
+        Said.Add(Path, &bSaid);
+        if (!bSaid)
+        {
+            UE_LOG(LogThermalWorld, Error, TEXT("Heat from use: '%s' does not load as an asset of recipes (ThermalUseRecipes), so its recipes are ")
+                TEXT("not known. The project's own is named by UseRecipes under [/Script/RealisticSensors.ThermalWorldSubsystem]."), *Path.ToString());
+        }
+    }
+    return Assets;
+}
+
+const FThermalUseRecipe* UThermalWorldSubsystem::FindUseRecipe(TConstArrayView<UThermalUseRecipes*> Assets, const FName Name)
+{
+    for (const UThermalUseRecipes* Asset : Assets)
+    {
+        if (const FThermalUseRecipe* const Recipe = Asset ? Asset->Find(Name) : nullptr) { return Recipe; }
+    }
+    return nullptr;
+}
+
+TArray<FName> UThermalWorldSubsystem::UseRecipeNames()
+{
+    TArray<FName> Names;
+    const TArray<UThermalUseRecipes*> Assets = LoadUseRecipes();
+    for (int32 i = Assets.Num() - 1; i >= 0; --i)
+    {
+        for (const FThermalUseRecipe& Recipe : Assets[i]->Recipes) { if (!Recipe.Name.IsNone()) { Names.AddUnique(Recipe.Name); } }
+    }
+    return Names;
+}
+
 bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
 {
     using namespace RS::Thermal::Use;
@@ -796,7 +845,7 @@ bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
         if (!FSensorExportUtils::ParseRsTag(Text, GThermalUseTagKey, Value)) { continue; }
         bHasTag = true;
         FUseTag Parsed;
-        if (!ParseTag(Value, Parsed, Problem))
+        if (!ParseTag(Value, UseRecipeNames(), Parsed, Problem))
         {
             UE_LOG(LogThermalWorld, Error, TEXT("Tag '%s' on '%s': %s; the tag is refused and nothing is applied."),
                 *Text, *ActorLogName(&Actor), *Problem);

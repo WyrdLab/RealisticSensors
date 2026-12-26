@@ -996,7 +996,7 @@ namespace
             for (const FThermalUseReading& Reading : Use->GetSpotRises())
             {
                 TSharedPtr<FJsonObject> Spot = MakeShared<FJsonObject>();
-                Spot->SetStringField(TEXT("name"), Reading.Name.ToString());
+                Spot->SetStringField(TEXT("name"), RS::Thermal::Use::WrittenName(Reading.Name));
                 Spot->SetNumberField(TEXT("rise_c"), Reading.Rise_C);
                 Spots.Add(MakeShared<FJsonValueObject>(Spot));
             }

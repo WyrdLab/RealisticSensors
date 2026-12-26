@@ -4894,17 +4894,46 @@ void UThermalSensor::RecordHeatFromUse(TArray<FThermalUseRecord>& Out)
         const AActor* const Actor = Slot.Actor.Get();
         if (!Use || !Actor) { continue; }
         TArray<FThermalUseReading> Drawn = Use->GetSpotRises();
-        for (int32 i = Drawn.Num() - 1; i >= 0; --i)
+        float Warmest_C = 0.0f;
+        int32 Kept = 0;
+        for (int32 i = 0, Left = 0; i < Drawn.Num(); ++i)   // Slot.LeftOut is in rising order
         {
-            if (!Drawn[i].bOnItsPart || Slot.LeftOut.Contains(i)) { Drawn.RemoveAt(i, EAllowShrinking::No); }
+            const bool bLeftOut = Slot.LeftOut.IsValidIndex(Left) && Slot.LeftOut[Left] == i;
+            Left += bLeftOut;
+            if (bLeftOut || !Drawn[i].bOnItsPart) { continue; }
+            Warmest_C = FMath::Max(Warmest_C, Drawn[i].Rise_C);
+            Drawn[Kept++] = Drawn[i];
         }
-        if (Drawn.Num() == 0) { continue; }   // nothing of it is drawn: no mesh, one without a size, or pictures without a tile
+        Drawn.SetNum(Kept);
+        if (Kept == 0) { continue; }   // nothing of it is drawn: no mesh, one without a size, or pictures without a tile
         FThermalUseRecord& Record = Out.AddDefaulted_GetRef();
         Record.Actor = FRsNameRegistry::NameForLookup(Actor);   // the name TrackedActors writes it under
         Record.bEngineOn = Use->bEngineOn;
         Record.Speed_kmh = Use->GetSpeed_kmh();
-        Record.Spots = MoveTemp(Drawn);
+        Record.NumSpots = Kept;
+        Record.Warmest_C = Warmest_C;
+        if (Kept <= RS::Thermal::Use::MaxSpotsPerLine) { Record.Spots = MoveTemp(Drawn); }
     }
+}
+
+void UThermalSensor::WaitForAssetsAtRecordingStart()
+{
+    Super::WaitForAssetsAtRecordingStart();
+    const UThermalWorldSubsystem* const Subsystem = GetWorld() ? GetWorld()->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (Config.SourceMode != EThermalSourceMode::Material || !Subsystem) { return; }
+    TArray<UTexture*> Pictures;
+    for (const TWeakObjectPtr<UThermalUseComponent>& Use : Subsystem->GetThermalUses())
+    {
+        if (Use.IsValid()) { Use->AddPictures(Pictures); }
+    }
+    if (Pictures.Num() == 0) { return; }
+    const TArray<UTexture*> Missing = RS::Thermal::Pictures::WaitFor(Pictures);
+    if (Missing.Num() == 0) { return; }
+    UE_LOG(LogRealisticSensors, Warning,
+        TEXT("ThermalSensor[material] %s: %d of the %d pictures of warm spots are not ready at the recording's start ('%s' is the first); ")
+        TEXT("the frames are recorded without their spots until they are. A picture is waited for %.0f s, and one that was late is not ")
+        TEXT("waited for again until it has been ready."), *GetName(), Missing.Num(), Pictures.Num(), *Missing[0]->GetName(),
+        RS::Thermal::Pictures::WaitAtStart_s);
 }
 
 void UThermalSensor::FillPooledClassSlot(uint8 ClassID, FThermalPooledSlot* OutPooled) const
@@ -7238,7 +7267,7 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
         const bool bHolds = BranchHeatSlots.ContainsByPredicate([Use](const FBranchHeatSlot& Slot) { return Slot.Use.Get() == Use; });
         Wanted.Emplace(FVector::DistSquared(Actor->GetActorLocation(), GetComponentLocation()) * (bHolds ? Holding : 1.0), Use);
     }
-    auto LinesOf = [](const UThermalUseComponent& Use) { return RS::Thermal::Use::LinesFor(Use.NumSpots()); };
+    auto LinesOf = [](UThermalUseComponent& Use) { return RS::Thermal::Use::LinesFor(Use.NumSpots()); };
     int32 Needed = 0;
     for (const TPair<double, UThermalUseComponent*>& W : Wanted) { Needed += LinesOf(*W.Value); }
     if (Needed > MaxHeatLines)
@@ -7286,7 +7315,7 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
     for (const FBranchHeatSlot& Slot : BranchHeatSlots) { for (const int32 Place : Slot.Lines) { Taken[Place] = true; } }
     for (FBranchHeatSlot& Slot : BranchHeatSlots)
     {
-        const UThermalUseComponent* const Use = Slot.Use.Get();
+        UThermalUseComponent* const Use = Slot.Use.Get();
         while (Use && Slot.Lines.Num() < LinesOf(*Use)) { Slot.Lines.Add(Taken.FindAndSetFirstZeroBit()); }
     }
     while (BranchHeatSlots.Num() > 0 && !BranchHeatSlots.Last().Actor.IsValid()) { BranchHeatSlots.Pop(); }
@@ -7301,6 +7330,18 @@ bool UThermalSensor::PlaceBranchPictures(FBranchHeatSlot& Slot, TArray<RS::Therm
     for (RS::Thermal::Use::FDrawnSpot& Spot : Spots)
     {
         if (Spot.Shape != EThermalUseShape::Picture) { continue; }
+        if (RS::Thermal::Use::HasEmptyLayout(Spot))
+        {
+            Slot.LeftOut.Add(Spot.Place);
+            const FString Object = GetNameSafe(Slot.Actor.Get()), Key = TEXT("heatlayout:") + Object;
+            if (BranchReported.Contains(Key)) { continue; }
+            BranchReported.Add(Key);
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: a warm spot of '%s' lays the picture '%s' by the texture layout into a rectangle that ")
+                TEXT("holds nothing (LayoutFrom %s, LayoutTo %s); it is not drawn. LayoutTo must be the larger both ways, within 0 to 1."),
+                *GetName(), *Object, *GetNameSafe(Spot.Picture), *Spot.LayoutFrom.ToString(), *Spot.LayoutTo.ToString());
+            continue;
+        }
         bPictures = true;
         ENoTile Why = ENoTile::NotReady;
         Spot.Tile = TileToDraw(Spot.Picture, PictureSheetRT, Draws, Why);
@@ -8122,6 +8163,17 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
         TArray<TSharedPtr<FJsonValue>> Objects;
         for (const FThermalUseRecord& Record : Captured.HeatFromUse)
         {
+            TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
+            Object->SetStringField(TEXT("actor"), Record.Actor);
+            Object->SetBoolField(TEXT("engine"), Record.bEngineOn);
+            Object->SetNumberField(TEXT("speed_kmh"), Record.Speed_kmh);
+            Objects.Add(MakeShared<FJsonValueObject>(Object));
+            if (Record.Spots.Num() == 0)   // too many to name: 240 of them took 0.6 ms a frame to write
+            {
+                Object->SetNumberField(TEXT("spots"), Record.NumSpots);
+                Object->SetNumberField(TEXT("largest_rise_c"), Record.Warmest_C);
+                continue;
+            }
             // One number a spot, not one object: a frame of eight cars spent more time writing them than drawing them. Two
             // spots of one name give the larger, as the picture does.
             TMap<FName, float> Rises;
@@ -8131,13 +8183,8 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
                 Rise_C = FMath::Max(Rise_C, Reading.Rise_C);
             }
             TSharedPtr<FJsonObject> Spots = MakeShared<FJsonObject>();
-            for (const TPair<FName, float>& Rise : Rises) { Spots->SetNumberField(Rise.Key.ToString(), Rise.Value); }
-            TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
-            Object->SetStringField(TEXT("actor"), Record.Actor);
-            Object->SetBoolField(TEXT("engine"), Record.bEngineOn);
-            Object->SetNumberField(TEXT("speed_kmh"), Record.Speed_kmh);
+            for (const TPair<FName, float>& Rise : Rises) { Spots->SetNumberField(RS::Thermal::Use::WrittenName(Rise.Key), Rise.Value); }
             Object->SetObjectField(TEXT("spots_rise_c"), Spots);
-            Objects.Add(MakeShared<FJsonValueObject>(Object));
         }
         ThermalStats->SetArrayField(TEXT("heat_from_use"), Objects);
     }

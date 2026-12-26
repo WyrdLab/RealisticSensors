@@ -158,7 +158,8 @@ SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "    float RsPixelCm = 2.0 * RsAlong / (abs(ResolvedView.ViewToClip[0][0]) * ResolvedView.ViewSizeAndInvSize.x);\n"
              "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, HistoryTex, Column, Row,\n"
              "                                   WorldPos, ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR, OwnColour,\n"
-             "                                   ColourMean, OwnRoughness, Parameters.CameraVector, PictureTex, RsPixelCm);\n"
+             "                                   ColourMean, OwnRoughness, Parameters.CameraVector, PictureTex, RsPixelCm,\n"
+             "                                   MeshUV, UVBeside, UVBelow);\n"
              "#if MATERIALBLENDING_TRANSLUCENT\n"
              "    RsPixel *= 1.00006103515625;\n"
              "#endif\n"
@@ -404,16 +405,24 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     t_sample.set_editor_property("sampler_source", unreal.SamplerSourceMode.SSM_WRAP_WORLD_GROUP_SETTINGS)
     wire(t_heat, t_sample, "Tex")
     wire(uv0, t_sample, "UVs")
+    # The same UV, for a warm spot's picture that is laid on by it, and how far it moves from pixel to pixel, for its blur (RS
+    # ADR-0062). By nodes, outside the branch: where a pixel shader's ddx is missing (Nanite's compute base pass) the engine
+    # works a node's answer out by itself.
+    beside = fn_expr(fn, unreal.MaterialExpressionDDX, -1200, 1700)
+    below = fn_expr(fn, unreal.MaterialExpressionDDY, -1200, 1800)
+    wire(uv0, beside, "")
+    wire(uv0, below, "")
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
     pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "HistoryTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
-            "TexR", "OwnColour", "ColourMean", "OwnRoughness", "PictureTex")
+            "TexR", "OwnColour", "ColourMean", "OwnRoughness", "PictureTex", "MeshUV", "UVBeside", "UVBelow")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
     for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
                      (t_history, "HistoryTex"), (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
                      (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean"),
-                     (roughness, "OwnRoughness"), (t_pictures, "PictureTex")):
+                     (roughness, "OwnRoughness"), (t_pictures, "PictureTex"), (uv0, "MeshUV"), (beside, "UVBeside"),
+                     (below, "UVBelow")):
         wire(src, side, pin)
     wire(t_sample, side, "TexR", "R")
     wire(flag, fn_output(fn, "Flag", 0, 0), "")
@@ -423,8 +432,8 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 20:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 20" % nodes)
+    if nodes != 22:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 22" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 

@@ -1,9 +1,11 @@
 // ThermalPictures.cpp — see Thermal/ThermalPictures.h.
 #include "Thermal/ThermalPictures.h"
 
+#include "AssetCompilingManager.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "GlobalShader.h"
+#include "Misc/App.h"
 #include "PixelShaderUtils.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -161,10 +163,75 @@ namespace RS::Thermal::Pictures
         return TheBook;
     }
 
+    namespace
+    {
+        bool IsPicture(UTexture* Texture)
+        {
+            const UTexture2D* const Still = Cast<UTexture2D>(Texture);
+            return Texture && Texture->GetMaterialType() == MCT_Texture2D && !(Still && Still->IsCurrentlyVirtualTextured());
+        }
+
+        /** False while the editor is still building it, and a stand-in is drawn in its place. */
+        bool IsBuilt(const UTexture& Texture)
+        {
+#if WITH_EDITOR
+            return !Texture.IsDefaultTexture();
+#else
+            return true;
+#endif
+        }
+
+        /** Built, all there and on the card. A still picture is asked for in full. */
+        bool IsReady(UTexture& Texture)
+        {
+            constexpr float KeepInFull_s = 30.0f;
+            UTexture2D* const Still = Cast<UTexture2D>(&Texture);
+            if (Still) { Still->SetForceMipLevelsToBeResident(KeepInFull_s); }
+            // The texture on the card is looked at too: one that the render thread has not made yet is not drawn, only waited for.
+            const bool bReady = IsBuilt(Texture) && Texture.GetResource() && Texture.GetResource()->TextureRHI.IsValid()
+                && !(Still && (Still->HasPendingInitOrStreaming() || !Still->IsFullyStreamedIn()));
+            if (bReady && Book().GivenUp.Num() > 0) { Book().GivenUp.Remove(&Texture); }   // the next recording waits for it again
+            return bReady;
+        }
+    }
+
+    TArray<UTexture*> WaitFor(TConstArrayView<UTexture*> Textures, const double Deadline_s)
+    {
+        check(IsInGameThread());
+        if (!FApp::CanEverRender()) { return {}; }   // no texture ever comes to a card, and no picture is drawn
+        TArray<UTexture*> Missing(Textures), Late;
+        Missing.RemoveAll([&Late](UTexture* T)
+        {
+            if (!IsPicture(T)) { return true; }
+            const bool bLate = !IsReady(*T) && Book().GivenUp.Contains(T);
+            if (bLate) { Late.AddUnique(T); }
+            return bLate;
+        });
+        const double End_s = FPlatformTime::Seconds() + Deadline_s;
+        while (true)
+        {
+            Missing.RemoveAll([](UTexture* T) { return IsReady(*T); });
+            if (Missing.Num() == 0 || FPlatformTime::Seconds() > End_s) { break; }
+#if WITH_EDITOR
+            FAssetCompilingManager::Get().ProcessAsyncTasks();   // a built texture is put in the stand-in's place here
+#endif
+            for (UTexture* T : Missing)
+            {
+                // NOTE: this waits for what is on its way without looking at the clock: a read from the disk that has begun.
+                UTexture2D* const Still = Cast<UTexture2D>(T);
+                if (Still && IsBuilt(*T)) { Still->WaitForStreaming(); }
+            }
+            FlushRenderingCommands();
+            FPlatformProcess::Sleep(0.002f);
+        }
+        for (const UTexture* T : Missing) { Book().GivenUp.Add(T); }
+        Missing.Append(Late);
+        return Missing;
+    }
+
     int32 TileToDraw(UTexture* Texture, const UTexture* Sheet, TArray<FTileDraw>& Draws, ENoTile& OutWhy)
     {
-        UTexture2D* const Still = Cast<UTexture2D>(Texture);
-        if (!Texture || Texture == Sheet || Texture->GetMaterialType() != MCT_Texture2D || (Still && Still->IsCurrentlyVirtualTextured()))
+        if (Texture == Sheet || !IsPicture(Texture))
         {
             OutWhy = ENoTile::NotAPicture;
             return INDEX_NONE;
@@ -178,18 +245,10 @@ namespace RS::Thermal::Pictures
         }
         FTileBook::FTile& Mine = Tiles.Tiles[Tile];
         if (Mine.QueuedIn == Tiles.Capture) { return Tile; }   // another spot of this capture asked
-        constexpr float KeepInFull_s = 30.0f;
-        if (Still) { Still->SetForceMipLevelsToBeResident(KeepInFull_s); }
-        // The texture on the card is looked at too: one that the render thread has not made yet is not drawn, only waited for.
-        bool bReady = Texture->GetResource() && Texture->GetResource()->TextureRHI.IsValid()
-            && !(Still && (Still->HasPendingInitOrStreaming() || !Still->IsFullyStreamedIn()));
-#if WITH_EDITOR
-        bReady &= !Texture->IsDefaultTexture();   // the editor is still building it, and a stand-in is drawn in its place
-#endif
-        if (bReady)
+        if (IsReady(*Texture))
         {
             Mine.QueuedIn = Tiles.Capture;
-            Draws.Add(FTileDraw{ Tile, Texture->GetResource(), Still == nullptr });
+            Draws.Add(FTileDraw{ Tile, Texture->GetResource(), !Texture->IsA<UTexture2D>() });
         }
         if (Mine.QueuedIn == 0)
         {

@@ -85,19 +85,21 @@ namespace RS::Thermal::Use
         return Step(Spot, Driven, FDrive{false, 0.0f, RiseScale}, Minutes * 60.0);
     }
 
-    bool ParseTag(const FString& Value, FUseTag& Out, FString& OutError)
+    bool ParseTag(const FString& Value, const TConstArrayView<FName> Recipes, FUseTag& Out, FString& OutError)
     {
         TArray<FString> Parts;
         Value.ParseIntoArray(Parts, TEXT(","), /*InCullEmpty=*/false);
         for (FString& Part : Parts) { Part.TrimStartAndEndInline(); }
         FUseTag Tag;
-        if (Parts.Num() > 0 && Parts[0].Equals(TEXT("Car"), ESearchCase::IgnoreCase)) { Tag.Preset = EThermalUsePreset::Car; }
-        else if (Parts.Num() > 0 && Parts[0].Equals(TEXT("ElectricCar"), ESearchCase::IgnoreCase)) { Tag.Preset = EThermalUsePreset::ElectricCar; }
-        else
+        const FString Asked = Parts.Num() > 0 ? Parts[0] : FString();
+        const FName* const Recipe = Recipes.FindByPredicate([&Asked](const FName Known) { return Known.ToString().Equals(Asked, ESearchCase::IgnoreCase); });
+        if (!Recipe)
         {
-            OutError = FString::Printf(TEXT("'%s' is not a preset (Car, ElectricCar)"), Parts.Num() > 0 ? *Parts[0] : TEXT(""));
+            OutError = FString::Printf(TEXT("'%s' is not a recipe (known: %s)"), *Asked,
+                *FString::JoinBy(Recipes, TEXT(", "), [](const FName Known) { return Known.ToString(); }));
             return false;
         }
+        Tag.Recipe = *Recipe;
 
         TSet<FString> Seen;
         for (int32 i = 1; i < Parts.Num(); ++i)
@@ -165,201 +167,26 @@ namespace RS::Thermal::Use
         return true;
     }
 
-    FQuat FrontRotation(const EThermalUseFront Front)
-    {
-        switch (Front)
-        {
-        case EThermalUseFront::MinusX: return FRotator(0.0, 180.0, 0.0).Quaternion();
-        case EThermalUseFront::PlusY:  return FRotator(0.0, 90.0, 0.0).Quaternion();
-        case EThermalUseFront::MinusY: return FRotator(0.0, -90.0, 0.0).Quaternion();
-        default:                       return FQuat::Identity;
-        }
-    }
-
-    bool IsWheelName(const FString& Name)
-    {
-        auto Holds = [&Name](const TCHAR* Word) { return Name.Contains(Word, ESearchCase::IgnoreCase); };
-        return (Holds(TEXT("wheel")) || Holds(TEXT("tire")) || Holds(TEXT("tyre")))
-            && !Holds(TEXT("steer")) && !Holds(TEXT("arch")) && !Holds(TEXT("well")) && !Holds(TEXT("house"))
-            && !Holds(TEXT("base"));
-    }
-
     namespace
     {
-        /** The rises and time constants of a spot; minutes, turned into seconds here. */
-        struct FLaw
+        /** A corner of a rectangle of the texture layout, in LayoutSteps. */
+        FVector2f PackedCorner(const FVector2D& At)
         {
-            float Standing, Town, Motorway;
-            bool bNeedsEngine;
-            float Warm_min, Cool_min, Up_min, Down_min;
-        };
-
-        // Rises above the same surface of an unused car, °C, and time constants, minutes, of an ordinary passenger car.
-        // Measured on parked and idling cars, on tyres on a test drum and on silencers in a hall; one car differs from
-        // another by half of any of them.
-        // Ref: bonnet after parking, wheels, exhaust tips: thermal videos of 8 cars, arXiv 1804.10805, Fig. 3 and 4.
-        // Ref: tyres 10 to 24 °C and 6 to 7 min: Chalmers University theses on tyre rolling resistance, inner surface
-        //      (odr.chalmers.se bitstreams 121c94c2, 88b7fc7d); T = 0.9 air + 0.33 km/h: Geosci. Model Dev. 9, 547 (2016), eq. 14.
-        // Ref: silencer and its 3 to 6 min: SAE 2006-01-1167, Fig. 11. Underbody 20 to 44 °C: Geosci. Model Dev. 9, 547, eq. 19.
-        // NOTE: PLACEHOLDERS, no measurement found: every EngineWarm but the exhaust's and the underbody's; the cooling of the
-        //       bonnet and the grille; the grille's own lag; how fast a wheel centre warms; the electric car's bonnet.
-        // NOTE: INFERRED, the sources give a direction and no number: the bonnet's rises while driving and its surface's 2
-        //       minutes; the grille's rise, the standing one too; every rise at motorway speed but the tyre's; the electric
-        //       car's wheel centre (one source, about its brakes alone). That the rest of the bonnet rises half as far as the
-        //       patch is by eye.
-        constexpr FLaw BonnetRear     {24.0f, 10.0f,  6.0f, true,  10.0f, 60.0f, 2.0f, 2.0f};
-        constexpr FLaw Bonnet         {12.0f,  5.0f,  3.0f, true,  10.0f, 60.0f, 2.0f, 2.0f};
-        constexpr FLaw Grille         {18.0f, 18.0f, 18.0f, true,   6.0f, 20.0f, 0.5f, 0.5f};
-        constexpr FLaw Tyre           { 0.0f, 12.0f, 22.0f, false,  0.0f,  0.0f, 6.0f, 20.0f};
-        constexpr FLaw WheelCentre    { 0.0f, 25.0f, 15.0f, false,  0.0f,  0.0f, 6.0f, 20.0f};
-        constexpr FLaw ExhaustTip     {25.0f, 30.0f, 50.0f, true,   4.0f,  8.0f, 0.0f, 0.0f};
-        constexpr FLaw Underbody      {25.0f, 25.0f, 25.0f, true,   4.0f, 10.0f, 0.0f, 0.0f};
-        constexpr FLaw ElectricCentre { 0.0f, 10.0f,  6.0f, false,  0.0f,  0.0f, 6.0f, 20.0f};
-        constexpr FLaw ElectricBonnet { 2.0f,  1.0f,  1.0f, true,  10.0f, 60.0f, 2.0f, 2.0f};
-
-        FThermalUseSpot MakeSpot(const TCHAR* Name, const FLaw& Law)
-        {
-            FThermalUseSpot Spot;
-            Spot.Name = FName(Name);
-            Spot.RiseStanding_C = Law.Standing;
-            Spot.RiseTown_C = Law.Town;
-            Spot.RiseMotorway_C = Law.Motorway;
-            Spot.bNeedsEngine = Law.bNeedsEngine;
-            Spot.EngineWarm_s = Law.Warm_min * 60.0f;
-            Spot.EngineCool_s = Law.Cool_min * 60.0f;
-            Spot.LagUp_s = Law.Up_min * 60.0f;
-            Spot.LagDown_s = Law.Down_min * 60.0f;
-            return Spot;
+            return FVector2f(static_cast<float>(FMath::RoundToDouble(FMath::Clamp(At.X, 0.0, 1.0) * LayoutSteps)),
+                             static_cast<float>(FMath::RoundToDouble(FMath::Clamp(At.Y, 0.0, 1.0) * LayoutSteps)));
         }
 
-        /** A wheel in the vehicle's own directions. */
-        struct FWheel
-        {
-            FName RidesOn;
-            FVector Center = FVector::ZeroVector;
-            double Radius = 0.0, HalfWidth = 0.0;
-        };
     }
 
-    TArray<FThermalUseSpot> PlacePreset(const EThermalUsePreset Preset, const FBox& Box, const EThermalUseFront Front,
-                                        TConstArrayView<FWheelPart> Parts, TArray<FString>& OutWheels)
+    bool HasEmptyLayout(const FDrawnSpot& Spot)
     {
-        OutWheels.Reset();
-        TArray<FThermalUseSpot> Spots;
-        if (Preset == EThermalUsePreset::Custom || !Box.IsValid) { return Spots; }
-        const FQuat ToActor = FrontRotation(Front);
-        const FBox Body = Box.TransformBy(FTransform(ToActor.Inverse()));
-        const FVector Size = Body.GetSize();
-        if (Size.GetMin() < MinSide_cm) { return Spots; }
-        const double L = Size.X, W = Size.Y, H = Size.Z;
+        return Spot.Shape == EThermalUseShape::Picture && Spot.Lay == EThermalPictureLay::ByTexture
+            && !PackedCorner(Spot.LayoutTo).ComponentwiseAllGreaterThan(PackedCorner(Spot.LayoutFrom));
+    }
 
-        // The proportions of an ordinary car of today (4.5 m long, 1.8 m wide, 1.5 m high, wheels 0.65 m across): read
-        // off a few side views, not a standard. They only place what the model itself does not name.
-        const double Radius = 0.072 * L, HalfWidth = 0.09 * W;
-        auto At = [&Body](double FromNose, double FromLeft, double FromBottom)   // shares of length, width and height
-        {
-            const FVector Whole = Body.GetSize();
-            return FVector(Body.Max.X - FromNose * Whole.X, Body.Min.Y + FromLeft * Whole.Y, Body.Min.Z + FromBottom * Whole.Z);
-        };
-
-        // The wheels the model names, then the corners it left empty.
-        TArray<FWheel> Wheels;
-        TArray<int32> Quadrants;
-        auto QuadrantOf = [&Body](const FVector& C) { return (C.X < Body.GetCenter().X ? 2 : 0) + (C.Y > Body.GetCenter().Y ? 1 : 0); };
-        static const TCHAR* Corner[4] = {TEXT("front_left"), TEXT("front_right"), TEXT("rear_left"), TEXT("rear_right")};
-        for (const FWheelPart& Part : Parts)
-        {
-            FWheel Wheel;
-            Wheel.RidesOn = Part.Name;
-            Wheel.Center = ToActor.UnrotateVector(Part.Center);
-            const FVector Half = ToActor.UnrotateVector(Part.HalfExtent).GetAbs();
-            if (Half.GetMax() > 0.0)
-            {
-                Wheel.Radius = FMath::Max(Half.X, Half.Z);
-                Wheel.HalfWidth = FMath::Clamp(Half.Y, 0.03 * W, 0.15 * W);
-                if (Wheel.Radius < 0.5 * Radius || Wheel.Radius > 1.8 * Radius) { continue; }   // a wheel nut, or four wheels in one mesh
-            }
-            else   // a bone or a socket: as high above the bottom as the hub it stands for
-            {
-                Wheel.Radius = FMath::Clamp(Wheel.Center.Z - Body.Min.Z, 0.5 * Radius, 1.5 * Radius);
-                Wheel.HalfWidth = HalfWidth;
-            }
-            if (!Body.ExpandBy(0.1 * Size).IsInsideOrOn(Wheel.Center)) { continue; }
-            const bool bSame = Wheels.ContainsByPredicate([&](const FWheel& Other)
-            {
-                const FVector D = (Other.Center - Wheel.Center).GetAbs();
-                return FMath::Max(D.X, D.Z) < Radius && D.Y < 0.3 * W;
-            });
-            // Two spots a wheel, and the car's five others: what a heat line can hold, with room kept for a wheel in
-            // each corner still empty.
-            const int32 Quadrant = QuadrantOf(Wheel.Center);
-            int32 Empty = 0;
-            for (int32 q = 0; q < 4; ++q) { Empty += q != Quadrant && !Quadrants.Contains(q); }
-            if (bSame || Wheels.Num() + 1 + Empty > (MaxSpotsPerLine - 5) / 2) { continue; }
-            Wheels.Add(Wheel);
-            Quadrants.Add(Quadrant);
-            OutWheels.Add(FString::Printf(TEXT("%s: %s '%s'"), Corner[Quadrants.Last()], Part.Kind, *Part.Name.ToString()));
-        }
-        for (int32 q = 0; q < 4; ++q)
-        {
-            if (Quadrants.Contains(q)) { continue; }
-            FWheel Wheel;
-            Wheel.Center = At(q < 2 ? 0.195 : 1.0 - 0.215, (q & 1) ? 1.0 - 0.09 : 0.09, 0.0);
-            Wheel.Center.Z = Body.Min.Z + Radius;
-            Wheel.Radius = Radius;
-            Wheel.HalfWidth = HalfWidth;
-            Wheels.Add(Wheel);
-            Quadrants.Add(q);
-            OutWheels.Add(FString::Printf(TEXT("%s: by the proportions of an ordinary car"), Corner[q]));
-        }
-
-        const bool bElectric = Preset == EThermalUsePreset::ElectricCar;
-        auto Add = [&](FThermalUseSpot Spot, const FVector& Center, const FVector& Half, EThermalUseShape Shape, float SoftEdge)
-        {
-            Spot.Local = FTransform(ToActor, ToActor.RotateVector(Center));
-            Spot.HalfExtent_cm = Half;
-            Spot.Shape = Shape;
-            Spot.SoftEdge = SoftEdge;
-            Spots.Add(Spot);
-            return Spots.Num() - 1;
-        };
-        // Each shape reaches well above and below the skin it warms: how high a bonnet lies differs from car to car.
-        Add(MakeSpot(TEXT("bonnet"), bElectric ? ElectricBonnet : Bonnet), At(0.15, 0.5, 0.62), FVector(0.14 * L, 0.42 * W, 0.24 * H),
-            EThermalUseShape::Box, 0.4f);
-        if (!bElectric)
-        {
-            // Its soft edge is wide: it stands out from the bonnet's own warmth over about a third of the width. Upright and
-            // tall, so that a high bonnet is as warm as a low one.
-            Add(MakeSpot(TEXT("bonnet_rear"), BonnetRear), At(0.21, 0.40, 0.60), FVector(0.11 * L, 0.29 * W, 0.50 * H),
-                EThermalUseShape::Cylinder, 0.9f);
-            Add(MakeSpot(TEXT("grille"), Grille), At(0.02, 0.5, 0.36), FVector(0.05 * L, 0.30 * W, 0.13 * H), EThermalUseShape::Box, 0.5f);
-            // NOTE: on the left at the rear: where a pipe sits differs from car to car, and a model does not say.
-            Add(MakeSpot(TEXT("exhaust_tip"), ExhaustTip), At(0.995, 0.22, 0.19), FVector(0.045 * L, 0.07 * W, 0.07 * H),
-                EThermalUseShape::Ellipsoid, 0.7f);
-            Add(MakeSpot(TEXT("underbody"), Underbody), At(0.5, 0.5, 0.12), FVector(0.40 * L, 0.32 * W, 0.08 * H), EThermalUseShape::Box, 0.4f);
-        }
-        TMap<int32, int32> InCorner;
-        for (int32 i = 0; i < Wheels.Num(); ++i)
-        {
-            const FWheel& Wheel = Wheels[i];
-            const int32 Which = ++InCorner.FindOrAdd(Quadrants[i]);
-            const FString Tail = FString(Corner[Quadrants[i]]) + (Which > 1 ? FString::Printf(TEXT("_%d"), Which) : FString());
-            // A little wider than the tyre, so that its tread lies inside the soft edge; its bore is the wheel's own part.
-            const FQuat Axle = FQuat::FindBetweenNormals(FVector::UpVector, FVector::RightVector);
-            const int32 T = Add(MakeSpot(*(TEXT("tyre_") + Tail), Tyre), Wheel.Center,
-                                FVector(1.08 * Wheel.Radius, 1.08 * Wheel.Radius, 1.1 * Wheel.HalfWidth), EThermalUseShape::Cylinder, 0.06f);
-            Spots[T].Hollow = 0.60f;
-            // Twice the tyre's width: the hub's face lies well inside the soft edge, and outside the wheel there is only air.
-            const int32 C = Add(MakeSpot(*(TEXT("wheel_") + Tail), bElectric ? ElectricCentre : WheelCentre), Wheel.Center,
-                                FVector(0.70 * Wheel.Radius, 0.70 * Wheel.Radius, 2.0 * Wheel.HalfWidth), EThermalUseShape::Cylinder, 0.5f);
-            for (const int32 k : {T, C})
-            {
-                Spots[k].RidesOn = Wheel.RidesOn;
-                Spots[k].Local.SetRotation(ToActor * Axle);
-            }
-        }
-        check(Spots.Num() <= MaxSpotsPerLine);
-        return Spots;
+    FString WrittenName(const FName Spot)
+    {
+        return Spot.ToString().ToLower();
     }
 
     namespace
@@ -369,7 +196,7 @@ namespace RS::Thermal::Use
         {
             return Spot.Rise_C > 0.0f && FMath::IsFinite(Spot.Rise_C) && !Spot.World.ContainsNaN()
                 && !Spot.HalfExtent_cm.ContainsNaN() && Spot.HalfExtent_cm.GetMin() > 0.0
-                && (Spot.Shape != EThermalUseShape::Picture || Spot.Tile >= 0);
+                && (Spot.Shape != EThermalUseShape::Picture || (Spot.Tile >= 0 && !HasEmptyLayout(Spot)));
         }
 
         /** The radius of a ball around a spot, cm. */
@@ -380,6 +207,9 @@ namespace RS::Thermal::Use
             {
             case EThermalUseShape::Ellipsoid: return H.GetMax();
             case EThermalUseShape::Cylinder:  return FMath::Sqrt(FMath::Square(FMath::Max(H.X, H.Y)) + H.Z * H.Z);
+            case EThermalUseShape::Picture:
+                if (Spot.Lay == EThermalPictureLay::Wrapped) { return FMath::Sqrt(FMath::Square((1.0 + WrapReach) * H.Z) + H.Y * H.Y); }
+                return H.Size();
             default:                          return H.Size();
             }
         }
@@ -407,19 +237,30 @@ namespace RS::Thermal::Use
         void PackSpot(float* Texel, const FDrawnSpot& Spot, const FVector& Origin)
         {
             const FVector FromCenter = Origin - Spot.World.GetLocation();
+            const bool bPicture = Spot.Shape == EThermalUseShape::Picture;
+            const FVector& H = Spot.HalfExtent_cm;
+            const FVector Unit = bPicture && Spot.Lay == EThermalPictureLay::Wrapped ? FVector((1.0 + WrapReach) * H.Z, H.Y, H.X) : H;
             for (int32 Axis = 0; Axis < 3; ++Axis)
             {
-                const FVector Row = Spot.World.GetUnitAxis(static_cast<EAxis::Type>(EAxis::X + Axis)) / Spot.HalfExtent_cm[Axis];
+                const FVector Row = Spot.World.GetUnitAxis(static_cast<EAxis::Type>(EAxis::X + Axis)) / Unit[Axis];
                 Texel[Axis * 4 + 0] = static_cast<float>(Row.X);
                 Texel[Axis * 4 + 1] = static_cast<float>(Row.Y);
                 Texel[Axis * 4 + 2] = static_cast<float>(Row.Z);
                 Texel[Axis * 4 + 3] = static_cast<float>(FVector::DotProduct(Row, FromCenter));
             }
+            if (bPicture && Spot.Lay == EThermalPictureLay::ByTexture)
+            {
+                auto InOne = [](const FVector2f& Corner) { return Corner.X * (LayoutSteps + 1.0f) + Corner.Y; };   // 24 bits: exact
+                Texel[8] = static_cast<float>(1.0 / H.Z);
+                Texel[9] = Texel[11];
+                Texel[10] = InOne(PackedCorner(Spot.LayoutFrom));
+                Texel[11] = InOne(PackedCorner(Spot.LayoutTo));
+            }
             Texel[12] = Spot.Rise_C;
             Texel[13] = FMath::Clamp(Spot.SoftEdge, 0.001f, 1.0f);
             Texel[14] = static_cast<float>(Spot.Shape)
                       + (Spot.Shape == EThermalUseShape::Cylinder ? FMath::Clamp(Spot.Hollow, 0.0f, 0.9f) : 0.0f)
-                      + (Spot.Shape == EThermalUseShape::Picture ? static_cast<float>(ShapeNumbers * Spot.Tile) : 0.0f);
+                      + (bPicture ? static_cast<float>(static_cast<int32>(Spot.Lay) + ShapeNumbers * Spot.Tile) : 0.0f);
             Texel[15] = static_cast<float>(Spot.OnlyColumn);
         }
     }
@@ -479,6 +320,7 @@ namespace RS::Thermal::Use
     {
         auto Texel = [](const Branch::FLine& Line, int32 i) { return FVector4f(Line.V[i * 4], Line.V[i * 4 + 1], Line.V[i * 4 + 2], Line.V[i * 4 + 3]); };
         auto Smooth = [](float t) { t = FMath::Clamp(t, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); };
+        auto LayoutCorner = [](float InOne) { const float U = FMath::FloorToFloat(InOne / (LayoutSteps + 1.0f)); return FVector2f(U, InOne - U * (LayoutSteps + 1.0f)) / LayoutSteps; };
         const Branch::FLine& Own = LineAt(First);
         const FVector4f Head = Texel(Own, 0);
         const FVector4f P(At.WorldPos - FVector3f(Head.Y, Head.Z, Head.W), 1.0f);
@@ -509,14 +351,43 @@ namespace RS::Thermal::Use
                 float Share = 1.0f;
                 if (Law.Z >= 3.0f)
                 {
-                    d = FMath::Abs(q.Z);
-                    const FVector3f Z(RowZ.X, RowZ.Y, RowZ.Z);
-                    Share = d < 1.0f ? Smooth(At.Normal.Dot(Z) / Z.Size() / PictureFacing) : 0.0f;
+                    const int32 Number = static_cast<int32>(Law.Z), Lay = Number % ShapeNumbers - 3;
+                    const FVector3f X(RowX.X, RowX.Y, RowX.Z), Y(RowY.X, RowY.Y, RowY.Z), Z(RowZ.X, RowZ.Y, RowZ.Z);
+                    FVector2f UV = FVector2f(q.X, q.Y) * 0.5f + 0.5f;
+                    float Facing = 1.0f, Texels;   // the pixel's width in the picture's texels
+                    if (Lay == 0)        // thrown flat along z
+                    {
+                        d = FMath::Abs(q.Z);
+                        Facing = At.Normal.Dot(Z) / Z.Size();
+                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * FMath::Max(X.Size(), Y.Size()));
+                    }
+                    else if (Lay == 1)   // round y: across and out in radii, and the arc at the radius it is meant for
+                    {
+                        const float HalfWidth = (1.0f + WrapReach) * X.Size() / Z.Size();   // of the picture, in radii
+                        const float Across = (1.0f + WrapReach) * q.X, Out = q.Z * HalfWidth;
+                        const float Radius = FMath::Max(FMath::Sqrt(Across * Across + Out * Out), 1e-6f);
+                        const float Arc = FMath::Atan2(Across, Out) / HalfWidth;
+                        d = FMath::Abs(Arc) < 1.0f ? FMath::Abs(Radius - 1.0f) / WrapReach : 1.0f;
+                        Facing = At.Normal.Dot(X / X.Size() * Across + Z / Z.Size() * Out) / Radius;
+                        UV.X = Arc * 0.5f + 0.5f;
+                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * FMath::Max(Z.Size(), Y.Size()));
+                    }
+                    else                 // by the texture layout, inside the box
+                    {
+                        const FVector3f Up = X.Cross(Y);
+                        const FVector2f From = LayoutCorner(RowZ.Z), Size = LayoutCorner(RowZ.W) - From;
+                        UV = (FVector2f(FMath::Frac(At.UV.X), FMath::Frac(At.UV.Y)) - From) / Size;
+                        const bool bIn = FMath::Abs(Up.Dot(FVector3f(P.X, P.Y, P.Z)) / Up.Size() * RowZ.X + RowZ.Y) < 1.0f
+                            && UV.X >= 0.0f && UV.Y >= 0.0f && UV.X <= 1.0f && UV.Y <= 1.0f;
+                        d = bIn ? 0.0f : 1.0f;
+                        const float Beside = (At.UVBeside / Size).Size(), Below = (At.UVBelow / Size).Size();
+                        Texels = Pictures::TileTexels * FMath::Min(FMath::Max(Beside, Below), 4.0f * FMath::Min(Beside, Below));
+                    }
+                    Share = d < 1.0f ? Smooth(Facing / PictureFacing) : 0.0f;
                     if (Share > 0.0f)
                     {
-                        const float PerCm = 0.5f * Pictures::TileTexels * FMath::Max(FVector3f(RowX.X, RowX.Y, RowX.Z).Size(), FVector3f(RowY.X, RowY.Y, RowY.Z).Size());
-                        Share *= PictureAt(static_cast<int32>(Law.Z) / ShapeNumbers, FVector2f(q.X, q.Y) * 0.5f + 0.5f,
-                                           FMath::Clamp(FMath::Log2(FMath::Max(At.Pixel_cm * PerCm, 1.0f)), 0.0f, static_cast<float>(Pictures::NumMips - 1)));
+                        Share *= PictureAt(Number / ShapeNumbers, UV,
+                                           FMath::Clamp(FMath::Log2(FMath::Max(Texels, 1.0f)), 0.0f, static_cast<float>(Pictures::NumMips - 1)));
                     }
                 }
                 else if (Law.Z >= 2.0f)
