@@ -6,6 +6,7 @@ NOT part of the generic client (review 2026-07-02 §3 "Generalization").
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from .core import RsApiError, RsError
@@ -215,6 +216,139 @@ class ThermalOps:
         if rise is not None:
             params["rise"] = float(rise)
         return self._c._call("set_thermal_use", params)
+
+    def add_print(
+        self,
+        actor: str,
+        position: "Sequence[float]",
+        normal: "Sequence[float]",
+        *,
+        on: "str | None" = None,
+        shape: str = "box",
+        half_size_cm: "Sequence[float] | None" = None,
+        turn_deg: "float | None" = None,
+        to: "Sequence[float] | None" = None,
+        between_s: "float | None" = None,
+        picture: "str | None" = None,
+        picture_lay: "str | None" = None,
+        layout_from: "Sequence[float] | None" = None,
+        layout_to: "Sequence[float] | None" = None,
+        soft_edge: "float | None" = None,
+        touch_c: "float | None" = None,
+        touched_s: "float | None" = None,
+        toucher: "str | None" = None,
+        ago_s: "float | None" = None,
+        material: "str | None" = None,
+        first_share: "float | None" = None,
+        half_left_s: "float | None" = None,
+    ) -> dict:
+        """Leave a print: the warmth of something that touched an actor.
+
+        A hand on a wall, a foot on a floor, a cold can (RS ADR-0063). The touch is over when the call is
+        made. From then on the thermal picture shows the print, in material mode: it blurs and fades on the
+        thermal clock as the touched material makes it, and goes by itself.
+
+        Calls the typed ``add_thermal_print`` RPC. It is refused with :class:`RsApiError`: -32001 when no
+        actor has the name, -32602 with ``data.field`` when a value makes no sense or nothing of the actor
+        lies at the place.
+
+        Parameters
+        ----------
+        actor : str
+            What was touched: the actor's FName, or its ``RS_Name`` tag value.
+        position : Sequence[float]
+            The point that was touched, on the surface, ``[x, y, z]`` in cm: the middle of the print, or
+            the older end of a strip. In the world; with ``on``, along that part's own axes.
+        normal : Sequence[float]
+            The way out of the surface there.
+        on : str | None
+            What the places count from: a component of the actor, or a bone or socket of its meshes.
+        shape : str
+            ``"box"``, ``"cylinder"``, ``"ball"``, ``"picture"`` or ``"strip"``.
+        half_size_cm : Sequence[float] | None
+            Half the size: to the right, down, and how far the surface may lie from the point.
+        turn_deg : float | None
+            How far it is turned, clockwise for who looks at the surface; at 0 its upper edge lies toward
+            the world's up, on a floor toward +X.
+        to : Sequence[float] | None
+            A strip's newer end.
+        between_s : float | None
+            How long after its older end a strip's newer end was touched.
+        picture : str | None
+            The path of the texture of a picture print (its red channel).
+        picture_lay : str | None
+            ``"flat"``, ``"wrapped"`` (round a pipe) or ``"by_texture"`` (the model's texture layout).
+        layout_from : Sequence[float] | None
+            The first corner of the rectangle of the texture layout a ``"by_texture"`` picture fills.
+        layout_to : Sequence[float] | None
+            Its other corner.
+        soft_edge : float | None
+            The outer part over which a new print falls to nothing, as a share of its smaller half size.
+        touch_c : float | None
+            How warm the toucher was, degC; 33 when left out.
+        touched_s : float | None
+            How long it touched, s; 5 when left out.
+        toucher : str | None
+            ``"skin"`` or ``"can"``, for how much heat it holds.
+        ago_s : float | None
+            How long ago the touch ended, s of the thermal clock.
+        material : str | None
+            What was touched: a type of the thermal sensor's library or a preset's name; found from the
+            mesh when left out.
+        first_share : float | None
+            How far the surface has moved toward the toucher's temperature just after the touch, in place
+            of the calculated share.
+        half_left_s : float | None
+            The time after which half of that is left, s, in place of the calculated one.
+
+        Returns
+        -------
+        dict
+            ``id``, ``actor``, ``component``, ``material``, ``material_from``, ``first_share``,
+            ``half_left_s`` and ``kept``. ``kept`` is False, with ``why_not_kept`` in words, for a print of
+            which nothing is left to see, and for one that would be the faintest of an actor that is full.
+        """
+        def number(v: "float | None") -> "float | None":
+            return None if v is None else float(v)
+
+        def place(v: "Sequence[float] | None") -> "list[float] | None":
+            return None if v is None else [float(x) for x in v]
+
+        params: dict = {
+            "actor": actor, "shape": shape, "position": place(position), "normal": place(normal), "on": on,
+            "half_size_cm": place(half_size_cm), "turn_deg": number(turn_deg), "to": place(to),
+            "between_s": number(between_s), "picture": picture, "picture_lay": picture_lay,
+            "layout_from": place(layout_from), "layout_to": place(layout_to), "soft_edge": number(soft_edge),
+            "touch_c": number(touch_c), "touched_s": number(touched_s), "toucher": toucher, "ago_s": number(ago_s),
+            "material": material, "first_share": number(first_share), "half_left_s": number(half_left_s),
+        }
+        for key in [k for k, v in params.items() if v is None]:   # what is left out is the server's to say
+            del params[key]
+        return self._c._call("add_thermal_print", params)
+
+    def clear_prints(self, actor: "str | None" = None, *, print_id: "int | None" = None) -> int:
+        """Take thermal prints away.
+
+        Calls the typed ``clear_thermal_prints`` RPC.
+
+        Parameters
+        ----------
+        actor : str | None
+            Only those of this actor; None: of every one.
+        print_id : int | None
+            Only the one with this number (``id`` of :meth:`add_print`'s answer).
+
+        Returns
+        -------
+        int
+            How many went; one that had faded by itself is not counted.
+        """
+        params: dict = {}
+        if actor is not None:
+            params["actor"] = actor
+        if print_id is not None:
+            params["id"] = int(print_id)
+        return int(self._c._call("clear_thermal_prints", params)["removed"])
 
     def set_thermal_time_multiplier(self, multiplier: float) -> dict:
         """Set the speed of the one thermal clock, in simulated seconds per WORLD second.

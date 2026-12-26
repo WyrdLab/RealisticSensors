@@ -75,7 +75,7 @@ an open pipe cold.
 - **A wrapped picture lies round one straight axis.** A bent pipe needs a spot for each straight piece, or the texture layout.
 - **By the texture layout, a picture comes as often as the layout repeats** inside the spot's box, and as large as the layout makes it.
   It was tried on ordinary meshes, not on a Nanite one.
-- **Overlaps** still give the largest rise. Prints that fade and pictures pulled along a path are not here.
+- **Overlaps** still give the largest rise. Prints that fade came with ADR-0063; pictures pulled along a path are not here.
 
 ## Considered
 

@@ -26,6 +26,8 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Control/WeatherEnvironmentVolume.h"
 #include "Components/DirectionalLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
 #include "HAL/IConsoleManager.h"
@@ -85,6 +87,14 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
     Use->Spots.AddDefaulted();
     Warm->AddInstanceComponent(Use);
     Use->RegisterComponent();
+    // add_thermal_print: a block to touch.
+    AActor* Wall = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* Block = NewObject<UStaticMeshComponent>(Wall);
+    Block->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    Wall->SetRootComponent(Block);
+    Wall->AddInstanceComponent(Block);
+    Block->SetWorldLocation(FVector(0, 0, 500));
+    Block->RegisterComponent();
     FThermalLevelKey LevelKey;
     LevelKey.Scope = EThermalLevelScope::Type;
     LevelKey.Name = FName(TEXT("EveryMethodSlab"));
@@ -179,6 +189,8 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
         { TEXT("thermal_cold_start_levels"), TEXT("{}") },
         { TEXT("get_thermal_left_out"), TEXT("{}") },
         { TEXT("set_thermal_use"),      FString::Printf(TEXT(R"({"actor": "%s", "speed_kmh": 40})"), *Warm->GetName()) },
+        { TEXT("add_thermal_print"),    FString::Printf(TEXT(R"({"actor": "%s", "position": [50, 0, 500], "normal": [1, 0, 0], "material": "Glass"})"), *Wall->GetName()) },
+        { TEXT("clear_thermal_prints"), TEXT("{}") },
         { TEXT("get_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar"})") },
         { TEXT("set_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar", "value": "1"})") },
         // RS ADR-0047: the reply carries an entry, so its items are checked too.

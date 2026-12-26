@@ -1363,6 +1363,12 @@ public:
      *  @return Its class; 0 when the world gave it none (no record, no tag, or a tag of class 0). */
     uint8 ClassOfMesh(const UMeshComponent* Mesh) const;
 
+    /** A mesh's class, whether or not anybody labels: ClassOfMesh while the world has a record of it, else what its tags say
+     *  now (ResolveTagClass). Writes nothing and makes no record.
+     *  @param Mesh  The mesh component.
+     *  @return Its class; 0 when no tag gives it one. */
+    uint8 ClassOfMeshNow(const UMeshComponent* Mesh) const;
+
     /** A mesh's part class, from the world's record (RS ADR-0052): its own tag's class, read under an actor tag too;
      *  its actor's when it has none. Equal to ClassOfMesh without an actor tag.
      *  @param Mesh  The mesh component.

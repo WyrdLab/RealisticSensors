@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "Thermal/ThermalPrint.h"
 #include "Thermal/ThermalUse.h"
 #include "ThermalUseComponent.generated.h"
 
@@ -39,6 +40,10 @@ struct FThermalUseReading
  * settled one, at the speed the actor is first seen to move at (MeasureSpeed). A steady-state solve or a spin-up leaves
  * them as they are: the state of use is declared, not solved for.
  * Material mode draws the spots; stencil mode does not.
+ *
+ * It also holds the actor's PRINTS (RS ADR-0063), which have nothing to do with the state of use: what touched the actor
+ * leaves its warmth there, which blurs and fades on the same clock. UThermalWorldSubsystem::AddThermalPrint adds one, and
+ * makes a component without a recipe where the actor has none.
  *
  * One tag on the actor makes one (UThermalWorldSubsystem::RescanActorForThermalTags):
  *   RS_ThermalUse=<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]
@@ -146,18 +151,62 @@ public:
 
     /** The text of the tag last applied; empty: none. */
     FString AppliedTag;
-    /** Made for a tag: it goes when the tag goes. */
+    /** Made for a tag: it goes when the tag goes, unless it holds prints. */
     bool bMadeByTag = false;
+    /** Made for a print: it goes with its last one. */
+    bool bMadeForPrints = false;
 
     /**
-     * The spots as this instant's picture draws them, at the pose the actor has now.
+     * Take a print. Where the object is full, the faintest goes for it: MaxPrintsBeside of them beside its spots, and
+     * Print::MaxOnOnePlace that reach one place. The new one counts too: where it is the faintest, all that were there stay.
+     * @param Print       What touched it.
+     * @param Id          Its number.
+     * @param On          The component it lies on.
+     * @param Socket      The bone or socket of that it rides on; none: the component itself.
+     * @param World       Its place and turn in the world now: Z out of the surface; the middle of a strip, its X toward To.
+     * @param HalfExtent_cm Half its size along these axes.
+     * @param Touched     What was touched.
+     * @param WhyNot      Why it is not kept, in words; untouched when it is.
+     * @return False when it is not kept: it is the faintest, or nothing of it is left to see (Print::GoneShare).
+     */
+    bool AddPrint(const FThermalPrint& Print, int32 Id, const USceneComponent& On, FName Socket, const FTransform& World,
+                  const FVector& HalfExtent_cm, const RS::Thermal::Print::FTouched& Touched, FString& WhyNot);
+
+    /**
+     * Take prints away.
+     * @param Id  The one with this number; 0: all.
+     * @return How many went.
+     */
+    int32 RemovePrints(int32 Id = 0);
+
+    /**
+     * What a name stands for on an actor: one of its components, or a bone or socket of one.
+     * @param Actor         The actor.
+     * @param Name          The name.
+     * @param OutComponent  The component; written only on success.
+     * @param OutSocket     The bone or socket of it; none: the component itself.
+     * @return False when the actor has no part of that name.
+     */
+    static bool FindPart(const AActor& Actor, FName Name, const USceneComponent*& OutComponent, FName& OutSocket);
+
+    /** @return How many prints it holds. */
+    int32 NumPrints() const { return Prints.Num(); }
+
+    /** @return Whether it has anything to draw or a use to follow: a recipe, spots or prints. */
+    bool HoldsAnything() const { return !Recipe.IsNone() || Spots.Num() > 0 || Prints.Num() > 0; }
+
+    /** @return How many heat lines its spots and prints take (RS::Thermal::Use::LinesFor). A recipe is placed first. */
+    int32 NumLines();
+
+    /**
+     * The spots, then the prints from the oldest on, as this instant's picture draws them, at the pose the actor has now.
      * @param ColumnOf  Gives the column of the index picture for a type name of the sensor's library, or INDEX_NONE.
-     * @return The spots with their world transforms.
+     * @return They, with their world transforms; a print's Place is INDEX_NONE.
      */
     TArray<RS::Thermal::Use::FDrawnSpot> DrawnSpots(TFunctionRef<int32(FName)> ColumnOf);
 
     /**
-     * The pictures its spots have for a shape.
+     * The pictures its spots and prints have for a shape.
      * @param Out  Gets each, once.
      */
     void AddPictures(TArray<UTexture*>& Out);
@@ -218,6 +267,35 @@ private:
     };
     /** Find the spot's part, again when it is gone. @return False while the actor has none of that name. */
     bool FollowPart(FLive& Spot);
+
+    /** A print, as it stands now. */
+    struct FHeldPrint
+    {
+        /** Shape, edge, temperature and time between the ends are read from here on; its places and its picture are not. */
+        FThermalPrint Is;
+        /** Null once somebody has deleted it by force. */
+        TWeakObjectPtr<UTexture> Picture;
+        int32 Id = 0;
+        FRide Ride;
+        /** Its place and turn on what it rides on. */
+        FTransform Local;
+        FVector HalfExtent_cm = FVector::OneVector;
+        /** How long ago the touch ended, s of the thermal clock; for a strip, at its newer end. */
+        double Age_s = 0.0;
+        double Diffusivity_m2_per_s = 0.0;
+        TSharedPtr<const RS::Thermal::Print::FFade> Fade;
+
+        double ShareAt(double Since_s) const;
+        RS::Thermal::Use::FDrawnSpot Drawn() const;
+    };
+    /** From the oldest on. */
+    TArray<FHeldPrint> Prints;
+    /** Their pictures, kept from garbage collection. */
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UTexture>> PrintPictures;
+    /** Take away the prints that Gone names. @return How many. */
+    int32 RemovePrintsIf(TFunctionRef<bool(const FHeldPrint&)> Gone);
+    bool bSaidPrintGone = false;
 
     /** The recipe's spots on this actor, once bPlaced. A UPROPERTY for their pictures. */
     UPROPERTY(Transient)

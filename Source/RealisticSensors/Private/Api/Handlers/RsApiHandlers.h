@@ -95,6 +95,8 @@ namespace RsApiHandlers
     USensorApiSubsystem::FRpcHandler MakeThermalColdStartLevels(USensorApiSubsystem* Sub);
     USensorApiSubsystem::FRpcHandler MakeGetThermalLeftOut(USensorApiSubsystem* Sub);
     USensorApiSubsystem::FRpcHandler MakeSetThermalUse(USensorApiSubsystem* Sub);
+    USensorApiSubsystem::FRpcHandler MakeAddThermalPrint(USensorApiSubsystem* Sub);
+    USensorApiSubsystem::FRpcHandler MakeClearThermalPrints(USensorApiSubsystem* Sub);
 
     // ---- WorldHandlers.cpp ----
     USensorApiSubsystem::FRpcHandler MakeExecConsoleCommand(USensorApiSubsystem* Sub);

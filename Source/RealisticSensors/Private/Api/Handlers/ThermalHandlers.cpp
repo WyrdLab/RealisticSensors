@@ -2,8 +2,8 @@
 //
 // The thermal environment, solver and level-registry methods: set_environment, get_environment,
 // solve_thermal_steady_state, advance_thermal_seconds, thermal_diurnal_spinup, pin_thermal_level,
-// release_thermal_level, get_thermal_levels, get_thermal_inputs, set_thermal_use, thermal_cold_start_levels and
-// get_thermal_left_out.
+// release_thermal_level, get_thermal_levels, get_thermal_inputs, set_thermal_use, add_thermal_print,
+// clear_thermal_prints, thermal_cold_start_levels and get_thermal_left_out.
 // RsApiHandlers::RegisterAll (Api/SensorApiHandlers.cpp) registers them.
 
 #include "Api/Handlers/RsApiHandlers.h"
@@ -957,7 +957,7 @@ namespace
             const FString ActorId = Params->GetStringField(TEXT("actor"));   // required, not empty: the params check
             AActor* Actor = FindActorByEitherName(World, ActorId);
             UThermalUseComponent* Use = Actor ? Actor->FindComponentByClass<UThermalUseComponent>() : nullptr;
-            if (!Use)
+            if (!Use || Use->bMadeForPrints)
             {
                 return Fail(RsErr_ActorNotFound, Actor
                     ? FString::Printf(TEXT("'%s' carries no heat from use; give it an RS_ThermalUse= tag (set_actor_tags)"), *ActorId)
@@ -1001,6 +1001,123 @@ namespace
                 Spots.Add(MakeShared<FJsonValueObject>(Spot));
             }
             Reply->SetArrayField(TEXT("spots"), Spots);
+            return Reply;
+        };
+    }
+
+    USensorApiSubsystem::FRpcHandler MakeAddThermalPrint(USensorApiSubsystem* Sub)
+    {
+        return [Sub](const TSharedPtr<FJsonObject>& Params)
+            -> FRsRpcReply
+        {
+            FRsRpcError NoThermal;
+            UThermalWorldSubsystem* TWS = ThermalOf(Sub, NoThermal);
+            if (!TWS) { return NoThermal; }
+            const FString ActorId = Params->GetStringField(TEXT("actor"));   // required, not empty: the params check
+            AActor* Actor = FindActorByEitherName(TWS->GetWorld(), ActorId);
+            if (!Actor)
+            {
+                return Fail(RsErr_ActorNotFound, FString::Printf(TEXT("no actor with FName or RS_Name '%s'"), *ActorId), RsReason::ActorNotFound, TEXT("actor"));
+            }
+
+            // The words of an enum are the schema's, in any case; the params check refused any other.
+            FThermalPrint Print;
+            FString Word;
+            auto Is = [&Word](const TCHAR* Which) { return Word.Equals(Which, ESearchCase::IgnoreCase); };
+            if (Params->TryGetStringField(TEXT("shape"), Word))
+            {
+                Print.Shape = Is(TEXT("ball")) ? EThermalPrintShape::Ball : Is(TEXT("cylinder")) ? EThermalPrintShape::Cylinder
+                    : Is(TEXT("picture")) ? EThermalPrintShape::Picture : Is(TEXT("strip")) ? EThermalPrintShape::Strip : EThermalPrintShape::Box;
+            }
+            if (Params->TryGetStringField(TEXT("picture_lay"), Word))
+            {
+                Print.PictureLay = Is(TEXT("wrapped")) ? EThermalPictureLay::Wrapped : Is(TEXT("by_texture")) ? EThermalPictureLay::ByTexture : EThermalPictureLay::Flat;
+            }
+            if (Params->TryGetStringField(TEXT("toucher"), Word)) { Print.Toucher = Is(TEXT("can")) ? EThermalToucher::Can : EThermalToucher::Skin; }
+            if (Params->TryGetStringField(TEXT("on"), Word)) { Print.On = FName(*Word); }
+            if (Params->TryGetStringField(TEXT("material"), Word)) { Print.Material = FName(*Word); }
+            if (Print.Shape == EThermalPrintShape::Strip && !Params->HasField(TEXT("to")))
+            {
+                return Fail(RsErr_InvalidParams, TEXT("a strip needs 'to', its newer end"), RsReason::ParamMissing, TEXT("to"));
+            }
+            Print.Position = ReadVec3(Params, TEXT("position"), Print.Position);
+            Print.Normal = ReadVec3(Params, TEXT("normal"), Print.Normal);
+            Print.HalfSize_cm = ReadVec3(Params, TEXT("half_size_cm"), Print.HalfSize_cm);
+            Print.To = ReadVec3(Params, TEXT("to"), Print.To);
+            for (const TPair<const TCHAR*, FVector2D*>& Corner : { TPair<const TCHAR*, FVector2D*>(TEXT("layout_from"), &Print.LayoutFrom), { TEXT("layout_to"), &Print.LayoutTo } })
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Two = nullptr;
+                if (Params->TryGetArrayField(Corner.Key, Two)) { *Corner.Value = FVector2D((*Two)[0]->AsNumber(), (*Two)[1]->AsNumber()); }
+            }
+            for (const TPair<const TCHAR*, float*>& Number : { TPair<const TCHAR*, float*>(TEXT("turn_deg"), &Print.Turn_deg), { TEXT("between_s"), &Print.Between_s },
+                     { TEXT("soft_edge"), &Print.SoftEdge }, { TEXT("touch_c"), &Print.Touch_C }, { TEXT("touched_s"), &Print.Touched_s }, { TEXT("ago_s"), &Print.Ago_s },
+                     { TEXT("first_share"), &Print.FirstShare }, { TEXT("half_left_s"), &Print.HalfLeft_s } })
+            {
+                if (const TOptional<FRsRpcError> Bad = ReadFloatParam(Params, Number.Key, *Number.Value)) { return *Bad; }
+            }
+            if (Params->TryGetStringField(TEXT("picture"), Word))
+            {
+                Print.Picture = LoadObject<UTexture>(nullptr, *Word, nullptr, LOAD_NoWarn | LOAD_Quiet);
+                if (!Print.Picture)
+                {
+                    return Fail(RsErr_InvalidParams, FString::Printf(TEXT("there is no texture '%s' (a packaged game has only those that were cooked)"), *Word),
+                        RsReason::ParamInvalid, TEXT("picture"));
+                }
+            }
+
+            FThermalPrintResult Result;
+            FString Why;
+            if (!TWS->AddThermalPrint(Actor, Print, Result, Why))
+            {
+                static const TMap<FName, const TCHAR*> ParamOf = {
+                    { TEXT("On"), TEXT("on") }, { TEXT("Position"), TEXT("position") }, { TEXT("Normal"), TEXT("normal") }, { TEXT("To"), TEXT("to") },
+                    { TEXT("HalfSize_cm"), TEXT("half_size_cm") }, { TEXT("Turn_deg"), TEXT("turn_deg") }, { TEXT("Between_s"), TEXT("between_s") },
+                    { TEXT("SoftEdge"), TEXT("soft_edge") }, { TEXT("Touch_C"), TEXT("touch_c") }, { TEXT("Touched_s"), TEXT("touched_s") },
+                    { TEXT("Ago_s"), TEXT("ago_s") }, { TEXT("FirstShare"), TEXT("first_share") }, { TEXT("HalfLeft_s"), TEXT("half_left_s") },
+                    { TEXT("Picture"), TEXT("picture") }, { TEXT("LayoutFrom"), TEXT("layout_from") }, { TEXT("LayoutTo"), TEXT("layout_to") },
+                    { TEXT("Material"), TEXT("material") } };
+                const TCHAR* const* const Param = ParamOf.Find(Result.Refused);
+                return Fail(RsErr_InvalidParams, Why, RsReason::ParamInvalid, Param ? *Param : TEXT("actor"));
+            }
+            TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+            Reply->SetNumberField(TEXT("id"), Result.Id);
+            Reply->SetStringField(TEXT("actor"), Actor->GetName());
+            Reply->SetStringField(TEXT("component"), Result.Component.ToString());
+            Reply->SetStringField(TEXT("material"), Result.Material);
+            Reply->SetStringField(TEXT("material_from"), Result.MaterialFrom);
+            Reply->SetNumberField(TEXT("first_share"), Result.FirstShare);
+            Reply->SetNumberField(TEXT("half_left_s"), Result.HalfLeft_s);
+            Reply->SetBoolField(TEXT("kept"), Result.bKept);
+            if (!Result.bKept) { Reply->SetStringField(TEXT("why_not_kept"), Result.WhyNotKept); }
+            return Reply;
+        };
+    }
+
+    USensorApiSubsystem::FRpcHandler MakeClearThermalPrints(USensorApiSubsystem* Sub)
+    {
+        return [Sub](const TSharedPtr<FJsonObject>& Params)
+            -> FRsRpcReply
+        {
+            FRsRpcError NoThermal;
+            UThermalWorldSubsystem* TWS = ThermalOf(Sub, NoThermal);
+            if (!TWS) { return NoThermal; }
+            FString ActorId;
+            AActor* Actor = nullptr;
+            if (Params->TryGetStringField(TEXT("actor"), ActorId))
+            {
+                Actor = FindActorByEitherName(TWS->GetWorld(), ActorId);
+                if (!Actor)
+                {
+                    return Fail(RsErr_ActorNotFound, FString::Printf(TEXT("no actor with FName or RS_Name '%s'"), *ActorId), RsReason::ActorNotFound, TEXT("actor"));
+                }
+            }
+            int32 Id = 0;   // all; never what an 'id' that cannot be read turns into
+            if (Params->HasField(TEXT("id")) && (!Params->TryGetNumberField(TEXT("id"), Id) || Id < 1))
+            {
+                return Fail(RsErr_InvalidParams, TEXT("'id' is no print's number"), RsReason::ParamInvalid, TEXT("id"));
+            }
+            TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+            Reply->SetNumberField(TEXT("removed"), TWS->ClearThermalPrints(Actor, Id));
             return Reply;
         };
     }

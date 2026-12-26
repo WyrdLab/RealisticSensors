@@ -878,6 +878,12 @@ uint8 USensorWorldSubsystem::ClassOfMesh(const UMeshComponent* Mesh) const
     return Rec && Rec->bTagged ? Rec->ClassID : 0;
 }
 
+uint8 USensorWorldSubsystem::ClassOfMeshNow(const UMeshComponent* Mesh) const
+{
+    if (!Mesh) { return 0; }
+    return FindMeshLabel(Mesh) ? ClassOfMesh(Mesh) : static_cast<uint8>(ResolveTagClass(Mesh->GetOwner(), Mesh));
+}
+
 uint8 USensorWorldSubsystem::PartClassOf(const UMeshComponent* Mesh) const
 {
     const FRsMeshLabel* Rec = FindMeshLabel(Mesh);

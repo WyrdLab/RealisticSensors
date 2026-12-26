@@ -42,7 +42,7 @@
 //                 its first; one is drawn whole or not at all; what a frame's metadata names: no picture that is missing, no
 //                 2D texture, the sheet itself, laid into an empty rectangle or not ready yet (one Warning each, the last after many
 //                 captures), and nothing once the mode is stencil; a recipe of 60 spots has its three lines in the first
-//                 picture.
+//                 picture. Prints beside a car's spots: a line more, and their number and largest share in the metadata.
 //   .Component    the tag makes, starts over, leaves alone and removes the component; RS_Thermal= and RS_ThermalUse= do
 //                 not read each other; the thermal clock moves the spots, a solve does not; the measured speed, a jump
 //                 left out; the stage clear takes it.
@@ -1152,6 +1152,9 @@ bool FRSThermalUseShaderNumbersTest::RunTest(const FString& Parameters)
         FString::Printf(TEXT("static const int MaxHeatSpots = %d;"), MaxSpotsPerLine),
         FString::Printf(TEXT("static const int MaxHeatGroups = %d;"), MaxLinesPerObject),
         FString::Printf(TEXT("static const int HeatGroupTexel = %d;"), GroupTexel),
+        FString::Printf(TEXT("static const int HeatPrintTexel = %d;"), PrintTexel),
+        FString::Printf(TEXT("static const float HeatPrintDepthEdge = %.1f;"), PrintDepthEdge),
+        FString::Printf(TEXT("static const float HeatPrintLongest = %.1f;"), PrintLongest),
         FString::Printf(TEXT("static const int HeatShapeNumbers = %d;"), ShapeNumbers),
         FString::Printf(TEXT("static const float HeatPictureFacing = %.1f;"), PictureFacing),
         FString::Printf(TEXT("static const float HeatWrapReach = %.1f;"), WrapReach),
@@ -1380,6 +1383,41 @@ bool FRSThermalUseRowsTest::RunTest(const FString& Parameters)
     T->RecordHeatFromUse(OfDoor);
     TestEqual(TEXT("an object with nothing drawn is not named"), OfDoor.Num(), 0);
     Door->Destroy();
+    Picture();
+
+    // Prints (RS ADR-0063) on a car: a line of their own, and what a frame says of them.
+    AActor* const Touched = Spawn(TEXT("RS_ThermalUse=Car"), 4000);
+    Thermal->RescanActorForThermalTags(Touched);
+    Picture();
+    TestEqual(TEXT("a car has one line"), LinesOf(Touched).Num(), 1);
+    const int32 FirstLine = LinesOf(Touched)[0];
+    FThermalPrint Hand1;
+    Hand1.Position = Touched->GetActorLocation() + FVector(0, 0, 75);
+    Hand1.Material = FName("Glass");
+    FThermalPrintResult Print;
+    FString Why;
+    TestTrue(TEXT("a print on it"), Thermal->AddThermalPrint(Touched, Hand1, Print, Why));
+    Hand1.Ago_s = 600.0f;
+    Thermal->AddThermalPrint(Touched, Hand1, Print, Why);
+    Picture();
+    TestTrue(TEXT("the car has a second line for them, and keeps its first"), LinesOf(Touched).Num() == 2 && LinesOf(Touched)[0] == FirstLine);
+    auto Frame = [&](const AActor* Actor)
+    {
+        TArray<FDrawnSpot> Drawn = Actor->FindComponentByClass<UThermalUseComponent>()->DrawnSpots([](FName) { return INDEX_NONE; });
+        TArray<RS::Thermal::Pictures::FTileDraw> Draws;
+        T->PlaceBranchPictures(T->BranchHeatSlots[T->BranchHeatSlotOf(*Actor)], Drawn, Draws);
+        TArray<FThermalUseRecord> Records;
+        T->RecordHeatFromUse(Records);
+        const FThermalUseRecord* const Found = Records.FindByPredicate([&](const FThermalUseRecord& R) { return R.Actor == FRsNameRegistry::NameForLookup(Actor); });
+        return Found ? *Found : FThermalUseRecord();
+    };
+    const FThermalUseRecord Both = Frame(Touched);
+    TestTrue(FString::Printf(TEXT("a frame counts its prints and tells the largest share (%d, %.3f), beside its spots (%d)"), Both.NumPrints, Both.LargestShare, Both.NumSpots),
+        Both.NumPrints == 2 && Both.LargestShare > 0.3f && Both.LargestShare < 0.6f && Both.NumSpots > 10);
+    Thermal->ClearThermalPrints();
+    Picture();
+    TestTrue(TEXT("the prints gone, it has one line"), LinesOf(Touched).Num() == 1 && Frame(Touched).NumPrints == 0);
+    Touched->Destroy();
     Picture();
 
     // More than a sensor draws: the nearest 256 to the camera (at the world's origin), one Warning.

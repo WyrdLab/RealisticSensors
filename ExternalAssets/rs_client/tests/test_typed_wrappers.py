@@ -91,6 +91,31 @@ def test_set_use_sends_only_what_is_given_and_null_for_the_measured_speed(stub_s
         thermal.set_use("Car", speed_kmh=40, measured_speed=True)
 
 
+def test_add_print_sends_only_what_is_given(stub_server):
+    stub_server.result = {"id": 3}
+    thermal = _client(stub_server).thermal
+    assert thermal.add_print("Wall", (1, 2, 3), (0, 1, 0)) == {"id": 3}
+    assert stub_server.last_request["method"] == "add_thermal_print"
+    assert stub_server.last_request["params"] == {
+        "actor": "Wall", "shape": "box", "position": [1.0, 2.0, 3.0], "normal": [0.0, 1.0, 0.0]}
+    thermal.add_print("Pipe", (1, 2, 3), (0, 1, 0), shape="picture", picture="/Game/T_Hand", picture_lay="wrapped",
+                      layout_to=(1, 0.5), touch_c=0, toucher="can", material="Glass")
+    assert stub_server.last_request["params"] == {
+        "actor": "Pipe", "shape": "picture", "position": [1.0, 2.0, 3.0], "normal": [0.0, 1.0, 0.0],
+        "picture": "/Game/T_Hand", "picture_lay": "wrapped", "layout_to": [1.0, 0.5], "touch_c": 0.0,
+        "toucher": "can", "material": "Glass"}
+
+
+def test_clear_prints_returns_the_count(stub_server):
+    stub_server.result = {"removed": 2}
+    thermal = _client(stub_server).thermal
+    assert thermal.clear_prints() == 2
+    assert stub_server.last_request["method"] == "clear_thermal_prints"
+    assert stub_server.last_request["params"] == {}
+    thermal.clear_prints("Wall", print_id=4)
+    assert stub_server.last_request["params"] == {"actor": "Wall", "id": 4}
+
+
 def test_cold_start_levels_returns_the_count(stub_server):
     stub_server.result = {"levels_reseeded": 3}
     assert _client(stub_server).thermal.cold_start_levels() == 3

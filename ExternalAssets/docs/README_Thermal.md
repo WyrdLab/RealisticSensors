@@ -111,7 +111,7 @@ often.
 | `RS_Thermal=45.0,0.3` | Fixed 45°C + emissivity 0.3 |
 | `RS_Thermal=45.0,0.3,0.8` | Fixed 45°C + emissivity 0.3 + solar absorptivity 0.8 |
 | `RS_ThermalUse=Car,speed=40` | A car in use: its bonnet, grille, tyres, wheels and exhaust are warm (material mode; "An object in use" below). Works beside an `RS_Thermal=` tag |
-| `RS_Thermal=eps=0.9,skyview=1.0` | Named keys (any order, after any positional values): `temp`/`fixed`, `eps`, `alpha`, `tau` (`fast`\|`medium`\|`slow`), `offset`, `curv`, `noisescale`, `noiseamp`, `rho`, `cp`, `k`, `skyview` |
+| `RS_Thermal=eps=0.9,skyview=1.0` | Named keys (any order, after any positional values): `temp`/`fixed`, `eps`, `alpha`, `tau` (`fast`\|`medium`\|`slow`), `offset`, `curv`, `noisescale`, `noiseamp`, `rho`, `cp`, `k`, `thickness` (mm), `skyview`. `rho`, `cp`, `k` and `thickness` say how a print fades ("Prints" below) |
 
 `eps` and `alpha` are clamped to 0..1, named or bare, in both source modes: a negative one is 0. `RS_Thermal=45,-1,0.8`
 is therefore emissivity 0, not "the class's", which is what stencil mode took a negative bare value for until
@@ -332,6 +332,8 @@ the degrees at the spot's warmest point above the same surface unused. A spot th
 the shape of a picture that is missing, still loading, one too many or laid into an empty rectangle. A spot's name is written in lower case,
 here and in the answer of `set_thermal_use`, whatever its recipe has: a packaged game keeps no letter case of a name. An object with more than 24 drawn spots has their number and the
 largest rise instead of the list: `"spots": 240, "largest_rise_c": 10` (RS ADR-0062).
+An object that something touched has `"prints": {"count": 2, "largest_share": 0.77}`, beside the rest or, if it is not in use, alone (RS ADR-0063). The count is of the prints it
+holds whose picture, if they have one, is ready: whether the camera sees them is not looked at.
 
 ## Limitations
 
@@ -883,6 +885,76 @@ place (0.5, 0.5, 0.5), half size (0.5, 0.5, 0.5). Its spot has the shape Picture
 For a pipe of 14 cm that stands upright and a hand 20 cm wide and high, seen from the model's front: `Turn` so that the spot's Z points to
 the front and its Y down (roll 90, pitch 0, yaw -90), `HalfSize` X = 10 / 7 (half its width, by the pipe's radius), Y = half its height by half
 the pipe's length, Z = 1 (the radius itself).
+
+### Prints: the warmth a touch leaves behind
+
+Something warm or cold touches a surface and goes away; its print stays, blurs and fades (material mode, RS ADR-0063). You say what touched where, how
+warm it was and for how long. How strong the print is and how it fades is worked out from that and from the material that was touched, and it removes itself
+when nothing of it is left. From Python:
+
+```python
+# A hand on a wall that faces +X, five seconds long (the time and the 33 °C are what you get when you do not say them).
+rs.thermal.add_print("Wall", [0, 40, 130], [1, 0, 0], shape="picture", picture="/Game/Thermal/T_Hand",
+                     half_size_cm=[10, 10, 3], touch_c=33, touched_s=5)
+# {'id': 1, 'material': 'Drywall', 'material_from': "its mesh's only slot", 'first_share': 0.77, 'half_left_s': 4.0, ...}
+
+# Bare footprints toward +X, a second a step: the first is the oldest. A walker's right foot is on +Y.
+for i in range(8):
+    rs.thermal.add_print("Floor", [40 * i, 9 if i % 2 else -9, 0], [0, 0, 1], shape="picture",
+                         picture="/Game/Thermal/T_FootRight" if i % 2 else "/Game/Thermal/T_FootLeft",
+                         half_size_cm=[5.5, 13, 3], touch_c=30, touched_s=0.7, ago_s=7 - i)
+
+# A cold can stood on a table for a minute.
+rs.thermal.add_print("Table", [120, 30, 74], [0, 0, 1], shape="cylinder", half_size_cm=[3.3, 3.3, 3],
+                     toucher="can", touch_c=5, touched_s=60)
+```
+
+The RPC under it is `add_thermal_print`; in Blueprint and C++ it is `AddThermalPrint` of the thermal world subsystem, with a `Thermal Print` structure. `clear_prints()`
+(`clear_thermal_prints`) takes prints away: all, those of one actor, or the one with a number.
+
+A print moves the surface part of the way toward the temperature of what touched it. That part is its **share**. Five seconds of skin at 33 °C on a surface at 20 °C, as
+the calculation has it (the presets' values):
+
+| | share at first | reads | half of it left after | what it looks like |
+|---|---|---|---|---|
+| drywall (`Plaster`), 12.5 mm | 0.77 | 30.0 °C | 4 s | bright and sharp; a twelfth of it left after two minutes |
+| wood, 20 mm | 0.75 | 29.7 °C | 4 s | as drywall |
+| glass, 4 mm | 0.44 | 25.7 °C | 6 s | then slowly: a third of it is left after two minutes, the fingers run together |
+| concrete | 0.41 | 25.3 °C | 5 s | faint from the start |
+| steel sheet, 1 mm | 0.46 | 26.0 °C | 137 s | one warm patch within half a minute |
+
+| Setting (RPC and Python) | What it is | Without it |
+|---|---|---|
+| `position`, `normal` | the point that was touched, on the surface, and the way out of the surface there | needed |
+| `on` | a component, bone or socket of the actor from which the places count; the print rides on what was touched in any case | the world |
+| `shape` | `box`, `cylinder` (round), `ball`, `picture`, `strip` | `box` |
+| `half_size_cm` | half the size: to the right, down, and how far the surface may lie from the point. A strip reads the second as half its width | 8, 10, 5 |
+| `turn_deg` | clockwise, as seen by who looks at the surface. At 0 the upper edge is toward the world's up, on a floor toward +X | 0 |
+| `picture`, `picture_lay`, `layout_from`, `layout_to` | as a spot's picture ("An object in use" above): `flat`, `wrapped`, `by_texture`. Wrapped, the third half size is the pipe's radius | flat |
+| `to`, `between_s` | a strip's newer end, and how much later it was touched than the older one | |
+| `touch_c`, `touched_s`, `toucher` | how warm, how long, and `skin` or `can` (as much heat as the water in it) | 33, 5, `skin` |
+| `ago_s` | how long ago the touch ended | 0 |
+| `soft_edge` | the outer part over which it falls to nothing, a share of the smaller half size | 0.2 |
+| `material` | what was touched: a type of the thermal library or a preset | found, see below |
+| `first_share`, `half_left_s` | the first share and the time after which half is left, by hand in place of the calculated ones: a parked car's patch, say | calculated |
+
+- **The material** is found from the mesh's slot under the point, by the same tags, library and label as its other thermal values; the answer says how (`material_from`). A wall that only has a
+  segmentation label fades as that class's material. If nothing says what the slot is made of, the print fades as on concrete, with one Warning for each material. How thick the thing is counts too: `Thickness_mm` of the library's type, or
+  `RS_Thermal=Glass,thickness=10`. The presets' thicknesses are ordinary guesses.
+- **Where prints overlap** they are taken oldest first. Two hands on one place are warmer than one and never warmer than the hand; a can on a warm print makes it cold. A recipe's
+  warm spots come before every print.
+- **Everything runs on the thermal clock.** With the clock standing (rate 0), or with the thermal world subsystem's `bEnablePhysics` off, a print stays as it is until `advance_thermal_seconds`
+  moves the clock on.
+- **It shows on a surface with a fixed temperature too,** which the heat of an object in use does not.
+- **The first frame has it:** the call waits until a picture is loaded. In a packaged game the picture must have been cooked: put its folder into
+  `DirectoriesToAlwaysCook` unless a map uses it.
+- **Limits.** 240 prints an object (216 beside a car's warm spots), and 32 that reach one place: beyond that the faintest goes, and the log says so once. Where that is the new one, or where nothing
+  of a new one is left to see, the answer has `kept: false` and says why. No landscape. A touch of many minutes by something alive comes out too weak: set `first_share`. The hand itself does not
+  cool down. Not known: how hard something pressed, paint, sweat. Against the one study we compared with, the times are right within a factor of about 1.5.
+- **What prints cost** (one sensor of 1920 x 1080, a wall that fills the frame, on an RTX 4090): 240 hands scattered over it add 0.2 ms to a
+  capture on the graphics card at its full clock, roughly 0.5 to 0.9 ms while it idles at a low one, and 0.4 ms on the game thread. 24 cost next to nothing. Many large ones on one place are dear: 32 that
+  each fill the frame add 1.8 ms on the idling card.
+- **Each frame's metadata** says how many prints an object has and the largest share: `heat_from_use` ("Per-frame metadata" above).
 
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 

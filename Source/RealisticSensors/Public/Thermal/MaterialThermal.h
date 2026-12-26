@@ -48,8 +48,8 @@
  *
  * One material's thermal property bundle. Consumed by the per-class palette
  * (ADR-0010 auto-realism baseline), the material library's types, and per-actor
- * overrides (RS_Thermal= tags, slot overrides). It also carries Tier-2 fields
- * (density, specific heat, conductivity), which nothing reads yet.
+ * overrides (RS_Thermal= tags, slot overrides). Its Tier-2 fields (density,
+ * specific heat, conductivity, thickness) say how a print fades (RS ADR-0063).
  *
  * Defaults are "generic medium-mass painted surface" — ε=0.95, α=0.7, τ=Medium,
  * no T-offset, no micro-variation, Tier-2 physics = concrete-ish. A fresh entry
@@ -243,31 +243,38 @@ struct REALISTICSENSORS_API FMaterialThermal
     float AbsorptionDetail = 1.0f;
 
     // ========================================================================
-    // Tier-2 physics fields. Read by nothing yet: the component's Tier-2
+    // Tier-2 physics fields: what a touch leaves behind and how it fades (RS ADR-0063;
+    // RS::Thermal::Print::TouchedOf). No level reads them, and the component's Tier-2
     // resistance-network solve takes its own VolumetricHeatCapacity_J_per_m3K
     // (UThermalObjectComponent), not these. Presets and RS_Thermal= tags write them.
     // ========================================================================
 
     /** Bulk density (kg/m³). Concrete ≈ 2400, steel ≈ 7850, water = 1000,
-     *  wood ≈ 600, asphalt ≈ 2300, foam insulation ≈ 30. A placeholder: nothing reads it yet. */
+     *  wood ≈ 600, asphalt ≈ 2300, foam insulation ≈ 30. Read by prints. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Tier-2",
         meta = (ClampMin = "0.0"))
     float Density_kg_per_m3 = 2400.0f;
 
     /** Specific heat capacity (J/kg·K). Water = 4186 (highest of common
      *  materials), aluminum ≈ 900, concrete ≈ 800, steel ≈ 500, wood ≈ 1700.
-     *  A placeholder: nothing reads it yet. */
+     *  Read by prints. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Tier-2",
         meta = (ClampMin = "0.0"))
     float SpecificHeat_J_per_kgK = 800.0f;
 
     // Planned consumer: conduction-on-contact (a later/opt-in M3.10.x item).
     /** Thermal conductivity (W/m·K). Copper ≈ 400, aluminum ≈ 240, steel ≈ 50,
-     *  concrete ≈ 1.0, brick ≈ 0.7, wood ≈ 0.15, foam ≈ 0.04. A placeholder:
-     *  nothing reads it yet. */
+     *  concrete ≈ 1.0, brick ≈ 0.7, wood ≈ 0.15, foam ≈ 0.04. Read by prints. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Tier-2",
         meta = (ClampMin = "0.0"))
     float Conductivity_W_per_mK = 1.0f;
+
+    /** How thick a sheet, board or wall of it is, mm: a thin one takes a touch right through and gives it off from both faces.
+     *  Read by prints. A preset's is an ordinary guess and no measurement. 0: not said, as in an asset saved before this field was
+     *  there; a library's type then takes its preset's four values (RS::Thermal::Print::TouchedOf). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Tier-2",
+        meta = (ClampMin = "0.0"))
+    float Thickness_mm = 0.0f;
 
     // ========================================================================
     // The LEVEL-CONSUMED field set (surface-state contract sections 4/5)

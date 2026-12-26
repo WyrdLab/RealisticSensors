@@ -14,6 +14,8 @@ struct FEngineShowFlags;
 class UThermalObjectComponent;
 class UThermalUseComponent;
 class UThermalUseRecipes;
+struct FThermalPrint;
+struct FThermalPrintResult;
 struct FThermalUseRecipe;
 class UActorComponent;
 class UStaticMesh;
@@ -1154,6 +1156,25 @@ public:
      *  @return The registered use components, in registration order; an entry may be stale. */
     const TArray<TWeakObjectPtr<UThermalUseComponent>>& GetThermalUses() const { return ThermalUses; }
 
+    /** Leave a print: the warmth of something that touched an actor (RS ADR-0063). From now on the thermal picture shows it, in
+     *  material mode; it blurs and fades on the thermal clock as the material makes it, and goes by itself. A picture it has
+     *  the shape of is waited for here (RS::Thermal::Pictures::WaitFor).
+     *  @param Actor   What was touched.
+     *  @param Print   The touch.
+     *  @param Result  Its number, the material it was worked out for, its fade, and whether it is kept: one that is too faint to
+     *                 see is not. Where it was refused, what stood in the way.
+     *  @param Error   Why it was refused, in words; empty otherwise.
+     *  @return False when it was refused: something of it makes no sense, or there is nothing to touch. */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal")
+    bool AddThermalPrint(AActor* Actor, const FThermalPrint& Print, FThermalPrintResult& Result, FString& Error);
+
+    /** Take prints away.
+     *  @param Actor  Those of this actor; null: of every one.
+     *  @param Id     The one with this number; 0: all.
+     *  @return How many went. */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal")
+    int32 ClearThermalPrints(AActor* Actor = nullptr, int32 Id = 0);
+
     /** Where recipes for objects in use are kept (RS ADR-0062).
      *  @return The project's own asset (UseRecipes), where there is one, then the plugin's. */
     static TArray<FSoftObjectPath> UseRecipePaths();
@@ -2218,6 +2239,12 @@ protected:
 
     /** The world's objects in use (RS ADR-0061). */
     TArray<TWeakObjectPtr<UThermalUseComponent>> ThermalUses;
+    /** The number of the last print (AddThermalPrint). */
+    int32 LastPrintId = 0;
+    /** The materials a line has said no thermal type is known of. */
+    TSet<FString> PrintMaterialsAssumed;
+    /** Take away the components that were made for prints and hold none any more. */
+    void DropEmptyPrintHolders();
     /** Make, change or remove an actor's use component as its RS_ThermalUse= tag says.
      *  @param Actor  The actor.
      *  @return True when a good tag was read. */

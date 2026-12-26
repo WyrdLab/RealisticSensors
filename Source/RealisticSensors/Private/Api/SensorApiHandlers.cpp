@@ -214,6 +214,8 @@ namespace RsApiHandlers
         Sub.RegisterMethod(TEXT("thermal_cold_start_levels"), MakeThermalColdStartLevels(&Sub));
         Sub.RegisterMethod(TEXT("get_thermal_left_out"), MakeGetThermalLeftOut(&Sub));
         Sub.RegisterMethod(TEXT("set_thermal_use"), MakeSetThermalUse(&Sub));
+        Sub.RegisterMethod(TEXT("add_thermal_print"), MakeAddThermalPrint(&Sub));
+        Sub.RegisterMethod(TEXT("clear_thermal_prints"), MakeClearThermalPrints(&Sub));
         Sub.RegisterMethod(TEXT("get_cvar"), MakeGetCvar(&Sub));
         Sub.RegisterMethod(TEXT("set_cvar"), MakeSetCvar(&Sub));
         Sub.RegisterMethod(TEXT("set_context"), MakeSetContext(&Sub));

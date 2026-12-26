@@ -20,7 +20,7 @@
 // material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060).
 // Where the object's row names a heat line (the index picture's last column; an object in use, RS ADR-0061), T is raised
 // by the warmest of its spots at the pixel, RsThermalHeatFromUse; a spot's shape can be a picture, a tile of the picture
-// sheet (ThermalPictures.h).
+// sheet (ThermalPictures.h). Then the object's prints pull T toward what touched it, the oldest first (RS ADR-0063).
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -276,8 +276,43 @@ float RsThermalPicture(Texture2D PictureTex, int Tile, float2 UV, float Mip)
     return V;
 }
 
-// How much warmer an object in use is at a point than it would be unused, °C: the largest rise of its spots there, never
-// their sum. Layout and arithmetic: RS::Thermal::Use::PackHeatLines and HeatAt_C (ThermalUse.cpp); change them together.
+// The same for a print that heat has blurred: the texels around, mixed so smoothly (a quadratic B-spline) that a mip of a few
+// texels shows no squares. Its spread on each side of the picture is Wide texels over the square root of 3 (Print::Spread counts
+// with it): nine texels where Wide is 1, more along the shorter side of a picture that is not square.
+//   Reach  how far the texels are taken, half of it: 1.5 for a Wide of 1 (what a texel is wide itself is taken off)
+float RsThermalPictureSoftMip(Texture2D PictureTex, int Tile, float2 UV, int Mip, float2 Reach)
+{
+    const int Size = PictureTileTexels >> Mip;
+    const int2 Corner = int2(Tile % PictureTilesX, Tile / PictureTilesX) * Size;
+    const float2 At = UV * (float)Size - 0.5;
+    const int2 From = (int2)ceil(At - Reach), To = (int2)floor(At + Reach);
+    float V = 0.0, All = 0.0;
+    [loop] for (int y = From.y; y <= To.y; ++y)
+    {
+        [loop] for (int x = From.x; x <= To.x; ++x)
+        {
+            const float2 Off = abs(float2(x, y) - At) * 1.5 / Reach, Tail = max(1.5 - Off, 0.0), Top = max(0.5 - Off, 0.0);
+            const float2 W = Tail * Tail - 3.0 * Top * Top;
+            All += W.x * W.y;
+            V += W.x * W.y * PictureTex.Load(int3(Corner + clamp(int2(x, y), 0, Size - 1), Mip)).r;
+        }
+    }
+    return V / All;
+}
+
+float RsThermalPictureSoft(Texture2D PictureTex, int Tile, float2 UV, float Mip, float2 Wide)
+{
+    const float2 Reach = 1.5 * sqrt((4.0 * Wide * Wide - 1.0) / 3.0);
+    const int Lo = min((int)Mip, PictureMips - 1);
+    float V = RsThermalPictureSoftMip(PictureTex, Tile, UV, Lo, Reach);
+    [branch] if (Mip > (float)Lo) { V = lerp(V, RsThermalPictureSoftMip(PictureTex, Tile, UV, Lo + 1, Reach), Mip - (float)Lo); }
+    return V;
+}
+
+// What an object reads at a point with the heat of its use and its prints, °C: T_C, its own temperature, raised by the
+// largest rise of its spots there, never their sum; then pulled toward each print's toucher, the oldest print first:
+// T = T + share x (T_touch - T). Layout and arithmetic: RS::Thermal::Use::PackHeatLines and HeatAt_C (ThermalUse.cpp);
+// change them together.
 //   Line       the object's first heat line: its groups' balls, and the line of each group
 //   N          the mesh's normal, on the side that is seen
 //   PixelCm    how much of the surface the pixel covers across
@@ -287,6 +322,9 @@ static const int HeatColumn = 63;           // RS::Thermal::Branch::HeatColumn
 static const int MaxHeatSpots = 24;         // RS::Thermal::Use::MaxSpotsPerLine
 static const int MaxHeatGroups = 10;        // RS::Thermal::Use::MaxLinesPerObject
 static const int HeatGroupTexel = 97;       // RS::Thermal::Use::GroupTexel
+static const int HeatPrintTexel = 117;      // RS::Thermal::Use::PrintTexel
+static const float HeatPrintDepthEdge = 0.5;   // RS::Thermal::Use::PrintDepthEdge
+static const float HeatPrintLongest = 4.0;     // RS::Thermal::Use::PrintLongest
 static const int HeatShapeNumbers = 8;      // RS::Thermal::Use::ShapeNumbers
 static const float HeatPictureFacing = 0.3; // RS::Thermal::Use::PictureFacing
 static const float HeatWrapReach = 0.5;     // RS::Thermal::Use::WrapReach
@@ -299,8 +337,26 @@ float2 RsThermalLayoutCorner(float InOne)
     return float2(U, InOne - U * (HeatLayoutSteps + 1.0)) / HeatLayoutSteps;
 }
 
+float RsThermalSmooth(float t)
+{
+    t = saturate(t);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// How much of a print that is no picture is on the surface at a point of its shape: its share, less toward its edge and away
+// from its plane. PerCm: the lengths of its rows, so that a box's edge is as wide on every side; OldShare: its share at x = -1.
+float RsThermalPrintShare(float3 q, float3 PerCm, float4 Law, float OldShare)
+{
+    if (Law.z < 1.0) { return Law.x * RsThermalSmooth((1.0 - length(q)) / Law.y); }   // a ball
+    float Depth = RsThermalSmooth((1.0 - abs(q.z)) / HeatPrintDepthEdge);
+    if (Law.z >= 2.0) { return Law.x * RsThermalSmooth((1.0 - length(q.xy)) / Law.y) * Depth; }   // round
+    float X = RsThermalSmooth((1.0 - abs(q.x)) / min(Law.y * PerCm.x, 1.0));
+    float Y = RsThermalSmooth((1.0 - abs(q.y)) / min(Law.y * PerCm.y, 1.0));
+    return lerp(OldShare, Law.x, q.x * 0.5 + 0.5) * X * Y * Depth;
+}
+
 float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, float3 WorldPos, float3 N, float PixelCm, int Column,
-                           float2 MeshUV, float2 UVBeside, float2 UVBelow)
+                           float2 MeshUV, float2 UVBeside, float2 UVBelow, float T_C, bool bGiven)
 {
     float4 Head = ValuesTex.Load(int3(0, Line, 0));   // the number of spots, the point all positions count from
     float4 P = float4(WorldPos - Head.yzw, 1.0);
@@ -311,7 +367,14 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
         if (!(Ball.w > 0.0)) { break; }                                 // no more groups
         float3 Off = P.xyz - Ball.xyz;
         if (dot(Off, Off) > Ball.w * Ball.w) { continue; }
-        int L = (int)floor(ValuesTex.Load(int3(HeatGroupTexel + 2 * g + 1, Line, 0)).x + 0.5);
+        float2 Which = ValuesTex.Load(int3(HeatGroupTexel + 2 * g + 1, Line, 0)).xy;
+        int L = (int)floor(Which.x + 0.5);
+        const bool bPrints = Which.y > 0.5;
+        [branch] if (bPrints)                     // after the last group of spots
+        {
+            T_C += bGiven ? 0.0 : RiseC;
+            RiseC = 0.0;
+        }
         int Num = min((int)ValuesTex.Load(int3(0, L, 0)).x, MaxHeatSpots);
         [loop] for (int i = 0; i < Num; ++i)
         {
@@ -329,16 +392,24 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
             q.z = dot(RowZ, P);
             float d = length(q);                      // an ellipsoid
             float Share = 1.0;
+            float2 More = 0.0;                        // of a print: the toucher's temperature °C; blur cm or older share
+            [branch] if (bPrints)
+            {
+                float4 Pair = ValuesTex.Load(int3(HeatPrintTexel + i / 2, L, 0));
+                More = i % 2 == 0 ? Pair.xy : Pair.zw;
+            }
             [branch] if (Law.z >= 3.0)                // a picture; flat and wrapped only onto what faces it
             {
                 const int Number = (int)Law.z, Lay = Number % HeatShapeNumbers - 3;
                 float2 UV = q.xy * 0.5 + 0.5;
-                float Facing = 1.0, Texels;           // the pixel's width in the picture's texels
+                float Facing = 1.0, Texels;           // the pixel's width in the picture's texels, along its shorter side
+                float2 Sides = 1.0;                   // how closely the texels lie along each side, against each other
                 [branch] if (Lay == 0)                // thrown flat along z
                 {
                     d = abs(q.z);
                     Facing = dot(N, RowZ.xyz) / length(RowZ.xyz);
-                    Texels = PixelCm * (0.5 * (float)PictureTileTexels * max(length(RowX.xyz), length(RowY.xyz)));
+                    Sides = float2(length(RowX.xyz), length(RowY.xyz));
+                    Texels = PixelCm * (0.5 * (float)PictureTileTexels * max(Sides.x, Sides.y));
                 }
                 else if (Lay == 1)                    // round y: across and out in radii, and the arc at the radius it is meant for
                 {
@@ -350,7 +421,8 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
                     d = abs(Arc) < 1.0 ? abs(Radius - 1.0) / HeatWrapReach : 1.0;
                     Facing = dot(N, RowX.xyz / LenX * Across + RowZ.xyz / LenZ * Out) / Radius;
                     UV.x = Arc * 0.5 + 0.5;
-                    Texels = PixelCm * (0.5 * (float)PictureTileTexels * max(LenZ, length(RowY.xyz)));
+                    Sides = float2(LenZ, length(RowY.xyz));
+                    Texels = PixelCm * (0.5 * (float)PictureTileTexels * max(Sides.x, Sides.y));
                 }
                 else                                  // by the mesh's texture layout, inside the box
                 {
@@ -363,13 +435,35 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
                     const float Beside = length(UVBeside / Size), Below = length(UVBelow / Size);
                     Texels = (float)PictureTileTexels * min(max(Beside, Below), 4.0 * min(Beside, Below));
                 }
+                const float Wider = bPrints ? More.y / max(PixelCm, 0.001) : 0.0;   // the print's blur, in pixels
+                float2 Wide = 1.0;                    // ...and in texels of the mip that is read
+                if (Wider > 1.0)                      // the mip whose texel is as wide along the longer side
+                {
+                    const float Closest = max(Sides.x, Sides.y), Longer = max(min(Sides.x, Sides.y), Closest / HeatPrintLongest);
+                    Texels *= Wider * Longer / Closest;
+                    Wide = max(Sides / Longer, 1.0);
+                }
                 const float f = saturate(Facing / HeatPictureFacing);
                 Share = d < 1.0 ? f * f * (3.0 - 2.0 * f) : 0.0;
                 [branch] if (Share > 0.0)
                 {
-                    Share *= RsThermalPicture(PictureTex, Number / HeatShapeNumbers, UV,
-                                              clamp(log2(max(Texels, 1.0)), 0.0, (float)(PictureMips - 1)));
+                    const float Mip = clamp(log2(max(Texels, 1.0)), 0.0, (float)(PictureMips - 1));
+                    [branch] if (Wider > 1.0) { Share *= RsThermalPictureSoft(PictureTex, Number / HeatShapeNumbers, UV, Mip, Wide); }
+                    else { Share *= RsThermalPicture(PictureTex, Number / HeatShapeNumbers, UV, Mip); }
+                    if (bPrints)   // over the blur's width to nothing: what is blurred over the tile's edge would end in a line
+                    {
+                        const float2 Inside = min(UV, 1.0 - UV) / Wide;
+                        Share *= saturate(min(Inside.x, Inside.y) * (float)PictureTileTexels * exp2(-Mip));
+                    }
                 }
+            }
+            else if (bPrints)                         // the other shapes of a print; all but a ball only onto what faces them
+            {
+                const float3 PerCm = float3(length(RowX.xyz), length(RowY.xyz), length(RowZ.xyz));
+                float Weight = RsThermalPrintShare(q, PerCm, Law, More.y);
+                if (Law.z >= 1.0) { Weight *= RsThermalSmooth(dot(N, RowZ.xyz) / PerCm.z / HeatPictureFacing); }
+                T_C += Weight * (More.x - T_C);
+                continue;
             }
             else if (Law.z >= 2.0)                    // a cylinder along z, its bore left alone
             {
@@ -384,10 +478,12 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
             }
             else if (Law.z >= 1.0) { d = max(abs(q.x), max(abs(q.y), abs(q.z))); }   // a box
             float t = saturate((1.0 - d) / Law.y);
-            RiseC = max(RiseC, Law.x * (t * t * (3.0 - 2.0 * t)) * Share);
+            const float Much = Law.x * (t * t * (3.0 - 2.0 * t)) * Share;
+            if (bPrints) { T_C += Much * (More.x - T_C); }
+            else { RiseC = max(RiseC, Much); }
         }
     }
-    return RiseC;
+    return T_C + (bGiven ? 0.0 : RiseC);
 }
 
 //   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
@@ -466,8 +562,9 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
         if (bMemory) { PatternPerAlphaC = MemoryPerAlphaC; }
         T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y, PatternPerAlphaC);
     }
-    // Heat from use: not on a surface whose temperature is given (fixed, or a heat-pattern texture's).
-    [branch] if (Cell.y > 0 && V0.w < 0.5 && V3.x < 0.5)
+    // Heat from use. Its rises are not for a surface whose temperature is given (fixed, or a heat-pattern texture's): that
+    // is what it reads in use too. A print is: what touches it pulls it from there.
+    [branch] if (Cell.y > 0)
     {
         int HeatLine = (int)floor(IndexTex.Load(int3(HeatColumn, Cell.y, 0)).r + 0.5);
         [branch] if (HeatLine > 0)
@@ -475,8 +572,8 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
             // A pixel covers more of a surface that leans away from the camera, as a texture's own mips take it; held at four
             // times, or a picture seen along its wall would be a smear.
             float Leaning = max(abs(dot(N, ToCamera)), 0.25);
-            T_C += RsThermalHeatFromUse(ValuesTex, PictureTex, HeatLine, WorldPos, N, PixelCm / Leaning, Cell.x,
-                                         MeshUV, UVBeside, UVBelow);
+            T_C = RsThermalHeatFromUse(ValuesTex, PictureTex, HeatLine, WorldPos, N, PixelCm / Leaning, Cell.x,
+                                       MeshUV, UVBeside, UVBelow, T_C, V0.w >= 0.5 || V3.x >= 0.5);
         }
     }
 

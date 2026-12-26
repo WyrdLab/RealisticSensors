@@ -1,5 +1,6 @@
 #include "Control/ThermalUseComponent.h"
 
+#include "Algo/StableSort.h"
 #include "Components/ArrowComponent.h"
 #include "Components/MeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -148,6 +149,135 @@ int32 UThermalUseComponent::NumSpots()
     return EnsureStarted() ? Active().Num() : 0;
 }
 
+int32 UThermalUseComponent::NumLines()
+{
+    const int32 Spotted = NumSpots();
+    if (Prints.Num() == 0) { return LinesFor(Spotted); }
+    return FMath::Min((Spotted > 0 ? LinesFor(Spotted) : 0) + LinesFor(Prints.Num()), MaxLinesPerObject);
+}
+
+double UThermalUseComponent::FHeldPrint::ShareAt(const double Since_s) const
+{
+    // Set by hand: the calculated fade, its time stretched to the half-time given and its size to the first share.
+    const double Stretch = Is.HalfLeft_s > 0.0f ? Fade->HalfLeft_s() / Is.HalfLeft_s : 1.0;
+    const double Share = Fade->ShareAt(Since_s * Stretch);
+    return Is.FirstShare > 0.0f ? FMath::Min(Is.FirstShare * Share / Fade->ShareAt(0.0), 1.0) : Share;
+}
+
+FDrawnSpot UThermalUseComponent::FHeldPrint::Drawn() const
+{
+    const bool bStrip = Is.Shape == EThermalPrintShape::Strip;
+    const double Since_s = Age_s + (bStrip ? 0.5 * Is.Between_s : 0.0);   // a strip spreads as its middle has
+    FDrawnSpot Out;
+    Out.bPrint = true;
+    Out.World = Local * Ride.Transform();
+    switch (Is.Shape)
+    {
+    case EThermalPrintShape::Ball:     Out.Shape = EThermalUseShape::Ellipsoid; break;
+    case EThermalPrintShape::Cylinder: Out.Shape = EThermalUseShape::Cylinder; break;
+    case EThermalPrintShape::Picture:  Out.Shape = EThermalUseShape::Picture; break;
+    default:                           Out.Shape = EThermalUseShape::Box; break;
+    }
+    const RS::Thermal::Print::FSpread Spread = RS::Thermal::Print::Spread(Out.Shape, Is.PictureLay, HalfExtent_cm, Is.SoftEdge,
+        100.0 * FMath::Sqrt(2.0 * Diffusivity_m2_per_s * Since_s));
+    Out.HalfExtent_cm = Spread.HalfExtent_cm;
+    Out.SoftEdge = static_cast<float>(Spread.SoftEdge);
+    Out.Blur_cm = static_cast<float>(Spread.Blur_cm);
+    Out.Touch_C = Is.Touch_C;
+    Out.Share = static_cast<float>(ShareAt(Age_s) * Spread.Share);
+    Out.OldShare = bStrip ? static_cast<float>(ShareAt(Age_s + Is.Between_s) * Spread.Share) : Out.Share;
+    Out.Picture = Out.Shape == EThermalUseShape::Picture ? Picture.Get() : nullptr;
+    Out.Lay = Is.PictureLay;
+    Out.LayoutFrom = Is.LayoutFrom;
+    Out.LayoutTo = Is.LayoutTo;
+    return Out;
+}
+
+int32 UThermalUseComponent::RemovePrintsIf(TFunctionRef<bool(const FHeldPrint&)> Gone)
+{
+    const int32 Went = Prints.RemoveAll([&Gone](const FHeldPrint& P) { return Gone(P); });
+    if (Went > 0)
+    {
+        PrintPictures.Reset();
+        for (const FHeldPrint& P : Prints) { if (UTexture* const Picture = P.Picture.Get()) { PrintPictures.AddUnique(Picture); } }
+    }
+    return Went;
+}
+
+int32 UThermalUseComponent::RemovePrints(const int32 Id)
+{
+    return RemovePrintsIf([Id](const FHeldPrint& P) { return Id == 0 || P.Id == Id; });
+}
+
+bool UThermalUseComponent::AddPrint(const FThermalPrint& Print, const int32 Id, const USceneComponent& On, const FName Socket,
+                                    const FTransform& World, const FVector& HalfExtent_cm, const RS::Thermal::Print::FTouched& Touched, FString& WhyNot)
+{
+    FHeldPrint New;
+    New.Is = Print;
+    New.Is.Picture = nullptr;
+    New.Id = Id;
+    New.Picture = Print.Shape == EThermalPrintShape::Picture ? Print.Picture.Get() : nullptr;
+    New.Ride = FRide{ &On, Socket };
+    New.Local = NoScale(World) * New.Ride.Transform().Inverse();
+    New.HalfExtent_cm = HalfExtent_cm;
+    New.Age_s = FMath::Max(Print.Ago_s, 0.0f);
+    New.Diffusivity_m2_per_s = Touched.Diffusivity_m2_per_s();
+    New.Fade = RS::Thermal::Print::FFade::Shared(Touched, Print.Toucher, Print.Touched_s);
+    const float Share = New.Drawn().Share;
+    if (!(Share >= RS::Thermal::Print::GoneShare))
+    {
+        WhyNot = FString::Printf(TEXT("nothing of it is left to see: its share is %.2g, and below %g a print is gone"), Share, RS::Thermal::Print::GoneShare);
+        return false;
+    }
+
+    // Room for it among those that are asked for: the faintest of them go, unless it is itself one of the faintest.
+    TArray<int32> Going;
+    auto MakeRoom = [&](TFunctionRef<bool(const FHeldPrint&)> Asked, const int32 Most, TFunctionRef<FString(int32 Num)> Full)
+    {
+        TArray<TPair<float, int32>> Held;   // share and number
+        for (const FHeldPrint& P : Prints) { if (!Going.Contains(P.Id) && Asked(P)) { Held.Emplace(P.Drawn().Share, P.Id); } }
+        const int32 TooMany = Held.Num() + 1 - Most;
+        if (TooMany <= 0) { return true; }
+        Algo::StableSortBy(Held, &TPair<float, int32>::Key);
+        const bool bKept = Share >= Held[TooMany - 1].Key;
+        if (bKept) { for (int32 i = 0; i < TooMany; ++i) { Going.Add(Held[i].Value); } }
+        else { WhyNot = FString::Printf(TEXT("%s, and it is the faintest (its share is %.2g)"), *Full(Held.Num()), Share); }
+        if (!bSaidPrintGone)
+        {
+            bSaidPrintGone = true;
+            UE_LOG(LogRealisticSensors, Warning, TEXT("Print on '%s': %s; the faintest goes, which is %s (its share is %.3f). Said once for this object."),
+                *GetNameSafe(GetOwner()), *Full(Held.Num()), bKept ? TEXT("an older one") : TEXT("the new one"), bKept ? Held[0].Key : Share);
+        }
+        return bKept;
+    };
+    // Reaches the new one's middle on the surface, whichever way it lies: judged by its shape as it is drawn now.
+    const bool bWrapped = Print.Shape == EThermalPrintShape::Picture && Print.PictureLay == EThermalPictureLay::Wrapped;
+    const FVector Touch = bWrapped ? World.TransformPositionNoScale(FVector(0.0, 0.0, HalfExtent_cm.Z)) : World.GetLocation();
+    auto Reaches = [&Touch](const FHeldPrint& P)
+    {
+        const FDrawnSpot Drawn = P.Drawn();
+        const FVector At = NoScale(Drawn.World).InverseTransformPosition(Touch), &Half = Drawn.HalfExtent_cm;
+        if (Drawn.Shape == EThermalUseShape::Picture && Drawn.Lay == EThermalPictureLay::Wrapped)   // round Y, on the pipe
+        {
+            const double Radius = FVector2D(At.X, At.Z).Size() / Half.Z;
+            return FMath::Abs(At.Y) < Half.Y && FMath::Abs(Radius - 1.0) < WrapReach && FMath::Abs(FMath::Atan2(At.X, At.Z)) * Half.Z < Half.X;
+        }
+        return (At / Half).GetAbsMax() < 1.0;
+    };
+    const int32 Spotted = NumSpots();
+    if (!MakeRoom(Reaches, RS::Thermal::Print::MaxOnOnePlace, [](const int32 Num)
+            { return FString::Printf(TEXT("%d prints reach one place, and at most %d may"), Num + 1, RS::Thermal::Print::MaxOnOnePlace); })
+        || !MakeRoom([](const FHeldPrint&) { return true; }, MaxPrintsBeside(Spotted), [Spotted](const int32 Num)
+            { return FString::Printf(TEXT("it holds %d prints, the most it can beside its %d warm spots"), Num, Spotted); })) { return false; }
+    if (Going.Num() > 0) { RemovePrintsIf([&Going](const FHeldPrint& P) { return Going.Contains(P.Id); }); }
+
+    if (UTexture* const Picture = New.Picture.Get()) { PrintPictures.AddUnique(Picture); }
+    int32 Older = Prints.Num();   // behind every one that ended before it
+    while (Older > 0 && Prints[Older - 1].Age_s < New.Age_s) { --Older; }
+    Prints.Insert(MoveTemp(New), Older);
+    return true;
+}
+
 uint32 UThermalUseComponent::PartsKey() const
 {
     uint32 Key = 0;
@@ -289,14 +419,25 @@ bool UThermalUseComponent::FindRide(const FName Name, FRide& Out) const
         Out = FRide{ Owner->GetRootComponent(), NAME_None };
         return Out.Component.IsValid();
     }
-    TInlineComponentArray<USceneComponent*> Scene(Owner);
-    for (const USceneComponent* Component : Scene)
+    const USceneComponent* Component = nullptr;
+    FName Socket;
+    if (!FindPart(*Owner, Name, Component, Socket)) { return false; }
+    Out = FRide{ Component, Socket };
+    return true;
+}
+
+bool UThermalUseComponent::FindPart(const AActor& Actor, const FName Name, const USceneComponent*& OutComponent, FName& OutSocket)
+{
+    TInlineComponentArray<USceneComponent*> Scene(&Actor);
+    for (const bool bSockets : { false, true })
     {
-        if (Component->GetFName() == Name) { Out = FRide{ Component, NAME_None }; return true; }
-    }
-    for (const USceneComponent* Component : Scene)
-    {
-        if (Component->DoesSocketExist(Name)) { Out = FRide{ Component, Name }; return true; }
+        for (const USceneComponent* Component : Scene)
+        {
+            if (bSockets ? !Component->DoesSocketExist(Name) : Component->GetFName() != Name) { continue; }
+            OutComponent = Component;
+            OutSocket = bSockets ? Name : NAME_None;
+            return true;
+        }
     }
     return false;
 }
@@ -366,6 +507,11 @@ TArray<FThermalUseReading> UThermalUseComponent::GetSpotRises()
 
 void UThermalUseComponent::Advance(const double Dt_s)
 {
+    if (Prints.Num() > 0 && Dt_s > 0.0 && FMath::IsFinite(Dt_s))
+    {
+        for (FHeldPrint& P : Prints) { P.Age_s += Dt_s; }
+        RemovePrintsIf([](const FHeldPrint& P) { return !P.Ride.Component.IsValid() || P.Drawn().Share < RS::Thermal::Print::GoneShare; });
+    }
     if (!EnsureStarted()) { return; }
     const TConstArrayView<FThermalUseSpot> Now = Active();
     const FDrive State = Drive();
@@ -417,6 +563,7 @@ bool UThermalUseComponent::ApplyTag(const FUseTag& Tag, const FString& Text)
 
 void UThermalUseComponent::AddPictures(TArray<UTexture*>& Out)
 {
+    for (const TObjectPtr<UTexture>& Picture : PrintPictures) { if (Picture) { Out.AddUnique(Picture); } }
     if (!EnsureStarted()) { return; }
     for (const FThermalUseSpot& Spot : Active())
     {
@@ -427,9 +574,8 @@ void UThermalUseComponent::AddPictures(TArray<UTexture*>& Out)
 TArray<FDrawnSpot> UThermalUseComponent::DrawnSpots(TFunctionRef<int32(FName)> ColumnOf)
 {
     TArray<FDrawnSpot> Out;
-    if (!EnsureStarted()) { return Out; }
-    const TConstArrayView<FThermalUseSpot> Now = Active();
-    Out.Reserve(Now.Num());
+    const TConstArrayView<FThermalUseSpot> Now = EnsureStarted() ? Active() : TConstArrayView<FThermalUseSpot>();
+    Out.Reserve(Now.Num() + Prints.Num());
     for (int32 i = 0; i < Now.Num(); ++i)
     {
         const FThermalUseSpot& Spot = Now[i];
@@ -448,5 +594,6 @@ TArray<FDrawnSpot> UThermalUseComponent::DrawnSpots(TFunctionRef<int32(FName)> C
         Drawn.LayoutFrom = Spot.LayoutFrom;
         Drawn.LayoutTo = Spot.LayoutTo;
     }
+    for (const FHeldPrint& P : Prints) { if (P.Ride.IsThere()) { Out.Add(P.Drawn()); } }
     return Out;
 }

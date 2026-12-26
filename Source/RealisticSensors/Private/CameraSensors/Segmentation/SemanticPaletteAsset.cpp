@@ -118,7 +118,7 @@ static void BuildDistributedColors(int32 Count, TArray<FColor>& OutColors)
 // τ-preset, BulkTempOffset_C, micro-variation, and Tier-2 physics are assigned
 // per-preset where there's a physically meaningful default — otherwise left at
 // the struct's generic defaults (Medium τ, no offset, no micro-variation,
-// concrete-like Tier-2 phys). Tier-2 phys is mostly placeholder for now; task
+// concrete-like Tier-2 phys). Prints read Tier-2 phys (RS ADR-0063); task
 // #76 will refine.
 // ADR-0033 — WHICH PRESETS CARRY A FORCE-RESTORE GROUND TERM (`GroundThermalInertia_tiu`).
 //
@@ -177,35 +177,31 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
 {
     FMaterialThermal Out;
 
-    // Tier-2 phys reference values (kg/m³, J/kg·K, W/m·K):
-    //   Skin     ~1050 / 3500 / 0.30   (live tissue)
-    //   Wood     ~600  / 1700 / 0.15
-    //   Asphalt  ~2300 / 920  / 0.75
-    //   Concrete ~2400 / 880  / 1.40
-    //   Brick    ~2000 / 840  / 0.70
-    //   Glass    ~2500 / 840  / 1.05
-    //   Plastic  ~1200 / 1700 / 0.20
-    //   Water    ~1000 / 4186 / 0.60
-    //   Ice      ~917  / 2100 / 2.20
-    //   Steel    ~7850 / 500  / 50.0
-    //   Aluminum ~2700 / 900  / 240.0
-    //   Copper   ~8960 / 385  / 401.0
-    //   Iron     ~7200 / 450  / 80.0
+    // Density, specific heat, conductivity and thickness: how the print of a touch fades (RS ADR-0063). The first three are
+    // ordinary handbook values. NOTE: every thickness is a guess at a common sheet, board, wall or layer of the material, with no
+    // source; a library that knows its scene says its own.
+    auto Body = [&Out](float Density_kg_per_m3, float SpecificHeat_J_per_kgK, float Conductivity_W_per_mK, float Thickness_mm)
+    {
+        Out.Density_kg_per_m3 = Density_kg_per_m3;
+        Out.SpecificHeat_J_per_kgK = SpecificHeat_J_per_kgK;
+        Out.Conductivity_W_per_mK = Conductivity_W_per_mK;
+        Out.Thickness_mm = Thickness_mm;
+    };
 
     switch (Preset)
     {
         case EThermalMaterialPreset::Blackbody:
             Out.Emissivity = 1.00f; Out.SolarAbsorptivity = 1.00f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Body(2700.0f, 900.0f, 200.0f, 5.0f);   // a calibration plate: blackened aluminium
             break;
 
         case EThermalMaterialPreset::Skin:
             Out.Emissivity = 0.98f; Out.SolarAbsorptivity = 0.00f;
             Out.bFixedTemperature = true;  Out.FixedTemperature_C = 37.0f;
             Out.ThermalInertia = EThermalInertia::Fast;
-            Out.Density_kg_per_m3 = 1050.0f; Out.SpecificHeat_J_per_kgK = 3500.0f;
-            Out.Conductivity_W_per_mK = 0.30f;
             Out.AbsorptionDetail = 0.0f;   // its colour misleads: skin reflects much of the near-infrared (ADR-0058)
+            Body(1050.0f, 3500.0f, 0.30f, 50.0f);   // a limb
             break;
 
         case EThermalMaterialPreset::Vegetation:
@@ -267,6 +263,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // Leafy/clumpy → high noise + moderate curvature (ADR-0010 M2/M3).
             Out.CurvatureGain = 0.5f; Out.NoiseScale = 0.04f; Out.NoiseAmplitude_C = 1.5f;
             Out.AbsorptionDetail = 0.0f;   // its colour misleads: a dark green leaf is bright in near-infrared (ADR-0058)
+            Body(800.0f, 3600.0f, 0.40f, 0.3f);   // one leaf
             break;
 
         case EThermalMaterialPreset::Water:
@@ -279,9 +276,8 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // stays as the honest placeholder until water gets a model of its own.
             Out.Emissivity = 0.96f; Out.SolarAbsorptivity = 0.06f;
             Out.ThermalInertia = EThermalInertia::Slow;
-            Out.Density_kg_per_m3 = 1000.0f; Out.SpecificHeat_J_per_kgK = 4186.0f;
-            Out.Conductivity_W_per_mK = 0.60f;
             Out.AbsorptionDetail = 0.0f;   // what is seen in it is its bed or a reflection, not its surface (ADR-0058)
+            Body(1000.0f, 4186.0f, 0.60f, 1000.0f);   // still water; one that stirs forgets a touch at once
             break;
 
         case EThermalMaterialPreset::Ice:
@@ -293,8 +289,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // orders out of place on the other two. Content that knows which it has authors it.
             Out.Emissivity = 0.97f; Out.SolarAbsorptivity = 0.20f;
             Out.ThermalInertia = EThermalInertia::Slow;
-            Out.Density_kg_per_m3 = 917.0f; Out.SpecificHeat_J_per_kgK = 2100.0f;
-            Out.Conductivity_W_per_mK = 2.20f;
+            Body(917.0f, 2100.0f, 2.20f, 100.0f);   // ice, not snow
             break;
 
         case EThermalMaterialPreset::Soil:
@@ -310,6 +305,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1000.0f;
             // Rough, granular → high curvature + noise.
             Out.CurvatureGain = 1.0f; Out.NoiseScale = 0.02f; Out.NoiseAmplitude_C = 2.0f;
+            Body(1600.0f, 1200.0f, 0.52f, 1000.0f);   // sqrt(k rho c) = 1000, the inertia above
             break;
 
         case EThermalMaterialPreset::Stone:
@@ -318,9 +314,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // densest natural row in the table. A boulder, an outcrop or a cliff face is many
             // damping depths of the same rock, so this is the one preset for which the
             // half-space form is not a stretch at all (ADR-0033 decision 2's threshold).
-            // Tier-2 ρ / c / k are Oke's own row (c = C/ρ = 840 J/kg·K), not placeholders.
-            Out.Density_kg_per_m3 = 2680.0f; Out.SpecificHeat_J_per_kgK = 840.0f;
-            Out.Conductivity_W_per_mK = 2.19f;
+            // ρ / c / k below are Oke's own row (c = C/ρ = 840 J/kg·K).
             Out.GroundThermalInertia_tiu = 2220.0f;
             // NOTE: ε, α, the inertia preset and the micro-variation are COPIED from `Concrete`
             // (cast aggregate — the nearest rock-like preset the table already had), not cited.
@@ -332,13 +326,12 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.Emissivity = 0.91f; Out.SolarAbsorptivity = 0.60f;
             Out.ThermalInertia = EThermalInertia::Slow;
             Out.CurvatureGain = 0.3f; Out.NoiseScale = 0.01f; Out.NoiseAmplitude_C = 0.3f;
+            Body(2680.0f, 840.0f, 2.19f, 200.0f);
             break;
 
         case EThermalMaterialPreset::Asphalt:
             Out.Emissivity = 0.93f; Out.SolarAbsorptivity = 0.85f;
             Out.ThermalInertia = EThermalInertia::Slow;
-            Out.Density_kg_per_m3 = 2300.0f; Out.SpecificHeat_J_per_kgK = 920.0f;
-            Out.Conductivity_W_per_mK = 0.75f;
             // ADR-0033. Ref: Oke (1987) Table 7.4 via research note §5 — asphalt P = 1205 tiu
             // (ρ 2110, k 0.75, C 1.94 MJ m⁻³K⁻¹), damping depth 0.102 m.
             // DEBT(physics): a road is the ADR's own named error case. Real asphalt is a
@@ -351,13 +344,12 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1205.0f;
             // Mostly smooth, slight aggregate texture.
             Out.CurvatureGain = 0.2f; Out.NoiseScale = 0.005f; Out.NoiseAmplitude_C = 0.4f;
+            Body(2300.0f, 920.0f, 0.75f, 100.0f);
             break;
 
         case EThermalMaterialPreset::Concrete:
             Out.Emissivity = 0.91f; Out.SolarAbsorptivity = 0.60f;
             Out.ThermalInertia = EThermalInertia::Slow;
-            Out.Density_kg_per_m3 = 2400.0f; Out.SpecificHeat_J_per_kgK = 880.0f;
-            Out.Conductivity_W_per_mK = 1.40f;
             // ADR-0033. Ref: Oke (1987) Table 7.4 via research note §5 — DENSE concrete
             // P = 1785 tiu (ρ 2400, k 1.51, C 2.11), damping depth 0.141 m. Dense and not
             // aerated: the same table's aerated row is P = 150, a factor of twelve down, and
@@ -372,13 +364,12 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1785.0f;
             // Smooth surface, mild form-line variation.
             Out.CurvatureGain = 0.3f; Out.NoiseScale = 0.01f; Out.NoiseAmplitude_C = 0.3f;
+            Body(2400.0f, 880.0f, 1.40f, 100.0f);
             break;
 
         case EThermalMaterialPreset::Brick:
             Out.Emissivity = 0.93f; Out.SolarAbsorptivity = 0.70f;
             Out.ThermalInertia = EThermalInertia::Slow;
-            Out.Density_kg_per_m3 = 2000.0f; Out.SpecificHeat_J_per_kgK = 840.0f;
-            Out.Conductivity_W_per_mK = 0.70f;
             // ADR-0033. Ref: Oke (1987) Table 7.4 via research note §5 — brick (av.)
             // P = 1065 tiu (ρ 1830, k 0.83, C 1.37), damping depth 0.130 m, i.e. a real
             // one-brick wall is about one damping depth thick. Same conditioned-interior and
@@ -387,6 +378,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1065.0f;
             // Mortar grooves → high curvature.
             Out.CurvatureGain = 1.5f; Out.NoiseScale = 0.03f; Out.NoiseAmplitude_C = 0.8f;
+            Body(2000.0f, 840.0f, 0.70f, 100.0f);
             break;
 
         case EThermalMaterialPreset::Plaster:
@@ -396,13 +388,12 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // its skin. Oke's tables carry no plaster row either, so there is nothing to cite.
             Out.Emissivity = 0.91f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Body(750.0f, 1000.0f, 0.17f, 12.5f);   // plasterboard
             break;
 
         case EThermalMaterialPreset::Wood:
             Out.Emissivity = 0.90f; Out.SolarAbsorptivity = 0.60f;
             Out.ThermalInertia = EThermalInertia::Medium;
-            Out.Density_kg_per_m3 = 600.0f; Out.SpecificHeat_J_per_kgK = 1700.0f;
-            Out.Conductivity_W_per_mK = 0.15f;
             // ADR-0033: 0, and this is the one genuinely split case. A TRUNK is massive —
             // P = sqrt(k·ρ·c) from this preset's own Tier-2 row is sqrt(0.15·600·1700) ≈ 390
             // tiu, low but not nothing, and a metre of oak is several damping depths — while a
@@ -413,83 +404,80 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // trunk's defect really is inertia, and this is where that defect would be paid.)
             // Grain texture → fine noise.
             Out.CurvatureGain = 0.4f; Out.NoiseScale = 0.05f; Out.NoiseAmplitude_C = 1.0f;
+            Body(600.0f, 1700.0f, 0.15f, 20.0f);
             break;
 
         case EThermalMaterialPreset::Glass:
             Out.Emissivity = 0.90f; Out.SolarAbsorptivity = 0.15f;
             Out.ThermalInertia = EThermalInertia::Medium;
-            Out.Density_kg_per_m3 = 2500.0f; Out.SpecificHeat_J_per_kgK = 840.0f;
-            Out.Conductivity_W_per_mK = 1.05f;
             Out.AbsorptionDetail = 0.0f;   // what is seen through it is not its surface (ADR-0058)
+            Body(2500.0f, 840.0f, 1.05f, 4.0f);
             break;
 
         case EThermalMaterialPreset::Plastic:
             Out.Emissivity = 0.92f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Fast;
-            Out.Density_kg_per_m3 = 1200.0f; Out.SpecificHeat_J_per_kgK = 1700.0f;
-            Out.Conductivity_W_per_mK = 0.20f;
+            Body(1200.0f, 1700.0f, 0.20f, 3.0f);
             break;
 
         case EThermalMaterialPreset::Rubber:
             Out.Emissivity = 0.95f; Out.SolarAbsorptivity = 0.90f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Body(1150.0f, 1900.0f, 0.20f, 10.0f);
             break;
 
         case EThermalMaterialPreset::Fabric:
             Out.Emissivity = 0.90f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Body(300.0f, 1300.0f, 0.06f, 1.0f);
             break;
 
         case EThermalMaterialPreset::PaintBlack:
             Out.Emissivity = 0.95f; Out.SolarAbsorptivity = 0.90f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Body(750.0f, 1000.0f, 0.17f, 12.5f);   // what lies under the paint counts, and is not known: a wall board
             break;
 
         case EThermalMaterialPreset::PaintWhite:
             Out.Emissivity = 0.92f; Out.SolarAbsorptivity = 0.20f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Body(750.0f, 1000.0f, 0.17f, 12.5f);   // what lies under the paint counts, and is not known: a wall board
             break;
 
         case EThermalMaterialPreset::AluminumPolished:
             Out.Emissivity = 0.05f; Out.SolarAbsorptivity = 0.15f;
             Out.ThermalInertia = EThermalInertia::Fast;
-            Out.Density_kg_per_m3 = 2700.0f; Out.SpecificHeat_J_per_kgK = 900.0f;
-            Out.Conductivity_W_per_mK = 240.0f;
+            Body(2700.0f, 900.0f, 240.0f, 2.0f);
             break;
 
         case EThermalMaterialPreset::AluminumOxidized:
             Out.Emissivity = 0.25f; Out.SolarAbsorptivity = 0.40f;
             Out.ThermalInertia = EThermalInertia::Fast;
-            Out.Density_kg_per_m3 = 2700.0f; Out.SpecificHeat_J_per_kgK = 900.0f;
-            Out.Conductivity_W_per_mK = 240.0f;
+            Body(2700.0f, 900.0f, 240.0f, 2.0f);
             break;
 
         case EThermalMaterialPreset::SteelPolished:
             Out.Emissivity = 0.10f; Out.SolarAbsorptivity = 0.40f;
             Out.ThermalInertia = EThermalInertia::Medium;
-            Out.Density_kg_per_m3 = 7850.0f; Out.SpecificHeat_J_per_kgK = 500.0f;
-            Out.Conductivity_W_per_mK = 50.0f;
+            Body(7850.0f, 500.0f, 50.0f, 1.0f);   // plain steel; stainless conducts a third of it
             break;
 
         case EThermalMaterialPreset::SteelOxidized:
             Out.Emissivity = 0.80f; Out.SolarAbsorptivity = 0.70f;
             Out.ThermalInertia = EThermalInertia::Medium;
-            Out.Density_kg_per_m3 = 7850.0f; Out.SpecificHeat_J_per_kgK = 500.0f;
-            Out.Conductivity_W_per_mK = 50.0f;
+            Body(7850.0f, 500.0f, 50.0f, 1.0f);
             break;
 
         case EThermalMaterialPreset::CopperPolished:
             Out.Emissivity = 0.03f; Out.SolarAbsorptivity = 0.25f;
             Out.ThermalInertia = EThermalInertia::Fast;
-            Out.Density_kg_per_m3 = 8960.0f; Out.SpecificHeat_J_per_kgK = 385.0f;
-            Out.Conductivity_W_per_mK = 401.0f;
+            Body(8960.0f, 385.0f, 401.0f, 1.0f);
             break;
 
         case EThermalMaterialPreset::IronCast:
             Out.Emissivity = 0.65f; Out.SolarAbsorptivity = 0.70f;
             Out.ThermalInertia = EThermalInertia::Medium;
-            Out.Density_kg_per_m3 = 7200.0f; Out.SpecificHeat_J_per_kgK = 450.0f;
-            Out.Conductivity_W_per_mK = 80.0f;
+            Body(7200.0f, 450.0f, 50.0f, 10.0f);   // cast iron; pure iron conducts 80
             break;
 
         case EThermalMaterialPreset::SkyLWIR:
@@ -501,7 +489,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
         default:
             // Generic "I didn't pick a preset" — Out is already struct defaults
             // (ε=0.95, α=0.7, τ=Medium, no offset, no micro-variation,
-            // concrete-like Tier-2 phys).
+            // concrete-like Tier-2 phys, no thickness).
             Out.SolarAbsorptivity = 0.50f;  // legacy palette default differed from struct default (0.7) — preserve old behavior
             break;
     }

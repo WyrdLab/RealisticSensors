@@ -965,6 +965,9 @@ struct FThermalUseRecord
     int32 NumSpots = 0;
     /** The largest rise of any of them, °C. */
     float Warmest_C = 0.0f;
+    /** Its prints that are drawn, and the largest share of any of them (RS ADR-0063). */
+    int32 NumPrints = 0;
+    float LargestShare = 0.0f;
 };
 
 /** Everything a thermal frame's computing and metadata read of the sensor and of the world, copied at the frame's CAPTURE
@@ -1848,13 +1851,14 @@ protected:
     static float SharedSetPatternMean(const UThermalWorldSubsystem* ThermalSubsys, const FThermalLevelKey& Key,
                                       bool bSunSource);
 
+public:
     /** Parse an RS_Thermal= override value as a sparse patch onto `InOut`
      *  (ADR-0010 per-instance override). Function-call grammar:
      *    [Preset] [, positional… | , key=value…]
      *    positional order: temp, eps, alpha, tau, offset, curv, noisescale, noiseamp
      *    leading bare number → fixed temp (legacy); leading preset name → base stamp;
      *    first key=value switches to named mode. tau accepts fast|medium|slow.
-     *    named only: fixed, rho, cp, k, and skyview (FMaterialThermal::SkyViewFactor, 0..1
+     *    named only: fixed, rho, cp, k, thickness (mm; the four a print reads) and skyview (FMaterialThermal::SkyViewFactor, 0..1
      *    clamped — the sky-view factor of the actor's own level; without it the base's
      *    value stands, 0.5 unless a preset or palette says otherwise).
      *  `skyview` is NOT `svf`: `svf=` is a key of the component tags (RS_ThermalDynamic= /
@@ -1870,12 +1874,19 @@ protected:
      *  DiagnosticsActor (the bind path) is an Error naming the tag value, the actor and the
      *  token, once per actor and tag value. It used to be read as 0, which for `temp` pinned
      *  the actor at 0 degC.
+     *
+     *  @param Value             The tag's value.
+     *  @param InOut             The values the tag starts from; gets what the tag says.
+     *  @param OutSet            Which of them the tag set.
+     *  @param DiagnosticsActor  Whose tag it is, for the Errors; null: none is written.
+     *  @return Whether the tag set anything.
      */
     bool ParseMaterialThermalOverride(const FString& Value,
                                       FMaterialThermal& InOut,
                                       FThermalOverrideSetFlags& OutSet,
                                       const AActor* DiagnosticsActor = nullptr) const;
 
+protected:
     /** One Warning per actor and tag value: its `skyview=` has no effect, Why, and which key
      *  applies instead. */
     static void WarnOnceSkyViewInert(const AActor* Actor, const FString& TagValue, const TCHAR* Why);
@@ -2373,6 +2384,9 @@ private:
         /** Its picture spots that this capture leaves out, having no tile (PlaceBranchPictures): their places in the
          *  component's list, in rising order. */
         TArray<int32> LeftOut;
+        /** The prints this capture draws, and the largest share of any (RS ADR-0063). */
+        int32 NumPrints = 0;
+        float LargestShare = 0.0f;
     };
     TArray<FBranchHeatSlot> BranchHeatSlots;
     /** Give each object in use of the world a slot and the heat lines its spots need, while there are lines (the nearest
@@ -2381,8 +2395,8 @@ private:
      *  @param World  The sensor's world. */
     void UpdateBranchHeatSlots(UWorld& World);
     /** What this capture's picture draws warm, for its metadata; in stencil mode nothing, and every slot is given up.
-     *  @param Out  Gets one record for each object that holds a slot and has a spot that is drawn: on its part, and with a
-     *              tile where it is a picture. */
+     *  @param Out  Gets one record for each object that holds a slot and has a spot or a print that is drawn: on its part, and
+     *              with a tile where it is a picture. */
     void RecordHeatFromUse(TArray<FThermalUseRecord>& Out);
     /** The pictures of the world's warm spots, built, streamed in and on the card before a recording's first frame is drawn
      *  (RS ADR-0062); a Warning names those that are not in time. Material mode only. */
@@ -2616,6 +2630,10 @@ private:
     bool ApplyThermalOverrideToActor(AActor* Actor);
     void ReleaseActorAllocations(AActor* Actor);
 
-    // Preset name lookup for RS_Thermal= tag parsing
+public:
+    /** A preset by its name, as an RS_Thermal= tag and a print's Material write it.
+     *  @param Name       The name; upper and lower case are the same.
+     *  @param OutPreset  Gets the preset; written only on success.
+     *  @return False when no preset has that name. */
     static bool TryParsePresetName(const FString& Name, EThermalMaterialPreset& OutPreset);
 };

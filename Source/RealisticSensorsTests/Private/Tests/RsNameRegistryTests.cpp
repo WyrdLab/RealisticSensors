@@ -3303,7 +3303,7 @@ bool FRsNamesGuardTagReadersTest::RunTest(const FString& Parameters)
         { TEXT("FRsNameRegistry::NameForLookup"),                 1 }, // the export-name rule, the one place a name to write is read
         { TEXT("RS::Thermal::MakeActorKeyName"),                  1 }, // the thermal level key, unsanitized, outside the registry by S1
         { TEXT("FActorFilters::Matches"),                         1 }, // find_actors' rs_name filter: a lookup, not data (S1)
-        { TEXT("FindActorByEitherName"),                          1 }, // get_thermal_inputs' and set_thermal_use's actor lookup: a lookup, not data (S1)
+        { TEXT("FindActorByEitherName"),                          1 }, // get_thermal_inputs', set_thermal_use's and the thermal prints' actor lookup: a lookup, not data (S1)
         { TEXT("MakeGetThermalInputs"),                           1 }, // get_thermal_inputs' rs_name reply: a reply, not data (S1)
         { TEXT("FindWireTarget"),                                 1 }, // a wired spawnable's binding finds its actor by RS_Name: a lookup
     };

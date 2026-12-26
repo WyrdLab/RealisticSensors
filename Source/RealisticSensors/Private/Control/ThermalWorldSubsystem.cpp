@@ -783,6 +783,7 @@ void UThermalWorldSubsystem::AdvanceThermalUses(const double Dt_s)
     {
         if (Use.IsValid()) { Use->Advance(Dt_s); }
     }
+    DropEmptyPrintHolders();
 }
 
 TArray<FSoftObjectPath> UThermalWorldSubsystem::UseRecipePaths()
@@ -858,12 +859,23 @@ bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
             Component->RegisterComponent();
             Actor.AddInstanceComponent(Component);
         }
+        if (Component->bMadeForPrints)   // the tag's from now on
+        {
+            Component->bMadeForPrints = false;
+            Component->bMadeByTag = true;
+        }
         Component->ApplyTag(Parsed, Text);
         return true;
     }
     if (!bHasTag && Component)
     {
-        if (Component->bMadeByTag) { Component->DestroyComponent(); }
+        if (Component->bMadeByTag && Component->NumPrints() == 0) { Component->DestroyComponent(); }
+        else if (Component->bMadeByTag)   // the prints stay
+        {
+            Component->ApplyTag(FUseTag(), FString());
+            Component->bMadeByTag = false;
+            Component->bMadeForPrints = true;
+        }
         else { Component->AppliedTag.Reset(); }   // made by hand: it stays, and the same tag put back is read again
     }
     return false;
@@ -946,7 +958,8 @@ bool UThermalWorldSubsystem::ReadThermalTags(AActor& ActorRef, const bool bOnlyN
 {
     AActor* const Actor = &ActorRef;
     // What bOnlyNew leaves alone.
-    const bool bKeepUse      = bOnlyNew && Actor->FindComponentByClass<UThermalUseComponent>() != nullptr;
+    const UThermalUseComponent* const Use = Actor->FindComponentByClass<UThermalUseComponent>();
+    const bool bKeepUse      = bOnlyNew && Use && !Use->bMadeForPrints;
     const bool bKeepObject   = bOnlyNew && FindExistingComponent(Actor) != nullptr;
     const bool bKeepOccluder = bOnlyNew && Actor->FindComponentByClass<UThermalOccluderComponent>() != nullptr;
 

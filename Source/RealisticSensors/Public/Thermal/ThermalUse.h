@@ -14,6 +14,10 @@
 //
 // A line holds 24 spots. An object with more has several lines, each a GROUP of spots that lie close together; its first
 // line also holds a ball around each group, and a pixel reads only the groups whose ball reaches it.
+//
+// A PRINT (ThermalPrint.h, RS ADR-0063) lies in the same lines: a shape that pulls the surface toward the temperature of what
+// touched it. The prints of an object are groups of their own after its spots', put together such that any two that reach one
+// another are drawn in the order of their age.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -175,7 +179,14 @@ namespace RS::Thermal::Use
     inline constexpr int32 SpotTexels = 4;
     /** The first texel of an object's groups, in its first line after the spots; two texels a group. */
     inline constexpr int32 GroupTexel = 1 + MaxSpotsPerLine * SpotTexels;
-    static_assert(GroupTexel + 2 * MaxLinesPerObject <= Branch::LineTexels, "the spots and the groups fit a line of the values picture");
+    /** The first of a line's texels for what a print has more than a spot, after the groups; two prints a texel. */
+    inline constexpr int32 PrintTexel = GroupTexel + 2 * MaxLinesPerObject;
+    static_assert(PrintTexel + MaxSpotsPerLine / 2 <= Branch::LineTexels, "the spots, the groups and the prints fit a line of the values picture");
+    /** The outer part of a print's reach along its normal over which it fades out, as a share of that reach. */
+    inline constexpr float PrintDepthEdge = 0.5f;
+    /** A blurred print's picture is blurred alike both ways up to this many times as long as it is wide; a longer one is blurred
+     *  too much along its length. The filter takes more texels the longer it is (RsThermalPictureSoft). */
+    inline constexpr float PrintLongest = 4.0f;
     /** Added to a group's ball, cm: more than the rounding of a world position in floats. */
     inline constexpr float BallMargin_cm = 0.1f;
     /** What a picture's place in the shape number stands for: Picture + its lay (EThermalPictureLay) + this many times its
@@ -267,7 +278,7 @@ namespace RS::Thermal::Use
      */
     REALISTICSENSORS_API bool ParseTag(const FString& Value, TConstArrayView<FName> Recipes, FUseTag& Out, FString& OutError);
 
-    /** A spot as one picture draws it. */
+    /** A spot, or a print, as one picture draws it. */
     struct FDrawnSpot
     {
         /** Its place and turn in the world, no scale. */
@@ -288,6 +299,17 @@ namespace RS::Thermal::Use
         EThermalPictureLay Lay = EThermalPictureLay::Flat;
         FVector2D LayoutFrom = FVector2D(0.0, 0.0);
         FVector2D LayoutTo = FVector2D(1.0, 1.0);
+
+        /** A print: it pulls the surface toward Touch_C by its share, and Rise_C, Hollow and OnlyColumn are not read. Its SoftEdge
+         *  is the width of the edge, for a Box in cm and for an Ellipsoid or a Cylinder as a share of the shape. All but an
+         *  Ellipsoid warm only what faces their Z. */
+        bool bPrint = false;
+        float Touch_C = 0.0f;
+        /** The share in its middle, 0 to 1; a Box has OldShare at its -X end and this one at its +X end. */
+        float Share = 0.0f;
+        float OldShare = 0.0f;
+        /** How wide a picture is blurred, cm. */
+        float Blur_cm = 0.0f;
     };
 
     /**
@@ -313,6 +335,13 @@ namespace RS::Thermal::Use
     constexpr int32 LinesFor(int32 NumSpots) { return FMath::Clamp((NumSpots + MaxSpotsPerLine - 1) / MaxSpotsPerLine, 1, MaxLinesPerObject); }
 
     /**
+     * The most prints an object carries beside its spots: spots and prints share its lines, and no line holds both.
+     * @param NumSpots  The spots it carries.
+     * @return 0 to MaxSpots.
+     */
+    constexpr int32 MaxPrintsBeside(int32 NumSpots) { return NumSpots > 0 ? MaxSpots - MaxSpotsPerLine * LinesFor(NumSpots) : MaxSpots; }
+
+    /**
      * Pack an object's heat lines. Each line: texel 0 = (the number of its spots, the point all positions count from, cm);
      * then per spot four texels: three rows that turn a world position, counted from that point, into the spot's own space
      * (its half size is 1), then (rise °C, soft edge, shape + bore, or a picture's number (ShapeNumbers), the one column it
@@ -320,13 +349,19 @@ namespace RS::Thermal::Use
      * width, so that the first row still tells most pixels that they are too far. By the texture layout: the third row is
      * (1 / half the box's z, the box's z of the point all positions count from, the rectangle's from and to, two numbers
      * each); the box's z direction follows from the other two rows. In the first line, from GroupTexel on, two texels a group: (its ball's centre, counted from
-     * that point, and radius, cm; 0 ends the groups), then (its line's number, 0, 0, 0).
+     * that point, and radius, cm; 0 ends the groups), then (its line's number, 1 for a group of prints, 0, 0).
      *
      * Up to MaxSpotsPerLine spots are one group, in their own order. More are split by place, at the middle of the longest
-     * side, again and again.
-     * @param Spots    The spots. Left out: those past what the lines hold, those with a value that is not finite or a size
-     *                 not above 0, those with no rise above 0, pictures without a tile, and those with an empty rectangle
-     *                 of the texture layout.
+     * side, again and again. NOTE: that is for spots alone, whose order says nothing.
+     *
+     * A print's four texels are a spot's, its share in the place of the rise. From PrintTexel on it has two numbers more, two
+     * prints a texel: the toucher's temperature °C, and its blur, cm, for a picture or its share at the -X end for a Box.
+     * The later one pulls at what the earlier ones left, so where two reach one another the older one comes first: a print goes
+     * into a group only once every older one that reaches it has its place, near ones together where that leaves a choice. The
+     * prints' groups come after the spots'.
+     * @param Spots    The spots, and the prints from the oldest on. Left out: those past what the lines hold, those with a value
+     *                 that is not finite or a size not above 0, those with no rise (share) above 0, pictures without a tile,
+     *                 and those with an empty rectangle of the texture layout.
      * @param Origin   The point to count from: near the object, so the numbers stay small.
      * @param Numbers  The numbers of the object's lines in the values picture, the first one first; at most
      *                 MaxLinesPerObject. They need not lie side by side.
@@ -351,16 +386,24 @@ namespace RS::Thermal::Use
         FVector2f UV = FVector2f::ZeroVector;
         FVector2f UVBeside = FVector2f::ZeroVector;
         FVector2f UVBelow = FVector2f::ZeroVector;
+        /** What the surface reads without any spot or print, °C. */
+        float Own_C = 0.0f;
+        /** Whether that is a given temperature (fixed, or a heat-pattern texture's): then no spot raises it; a print still
+         *  pulls it. */
+        bool bGiven = false;
     };
 
     /**
-     * What the shader adds at a point (ThermalSide.ush, RsThermalHeatFromUse, line for line): the largest rise of an
-     * object's spots there, never their sum.
+     * What the shader reads at a point (ThermalSide.ush, RsThermalHeatFromUse, line for line): the surface's own temperature,
+     * raised by the largest rise of an object's spots there, never their sum; then pulled toward each print's toucher, the
+     * oldest print first: T = T + share x (T_touch - T).
      * @param LineAt     Gives a line of the values picture by its number.
      * @param First      The number of the object's first heat line.
      * @param At         The point.
-     * @param PictureAt  Gives a picture's value by its tile, the place in it (0 to 1 to the right and down) and the mip.
-     * @return The rise, °C; 0 where no spot reaches.
+     * @param PictureAt  Gives a picture's value by its tile, the place in it (0 to 1 to the right and down) and the mip;
+     *                   where a print's blur is wider than the pixel, the shader reads it with RsThermalPictureSoft, which
+     *                   takes more texels of that mip along the picture's shorter side.
+     * @return The temperature, °C; At.Own_C where nothing reaches.
      */
     REALISTICSENSORS_API float HeatAt_C(TFunctionRef<const Branch::FLine&(int32 Line)> LineAt, int32 First, const FSurfacePoint& At,
                                         TFunctionRef<float(int32 Tile, FVector2f UV, float Mip)> PictureAt);

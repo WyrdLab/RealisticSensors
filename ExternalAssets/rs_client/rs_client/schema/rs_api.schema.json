@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/scottgreenwood/realisticsensors/schema/rs_api.schema.json",
   "title": "RealisticSensors Python API (M3 HTTP + JSON-RPC)",
-  "version": "2026-12-25.1",
+  "version": "2026-12-26.1",
   "x-timeout-margin": 3,
   "x-measured-on": {
     "date": "2026-10-23",
@@ -417,7 +417,7 @@
         "host_ambiguous": "-32602. field 'host_name': two actors share that ADR-0024 name.",
         "name_locked": "-32602. field 'tags': set_actor_tags would change an actor's export name while a running session holds it; the tags were put back.",
         "step_cap_exceeded": "-32602. field 'seconds': advance_thermal_seconds' span needs more steps at its step than one call runs; nothing was advanced. Keys: steps (what it would have run; left out when the count overflows a double, e.g. 1e306 s at a 0.001 s step), step_limit (100000).",
-        "actor_not_found": "-32001. field: the param that names the actor ('actor_id', find_sensor's 'host_name', get_thermal_inputs' and set_thermal_use's 'actor', set_source_enabled's 'actor_name'); none for attach_sun_driver, where no param names it: the world has no actor carrying a directional light.",
+        "actor_not_found": "-32001. field: the param that names the actor ('actor_id', find_sensor's 'host_name', get_thermal_inputs', set_thermal_use's, add_thermal_print's and clear_thermal_prints' 'actor', set_source_enabled's 'actor_name'); none for attach_sun_driver, where no param names it: the world has no actor carrying a directional light.",
         "sensor_not_found": "-32002. field 'sensor_id' when one was named; absent for find_sensor (no sensor on the host matched).",
         "type_not_registered": "-32003. field 'type_name': no UClass of that name.",
         "config_path_invalid": "-32004. A config path does not apply: attach_sensor attached nothing, configure_sensor applied nothing (the sensor is as it was). field: the first path that does not apply; fields: every one ('config.<key>').",
@@ -1788,6 +1788,72 @@
               }
             }
           }
+        }
+      },
+      "errors": [-32001, -32602, -32603]
+    },
+    "add_thermal_print": {
+      "description": "Leave a print: the warmth of something that touched an actor (RS ADR-0063), a hand on a wall, a foot on a floor, a cold can. The touch is over when the call is made. From then on the thermal picture shows the print, in material mode: it blurs and fades on the thermal clock as the touched material makes it, and goes by itself; with that clock frozen it stays as it is. Refused with -32001 actor_not_found when no actor has the name, and with -32602 param_invalid (data.field names the param) when a value is not finite or makes no sense, or when nothing of the actor lies at the place. An actor holds 240 prints and warm spots together, and 32 prints on one place: the faintest goes, which may be the new one. That one, and one of which nothing is left to see, is answered with kept false.",
+      "params": {
+        "type": "object",
+        "required": ["actor", "position", "normal"],
+        "properties": {
+          "actor": {"type": "string", "minLength": 1, "description": "What was touched: the actor's FName, or its RS_Name tag value (ADR-0024)."},
+          "position": {"$ref": "#/definitions/vec3", "description": "The point that was touched, on the surface, cm: the middle of the print, or the older end of a strip. In the world; with 'on', along that part's own axes."},
+          "normal": {"$ref": "#/definitions/vec3", "description": "The way out of the surface there, of any length but 0."},
+          "on": {"type": "string", "minLength": 1, "description": "OPTIONAL: what 'position', 'normal' and 'to' count from: one of the actor's components, or a bone or socket of its meshes. Left out: the world."},
+          "shape": {"type": "string", "enum": ["ball", "box", "cylinder", "picture", "strip"], "description": "OPTIONAL: box (the default: a rectangle on the surface), cylinder (a round patch), ball (all within it), picture (the outline of 'picture'), strip (a rectangle from 'position' to 'to', touched at 'position' first)."},
+          "half_size_cm": {"$ref": "#/definitions/vec3", "description": "OPTIONAL: half the size, cm: to the right, down, and how far the surface may lie from the point along the normal. Default [8, 10, 5]. A strip does not read the first. A picture wrapped round a pipe: half its width along the surface, half its height, the pipe's radius. Each from 0.01 to 100000."},
+          "turn_deg": {"type": "number", "description": "OPTIONAL: how far it is turned on the surface, degrees, clockwise for who looks at the surface. At 0 its upper edge lies toward the world's up; on a floor or a ceiling toward the world's +X."},
+          "to": {"$ref": "#/definitions/vec3", "description": "A strip's newer end, given as 'position' is; at most 200000 cm from it."},
+          "between_s": {"type": "number", "minimum": 0, "description": "OPTIONAL: how long after its older end a strip's newer end was touched, s."},
+          "picture": {"type": "string", "minLength": 1, "description": "The texture of a picture print, by its path: its red channel, linear. A packaged game has it only when it was cooked."},
+          "picture_lay": {"type": "string", "enum": ["flat", "wrapped", "by_texture"], "description": "OPTIONAL: flat (the default: straight onto the surface), wrapped (round a pipe), by_texture (laid by the model's own texture layout, on 'layout_from' to 'layout_to')."},
+          "layout_from": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}, "description": "OPTIONAL: by_texture's rectangle, its first corner; default [0, 0]."},
+          "layout_to": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}, "description": "OPTIONAL: its other corner; default [1, 1]."},
+          "soft_edge": {"type": "number", "minimum": 0, "maximum": 1, "description": "OPTIONAL: the outer part over which a new print falls to nothing, as a share of its smaller half size; default 0.2. A picture does not read it."},
+          "touch_c": {"type": "number", "exclusiveMinimum": -273.15, "description": "OPTIONAL: how warm the toucher was, degC; default 33. Finite as a float."},
+          "touched_s": {"type": "number", "exclusiveMinimum": 0, "description": "OPTIONAL: how long it touched, s; default 5. Finite as a float."},
+          "toucher": {"type": "string", "enum": ["skin", "can"], "description": "OPTIONAL: what touched, for how much heat it holds: skin (the default) or a full metal can."},
+          "ago_s": {"type": "number", "minimum": 0, "description": "OPTIONAL: how long ago the touch ended, s of the thermal clock; default 0. Finite as a float."},
+          "material": {"type": "string", "minLength": 1, "description": "OPTIONAL: what was touched: a type of the thermal sensor's library, or a preset's name (Concrete, Plaster). Left out: found from the mesh's own slot at the point."},
+          "first_share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "OPTIONAL: how far the surface has moved toward the toucher's temperature just after the touch, in place of the calculated share."},
+          "half_left_s": {"type": "number", "exclusiveMinimum": 0, "description": "OPTIONAL: the time after which half of that is left, s, in place of the calculated one."}
+        },
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "required": ["id", "actor", "component", "material", "material_from", "first_share", "half_left_s", "kept"],
+        "properties": {
+          "id": {"type": "integer", "description": "The print's number in this world, for clear_thermal_prints."},
+          "actor": {"type": "string", "description": "The actor's FName."},
+          "component": {"type": "string", "description": "The component it lies on."},
+          "material": {"type": "string", "description": "The material its fade was worked out for."},
+          "material_from": {"type": "string", "description": "How that was found, in words."},
+          "first_share": {"type": "number", "description": "How far the surface has moved toward the toucher's temperature just after the touch, 0 to 1."},
+          "half_left_s": {"type": "number", "description": "The time after the touch at which half of that is left, s; the blur of the outline is not counted."},
+          "kept": {"type": "boolean", "description": "Whether the print is held and drawn. False where nothing of it is left to see (its share is below 0.001), and where the actor is full and it would be the faintest."},
+          "why_not_kept": {"type": "string", "description": "Only where kept is false: why, in words."}
+        }
+      },
+      "errors": [-32001, -32602, -32603]
+    },
+    "clear_thermal_prints": {
+      "description": "Take thermal prints away (add_thermal_print, RS ADR-0063). With no param: every one of the world.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "actor": {"type": "string", "minLength": 1, "description": "OPTIONAL: only those of this actor, by its FName or its RS_Name tag value (ADR-0024)."},
+          "id": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "OPTIONAL: only the one with this number."}
+        },
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "required": ["removed"],
+        "properties": {
+          "removed": {"type": "integer", "description": "How many went; one that had faded by itself is not counted."}
         }
       },
       "errors": [-32001, -32602, -32603]

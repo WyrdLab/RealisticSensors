@@ -3,7 +3,7 @@
 > **Status: Accepted 2026-12-25.** Only an object that carries the tag or the component is
 > drawn warm; whether a car is to be so by its label is not decided here. Amended 2026-12-26: more spots, in groups of 24, and a
 > picture as a spot's shape (decisions 1, 7 and 9, and the limits). **Amended by ADR-0062** (2026-12-26): the presets of decision 6 are
-> recipes in an asset, and a model says where its parts are.
+> recipes in an asset, and a model says where its parts are. **ADR-0063** (2026-12-26) adds prints, which use the same lines and come after the spots.
 
 ## In plain terms
 

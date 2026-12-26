@@ -194,7 +194,8 @@ namespace RS::Thermal::Use
         /** Whether a heat line can hold a spot. */
         bool IsDrawable(const FDrawnSpot& Spot)
         {
-            return Spot.Rise_C > 0.0f && FMath::IsFinite(Spot.Rise_C) && !Spot.World.ContainsNaN()
+            const float Much = Spot.bPrint ? FMath::Max(Spot.Share, Spot.OldShare) : Spot.Rise_C;
+            return Much > 0.0f && FMath::IsFinite(Much) && FMath::IsFinite(Spot.Touch_C) && !Spot.World.ContainsNaN()
                 && !Spot.HalfExtent_cm.ContainsNaN() && Spot.HalfExtent_cm.GetMin() > 0.0
                 && (Spot.Shape != EThermalUseShape::Picture || (Spot.Tile >= 0 && !HasEmptyLayout(Spot)));
         }
@@ -233,6 +234,54 @@ namespace RS::Thermal::Use
             SplitByPlace(Spots, Which.RightChop(Cut), Groups - Left, Out);
         }
 
+        /** Put the prints, the oldest first, into groups of MaxSpotsPerLine such that a pixel that takes group after group, and each group
+         *  from its first print to its last, still takes any two that reach one another in their order: a print waits until every
+         *  older one that reaches it has its place. Within that a group is a print far out and the nearest to it. Plain groups by age
+         *  would leave a pixel with nearly every print of an object that was touched all over (RS ADR-0063). */
+        void SplitByAge(TConstArrayView<const FDrawnSpot*> Spots, TArrayView<int32> Which, TArray<TArrayView<int32>>& Out)
+        {
+            const int32 Num = Which.Num();
+            if (Num <= MaxSpotsPerLine)
+            {
+                if (Num > 0) { Out.Add(Which); }
+                return;
+            }
+            struct FWaiting { FVector At; double Reach; int32 Older; int32 Index; bool bPlaced; };
+            TArray<FWaiting> All;
+            FBox Box(ForceInit);
+            for (const int32 i : Which)
+            {
+                All.Add({ Spots[i]->World.GetLocation(), Reach_cm(*Spots[i]), 0, i, false });
+                Box += All.Last().At;
+            }
+            auto Meet = [&All](const int32 A, const int32 B) { return FVector::DistSquared(All[A].At, All[B].At) < FMath::Square(All[A].Reach + All[B].Reach); };
+            for (int32 B = 1; B < Num; ++B) { for (int32 A = 0; A < B; ++A) { All[B].Older += Meet(A, B); } }
+            for (int32 First = 0; First < Num; First += MaxSpotsPerLine)
+            {
+                const int32 End = FMath::Min(First + MaxSpotsPerLine, Num);
+                FVector From = Box.GetCenter();
+                for (int32 i = First; i < End; ++i)
+                {
+                    // The first of a group: the farthest from the middle; the others: the nearest to the first. The oldest that is
+                    // left never waits.
+                    int32 Best = INDEX_NONE;
+                    double BestDist = 0.0;
+                    for (int32 k = 0; k < Num; ++k)
+                    {
+                        if (All[k].bPlaced || All[k].Older > 0) { continue; }
+                        const double Dist = FVector::DistSquared(All[k].At, From) * (i == First ? -1.0 : 1.0);
+                        if (Best == INDEX_NONE || Dist < BestDist) { Best = k; BestDist = Dist; }
+                    }
+                    if (i == First) { From = All[Best].At; }
+                    All[Best].bPlaced = true;
+                    for (int32 k = Best + 1; k < Num; ++k) { All[k].Older -= Meet(Best, k); }
+                    Which[i] = All[Best].Index;
+                }
+                Out.Add(Which.Mid(First, End - First));
+                Out.Last().Sort();   // by age again
+            }
+        }
+
         /** Put a spot into its four texels. */
         void PackSpot(float* Texel, const FDrawnSpot& Spot, const FVector& Origin)
         {
@@ -256,12 +305,13 @@ namespace RS::Thermal::Use
                 Texel[10] = InOne(PackedCorner(Spot.LayoutFrom));
                 Texel[11] = InOne(PackedCorner(Spot.LayoutTo));
             }
-            Texel[12] = Spot.Rise_C;
-            Texel[13] = FMath::Clamp(Spot.SoftEdge, 0.001f, 1.0f);
+            const bool bInCm = Spot.bPrint && Spot.Shape == EThermalUseShape::Box;
+            Texel[12] = Spot.bPrint ? FMath::Clamp(Spot.Share, 0.0f, 1.0f) : Spot.Rise_C;
+            Texel[13] = bInCm ? FMath::Max(Spot.SoftEdge, 0.001f) : FMath::Clamp(Spot.SoftEdge, 0.001f, 1.0f);
             Texel[14] = static_cast<float>(Spot.Shape)
-                      + (Spot.Shape == EThermalUseShape::Cylinder ? FMath::Clamp(Spot.Hollow, 0.0f, 0.9f) : 0.0f)
+                      + (Spot.Shape == EThermalUseShape::Cylinder && !Spot.bPrint ? FMath::Clamp(Spot.Hollow, 0.0f, 0.9f) : 0.0f)
                       + (bPicture ? static_cast<float>(static_cast<int32>(Spot.Lay) + ShapeNumbers * Spot.Tile) : 0.0f);
-            Texel[15] = static_cast<float>(Spot.OnlyColumn);
+            Texel[15] = Spot.bPrint ? -1.0f : static_cast<float>(Spot.OnlyColumn);
         }
     }
 
@@ -272,12 +322,17 @@ namespace RS::Thermal::Use
         for (const FDrawnSpot& Spot : Spots)
         {
             if (Drawn.Num() == Numbers.Num() * MaxSpotsPerLine) { break; }
-            if (IsDrawable(Spot)) { Drawn.Add(&Spot); }
+            if (!Spot.bPrint && IsDrawable(Spot)) { Drawn.Add(&Spot); }
         }
+        const int32 NumSpots = Drawn.Num(), SpotGroups = NumSpots > 0 ? LinesFor(NumSpots) : 0;
+        for (const FDrawnSpot& Spot : Spots) { if (Spot.bPrint && IsDrawable(Spot)) { Drawn.Add(&Spot); } }
+        const int32 TooMany = Drawn.Num() - NumSpots - (Numbers.Num() - SpotGroups) * MaxSpotsPerLine;
+        if (TooMany > 0) { Drawn.RemoveAt(NumSpots, TooMany); }   // the oldest
         TArray<int32> Order;
         for (int32 i = 0; i < Drawn.Num(); ++i) { Order.Add(i); }
         TArray<TArrayView<int32>> Groups;
-        SplitByPlace(Drawn, Order, LinesFor(Drawn.Num()), Groups);
+        if (NumSpots > 0) { SplitByPlace(Drawn, MakeArrayView(Order).Left(NumSpots), SpotGroups, Groups); }
+        SplitByAge(Drawn, MakeArrayView(Order).RightChop(NumSpots), Groups);
 
         TArray<Branch::FLine> Lines;
         Lines.SetNum(Numbers.Num());
@@ -289,12 +344,17 @@ namespace RS::Thermal::Use
         }
         for (int32 g = 0; g < Groups.Num(); ++g)
         {
-            if (Groups[g].Num() == 0) { continue; }   // no spot at all: its ball stays 0, and ends the groups
             FBox Around(ForceInit);
             for (int32 i = 0; i < Groups[g].Num(); ++i)
             {
                 const FDrawnSpot& Spot = *Drawn[Groups[g][i]];
                 PackSpot(&Lines[g].V[(1 + i * SpotTexels) * 4], Spot, Origin);
+                if (Spot.bPrint)
+                {
+                    float* const More = &Lines[g].V[PrintTexel * 4 + 2 * i];
+                    More[0] = Spot.Touch_C;
+                    More[1] = Spot.Shape == EThermalUseShape::Picture ? Spot.Blur_cm : FMath::Clamp(Spot.OldShare, 0.0f, 1.0f);
+                }
                 Around += FBox::BuildAABB(Spot.World.GetLocation(), FVector(Reach_cm(Spot)));
             }
             Lines[g].V[0] = static_cast<float>(Groups[g].Num());
@@ -311,6 +371,7 @@ namespace RS::Thermal::Use
             Ball[2] = static_cast<float>(Off.Z);
             Ball[3] = static_cast<float>(Radius) + BallMargin_cm;
             Ball[4] = static_cast<float>(Numbers[g]);
+            Ball[5] = g >= SpotGroups ? 1.0f : 0.0f;
         }
         return Lines;
     }
@@ -324,14 +385,31 @@ namespace RS::Thermal::Use
         const Branch::FLine& Own = LineAt(First);
         const FVector4f Head = Texel(Own, 0);
         const FVector4f P(At.WorldPos - FVector3f(Head.Y, Head.Z, Head.W), 1.0f);
-        float Rise_C = 0.0f;
+        // How much of a print is on the surface at a point of its shape: its share, less toward its edge and away from its plane.
+        auto PrintShare = [&Smooth](const FVector3f& q, const FVector3f& PerCm, const FVector4f& Law, const float OldShare)
+        {
+            if (Law.Z < 1.0f) { return Law.X * Smooth((1.0f - q.Size()) / Law.Y); }
+            const float Depth = Smooth((1.0f - FMath::Abs(q.Z)) / PrintDepthEdge);
+            if (Law.Z >= 2.0f) { return Law.X * Smooth((1.0f - FVector2f(q.X, q.Y).Size()) / Law.Y) * Depth; }
+            const float X = Smooth((1.0f - FMath::Abs(q.X)) / FMath::Min(Law.Y * PerCm.X, 1.0f));
+            const float Y = Smooth((1.0f - FMath::Abs(q.Y)) / FMath::Min(Law.Y * PerCm.Y, 1.0f));
+            return FMath::Lerp(OldShare, Law.X, q.X * 0.5f + 0.5f) * X * Y * Depth;
+        };
+        float Rise_C = 0.0f, T_C = At.Own_C;
         for (int32 g = 0; g < MaxLinesPerObject; ++g)
         {
             const FVector4f Ball = Texel(Own, GroupTexel + 2 * g);
             if (!(Ball.W > 0.0f)) { break; }
             const FVector3f Off = FVector3f(P.X, P.Y, P.Z) - FVector3f(Ball.X, Ball.Y, Ball.Z);
             if (Off.Dot(Off) > Ball.W * Ball.W) { continue; }
-            const Branch::FLine& Line = LineAt(FMath::RoundToInt(Texel(Own, GroupTexel + 2 * g + 1).X));
+            const FVector4f Which = Texel(Own, GroupTexel + 2 * g + 1);
+            const Branch::FLine& Line = LineAt(FMath::RoundToInt(Which.X));
+            const bool bPrints = Which.Y > 0.5f;
+            if (bPrints)   // after the last group of spots
+            {
+                T_C += At.bGiven ? 0.0f : Rise_C;
+                Rise_C = 0.0f;
+            }
             const int32 Num = FMath::Min(static_cast<int32>(Texel(Line, 0).X), MaxSpotsPerLine);
             for (int32 i = 0; i < Num; ++i)
             {
@@ -349,17 +427,21 @@ namespace RS::Thermal::Use
                 q.Z = Dot4(RowZ, P);
                 float d = q.Size();
                 float Share = 1.0f;
+                const FVector4f Pair = bPrints ? Texel(Line, PrintTexel + i / 2) : FVector4f();
+                const FVector2f More = i % 2 == 0 ? FVector2f(Pair.X, Pair.Y) : FVector2f(Pair.Z, Pair.W);   // of a print
                 if (Law.Z >= 3.0f)
                 {
                     const int32 Number = static_cast<int32>(Law.Z), Lay = Number % ShapeNumbers - 3;
                     const FVector3f X(RowX.X, RowX.Y, RowX.Z), Y(RowY.X, RowY.Y, RowY.Z), Z(RowZ.X, RowZ.Y, RowZ.Z);
                     FVector2f UV = FVector2f(q.X, q.Y) * 0.5f + 0.5f;
-                    float Facing = 1.0f, Texels;   // the pixel's width in the picture's texels
+                    float Facing = 1.0f, Texels;   // the pixel's width in the picture's texels, along its shorter side
+                    FVector2f Sides(1.0f, 1.0f);   // how closely the texels lie along each side, against each other
                     if (Lay == 0)        // thrown flat along z
                     {
                         d = FMath::Abs(q.Z);
                         Facing = At.Normal.Dot(Z) / Z.Size();
-                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * FMath::Max(X.Size(), Y.Size()));
+                        Sides = FVector2f(X.Size(), Y.Size());
+                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * Sides.GetMax());
                     }
                     else if (Lay == 1)   // round y: across and out in radii, and the arc at the radius it is meant for
                     {
@@ -370,7 +452,8 @@ namespace RS::Thermal::Use
                         d = FMath::Abs(Arc) < 1.0f ? FMath::Abs(Radius - 1.0f) / WrapReach : 1.0f;
                         Facing = At.Normal.Dot(X / X.Size() * Across + Z / Z.Size() * Out) / Radius;
                         UV.X = Arc * 0.5f + 0.5f;
-                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * FMath::Max(Z.Size(), Y.Size()));
+                        Sides = FVector2f(Z.Size(), Y.Size());
+                        Texels = At.Pixel_cm * (0.5f * Pictures::TileTexels * Sides.GetMax());
                     }
                     else                 // by the texture layout, inside the box
                     {
@@ -383,12 +466,34 @@ namespace RS::Thermal::Use
                         const float Beside = (At.UVBeside / Size).Size(), Below = (At.UVBelow / Size).Size();
                         Texels = Pictures::TileTexels * FMath::Min(FMath::Max(Beside, Below), 4.0f * FMath::Min(Beside, Below));
                     }
+                    const float Wider = bPrints ? More.Y / FMath::Max(At.Pixel_cm, 0.001f) : 0.0f;   // the print's blur, in pixels
+                    FVector2f Wide(1.0f, 1.0f);    // ...and in texels of the mip that is read
+                    if (Wider > 1.0f)              // the mip whose texel is as wide along the longer side
+                    {
+                        const float Closest = Sides.GetMax(), Longer = FMath::Max(Sides.GetMin(), Closest / PrintLongest);
+                        Texels *= Wider * Longer / Closest;
+                        Wide = FVector2f(FMath::Max(Sides.X / Longer, 1.0f), FMath::Max(Sides.Y / Longer, 1.0f));
+                    }
                     Share = d < 1.0f ? Smooth(Facing / PictureFacing) : 0.0f;
                     if (Share > 0.0f)
                     {
-                        Share *= PictureAt(Number / ShapeNumbers, UV,
-                                           FMath::Clamp(FMath::Log2(FMath::Max(Texels, 1.0f)), 0.0f, static_cast<float>(Pictures::NumMips - 1)));
+                        const float Mip = FMath::Clamp(FMath::Log2(FMath::Max(Texels, 1.0f)), 0.0f, static_cast<float>(Pictures::NumMips - 1));
+                        Share *= PictureAt(Number / ShapeNumbers, UV, Mip);
+                        if (bPrints)   // over the blur's width to nothing: what is blurred over the tile's edge would end in a line
+                        {
+                            const float Inside = FMath::Min(FMath::Min(UV.X, 1.0f - UV.X) / Wide.X, FMath::Min(UV.Y, 1.0f - UV.Y) / Wide.Y);
+                            Share *= FMath::Clamp(Inside * Pictures::TileTexels * FMath::Pow(2.0f, -Mip), 0.0f, 1.0f);
+                        }
                     }
+                }
+                else if (bPrints)
+                {
+                    const FVector3f Z(RowZ.X, RowZ.Y, RowZ.Z);
+                    const FVector3f PerCm(FVector3f(RowX.X, RowX.Y, RowX.Z).Size(), FVector3f(RowY.X, RowY.Y, RowY.Z).Size(), Z.Size());
+                    float Weight = PrintShare(q, PerCm, Law, More.Y);
+                    if (Law.Z >= 1.0f) { Weight *= Smooth(At.Normal.Dot(Z) / PerCm.Z / PictureFacing); }
+                    T_C += Weight * (More.X - T_C);
+                    continue;
                 }
                 else if (Law.Z >= 2.0f)
                 {
@@ -398,9 +503,11 @@ namespace RS::Thermal::Use
                     if (Hollow > 0.0f) { Share = Smooth((Across - Hollow) / Law.Y); }
                 }
                 else if (Law.Z >= 1.0f) { d = q.GetAbsMax(); }
-                Rise_C = FMath::Max(Rise_C, Law.X * Smooth((1.0f - d) / Law.Y) * Share);
+                const float Much = Law.X * Smooth((1.0f - d) / Law.Y) * Share;
+                if (bPrints) { T_C += Much * (More.X - T_C); }
+                else { Rise_C = FMath::Max(Rise_C, Much); }
             }
         }
-        return Rise_C;
+        return T_C + (At.bGiven ? 0.0f : Rise_C);
     }
 }
