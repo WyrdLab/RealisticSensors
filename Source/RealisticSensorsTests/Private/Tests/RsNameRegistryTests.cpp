@@ -3255,6 +3255,7 @@ bool FRsNamesGuardLookupCallersTest::RunTest(const FString& Parameters)
         { TEXT("USensorWorldSubsystem::RefuseReservedTrackerName"), 1 }, // the name a tracker WOULD be written under, read before it is: one under `rs` is refused and never recorded (RS ADR-0047 decision 2)
         { TEXT("USemanticSegmentationSensor::RegisteredName"),    1 }, // a registration while the map's records are closed (choice 12)
         { TEXT("UThermalSensor::AllocationName"),                 1 }, // a stencil of a sensor that writes no sensor_config.json (choice 12)
+        { TEXT("UThermalSensor::RecordHeatFromUse"),              1 }, // heat_from_use of a thermal frame's metadata: it repeats the name TrackedActors writes, and holds nobody to it (RS ADR-0061)
     };
     const TMap<FString, int32> AllowedSilentGetRsName = {
         { TEXT("FRsActorNames::GetRsName (declaration)"),         1 },
@@ -3302,7 +3303,8 @@ bool FRsNamesGuardTagReadersTest::RunTest(const FString& Parameters)
         { TEXT("FRsNameRegistry::NameForLookup"),                 1 }, // the export-name rule, the one place a name to write is read
         { TEXT("RS::Thermal::MakeActorKeyName"),                  1 }, // the thermal level key, unsanitized, outside the registry by S1
         { TEXT("FActorFilters::Matches"),                         1 }, // find_actors' rs_name filter: a lookup, not data (S1)
-        { TEXT("MakeGetThermalInputs"),                           2 }, // get_thermal_inputs' actor lookup and its rs_name reply: a lookup and a reply, not data (S1)
+        { TEXT("FindActorByEitherName"),                          1 }, // get_thermal_inputs' and set_thermal_use's actor lookup: a lookup, not data (S1)
+        { TEXT("MakeGetThermalInputs"),                           1 }, // get_thermal_inputs' rs_name reply: a reply, not data (S1)
         { TEXT("FindWireTarget"),                                 1 }, // a wired spawnable's binding finds its actor by RS_Name: a lookup
     };
     int32 Files = 0;

@@ -1,0 +1,290 @@
+// ThermalUse.h — heat from use (RS ADR-0061): how warm the parts of a car in use are, as pure functions.
+//
+// A SPOT is a soft shape on an object (a bonnet, a tyre, an exhaust tip) with a rise above what the surface would
+// otherwise read. Its rise follows the state of use in two first-order steps on the thermal clock:
+//
+//   warmth S:  goes to 1 while the engine runs and to 0 while it is off, with EngineWarm_s / EngineCool_s
+//              (a spot that does not need the engine has S = 1)
+//   rise   R:  goes to S * Curve(speed) * RiseScale with LagUp_s / LagDown_s
+//
+// A bonnet that gets warmer after the car stops needs no rule of its own: the engine is still hot and the curve of a
+// standing car is the higher one. UThermalUseComponent holds the state and the clock, the thermal sensor packs the
+// spots into a HEAT LINE of its table (ThermalBranchTable.h), and ThermalSide.ush adds the largest rise at each pixel.
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Thermal/ThermalBranchTable.h"
+#include "ThermalUse.generated.h"
+
+/** The shape of a warm spot, in its own space where it reaches from -1 to 1 on each axis. */
+UENUM(BlueprintType)
+enum class EThermalUseShape : uint8
+{
+    Ellipsoid,
+    Box,
+    /** Its axis is the spot's own Z. */
+    Cylinder,
+};
+
+/** Which spots a use component carries. */
+UENUM(BlueprintType)
+enum class EThermalUsePreset : uint8
+{
+    /** An ordinary petrol or diesel car. */
+    Car,
+    /** A battery car: tyres, brakes and a faint bonnet. */
+    ElectricCar,
+    /** The component's own Spots list, made by hand. */
+    Custom,
+};
+
+/** Which way of the actor's own axes a vehicle's front points. */
+UENUM(BlueprintType)
+enum class EThermalUseFront : uint8
+{
+    PlusX  UMETA(DisplayName = "+X"),
+    MinusX UMETA(DisplayName = "-X"),
+    PlusY  UMETA(DisplayName = "+Y"),
+    MinusY UMETA(DisplayName = "-Y"),
+};
+
+/** One warm spot. A time constant of 0 means at once. */
+USTRUCT(BlueprintType)
+struct REALISTICSENSORS_API FThermalUseSpot
+{
+    GENERATED_BODY()
+
+    /** Its name in the records and in set_thermal_use's answer. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FName Name;
+
+    /** What it rides on: the name of one of the actor's components, or of a bone or socket of its meshes. Empty: the
+     *  actor's root. While the actor has no part of that name the spot is not drawn, and a line of the log says so. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FName RidesOn;
+
+    /** Where it sits on that, cm and degrees. Scale is not read: neither this one nor the actor's. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FTransform Local;
+
+    /** Half its size along its own axes, cm. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FVector HalfExtent_cm = FVector(20.0);
+
+    /** The shape the spot warms the surface inside of. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    EThermalUseShape Shape = EThermalUseShape::Ellipsoid;
+
+    /** The outer share of the shape over which the rise falls smoothly to 0. 0: a hard edge. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    float SoftEdge = 0.5f;
+
+    /** A cylinder's bore: the inner share of its radius that the spot leaves alone (a tyre around its wheel). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0", ClampMax = "0.9"))
+    float Hollow = 0.0f;
+
+    /** The settled rise of a standing vehicle, °C. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    float RiseStanding_C = 10.0f;
+
+    /** The settled rise at 40 km/h, °C; between the three speeds the rise is linear. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    float RiseTown_C = 10.0f;
+
+    /** The settled rise at 110 km/h and above, °C. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    float RiseMotorway_C = 10.0f;
+
+    /** Whether the engine's warmth feeds it. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    bool bNeedsEngine = true;
+
+    /** Time constant of the engine's warmth here while the engine runs, s. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0"))
+    float EngineWarm_s = 600.0f;
+
+    /** The same with the engine off, s. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0"))
+    float EngineCool_s = 3600.0f;
+
+    /** Time constant of the surface while it warms, s. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0"))
+    float LagUp_s = 120.0f;
+
+    /** Time constant of the surface while it cools, s. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (ClampMin = "0.0"))
+    float LagDown_s = 120.0f;
+
+    /** A type name of the sensor's material library: the spot then warms that type's slots alone. A name the library
+     *  does not have: a Warning once, and the spot warms every slot. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    FName OnlyType;
+};
+
+namespace RS::Thermal::Use
+{
+    /** The speeds the three rises of a spot stand for, km/h. */
+    inline constexpr float TownSpeed_kmh = 40.0f;
+    inline constexpr float MotorwaySpeed_kmh = 110.0f;
+    /** The most spots one object carries. */
+    inline constexpr int32 MaxSpots = 24;
+    /** The shortest side of a box a preset is placed on, cm: a flat mesh that is turned measures a hair above 0. */
+    inline constexpr double MinSide_cm = 1.0;
+    /** Texels of one spot in a heat line. */
+    inline constexpr int32 SpotTexels = 4;
+    static_assert(1 + MaxSpots * SpotTexels <= Branch::LineTexels, "a full list of spots fits a line of the values picture");
+
+    /** Where a spot is in its two steps. */
+    struct FState
+    {
+        /** The engine's warmth at the spot, 0 to 1. */
+        double Warmth = 1.0;
+        /** The surface's rise, °C. */
+        double Rise_C = 0.0;
+    };
+
+    /** The state of use a step is taken in. */
+    struct FDrive
+    {
+        bool bEngineOn = true;
+        float Speed_kmh = 0.0f;
+        float RiseScale = 1.0f;
+    };
+
+    /**
+     * A spot's settled rise at a speed, its engine warm.
+     * @param Spot       The spot.
+     * @param Speed_kmh  The speed; below 0 counts as 0.
+     * @return The rise, °C: linear between the three speeds, held beyond the last.
+     */
+    REALISTICSENSORS_API float CurveRise_C(const FThermalUseSpot& Spot, float Speed_kmh);
+
+    /**
+     * The state a spot settles to when nothing changes any more.
+     * @param Spot   The spot.
+     * @param Drive  The state of use.
+     * @return The settled state.
+     */
+    REALISTICSENSORS_API FState Settled(const FThermalUseSpot& Spot, const FDrive& Drive);
+
+    /**
+     * Let a spot follow a state of use for a time. The pair of first-order steps is solved exactly, so one step of an
+     * hour gives what many small ones give while the state of use stays the same.
+     * @param Spot   The spot.
+     * @param State  Its state before.
+     * @param Drive  The state of use during the whole step.
+     * @param Dt_s   The step, s of the thermal clock; not above 0 or not finite: nothing changes.
+     * @return Its state after.
+     */
+    REALISTICSENSORS_API FState Step(const FThermalUseSpot& Spot, const FState& State, const FDrive& Drive, double Dt_s);
+
+    /**
+     * A spot of a car that was parked some time ago, after a town drive long enough to settle.
+     * @param Spot         The spot.
+     * @param RiseScale    The component's factor on every rise.
+     * @param Minutes      How long ago it was parked and its engine switched off.
+     * @return Its state now.
+     */
+    REALISTICSENSORS_API FState ParkedSince(const FThermalUseSpot& Spot, float RiseScale, double Minutes);
+
+    /** What an `RS_ThermalUse=` tag asks for. */
+    struct FUseTag
+    {
+        EThermalUsePreset Preset = EThermalUsePreset::Car;
+        bool bEngineOn = true;
+        /** km/h; below 0: the speed the actor is seen to move at. */
+        float Speed_kmh = -1.0f;
+        /** Minutes since it was parked; below 0: not a parked car. */
+        float Parked_min = -1.0f;
+        float Rise = 1.0f;
+        EThermalUseFront Front = EThermalUseFront::PlusX;
+    };
+
+    /**
+     * Read the value of an `RS_ThermalUse=` tag:
+     * `Car|ElectricCar[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]`.
+     * @param Value     The text after the `=`; upper and lower case are the same.
+     * @param Out       What it asks for; written only on success.
+     * @param OutError  What is wrong with it, in words.
+     * @return False when any part is unknown, given twice, out of range or against another part: nothing of the tag
+     *         is to be applied then.
+     */
+    REALISTICSENSORS_API bool ParseTag(const FString& Value, FUseTag& Out, FString& OutError);
+
+    /**
+     * Turn a vehicle's own directions (X to its front, Y to its right, Z up) into the actor's.
+     * @param Front  Where the front points in the actor's axes.
+     * @return The rotation.
+     */
+    REALISTICSENSORS_API FQuat FrontRotation(EThermalUseFront Front);
+
+    /** A part of the actor that looks like a wheel by its name. */
+    struct FWheelPart
+    {
+        /** The component, bone or socket. */
+        FName Name;
+        /** "component", "bone" or "socket", for the log. */
+        const TCHAR* Kind = TEXT("component");
+        /** Its centre in the actor's axes, cm. */
+        FVector Center = FVector::ZeroVector;
+        /** Its bounds' half size in the actor's axes, cm; 0 where it has none (a bone, a socket). */
+        FVector HalfExtent = FVector::ZeroVector;
+    };
+
+    /**
+     * Whether a part's name says it is a wheel or a tyre.
+     * @param Name  The name of a component, bone or socket.
+     * @return True for a name that holds "wheel", "tire" or "tyre" and does not say it is a part that only goes with
+     *         one ("steer", "arch", "well", "house", "base").
+     */
+    REALISTICSENSORS_API bool IsWheelName(const FString& Name);
+
+    /**
+     * The spots of a preset, placed on a vehicle.
+     * @param Preset     Car or ElectricCar; Custom gives none.
+     * @param Box        The bounds of the actor's visible meshes in the actor's own axes (no scale), cm.
+     * @param Front      Where the vehicle's front points.
+     * @param Parts      The parts whose name says wheel (IsWheelName), in the order they are to be preferred.
+     * @param OutWheels  How each wheel was found, in words for the log.
+     * @return The spots, Local in the ACTOR's axes for every one; a wheel's spots name the part they ride on, and the
+     *         caller turns their Local into that part's. Empty when the box is empty or a side of it is below
+     *         MinSide_cm.
+     */
+    REALISTICSENSORS_API TArray<FThermalUseSpot> PlacePreset(EThermalUsePreset Preset, const FBox& Box, EThermalUseFront Front,
+                                                             TConstArrayView<FWheelPart> Parts, TArray<FString>& OutWheels);
+
+    /** A spot as one picture draws it. */
+    struct FDrawnSpot
+    {
+        /** Its place and turn in the world, no scale. */
+        FTransform World;
+        FVector HalfExtent_cm = FVector(1.0);
+        EThermalUseShape Shape = EThermalUseShape::Ellipsoid;
+        float SoftEdge = 0.5f;
+        float Hollow = 0.0f;
+        float Rise_C = 0.0f;
+        /** The one column of the index picture it warms, or -1 for all. */
+        int32 OnlyColumn = INDEX_NONE;
+    };
+
+    /**
+     * Pack a heat line: texel 0 = (the number of spots, the point their matrices count from, cm); then per spot four
+     * texels: three rows that turn a world position, counted from that point, into the spot's own space (its half size
+     * is 1), then (rise °C, soft edge, shape + bore, the one column it warms or -1).
+     * @param Spots   The spots. Left out: those past MaxSpots, those with a value that is not finite or a size not above
+     *                0, and those with no rise above 0.
+     * @param Origin  The point to count from: near the object, so the numbers stay small.
+     * @return The line.
+     */
+    REALISTICSENSORS_API Branch::FLine PackHeatLine(TConstArrayView<FDrawnSpot> Spots, const FVector& Origin);
+
+    /**
+     * What the shader adds at a point (ThermalSide.ush, RsThermalHeatFromUse, line for line): the largest rise of a
+     * heat line's spots there, never their sum.
+     * @param Line      A heat line.
+     * @param WorldPos  The point, cm.
+     * @param Column    The column of the pixel's material.
+     * @return The rise, °C; 0 where no spot reaches.
+     */
+    REALISTICSENSORS_API float HeatAt_C(const Branch::FLine& Line, const FVector3f& WorldPos, int32 Column);
+}

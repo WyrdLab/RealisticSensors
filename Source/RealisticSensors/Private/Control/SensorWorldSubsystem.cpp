@@ -439,6 +439,13 @@ void USensorWorldSubsystem::DispatchPendingRescans()
 {
     // Called before every capture of every owner, and at every world tick start: nothing to do is
     // the common case.
+    // The thermal tags first, as in NotifyActorMutated: a sensor's rescan reads the components they make. Of actors that
+    // came with a streamed level too, which no spawn announces.
+    // Test: RealisticSensors.Thermal.Use.LateActors.
+    if (const UWorld* World = GetWorld())
+    {
+        if (UThermalWorldSubsystem* Thermal = World->GetSubsystem<UThermalWorldSubsystem>()) { Thermal->ReadLateActorTags(); }
+    }
     if (PendingRescanActors.Num() == 0)
     {
         return;

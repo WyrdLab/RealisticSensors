@@ -12,12 +12,14 @@
 struct FEngineShowFlags;
 
 class UThermalObjectComponent;
+class UThermalUseComponent;
 class UActorComponent;
 class UStaticMesh;
 class UInstancedStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class UTextureRenderTarget2D;
 class AActor;
+class ULevel;
 class UMaterialParameterCollection;
 class AWeatherEnvironmentVolume;
 class UPrimitiveComponent;
@@ -1088,7 +1090,7 @@ public:
      *  `AWeatherEnvironmentVolume` is swept like any other actor. The actors and their meshes
      *  always stay; only the authoring is destroyed. Returns the total count of components destroyed.
      *  (M3.10.x stage harness — generalised from #87's thermal-only ClearAllThermalAuthoring.)
-     *  @param bThermalScene   Destroy thermal object components (directional ones are kept).
+     *  @param bThermalScene   Destroy thermal object components (directional ones are kept) and use components.
      *  @param bSensors        Destroy sensor components.
      *  @param bOccluders      Destroy thermal occluder components, every one on each actor.
      *  @param bAlsoStripTags  Also remove the `RS_Thermal*` tags of every actor not skipped (keep-list
@@ -1130,6 +1132,18 @@ public:
      *                    with it. Only when something was removed is the owning actor
      *                    dispatched as RegisterThermalObject says. */
     void UnregisterThermalObject(UThermalObjectComponent* Component);
+
+    /** Called by `UThermalUseComponent::OnRegister` (heat from use, RS ADR-0061).
+     *  @param Component  The component; null, or one already registered, does nothing. */
+    void RegisterThermalUse(UThermalUseComponent* Component);
+
+    /** Called by `UThermalUseComponent::OnUnregister`.
+     *  @param Component  The component; null does nothing. */
+    void UnregisterThermalUse(UThermalUseComponent* Component);
+
+    /** The objects in use of this world.
+     *  @return The registered use components, in registration order; an entry may be stale. */
+    const TArray<TWeakObjectPtr<UThermalUseComponent>>& GetThermalUses() const { return ThermalUses; }
 
 private:
     /**
@@ -1201,7 +1215,13 @@ public:
      * Shape for tag-synthesised non-directional objects = MeshBounds (so the
      * area/heat-capacity model uses the actor's geometry).
      *
-     * Called automatically at world begin-play. Can be re-invoked after
+     * `RS_ThermalUse=Car|ElectricCar[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>]
+     * [,front=+x|-x|+y|-y]` makes a `UThermalUseComponent` (heat from use, RS ADR-0061). A bad part is an Error and
+     * nothing of the tag is applied. The same text again leaves the component as it is; a changed one starts it over;
+     * a tag taken off takes the component it made with it.
+     *
+     * Called automatically at world begin-play; an actor that comes later, spawned or with a
+     * streamed level, is read by ReadLateActorTags. Can be re-invoked after
      * external tag mutation (e.g. `set_actor_tags` from Python).
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal")
@@ -1215,6 +1235,14 @@ public:
      *  @return True when a thermal object, occluder or weather tag was applied to a component by
      *          this call. */
     bool RescanActorForThermalTags(AActor* Actor);
+
+    /** Read the tags of the actors that came since the last call while the world plays: spawned, or
+     *  with a level that was streamed in. The world's recorder calls it before every capture and at
+     *  every tick start (USensorWorldSubsystem::DispatchPendingRescans), so a car spawned in one
+     *  tick is warm in the next picture. Each actor is read once, after it has begun play; one that
+     *  RescanActorForThermalTags read meanwhile is not read again. A component the actor has
+     *  already is left as it is: its Blueprint made it, or its level was here before. */
+    void ReadLateActorTags();
 
 
     // ========================================================================
@@ -2159,6 +2187,27 @@ protected:
      *  destruction without leaking. */
     UPROPERTY(Transient)
     TArray<TWeakObjectPtr<UThermalObjectComponent>> RegisteredComponents;
+
+    /** The world's objects in use (RS ADR-0061). */
+    TArray<TWeakObjectPtr<UThermalUseComponent>> ThermalUses;
+    /** Make, change or remove an actor's use component as its RS_ThermalUse= tag says.
+     *  @param Actor  The actor.
+     *  @return True when a good tag was read. */
+    bool ReadUseTag(AActor& Actor);
+    /** What RescanActorForThermalTags does.
+     *  @param Actor     The actor.
+     *  @param bOnlyNew  Make the components its tags ask for, and leave each kind it has already as it is.
+     *  @return True when a tag was applied to a component. */
+    bool ReadThermalTags(AActor& Actor, bool bOnlyNew);
+
+    /** Actors that came while the world plays, their tags still to be read (ReadLateActorTags). */
+    TSet<TWeakObjectPtr<AActor>> LateActors;
+    void HandleActorSpawned(AActor* Actor);
+    void HandleLevelAdded(ULevel* Level, UWorld* InWorld);
+    FDelegateHandle ActorSpawnedHandle, LevelAddedHandle;
+    /** Let every object in use follow its state of use.
+     *  @param Dt_s  Seconds of the thermal clock. */
+    void AdvanceThermalUses(double Dt_s);
 
     /** The components whose temperature is HELD at its last finite value right now, because a
      *  step would have made it non-finite (StepODE; the owner's decision, 2026-11-01). The latch

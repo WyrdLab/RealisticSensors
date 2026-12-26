@@ -5,6 +5,7 @@
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"
 #include "Core/SensorOutputTypes.h"
 #include "Control/ThermalEnvironment.h"   // FThermalEnvironment (resolved per-capture from the world)
+#include "Control/ThermalUseComponent.h"   // FThermalUseReading (heat from use, recorded per frame)
 #include "Control/ThermalWorldSubsystem.h" // EThermalOwnerPhysicsClock (snapshotted per capture)
 #include "Core/CapturedFrameStore.h"      // each frame's capture-time copy (RecordFrameSettings)
 #include "Thermal/MaterialThermalLibrary.h"   // ADR-0020: per-slot material-type taxonomy
@@ -950,6 +951,16 @@ struct FThermalStencilTable
     float SolarAbsorptivity[256];
 };
 
+/** An object in use as one frame drew it (RS ADR-0061). */
+struct FThermalUseRecord
+{
+    /** Its exported name, as TrackedActors writes it (FRsNameRegistry::NameForLookup). */
+    FString Actor;
+    bool bEngineOn = false;
+    float Speed_kmh = 0.0f;
+    TArray<FThermalUseReading> Spots;
+};
+
 /** Everything a thermal frame's computing and metadata read of the sensor and of the world, copied at the frame's CAPTURE
  *  (RS ADR-0049 decision 3): plain values, no asset. The frame's pixels come back a few ticks later and are computed on a
  *  frame worker, and by then a setting may have changed and the world has moved on: a frame decoded or stamped with a
@@ -1031,6 +1042,8 @@ struct FThermalFrameSettings
      *  of a baked sun table (`UThermalWorldSubsystem::GetPatternMeanUnmeasuredMeshCount`),
      *  read after the walk. */
     int32  PatternMeanUnmeasuredMeshes = 0;
+    /** The objects in use this frame drew warm; empty in stencil mode, which draws none. */
+    TArray<FThermalUseRecord> HeatFromUse;
 };
 
 /**
@@ -1912,6 +1925,7 @@ private:
     friend class FRSThermalBranchSceneChangesTest;
     friend class FRSThermalBranchChangeCostTest;
     friend class FRSThermalBranchChangedActorsOnlyTest;
+    friend class FRSThermalUseRowsTest;
     friend class FRSThermalBranchLeavesOutUnfedPinsTest;
     /** Material mode: only the slots a section draws are judged (.DrawnSlotsOnly), a member's probe follows its actor
      *  (.MemberFollowsMove), the left-out Warning is given once (.LeftOutWarnedOnce). */
@@ -2340,6 +2354,35 @@ private:
     /** Each binding's heat sources of this capture, by its pass instance (PushPerActorHeatSourcesToMIDs): written into
      *  the instance's line. */
     TMap<TObjectKey<UMaterialInstanceDynamic>, TArray<FLinearColor>> BranchHeatTexels;
+
+    /** An object in use this sensor draws warm (RS ADR-0061), by its slot: slot s has heat line HeatLine(s). */
+    struct FBranchHeatSlot
+    {
+        TWeakObjectPtr<UThermalUseComponent> Use;
+        /** Its actor: gone or none = the slot is free. */
+        TWeakObjectPtr<AActor> Actor;
+    };
+    TArray<FBranchHeatSlot> BranchHeatSlots;
+    /** Give each object in use of the world a slot, at most MaxHeatLines (the nearest; one that
+     *  holds a slot keeps it unless another is a tenth nearer), before the rows: an object that takes or loses one is
+     *  walked again.
+     *  @param World  The sensor's world. */
+    void UpdateBranchHeatSlots(UWorld& World);
+    /** What this capture's picture draws warm, for its metadata; in stencil mode nothing, and every slot is given up.
+     *  @param Out  Gets one record for each object that holds a slot and has a spot in its place. */
+    void RecordHeatFromUse(TArray<FThermalUseRecord>& Out);
+    /** An actor's slot.
+     *  @param Actor  The actor.
+     *  @return The slot, or INDEX_NONE for an actor drawn as unused. */
+    int32 BranchHeatSlotOf(const AActor& Actor) const;
+    /** The column of a type of the sensor's library, for a spot that warms that type alone.
+     *  @param Type  The type's name.
+     *  @param Use   The component that asks, for the Warning.
+     *  @return The column, or INDEX_NONE for a type the library does not have (a Warning once). */
+    int32 BranchColumnOfType(FName Type, const UThermalUseComponent& Use);
+    /** Stencil mode draws no heat from use: said once. */
+    bool bSaidHeatNotDrawn = false;
+
     /** A terrain's line of a shared value set: its set and the set's level key (BranchTerrainSet). */
     struct FBranchTerrainSet
     {

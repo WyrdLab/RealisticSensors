@@ -153,6 +153,69 @@ class ThermalOps:
         """
         return self._c._call("set_source_enabled", {"actor_name": actor_name, "enabled": bool(enabled)})
 
+    def set_use(
+        self,
+        actor: str,
+        *,
+        engine: "bool | None" = None,
+        speed_kmh: "float | None" = None,
+        measured_speed: bool = False,
+        parked_minutes: "float | None" = None,
+        rise: "float | None" = None,
+    ) -> dict:
+        """Change how an object in use is used, and read how warm that makes it.
+
+        For an actor that carries heat from use (an ``RS_ThermalUse=`` tag, RS ADR-0061): a car's
+        bonnet, grille, tyres, wheel centres and exhaust. What is left out stays as it is; with nothing
+        but ``actor`` the call only reads. The spots move toward the new state on the thermal clock:
+        with that clock frozen their rises stay, except that ``parked_minutes`` sets them at once.
+
+        Calls the typed ``set_thermal_use`` RPC. An actor nobody has by that name, or one that carries
+        no heat from use, is refused with :class:`RsApiError` -32001 (``data.reason``
+        ``"actor_not_found"``) and nothing changes.
+
+        Parameters
+        ----------
+        actor : str
+            The actor's FName, or its ``RS_Name`` tag value.
+        engine : bool | None
+            The engine runs.
+        speed_kmh : float | None
+            The speed the warmth follows, km/h.
+        measured_speed : bool
+            Follow the speed the actor is seen to move at again; not together with ``speed_kmh``.
+        parked_minutes : float | None
+            Make it a car parked that many minutes ago after a town drive, its engine off; not together
+            with ``engine=True`` or a speed.
+        rise : float | None
+            A factor on every rise.
+
+        Returns
+        -------
+        dict
+            ``actor``, ``engine``, ``speed_kmh``, ``speed_measured``, ``rise`` and ``spots``, a list of
+            ``{"name": str, "rise_c": float}``.
+
+        Raises
+        ------
+        ValueError
+            When ``speed_kmh`` and ``measured_speed`` are both given.
+        """
+        if measured_speed and speed_kmh is not None:
+            raise ValueError("pass speed_kmh or measured_speed=True, not both")
+        params: dict = {"actor": actor}
+        if engine is not None:
+            params["engine"] = bool(engine)
+        if measured_speed:
+            params["speed_kmh"] = None
+        elif speed_kmh is not None:
+            params["speed_kmh"] = float(speed_kmh)
+        if parked_minutes is not None:
+            params["parked_minutes"] = float(parked_minutes)
+        if rise is not None:
+            params["rise"] = float(rise)
+        return self._c._call("set_thermal_use", params)
+
     def set_thermal_time_multiplier(self, multiplier: float) -> dict:
         """Set the speed of the one thermal clock, in simulated seconds per WORLD second.
 

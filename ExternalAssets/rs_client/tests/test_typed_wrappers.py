@@ -77,6 +77,20 @@ def test_set_source_enabled_sends_the_name_and_returns_the_match_count(stub_serv
     assert stub_server.last_request["params"] == {"actor_name": "My Source", "enabled": True}
 
 
+def test_set_use_sends_only_what_is_given_and_null_for_the_measured_speed(stub_server):
+    stub_server.result = {"spots": []}
+    thermal = _client(stub_server).thermal
+    thermal.set_use("Car")
+    assert stub_server.last_request["method"] == "set_thermal_use"
+    assert stub_server.last_request["params"] == {"actor": "Car"}
+    thermal.set_use("Car", engine=False, speed_kmh=40, rise=0.5)
+    assert stub_server.last_request["params"] == {"actor": "Car", "engine": False, "speed_kmh": 40.0, "rise": 0.5}
+    thermal.set_use("Car", measured_speed=True)
+    assert stub_server.last_request["params"] == {"actor": "Car", "speed_kmh": None}
+    with pytest.raises(ValueError, match="not both"):
+        thermal.set_use("Car", speed_kmh=40, measured_speed=True)
+
+
 def test_cold_start_levels_returns_the_count(stub_server):
     stub_server.result = {"levels_reseeded": 3}
     assert _client(stub_server).thermal.cold_start_levels() == 3

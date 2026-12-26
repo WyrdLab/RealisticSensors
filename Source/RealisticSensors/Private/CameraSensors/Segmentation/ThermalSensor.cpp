@@ -4,6 +4,7 @@
 #include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"   // one frame's computing, on the frame worker
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalShadowHistory.h"
+#include "Control/ThermalUseComponent.h"   // heat from use (RS ADR-0061)
 #include "Control/ThermalWorldSubsystem.h"
 #include "Control/SensorWorldSubsystem.h"   // the world hands out the private numbers and holds the labels (RS ADR-0051)
 #include "Control/LandscapeGrassControl.h"  // ADR-0036: the frame's landscape-grass record
@@ -4861,7 +4862,44 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
         Captured.RenderSetCount = PendingRenderSetCount;
         Captured.RenderSetComponentCount = PendingRenderSetComponentCount;
         Captured.PatternMeanUnmeasuredMeshes = ThermalSubsys ? ThermalSubsys->GetPatternMeanUnmeasuredMeshCount() : 0;
+        RecordHeatFromUse(Captured.HeatFromUse);
     });
+    if (Config.SourceMode != EThermalSourceMode::Material && !bSaidHeatNotDrawn && ThermalSubsys && ThermalSubsys->GetThermalUses().Num() > 0)
+    {
+        bSaidHeatNotDrawn = true;
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor %s: %d object(s) of this world carry heat from use, and stencil mode draws none of it (one ")
+            TEXT("temperature a class); set Config.SourceMode to Material."), *GetName(), ThermalSubsys->GetThermalUses().Num());
+    }
+}
+
+void UThermalSensor::RecordHeatFromUse(TArray<FThermalUseRecord>& Out)
+{
+    if (Config.SourceMode != EThermalSourceMode::Material)
+    {
+        // configure_sensor and code can change the mode while the sensor runs. It draws no heat then, so its frames name
+        // none; back in material mode the slots are given out again, and the rows that named one are resolved again.
+        // Test: RealisticSensors.Thermal.Use.Rows.
+        for (const FBranchHeatSlot& Slot : BranchHeatSlots)
+        {
+            if (AActor* const Actor = Slot.Actor.Get()) { NoteBranchActorChanged(Actor); }
+        }
+        BranchHeatSlots.Reset();
+        return;
+    }
+    for (const FBranchHeatSlot& Slot : BranchHeatSlots)
+    {
+        UThermalUseComponent* const Use = Slot.Use.Get();
+        const AActor* const Actor = Slot.Actor.Get();
+        if (!Use || !Actor) { continue; }
+        TArray<FThermalUseReading> Drawn = Use->GetSpotRises().FilterByPredicate([](const FThermalUseReading& R) { return R.bOnItsPart; });
+        if (Drawn.Num() == 0) { continue; }   // nothing of it has a place: no mesh, or one without a size
+        FThermalUseRecord& Record = Out.AddDefaulted_GetRef();
+        Record.Actor = FRsNameRegistry::NameForLookup(Actor);   // the name TrackedActors writes it under
+        Record.bEngineOn = Use->bEngineOn;
+        Record.Speed_kmh = Use->GetSpeed_kmh();
+        Record.Spots = MoveTemp(Drawn);
+    }
 }
 
 void UThermalSensor::FillPooledClassSlot(uint8 ClassID, FThermalPooledSlot* OutPooled) const
@@ -5361,6 +5399,7 @@ void UThermalSensor::ResetBranchRows()
     BranchUnvisited.Reset();
     BranchLeftOutList.Reset();
     BranchHeatTexels.Reset();
+    BranchHeatSlots.Reset();
     BranchStates.Reset();
     BranchActorStates.Reset();
     BranchActorHashes.Reset();
@@ -5581,7 +5620,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         if (!MID) { return 0; }
         const TObjectKey<UMaterialInstanceDynamic> Key(MID);
         if (const int32* Found = BranchLineOf.Find(Key)) { return *Found; }
-        if (BranchFreeLines.Num() == 0 && 1 + BranchLineMIDs.Num() >= TableRows)
+        if (BranchFreeLines.Num() == 0 && 1 + BranchLineMIDs.Num() >= FirstHeatLine)
         {
             ++LinesLost;
             return INDEX_NONE;
@@ -5623,16 +5662,16 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         {
             const int32 Column = ColumnTypes.Num();
             ColumnTypes.Add(E.TypeName);
-            if (Column >= IndexColumns) { continue; }
+            if (Column > MaxLibraryTypes) { continue; }
             const TObjectPtr<UMaterialInstanceDynamic>* M = MaterialTypeMIDs.Find(E.TypeName);
             Index.SetDefault(Column, (M && *M) ? LineFor(*M) : (bHide ? 0 : LineFor(AmbientFallbackMID)));
         }
-        if (ColumnTypes.Num() > IndexColumns && !BranchReported.Contains(TEXT("columns")))
+        if (ColumnTypes.Num() - 1 > MaxLibraryTypes && !BranchReported.Contains(TEXT("columns")))
         {
             BranchReported.Add(TEXT("columns"));
             UE_LOG(LogRealisticSensors, Error,
-                TEXT("ThermalSensor[material] %s: the library has %d types, the table %d columns: a material of type %d or ")
-                TEXT("later draws as background."), *GetName(), ColumnTypes.Num() - 1, IndexColumns, IndexColumns - 1);
+                TEXT("ThermalSensor[material] %s: the library has %d types, the table holds %d: a material of type %d or ")
+                TEXT("later draws as background."), *GetName(), ColumnTypes.Num() - 1, MaxLibraryTypes, MaxLibraryTypes + 1);
         }
     }
 
@@ -6152,9 +6191,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                             if (SharedKey.IsSet()) { ValueSet = BranchTerrainSet(*ValueSet, SharedKey.GetValue()); }
                             float ColumnValue = 0.0f;
                             M->GetScalarParameterValue(FHashedMaterialParameterInfo(ColumnParameterName()), ColumnValue);   // checked above
+                            const int32 Column = FMath::RoundToInt(ColumnValue);
+                            if (Column >= HeatColumn) { continue; }   // a type past the table's: background
                             const int32 Line = LineFor(ValueSet);
                             if (Line == INDEX_NONE) { continue; }   // no line left: the column's default
-                            Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), Line });
+                            Cells.Add(FCell{ Column, Line });
                         }
                         if (Textured)
                         {
@@ -6245,9 +6286,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                             EnsureBranchPrivateCopy(*Mesh, i, *Texture);
                         }
                     }
+                    const int32 Column = FMath::RoundToInt(ColumnValue);
+                    if (Column >= HeatColumn) { continue; }   // a type past the table's: background
                     const int32 Line = LineFor(SlotMID);
                     if (Line == INDEX_NONE) { continue; }   // no line left: the column's default, the kind's values
-                    Cells.Add(FCell{ FMath::RoundToInt(ColumnValue), Line });
+                    Cells.Add(FCell{ Column, Line });
                 }
                 State->Members.Append(MemberKeysThisMesh.Array());
                 if (bHide && !bAnyValueSet)
@@ -6259,6 +6302,12 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 }
                 State->bDrawn = true;
 
+                // An object in use: one cell more, its heat line. It makes a row of its own by the rules every other cell
+                // follows, and no other object's key changes.
+                if (const int32 HeatSlot = BranchHeatSlotOf(**It); HeatSlot != INDEX_NONE)
+                {
+                    Cells.Add(FCell{ HeatColumn, HeatLine(HeatSlot) });
+                }
                 bool bConflict = false;
                 FString Key = Index.KeyFor(Cells, bConflict);
                 Conflicts += bConflict ? 1 : 0;
@@ -6678,7 +6727,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     {
         UE_LOG(LogRealisticSensors, Error,
             TEXT("ThermalSensor[material] %s: the table has %d value lines and %d value set(s) found none left; the ")
-            TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), TableRows - 1,
+            TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), FirstHeatLine - 1,
             LinesLost);
     }
 }
@@ -6911,7 +6960,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 
     // Every line this sensor's index reads, each capture (the values move every capture); lines past them are read by
     // no row of this sensor's index picture, which is written whole whenever another sensor wrote the tables since.
-    const int32 NumLines = FMath::Min(1 + BranchLineMIDs.Num(), TableRows);
+    const int32 NumLines = FMath::Min(1 + BranchLineMIDs.Num(), FirstHeatLine);
     TArray<float> Values;
     Values.SetNumZeroed(NumLines * LineFloats);
     FMemory::Memcpy(Values.GetData(), PackSceneLine(Scene).V, sizeof(float) * LineFloats);
@@ -6938,6 +6987,23 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 
     if (EmitMaterialId == 0.0f && ShadowHistory.IsValid()) { PackShadowMemory(Values, NumLines); }   // the id picture has no temperature
 
+    // The heat lines (RS ADR-0061), at this capture's poses: the slots' lines lie from the picture's last line down, so
+    // the region starts at the highest slot in use. The id picture has no temperature and reads none.
+    TArray<float> Heat;
+    if (EmitMaterialId == 0.0f && BranchHeatSlots.Num() > 0)
+    {
+        Heat.SetNumZeroed(BranchHeatSlots.Num() * LineFloats);
+        for (int32 Slot = 0; Slot < BranchHeatSlots.Num(); ++Slot)
+        {
+            UThermalUseComponent* const Use = BranchHeatSlots[Slot].Use.Get();
+            const AActor* const Actor = BranchHeatSlots[Slot].Actor.Get();
+            if (!Use || !Actor) { continue; }   // free: a line of no spots, which no row names
+            const FLine Line = RS::Thermal::Use::PackHeatLine(
+                Use->DrawnSpots([this, Use](FName Type) { return BranchColumnOfType(Type, *Use); }), Actor->GetActorLocation());
+            FMemory::Memcpy(Heat.GetData() + (BranchHeatSlots.Num() - 1 - Slot) * LineFloats, Line.V, sizeof(float) * LineFloats);
+        }
+    }
+
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
     TArray<float> IndexTexels;
     if (bBranchIndexUnwritten || GBranchTableWriter.Get() != this)
@@ -6951,13 +7017,19 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     // Queued BEFORE this capture's render (RenderCapturePass queues it later, on the same queue), so the capture reads
     // exactly this table, whatever another sensor wrote before.
     ENQUEUE_RENDER_COMMAND(RsThermalBranchTable)(
-        [ValuesRes, IndexRes, NumLines, Values = MoveTemp(Values), IndexTexels = MoveTemp(IndexTexels)]
+        [ValuesRes, IndexRes, NumLines, Values = MoveTemp(Values), Heat = MoveTemp(Heat), IndexTexels = MoveTemp(IndexTexels)]
         (FRHICommandListImmediate& RHICmdList)
         {
             if (FRHITexture* Tex = ValuesRes ? ValuesRes->GetTextureRHI() : nullptr)
             {
                 RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, 0, 0, 0, LineTexels, NumLines),
                     LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Values.GetData()));
+                if (Heat.Num() > 0)
+                {
+                    const int32 HeatLines = Heat.Num() / LineFloats;
+                    RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, TableRows - HeatLines, 0, 0, LineTexels, HeatLines),
+                        LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Heat.GetData()));
+                }
             }
             if (FRHITexture* Tex = (IndexRes && IndexTexels.Num() == IndexColumns * TableRows) ? IndexRes->GetTextureRHI()
                                                                                                 : nullptr)
@@ -7095,6 +7167,87 @@ void UThermalSensor::ResolveStaleBranchRows(UWorld& World)
     ResolveBranchRows(World, &Touched);
 }
 
+int32 UThermalSensor::BranchHeatSlotOf(const AActor& Actor) const
+{
+    return BranchHeatSlots.IndexOfByPredicate([&Actor](const FBranchHeatSlot& Slot) { return Slot.Actor.Get() == &Actor; });
+}
+
+int32 UThermalSensor::BranchColumnOfType(const FName Type, const UThermalUseComponent& Use)
+{
+    const int32 Index = Config.MaterialLibrary
+        ? Config.MaterialLibrary->Types.IndexOfByPredicate([Type](const FMaterialTypeEntry& E) { return E.TypeName == Type; }) : INDEX_NONE;
+    if (Index != INDEX_NONE && Index < RS::Thermal::Branch::MaxLibraryTypes) { return 1 + Index; }
+    const FString Key = TEXT("heattype:") + Type.ToString();
+    if (!BranchReported.Contains(Key))
+    {
+        BranchReported.Add(Key);
+        UE_LOG(LogRealisticSensors, Warning,
+            TEXT("ThermalSensor[material] %s: a warm spot of '%s' is for the type '%s' alone, which the sensor's material library ")
+            TEXT("does not have; it warms every slot."), *GetName(), *GetNameSafe(Use.GetOwner()), *Type.ToString());
+    }
+    return INDEX_NONE;
+}
+
+void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
+{
+    using namespace RS::Thermal::Branch;
+    const UThermalWorldSubsystem* const Subsystem = World.GetSubsystem<UThermalWorldSubsystem>();
+    if (!Subsystem || (Subsystem->GetThermalUses().Num() == 0 && BranchHeatSlots.Num() == 0)) { return; }
+
+    // The objects in use, one component an actor (the first registered); with more than there are lines, the nearest. One
+    // that has a line keeps it unless another is at least a tenth nearer, or two cars at one distance would take turns
+    // and blink; so its distance counts nine tenths here.
+    constexpr double Holding = 0.9 * 0.9;
+    TArray<TPair<double, UThermalUseComponent*>> Wanted;
+    TSet<const AActor*> Seen;
+    for (const TWeakObjectPtr<UThermalUseComponent>& Weak : Subsystem->GetThermalUses())
+    {
+        UThermalUseComponent* const Use = Weak.Get();
+        const AActor* const Actor = Use ? Use->GetOwner() : nullptr;
+        if (!Actor || Seen.Contains(Actor)) { continue; }
+        Seen.Add(Actor);
+        const bool bHolds = BranchHeatSlots.ContainsByPredicate([Use](const FBranchHeatSlot& Slot) { return Slot.Use.Get() == Use; });
+        Wanted.Emplace(FVector::DistSquared(Actor->GetActorLocation(), GetComponentLocation()) * (bHolds ? Holding : 1.0), Use);
+    }
+    if (Wanted.Num() > MaxHeatLines)
+    {
+        if (!BranchReported.Contains(TEXT("heatlines")))
+        {
+            BranchReported.Add(TEXT("heatlines"));
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: %d objects carry heat from use, and one sensor draws %d of them: the nearest to ")
+                TEXT("the camera. The others are drawn as unused."), *GetName(), Wanted.Num(), MaxHeatLines);
+        }
+        Wanted.StableSort([](const TPair<double, UThermalUseComponent*>& A, const TPair<double, UThermalUseComponent*>& B) { return A.Key < B.Key; });
+        Wanted.SetNum(MaxHeatLines);
+    }
+
+    // A slot stays with its object while that one is drawn, so its row stands; an object that comes or goes is resolved
+    // again before this picture.
+    TSet<const UThermalUseComponent*> Placed;
+    for (FBranchHeatSlot& Slot : BranchHeatSlots)
+    {
+        UThermalUseComponent* const Use = Slot.Use.Get();
+        if (Use && Wanted.ContainsByPredicate([Use](const TPair<double, UThermalUseComponent*>& W) { return W.Value == Use; }))
+        {
+            Placed.Add(Use);
+            continue;
+        }
+        if (AActor* const Actor = Slot.Actor.Get()) { NoteBranchActorChanged(Actor); }
+        Slot = FBranchHeatSlot();
+    }
+    for (const TPair<double, UThermalUseComponent*>& W : Wanted)
+    {
+        if (Placed.Contains(W.Value)) { continue; }
+        int32 Free = BranchHeatSlots.IndexOfByPredicate([](const FBranchHeatSlot& Slot) { return !Slot.Actor.IsValid(); });
+        if (Free == INDEX_NONE) { Free = BranchHeatSlots.AddDefaulted(); }
+        AActor* const Actor = W.Value->GetOwner();
+        BranchHeatSlots[Free] = FBranchHeatSlot{ W.Value, Actor };
+        NoteBranchActorChanged(Actor);
+    }
+    while (BranchHeatSlots.Num() > 0 && !BranchHeatSlots.Last().Actor.IsValid()) { BranchHeatSlots.Pop(); }
+}
+
 void UThermalSensor::NoteBranchActorChanged(AActor* Actor)
 {
     if (bBranchStatesValid && Actor)
@@ -7212,6 +7365,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchScene);
         NoteBranchSceneChanges(*World);
         FollowBranchMembers();
+        UpdateBranchHeatSlots(*World);
     }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchRows);
@@ -7872,6 +8026,31 @@ void UThermalSensor::PopulateFrameMetadata(const FSensorTimingInfo& TimingInfo, 
         DetectorObj->SetNumberField(TEXT("min_display_temp_c"), Captured.Detector.MinDisplayTemp_C);
         DetectorObj->SetNumberField(TEXT("max_display_temp_c"), Captured.Detector.MaxDisplayTemp_C);
         ThermalStats->SetObjectField(TEXT("detector"), DetectorObj);
+    }
+    // RS ADR-0061: the objects in use this picture drew warm. Not written where there is none.
+    if (Captured.HeatFromUse.Num() > 0)
+    {
+        TArray<TSharedPtr<FJsonValue>> Objects;
+        for (const FThermalUseRecord& Record : Captured.HeatFromUse)
+        {
+            // One number a spot, not one object: a frame of eight cars spent more time writing them than drawing them. Two
+            // spots of one name give the larger, as the picture does.
+            TMap<FName, float> Rises;
+            for (const FThermalUseReading& Reading : Record.Spots)
+            {
+                float& Rise_C = Rises.FindOrAdd(Reading.Name, Reading.Rise_C);
+                Rise_C = FMath::Max(Rise_C, Reading.Rise_C);
+            }
+            TSharedPtr<FJsonObject> Spots = MakeShared<FJsonObject>();
+            for (const TPair<FName, float>& Rise : Rises) { Spots->SetNumberField(Rise.Key.ToString(), Rise.Value); }
+            TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
+            Object->SetStringField(TEXT("actor"), Record.Actor);
+            Object->SetBoolField(TEXT("engine"), Record.bEngineOn);
+            Object->SetNumberField(TEXT("speed_kmh"), Record.Speed_kmh);
+            Object->SetObjectField(TEXT("spots_rise_c"), Spots);
+            Objects.Add(MakeShared<FJsonValueObject>(Object));
+        }
+        ThermalStats->SetArrayField(TEXT("heat_from_use"), Objects);
     }
     Builder.AddCustomObject(TEXT("thermal_stats"), ThermalStats);
 }

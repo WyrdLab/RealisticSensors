@@ -334,7 +334,7 @@ public:
     /** Contract version — MUST equal Schema/rs_api.schema.json "version"
      *  (enforced by rs_client tests/test_schema_contract.py). Bump on any
      *  method/param/error-code change. */
-    static constexpr const TCHAR* SchemaVersion = TEXT("2026-12-15.1");
+    static constexpr const TCHAR* SchemaVersion = TEXT("2026-12-25.1");
 
     /** Sorted names of every registered RPC method (for describe).
      *  @return The names, in ascending order compared with case (by character code: upper case

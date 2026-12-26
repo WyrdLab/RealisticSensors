@@ -1085,7 +1085,8 @@ public:
      * the last dispatch), instead of at the next world tick start. The world tick runs it first
      * thing; FSensorCaptureDriver::Capture runs it before every capture of every owner — a
      * USensorController's, later in the tick, and the world's `capture` between ticks — so a
-     * capture in the tick an actor spawned sees it labelled. Nothing pending: returns at once.
+     * capture in the tick an actor spawned sees it labelled. The thermal tags of what came late are read first
+     * (UThermalWorldSubsystem::ReadLateActorTags). Nothing pending: returns at once.
      * Drains the queue once. New entries added during dispatch (e.g. a sensor's RescanActor
      * spawning more actors) are picked up by the next call, not this one — avoids unbounded recursion.
      */

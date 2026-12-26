@@ -9,11 +9,14 @@
 //                      picture, 0 = no line (the pixel draws as background). The ROW is one number on each object
 //                      (custom primitive data, URsThermalBranchSettings::RowSlot); row 0 = no number, the line of the
 //                      material's kind. The COLUMN is a scalar parameter of the material (ColumnParameterName): 0 for
-//                      a material of no library type, 1 + i for library type i.
+//                      a material of no library type, 1 + i for library type i. The last column, HeatColumn, is no
+//                      material's: there an object in use names its heat line.
 //   the VALUES picture (RGBA32F, LineTexels x TableRows): line 0 is the SCENE line (sun, cast-shadow map, the id
 //                      pass's switch); every other line is one value set, the scalars one pass instance of material
 //                      mode holds, at the positions SurfaceScalarNames gives, then the value set's heat sources
 //                      (texels ScalarTexels and up: what material mode puts into the set's own heat-source texture).
+//                      The last MaxHeatLines lines are heat lines (RS ADR-0061): the warm spots of one object in use
+//                      (RS::Thermal::Use::PackHeatLine). No value set ever takes one.
 //
 // The ROW an object carries belongs to its world, not to one sensor (TWorldRows): every material-mode sensor of a world
 // draws through the same numbers, and each writes its own index and values pictures before its own capture, its own
@@ -38,12 +41,27 @@ namespace RS::Thermal::Branch
     inline constexpr int32 LineTexels = ScalarTexels + 2 * HeatSourceSlots;
     /** Floats of one line. */
     inline constexpr int32 LineFloats = LineTexels * 4;
-    /** Columns of the index picture: column 0 = no library type, 1 + i = library type i. */
+    /** Columns of the index picture: column 0 = no library type, 1 + i = library type i, the last one HeatColumn. */
     inline constexpr int32 IndexColumns = 64;
+    /** The column where an object in use names its heat line (RS ADR-0061); 0 there: it has none. No material's column. */
+    inline constexpr int32 HeatColumn = IndexColumns - 1;
+    /** The most types of a material library the table has a column for. */
+    inline constexpr int32 MaxLibraryTypes = HeatColumn - 1;
     /** Rows of both pictures: object rows of the index, lines of the values. */
     inline constexpr int32 TableRows = 4096;
+    /** The most objects in use one sensor draws warm: each has one heat line, from the values picture's last line down. */
+    inline constexpr int32 MaxHeatLines = 64;
+    /** The first heat line: value sets are lines 1 up to this one. */
+    inline constexpr int32 FirstHeatLine = TableRows - MaxHeatLines;
     /** The scene line's number in the values picture; value sets are lines 1 and up. */
     inline constexpr int32 SceneLine = 0;
+
+    /**
+     * The heat line of a sensor's slot for an object in use.
+     * @param Slot  The slot, [0, MaxHeatLines).
+     * @return The line: slot 0 has the picture's last one.
+     */
+    constexpr int32 HeatLine(int32 Slot) { return TableRows - 1 - Slot; }
 
     /** The material's scalar parameter that names its column (written by the scene tool).
      *  @return "ThermalColumn". */
@@ -327,8 +345,8 @@ namespace RS::Thermal::Branch
         void EndResolve();
 
         /**
-         * The lines row 0 or a held key reads.
-         * @return TableRows flags, true at each line read (index 0, the scene line, is false).
+         * The value sets' lines that row 0 or a held key reads.
+         * @return TableRows flags, true at each line read (false at the scene line and at every heat line).
          */
         TArray<bool> LinesRead() const;
 

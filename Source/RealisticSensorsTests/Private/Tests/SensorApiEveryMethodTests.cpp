@@ -22,6 +22,7 @@
 #include "Control/SensorWorldSubsystem.h"
 #include "Control/ThermalEnvironment.h"
 #include "Control/ThermalObjectComponent.h"
+#include "Control/ThermalUseComponent.h"
 #include "Control/ThermalWorldSubsystem.h"
 #include "Control/WeatherEnvironmentVolume.h"
 #include "Components/DirectionalLightComponent.h"
@@ -78,6 +79,12 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
     Thermal->Temperature_C = 30.0f;
     Warm->AddInstanceComponent(Thermal);
     Thermal->RegisterComponent();
+    // set_thermal_use: an object in use with one spot of its own (a preset would need a mesh to sit on).
+    UThermalUseComponent* Use = NewObject<UThermalUseComponent>(Warm);
+    Use->Preset = EThermalUsePreset::Custom;
+    Use->Spots.AddDefaulted();
+    Warm->AddInstanceComponent(Use);
+    Use->RegisterComponent();
     FThermalLevelKey LevelKey;
     LevelKey.Scope = EThermalLevelScope::Type;
     LevelKey.Name = FName(TEXT("EveryMethodSlab"));
@@ -171,6 +178,7 @@ bool FRsApiEveryMethodReplyTest::RunTest(const FString& Parameters)
         { TEXT("attach_sun_driver"),    TEXT("{}") },
         { TEXT("thermal_cold_start_levels"), TEXT("{}") },
         { TEXT("get_thermal_left_out"), TEXT("{}") },
+        { TEXT("set_thermal_use"),      FString::Printf(TEXT(R"({"actor": "%s", "speed_kmh": 40})"), *Warm->GetName()) },
         { TEXT("get_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar"})") },
         { TEXT("set_cvar"),             TEXT(R"({"name": "rs.Test.EveryMethodCvar", "value": "1"})") },
         // RS ADR-0047: the reply carries an entry, so its items are checked too.

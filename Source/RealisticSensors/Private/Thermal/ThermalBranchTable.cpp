@@ -259,7 +259,7 @@ namespace RS::Thermal::Branch
     {
         TArray<bool> Read;
         Read.Init(false, TableRows);
-        auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < TableRows) { Read[Line] = true; } };
+        auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < FirstHeatLine) { Read[Line] = true; } };
         for (int32 c = 0; c < IndexColumns; ++c) { Mark(Defaults[c]); }
         for (const TPair<FString, TArray<int32>>& Pair : CellsOfKey)
         {

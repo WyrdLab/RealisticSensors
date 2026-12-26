@@ -28,7 +28,8 @@ Measured copy (debug_measured_temp only):
 ```
 
 That is a matt surface. In material mode a smooth one mirrors: its ε falls toward a flat view and `T_env` is what lies in
-the mirrored direction ("Smooth surfaces that mirror" below).
+the mirrored direction ("Smooth surfaces that mirror" below). A car in use is warm at its engine,
+tyres, wheels and exhaust when its actor carries one tag ("An object in use: heat from use" below).
 
 Fixed-temperature surfaces (e.g., skin at 37°C, sky at -40°C) bypass the surface temperature calculation entirely.
 
@@ -109,6 +110,7 @@ often.
 | `RS_Thermal=45.0` | Fixed temperature at 45°C |
 | `RS_Thermal=45.0,0.3` | Fixed 45°C + emissivity 0.3 |
 | `RS_Thermal=45.0,0.3,0.8` | Fixed 45°C + emissivity 0.3 + solar absorptivity 0.8 |
+| `RS_ThermalUse=Car,speed=40` | A car in use: its bonnet, grille, tyres, wheels and exhaust are warm (material mode; "An object in use" below). Works beside an `RS_Thermal=` tag |
 | `RS_Thermal=eps=0.9,skyview=1.0` | Named keys (any order, after any positional values): `temp`/`fixed`, `eps`, `alpha`, `tau` (`fast`\|`medium`\|`slow`), `offset`, `curv`, `noisescale`, `noiseamp`, `rho`, `cp`, `k`, `skyview` |
 
 `eps` and `alpha` are clamped to 0..1, named or bare, in both source modes: a negative one is 0. `RS_Thermal=45,-1,0.8`
@@ -324,6 +326,10 @@ runtime-spawned actor uses is in no map and must be named in the bake's `-Assets
 a mesh whose LOD0 the builder could not read (logged once as a Warning). Generated meshes (a landscape's Nanite mesh,
 HLOD instancing meshes) are excluded by design and not counted. 0 is the only healthy value.
 
+`heat_from_use` (RS ADR-0061): in a world that holds an object in use, and only there, a material-mode sensor lists each one it draws
+warm, by the name `TrackedActors` gives it: `[{"actor": "Car_1", "engine": true, "speed_kmh": 40, "spots_rise_c": {"bonnet_rear": 10, ...}}]`:
+the degrees at the spot's warmest point above the same surface unused.
+
 ## Limitations
 
 This sensor is designed to produce *physically plausible* LWIR imagery for ML training — not to be a thermal simulator.
@@ -443,7 +449,8 @@ and a recompile of every edited material.
    picture taken from the sun just before the temperature picture (`bThermalUsesSunShadowDepthMap`, RS ADR-0014), and
    the material-type picture just after it (`debug_material_type`, RS ADR-0023).
 2. **Rows, columns and the table.** Every drawn component carries a row number in its custom primitive data
-   (`RowSlot`); every material carries a column (`ThermalColumn`: 0 = no type, 1 + i = the library's type i). Two
+   (`RowSlot`); every material carries a column (`ThermalColumn`: 0 = no type, 1 + i = the library's type i, 62 types at
+   most; the table's last column is an object's heat from use). Two
    tables, written whole before each capture, give a pixel its values: the index (row, column) → a value line, and the
    values, one line per value set plus line 0, the scene line (the sun, its shadow, the terrain). The rows belong to
    the world and are shared by every material-mode sensor of it. They are worked out again only when the world
@@ -729,6 +736,71 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
   work does not depend on the picture size); none under a still one.
 
+### An object in use: heat from use
+
+A car on the road is warm where it is used: the grille and the bonnet, the tyres, the wheels where the brakes sit, the exhaust.
+In material mode one tag on the car's actor says so (RS ADR-0061):
+
+```
+RS_ThermalUse=Car                      the engine runs, and the speed is the one the actor is seen to move at
+RS_ThermalUse=Car,speed=40             ... or 40 km/h, wherever it stands
+RS_ThermalUse=Car,parked=5             its engine went off five minutes ago, after a drive through town
+RS_ThermalUse=ElectricCar,rise=0.5     tyres and wheels, hardly any bonnet; every rise halved
+```
+
+| Key | Values | Without it |
+|---|---|---|
+| (first) | `Car` or `ElectricCar` | the tag is refused |
+| `engine=` | `on`, `off` | on |
+| `speed=` | km/h, 0 or more | the actor's own movement, smoothed over about a second; a jump (above 100 m/s) does not count |
+| `parked=` | minutes, 0 or more; not with `engine=on` or a `speed=` above 0 | not parked |
+| `rise=` | a factor on every rise, 0 or more | 1 |
+| `front=` | `+x`, `-x`, `+y`, `-y`: where the model's front points | `+x` |
+
+A tag with a part it does not know is an Error and applies nothing. The rises, in °C above the same surface of an unused car;
+a star is a placeholder, for which no measurement was found (the sources: RS ADR-0061):
+
+| Spot | standing, engine on | town, 40 km/h | motorway, 110 km/h | takes |
+|---|---|---|---|---|
+| bonnet: a patch at its rear / the rest | 24 / 12 | 10 / 5 | 6 / 3 | 2 min behind the engine, which warms in 10 min* and cools in 60 min* |
+| grille | 18 | 18 | 18 | 0.5 min* behind the engine, which cools here in 20 min* |
+| tyres | 0 | 12 | 22 | 6 min to warm, 20 min to cool |
+| wheel centres | 0 | 25 | 15 | 6 min* to warm, 20 min to cool |
+| exhaust tip | 25 | 30 | 50 | 4 min to warm, 8 min to cool |
+| underbody and silencer | 25 | 25 | 25 | 4 min to warm, 10 min to cool |
+| electric car: wheel centres / bonnet | 0 / 2* | 10 / 1* | 6 / 1* | as above |
+
+- **A car that has just parked has a warmer bonnet than one that drives**: the engine is still hot and no wind cools the bonnet. It
+  is warmest some six minutes after the stop, then fades over an hour or two.
+- **Everything moves on the thermal clock.** The first state is a settled one: at `speed=`, as `parked=` says, or at the speed the
+  car is first seen to move at. So a car that drives when the recording starts is warm as driven, with the clock frozen (a rate of 0)
+  too. That takes one step of the world's time: a picture taken before the world has moved shows the car standing. With the clock
+  frozen nothing changes after that, whatever the car does: one that starts to drive later stays cold until
+  `advance_thermal_seconds` moves it on. A solve or a spin-up of the scene leaves it as stated.
+- **A car that comes later** is read too: spawned while the game runs, or in a level that is streamed in, it is warm from the next picture
+  on. So are the other thermal tags of such an actor (`RS_ThermalSource=` and so on).
+- **Where the spots sit.** On the wheels the model names: a component, bone or socket whose name holds wheel, tire or tyre. Else by
+  the proportions of an ordinary car in the box of the actor's meshes, which on a car with large wheels or a short tail misses the tyres
+  a little. The cure is an empty scene component at each hub (`wheel_front_left` and so on). The log says once per car which way each
+  wheel was found.
+- **At run time:** the RPC `set_thermal_use` (`rs.thermal.set_use(actor, engine=False, speed_kmh=0)`) changes the state and answers with
+  each spot's rise; with only the actor it just reads. In Blueprint and C++: `UThermalUseComponent`.
+- **Spots of your own:** put a `UThermalUseComponent` on the actor by hand, `Preset` = Custom, and list them: a place, a size, a shape, three
+  rises, the time constants, what the spot rides on, and `OnlyType` for the slots of one library type alone. The list can change while the
+  game runs: a spot whose name stays keeps its warmth. A spot whose part is gone (a wheel that came off) is not drawn until it is back.
+- **A tag counts more than a component made by hand:** its settings replace the component's when the tags are read (at the start of play, by
+  `set_actor_tags`, by a rescan); an actor spawned later keeps its component as it is. Of several good tags the first counts.
+- **`debug_surface_temp` contains the rise**, so do the temperatures the camera sees. It is not added to a surface with a fixed
+  temperature or a temperature texture.
+- **Each frame's metadata** says what was drawn: `heat_from_use` ("Per-frame metadata" above).
+- **Limits.** Stencil mode does not draw it (one Warning). At most 24 spots an object and 64 objects a sensor, the nearest to
+  the camera (one that is drawn warm stays so until another is a tenth nearer). Wheels that are actors of their own get no heat from the
+  car's tag. A car whose meshes have no height, length or width is not drawn warm (one Warning). Not modelled: the warm patch on the road under a car, tyre tracks, hot air, the ribs of a bonnet, wind on a parked
+  car, brakes heated by the car's real braking, a warm person or building. A car without the tag is unused, whatever its label.
+  The exhaust sits at the rear on the left. On a model whose windscreen reaches far forward, part of the bonnet's warmth lies on
+  the glass.
+- **Cost:** about 0.3 ms of the game thread for eight cars, per sensor and capture; nothing measurable on the graphics card.
+
 ### Sub-mesh variation via `RS_ThermalTex=` actor tag
 
 ```
@@ -767,8 +839,9 @@ then the mesh binding, then the material binding, then the actor's own type (its
 
 A library type gives a slot its material values; its temperature is a level. An untagged actor whose shape can be
 measured gets its own level for each type it shows, and the rest share one level per type ("Levels" above;
-ADR-0026, ADR-0027). An object that needs its own heat history (a running engine, a car that has driven out of the
-shade) needs `RS_ThermalDynamic=` or a `UThermalObjectComponent`, not a library type.
+ADR-0026, ADR-0027). An object that needs its own heat history (a car that has driven out of the shade) needs
+`RS_ThermalDynamic=` or a `UThermalObjectComponent`, not a library type; the warmth of a car's use is a tag of its own
+("An object in use: heat from use" above).
 
 A library asset belongs to the project that uses it: copy a preset's values into your own asset rather than
 pointing at another project's. A slot no rule names falls through to the actor's own type, so check
@@ -788,8 +861,8 @@ pointing at another project's. A slot no rule names falls through to the actor's
 
 A patch on a vehicle (a board, a sheet) is its own actor with its own type. Engine decals are not drawn by the
 thermal pass, and one slot holds one type, so a patch painted into the body's texture or slot is invisible to the
-sensor. The vehicle reads like a parked car of those materials: its own heat (engine, exhaust, brakes) is not
-modelled yet.
+sensor. The vehicle reads like a car of those materials that nobody has driven for hours. For its own heat (engine, tyres,
+brakes, exhaust) tag its actor `RS_ThermalUse=Car` ("An object in use: heat from use" above).
 
 ### Plugin assets
 
@@ -829,6 +902,7 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
 | Preparation | the scene tool, once per project and after new content | none beyond the labels |
 | Texture-driven sub-mesh variation | ✅ via `RS_ThermalTex=` | ❌ class-level only |
 | Per-class baseline | ✅ via StencilClass fallback | ✅ default |
+| Warm engine, tyres, exhaust of a car in use (`RS_ThermalUse=`) | ✅ | ❌ one Warning |
 | 256-class limit | N/A | yes |
 | Stencil pool exhaustion (>240 RS_Thermal overrides) | N/A | yes |
 | Capture passes per frame | 1; one more for the material-type picture, one more for the sun's depth picture | 1 |

@@ -2,7 +2,8 @@
 //
 // The thermal environment, solver and level-registry methods: set_environment, get_environment,
 // solve_thermal_steady_state, advance_thermal_seconds, thermal_diurnal_spinup, pin_thermal_level,
-// release_thermal_level, get_thermal_levels, get_thermal_inputs, thermal_cold_start_levels and get_thermal_left_out.
+// release_thermal_level, get_thermal_levels, get_thermal_inputs, set_thermal_use, thermal_cold_start_levels and
+// get_thermal_left_out.
 // RsApiHandlers::RegisterAll (Api/SensorApiHandlers.cpp) registers them.
 
 #include "Api/Handlers/RsApiHandlers.h"
@@ -15,6 +16,7 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Control/WeatherEnvironmentVolume.h"
 #include "Control/ThermalObjectComponent.h"  // UThermalObjectComponent — for get_thermal_inputs
+#include "Control/ThermalUseComponent.h"     // heat from use — for set_thermal_use
 #include "Api/ThermalInputsJson.h"   // RS::ThermalInputs entry builders — the ONE serialization
 #include "Core/SensorExportUtils.h"   // FSensorExportUtils::GetRsActorName
 #include "Engine/Texture.h"   // UTexture — the pin guard names the data texture that owns the temperature
@@ -53,6 +55,22 @@ namespace
         if (In.Equals(TEXT("actor_override"), ESearchCase::IgnoreCase)) { OutScope = EThermalLevelScope::ActorOverride; return true; }
         if (In.Equals(TEXT("landscape"), ESearchCase::IgnoreCase))      { OutScope = EThermalLevelScope::Landscape;     return true; }
         return false;
+    }
+
+    // The actor a param names: its FName, else its RS_Name (ADR-0024: the tag is the addressable name in a cooked
+    // build, GetActorLabel() is editor-only). Null when no actor has it.
+    AActor* FindActorByEitherName(UWorld* World, const FString& ActorId)
+    {
+        if (AActor* Found = FindActorByName(World, ActorId)) { return Found; }
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            FString RsName;
+            if (FSensorExportUtils::GetRsActorName(*It, RsName) && RsName.Equals(ActorId.TrimStartAndEnd(), ESearchCase::IgnoreCase))
+            {
+                return *It;
+            }
+        }
+        return nullptr;
     }
 
     // Shared key parser for pin_thermal_level / release_thermal_level — the two
@@ -929,6 +947,64 @@ namespace
     // selector — an empty `actor`, a `name`/`class_id` without its `scope`, a non-string
     // `scope` — because each would otherwise answer with the whole world (see the
     // param-discipline block below).
+    USensorApiSubsystem::FRpcHandler MakeSetThermalUse(USensorApiSubsystem* Sub)
+    {
+        return [Sub](const TSharedPtr<FJsonObject>& Params)
+            -> FRsRpcReply
+        {
+            UWorld* World = WorldOf(Sub);
+            if (!World) { return Fail(RsErr_InternalError, TEXT("No world"), RsReason::NoWorld); }
+            const FString ActorId = Params->GetStringField(TEXT("actor"));   // required, not empty: the params check
+            AActor* Actor = FindActorByEitherName(World, ActorId);
+            UThermalUseComponent* Use = Actor ? Actor->FindComponentByClass<UThermalUseComponent>() : nullptr;
+            if (!Use)
+            {
+                return Fail(RsErr_ActorNotFound, Actor
+                    ? FString::Printf(TEXT("'%s' carries no heat from use; give it an RS_ThermalUse= tag (set_actor_tags)"), *ActorId)
+                    : FString::Printf(TEXT("no actor with FName or RS_Name '%s'"), *ActorId), RsReason::ActorNotFound, TEXT("actor"));
+            }
+
+            // Everything is read and judged before anything is changed. The params check refused a number below 0.
+            bool bEngine = Use->bEngineOn;
+            const bool bHasEngine = Params->TryGetBoolField(TEXT("engine"), bEngine);
+            const TSharedPtr<FJsonValue> SpeedValue = Params->TryGetField(TEXT("speed_kmh"));
+            float Speed = SpeedValue.IsValid() ? -1.0f : Use->SpeedOverride_kmh;   // null: the measured speed again
+            if (SpeedValue.IsValid() && !SpeedValue->IsNull())
+            {
+                if (const TOptional<FRsRpcError> Bad = ReadFloatParam(Params, TEXT("speed_kmh"), Speed)) { return *Bad; }
+            }
+            float Rise = Use->RiseScale;
+            if (const TOptional<FRsRpcError> Bad = ReadFloatParam(Params, TEXT("rise"), Rise)) { return *Bad; }
+            float Parked = -1.0f;
+            if (const TOptional<FRsRpcError> Bad = ReadFloatParam(Params, TEXT("parked_minutes"), Parked)) { return *Bad; }
+            if (Parked >= 0.0f && ((bHasEngine && bEngine) || (SpeedValue.IsValid() && Speed > 0.0f)))
+            {
+                return Fail(RsErr_InvalidParams, TEXT("a parked car has its engine off and stands still: pass 'parked_minutes' ")
+                    TEXT("with neither engine true nor a speed"), RsReason::ParamCombination, TEXT("parked_minutes"));
+            }
+
+            if (bHasEngine || SpeedValue.IsValid() || Params->HasField(TEXT("rise"))) { Use->SetUse(bEngine, Speed, Rise); }
+            if (Parked >= 0.0f) { Use->SetParkedSince(Parked); }
+
+            TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+            Reply->SetStringField(TEXT("actor"), Actor->GetName());
+            Reply->SetBoolField(TEXT("engine"), Use->bEngineOn);
+            Reply->SetNumberField(TEXT("speed_kmh"), Use->GetSpeed_kmh());
+            Reply->SetBoolField(TEXT("speed_measured"), Use->SpeedOverride_kmh < 0.0f);
+            Reply->SetNumberField(TEXT("rise"), Use->RiseScale);
+            TArray<TSharedPtr<FJsonValue>> Spots;
+            for (const FThermalUseReading& Reading : Use->GetSpotRises())
+            {
+                TSharedPtr<FJsonObject> Spot = MakeShared<FJsonObject>();
+                Spot->SetStringField(TEXT("name"), Reading.Name.ToString());
+                Spot->SetNumberField(TEXT("rise_c"), Reading.Rise_C);
+                Spots.Add(MakeShared<FJsonValueObject>(Spot));
+            }
+            Reply->SetArrayField(TEXT("spots"), Spots);
+            return Reply;
+        };
+    }
+
     USensorApiSubsystem::FRpcHandler MakeGetThermalInputs(USensorApiSubsystem* Sub)
     {
         return [Sub](const TSharedPtr<FJsonObject>& Params)
@@ -987,25 +1063,10 @@ namespace
             // ---- components ----
             if (!bHasScope)
             {
-                // Identity, then the RS_Name rule (ADR-0024) — the tag is the
-                // addressable name in a cooked build, GetActorLabel() is editor-only.
                 const AActor* Wanted = nullptr;
                 if (bHasActor)
                 {
-                    Wanted = FindActorByName(World, ActorId);
-                    if (!Wanted)
-                    {
-                        for (TActorIterator<AActor> It(World); It; ++It)
-                        {
-                            FString RsName;
-                            if (FSensorExportUtils::GetRsActorName(*It, RsName)
-                                && RsName.Equals(ActorId.TrimStartAndEnd(), ESearchCase::IgnoreCase))
-                            {
-                                Wanted = *It;
-                                break;
-                            }
-                        }
-                    }
+                    Wanted = FindActorByEitherName(World, ActorId);
                     if (!Wanted)
                     {
                         return Fail(RsErr_ActorNotFound,

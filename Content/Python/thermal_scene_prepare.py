@@ -953,6 +953,11 @@ def binding_material_path(binding):
     return None
 
 
+# RS::Thermal::Branch::MaxLibraryTypes: the table has 64 columns, column 0 is a material of no type and the last one
+# is heat from use.
+MAX_LIBRARY_TYPES = 62
+
+
 class Libraries:
     """The thermal libraries the project's sensors use: material path -> column per library (1 + the type's index,
     as the sensor reads it), and the bindings to add for a copy."""
@@ -965,6 +970,9 @@ class Libraries:
             if lib is None:
                 raise RuntimeError("could not load the library " + p)
             types = [str(t.get_editor_property("type_name")) for t in lib.get_editor_property("types")]
+            if len(types) > MAX_LIBRARY_TYPES:
+                raise RuntimeError("the library %s has %d types, and the thermal table holds %d"
+                                   % (p, len(types), MAX_LIBRARY_TYPES))
             self.libs.append((p, lib, types))
             by_mesh = {}
             for mb in lib.get_editor_property("mesh_bindings"):

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/scottgreenwood/realisticsensors/schema/rs_api.schema.json",
   "title": "RealisticSensors Python API (M3 HTTP + JSON-RPC)",
-  "version": "2026-12-15.1",
+  "version": "2026-12-25.1",
   "x-timeout-margin": 3,
   "x-measured-on": {
     "date": "2026-10-23",
@@ -417,7 +417,7 @@
         "host_ambiguous": "-32602. field 'host_name': two actors share that ADR-0024 name.",
         "name_locked": "-32602. field 'tags': set_actor_tags would change an actor's export name while a running session holds it; the tags were put back.",
         "step_cap_exceeded": "-32602. field 'seconds': advance_thermal_seconds' span needs more steps at its step than one call runs; nothing was advanced. Keys: steps (what it would have run; left out when the count overflows a double, e.g. 1e306 s at a 0.001 s step), step_limit (100000).",
-        "actor_not_found": "-32001. field: the param that names the actor ('actor_id', find_sensor's 'host_name', get_thermal_inputs' 'actor', set_source_enabled's 'actor_name'); none for attach_sun_driver, where no param names it: the world has no actor carrying a directional light.",
+        "actor_not_found": "-32001. field: the param that names the actor ('actor_id', find_sensor's 'host_name', get_thermal_inputs' and set_thermal_use's 'actor', set_source_enabled's 'actor_name'); none for attach_sun_driver, where no param names it: the world has no actor carrying a directional light.",
         "sensor_not_found": "-32002. field 'sensor_id' when one was named; absent for find_sensor (no sensor on the host matched).",
         "type_not_registered": "-32003. field 'type_name': no UClass of that name.",
         "config_path_invalid": "-32004. A config path does not apply: attach_sensor attached nothing, configure_sensor applied nothing (the sensor is as it was). field: the first path that does not apply; fields: every one ('config.<key>').",
@@ -1752,6 +1752,45 @@
         }
       },
       "errors": [-32603]
+    },
+    "set_thermal_use": {
+      "description": "Change how an object in use is used, and read how warm that makes it (heat from use, RS ADR-0061): a car's engine, speed, and how long ago it was parked. The actor carries heat from use when its RS_ThermalUse= tag (or a UThermalUseComponent placed by hand) says so. A param left out stays as it is; with none but 'actor' the call only reads. The spots move toward the new state on the thermal clock: with that clock frozen their rises stay, except that 'parked_minutes' sets them at once. An actor nobody has by that name, or one that carries no heat from use, is refused with -32001 actor_not_found, field 'actor'; nothing changed. Since schema 2026-12-25.1.",
+      "params": {
+        "type": "object",
+        "required": ["actor"],
+        "properties": {
+          "actor": {"type": "string", "minLength": 1, "description": "The actor's FName, or its RS_Name tag value (ADR-0024)."},
+          "engine": {"type": "boolean", "description": "OPTIONAL: the engine runs."},
+          "speed_kmh": {"oneOf": [{"type": "number", "minimum": 0}, {"type": "null"}], "description": "OPTIONAL: the speed the warmth follows, km/h; null = the speed the actor is seen to move at. Finite as a float."},
+          "parked_minutes": {"type": "number", "minimum": 0, "description": "OPTIONAL: make it a car parked that many minutes ago after a town drive: the engine goes off and every spot takes the rise it has then, at once. With engine true or a speed above 0 the call is refused (-32602 param_combination). Finite as a float."},
+          "rise": {"type": "number", "minimum": 0, "description": "OPTIONAL: a factor on every rise. Finite as a float."}
+        },
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "required": ["actor", "engine", "speed_kmh", "speed_measured", "rise", "spots"],
+        "properties": {
+          "actor": {"type": "string", "description": "The actor's FName."},
+          "engine": {"type": "boolean"},
+          "speed_kmh": {"type": "number", "description": "The speed the warmth follows now, km/h."},
+          "speed_measured": {"type": "boolean", "description": "True: that speed is the actor's own movement, over the world's clock."},
+          "rise": {"type": "number", "description": "The factor on every rise."},
+          "spots": {
+            "type": "array",
+            "description": "Each warm spot and its rise now. Empty while the actor has no visible mesh to place a preset's spots on.",
+            "items": {
+              "type": "object",
+              "required": ["name", "rise_c"],
+              "properties": {
+                "name": {"type": "string", "description": "The spot's name, such as 'bonnet_rear' or 'tyre_front_left'."},
+                "rise_c": {"type": "number", "description": "How much warmer it is at its warmest point than unused, degC."}
+              }
+            }
+          }
+        }
+      },
+      "errors": [-32001, -32602, -32603]
     },
     "get_cvar": {
       "description": "Read an RS console variable (a name that starts with 'rs.', in any case), as typing its name at the console reads it. Any other name, a name this build has no console variable for, or a console COMMAND is refused with -32602 param_invalid, field 'name'. Since schema 2026-10-26.1.",

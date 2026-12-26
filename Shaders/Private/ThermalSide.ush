@@ -18,6 +18,8 @@
 // RS ADR-0059), SunPattern is the remembered one, RsThermalSunMemory.
 // Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
 // material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060).
+// Where the object's row names a heat line (the index picture's last column; an object in use, RS ADR-0061), T is raised
+// by the warmest of its spots at the pixel, RsThermalHeatFromUse.
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
 // MF_ThermalSide's own sample node: TexR here); the heat sources sit in the value set's line (ThermalBranchTable.h).
 // No depth check: the scene's own material draws its own shape, so a pixel is where the surface is.
@@ -248,6 +250,44 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);
 }
 
+// How much warmer an object in use is at a point than it would be unused, °C: the largest rise of its spots there, never
+// their sum. Layout and arithmetic: RS::Thermal::Use::PackHeatLine and HeatAt_C (ThermalUse.cpp); change both together.
+static const int HeatColumn = 63;       // RS::Thermal::Branch::HeatColumn
+static const int MaxHeatSpots = 24;     // RS::Thermal::Use::MaxSpots
+
+float RsThermalHeatFromUse(Texture2D ValuesTex, int Line, float3 WorldPos, int Column)
+{
+    float4 Head = ValuesTex.Load(int3(0, Line, 0));   // the number of spots, the point their matrices count from
+    float4 P = float4(WorldPos - Head.yzw, 1.0);
+    float RiseC = 0.0;
+    int Num = min((int)Head.x, MaxHeatSpots);
+    [loop] for (int i = 0; i < Num; ++i)
+    {
+        int First = 1 + i * 4;
+        float4 Law = ValuesTex.Load(int3(First + 3, Line, 0));   // rise °C, soft edge, shape + bore, the one column or -1
+        if (Law.w >= 0.0 && (int)floor(Law.w + 0.5) != Column) { continue; }
+        float3 q = float3(dot(ValuesTex.Load(int3(First, Line, 0)), P), dot(ValuesTex.Load(int3(First + 1, Line, 0)), P),
+                          dot(ValuesTex.Load(int3(First + 2, Line, 0)), P));
+        float d = length(q);                      // an ellipsoid
+        float Bore = 1.0;
+        if (Law.z >= 2.0)                         // a cylinder along z, its bore left alone
+        {
+            float Across = length(q.xy);
+            d = max(Across, abs(q.z));
+            float Hollow = Law.z - 2.0;
+            if (Hollow > 0.0)
+            {
+                float b = saturate((Across - Hollow) / Law.y);
+                Bore = b * b * (3.0 - 2.0 * b);
+            }
+        }
+        else if (Law.z >= 1.0) { d = max(abs(q.x), max(abs(q.y), abs(q.z))); }   // a box
+        float t = saturate((1.0 - d) / Law.y);
+        RiseC = max(RiseC, Law.x * (t * t * (3.0 - 2.0 * t)) * Bore);
+    }
+    return RiseC;
+}
+
 //   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
 //   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
 //   HistoryTex    the past sun shadow maps' atlas, read only where the value set carries a memory
@@ -279,7 +319,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     const float3 N = normalize(ShadowNormal) * FacingSign;
     int2 Cell = int2(floor(Column + 0.5), floor(Row + 0.5));
     int Line = (int)floor(IndexTex.Load(int3(Cell, 0)).r + 0.5);
-    if (Cell.x < 0 || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
+    if (Cell.x < 0 || Cell.x >= HeatColumn || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
 
     float4 S0 = ValuesTex.Load(int3(0, 0, 0));   // Sun_Direction_Toward.xyz, Sun_Visibility
     float4 S1 = ValuesTex.Load(int3(1, 0, 0));   // SunShadow_Enabled, EmitMaterialId, shine strength, written
@@ -318,6 +358,12 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
         float PatternPerAlphaC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w);
         if (bMemory) { PatternPerAlphaC = MemoryPerAlphaC; }
         T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y, PatternPerAlphaC);
+    }
+    // Heat from use: not on a surface whose temperature is given (fixed, or a heat-pattern texture's).
+    [branch] if (Cell.y > 0 && V0.w < 0.5 && V3.x < 0.5)
+    {
+        int HeatLine = (int)floor(IndexTex.Load(int3(HeatColumn, Cell.y, 0)).r + 0.5);
+        [branch] if (HeatLine > 0) { T_C += RsThermalHeatFromUse(ValuesTex, HeatLine, WorldPos, Cell.x); }
     }
 
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);

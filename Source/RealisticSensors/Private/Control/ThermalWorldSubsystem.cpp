@@ -3,6 +3,7 @@
 #include "Control/ThermalEnvRunFile.h"   // ApplyAtBeginPlay — the run file (ADR-0048 decision 8)
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalOccluderComponent.h"
+#include "Control/ThermalUseComponent.h"
 #include "Control/ThermalShadowHistory.h"
 #include "Control/RsSunDriverComponent.h"   // FindSunDriver
 #include "Control/WeatherEnvironmentVolume.h"
@@ -57,6 +58,7 @@ namespace
     static const TCHAR* GThermalPhysicsTagKey  = TEXT("RS_ThermalPhysics");   // Tier-2 resistance-ODE receiver (M3.10.6b)
     static const TCHAR* GThermalSourceSunHint  = TEXT("Sun");
     static const TCHAR* GThermalOccluderTagKey = TEXT("RS_ThermalOccluder");  // Phase C
+    static const TCHAR* GThermalUseTagKey      = TEXT("RS_ThermalUse");       // heat from use (RS ADR-0061)
 
     // Reference thickness (metres) the authored occluder `Transmissivity` is
     // calibrated to: "transmissivity is per metre." Fixed convention — a 1 m
@@ -585,6 +587,10 @@ void UThermalWorldSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     {
         WorldBeginPlayHandle = World->OnWorldBeginPlay.AddUObject(
             this, &UThermalWorldSubsystem::HandleWorldBeginPlay);
+        // ...and what comes after that pass (ReadLateActorTags).
+        ActorSpawnedHandle = World->AddOnActorSpawnedHandler(
+            FOnActorSpawned::FDelegate::CreateUObject(this, &UThermalWorldSubsystem::HandleActorSpawned));
+        LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddUObject(this, &UThermalWorldSubsystem::HandleLevelAdded);
     }
 }
 
@@ -597,7 +603,12 @@ void UThermalWorldSubsystem::Deinitialize()
             World->OnWorldBeginPlay.Remove(WorldBeginPlayHandle);
             WorldBeginPlayHandle.Reset();
         }
+        World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
+        ActorSpawnedHandle.Reset();
     }
+    FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
+    LevelAddedHandle.Reset();
+    LateActors.Reset();
 
     if (ShadowHistory)
     {
@@ -755,6 +766,60 @@ void UThermalWorldSubsystem::UnregisterThermalObject(UThermalObjectComponent* Co
     }
 }
 
+void UThermalWorldSubsystem::RegisterThermalUse(UThermalUseComponent* Component)
+{
+    if (Component) { ThermalUses.AddUnique(Component); }
+}
+
+void UThermalWorldSubsystem::UnregisterThermalUse(UThermalUseComponent* Component)
+{
+    ThermalUses.RemoveAll([Component](const TWeakObjectPtr<UThermalUseComponent>& Use) { return !Use.IsValid() || Use.Get() == Component; });
+}
+
+void UThermalWorldSubsystem::AdvanceThermalUses(const double Dt_s)
+{
+    for (const TWeakObjectPtr<UThermalUseComponent>& Use : ThermalUses)
+    {
+        if (Use.IsValid()) { Use->Advance(Dt_s); }
+    }
+}
+
+bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
+{
+    using namespace RS::Thermal::Use;
+    UThermalUseComponent* Component = Actor.FindComponentByClass<UThermalUseComponent>();
+    bool bHasTag = false;
+    for (const FName& Tag : Actor.Tags)
+    {
+        const FString Text = Tag.ToString();
+        FString Value, Problem;
+        if (!FSensorExportUtils::ParseRsTag(Text, GThermalUseTagKey, Value)) { continue; }
+        bHasTag = true;
+        FUseTag Parsed;
+        if (!ParseTag(Value, Parsed, Problem))
+        {
+            UE_LOG(LogThermalWorld, Error, TEXT("Tag '%s' on '%s': %s; the tag is refused and nothing is applied."),
+                *Text, *ActorLogName(&Actor), *Problem);
+            continue;
+        }
+        if (!Component)
+        {
+            Component = NewObject<UThermalUseComponent>(&Actor);
+            Component->bMadeByTag = true;
+            Component->RegisterComponent();
+            Actor.AddInstanceComponent(Component);
+        }
+        Component->ApplyTag(Parsed, Text);
+        return true;
+    }
+    if (!bHasTag && Component)
+    {
+        if (Component->bMadeByTag) { Component->DestroyComponent(); }
+        else { Component->AppliedTag.Reset(); }   // made by hand: it stays, and the same tag put back is read again
+    }
+    return false;
+}
+
 void UThermalWorldSubsystem::RescanWorldForThermalTags()
 {
     UWorld* World = GetWorld();
@@ -775,19 +840,72 @@ void UThermalWorldSubsystem::RescanWorldForThermalTags()
             ++SynthesizedCount;
         }
     }
+    // An actor whose last tag went is not walked above: the use component its tag made goes here.
+    for (const TWeakObjectPtr<UThermalUseComponent>& Use : TArray<TWeakObjectPtr<UThermalUseComponent>>(ThermalUses))
+    {
+        AActor* const Owner = Use.IsValid() ? Use->GetOwner() : nullptr;
+        if (Owner && Owner->Tags.Num() == 0) { ReadUseTag(*Owner); }
+    }
 
     UE_LOG(LogThermalWorld, Log,
         TEXT("RescanWorldForThermalTags: synthesized/updated %d component(s); registry=%d"),
         SynthesizedCount, RegisteredComponents.Num());
 }
 
+void UThermalWorldSubsystem::HandleActorSpawned(AActor* Actor)
+{
+    // Before the world plays, HandleWorldBeginPlay's pass reads everybody. Not read here: whoever spawns an actor often
+    // gives it its tags just after.
+    const UWorld* World = GetWorld();
+    if (Actor && World && World->HasBegunPlay()) { LateActors.Add(Actor); }
+}
+
+void UThermalWorldSubsystem::HandleLevelAdded(ULevel* Level, UWorld* InWorld)
+{
+    // A streamed level's actors are loaded, not spawned: no spawn is broadcast for them (as for the recorder's names,
+    // USensorWorldSubsystem::HandleLevelAddedForNames).
+    if (!Level || InWorld != GetWorld() || !InWorld || !InWorld->HasBegunPlay()) { return; }
+    for (AActor* Actor : Level->Actors)
+    {
+        if (IsValid(Actor) && Actor->Tags.Num() > 0) { LateActors.Add(Actor); }
+    }
+}
+
+void UThermalWorldSubsystem::ReadLateActorTags()
+{
+    if (LateActors.Num() == 0) { return; }
+    // Taken first: a component made here is told to the sensors at once, and what they do may spawn.
+    const TSet<TWeakObjectPtr<AActor>> Late = MoveTemp(LateActors);
+    LateActors.Reset();
+    for (const TWeakObjectPtr<AActor>& Weak : Late)
+    {
+        AActor* const Actor = Weak.Get();
+        if (!Actor) { continue; }
+        if (!Actor->HasActorBegunPlay()) { LateActors.Add(Weak); continue; }
+        if (Actor->Tags.Num() > 0) { ReadThermalTags(*Actor, /*bOnlyNew=*/true); }
+    }
+}
+
 bool UThermalWorldSubsystem::RescanActorForThermalTags(AActor* Actor)
 {
     if (!Actor) return false;
+    LateActors.Remove(Actor);
+    return ReadThermalTags(*Actor, /*bOnlyNew=*/false);
+}
 
-    bool bSynthesizedAnything = false;
+bool UThermalWorldSubsystem::ReadThermalTags(AActor& ActorRef, const bool bOnlyNew)
+{
+    AActor* const Actor = &ActorRef;
+    // What bOnlyNew leaves alone.
+    const bool bKeepUse      = bOnlyNew && Actor->FindComponentByClass<UThermalUseComponent>() != nullptr;
+    const bool bKeepObject   = bOnlyNew && FindExistingComponent(Actor) != nullptr;
+    const bool bKeepOccluder = bOnlyNew && Actor->FindComponentByClass<UThermalOccluderComponent>() != nullptr;
+
+    // ---- Heat from use: RS_ThermalUse= (RS ADR-0061) ----
+    bool bSynthesizedAnything = !bKeepUse && ReadUseTag(*Actor);
 
     // ---- Thermal object: RS_ThermalSource= / RS_ThermalDynamic= / RS_ThermalPhysics= ----
+    if (!bKeepObject)
     {
         FParsedThermalTag P;
         if (ParseThermalTagsForActor(Actor, P))
@@ -824,6 +942,7 @@ bool UThermalWorldSubsystem::RescanActorForThermalTags(AActor* Actor)
     }
 
     // ---- Occluder: RS_ThermalOccluder= (Phase C) --------------------------
+    if (!bKeepOccluder)
     {
         float Transmissivity = 0.0f;
         float Thickness_m = 0.0f;
@@ -872,6 +991,7 @@ bool UThermalWorldSubsystem::RescanActorForThermalTags(AActor* Actor)
     // These apply to actors with an existing UThermalObjectComponent (synthesised above or
     // editor-authored). Untagged actors aren't visited by the solver so shelter/condition
     // data on them is moot in v1 — revisit if a non-thermal sensor needs the same fields.
+    if (!bKeepObject)
     {
         UThermalObjectComponent* Component = FindExistingComponent(Actor);
         if (Component)
@@ -1378,6 +1498,12 @@ void UThermalWorldSubsystem::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
 
+    // What an object in use is seen to move at is a matter of the world's clock, whatever the thermal one does.
+    for (const TWeakObjectPtr<UThermalUseComponent>& Use : ThermalUses)
+    {
+        if (Use.IsValid()) { Use->MeasureSpeed(DeltaTime); }
+    }
+
     if (!bEnablePhysics) { return; }
 
     // A LOCAL strong reference: anything Sample() or the integration below reaches (a
@@ -1493,6 +1619,7 @@ float UThermalWorldSubsystem::IntegrateAccumulatedTime()
     const float SimSecondsThisTick = StepsThisTick * Step_s;
     AccumulatedTime_s -= SimSecondsThisTick;
     ThermalSeconds += (double)SimSecondsThisTick;   // monotonic; the one thermal clock
+    AdvanceThermalUses(SimSecondsThisTick);
 
     // Levels ride the SAME clock as the components (contract §6). At rate 0 Tick
     // early-returns before filling the accumulator, so the levels stay frozen — which is
@@ -1982,6 +2109,14 @@ int32 UThermalWorldSubsystem::ClearAllStageAuthoring(bool bThermalScene, bool bS
                 }
                 // OnUnregister self-unregisters from this subsystem's RegisteredComponents.
                 DestroyFreeingName(Obj);
+                ++Destroyed;
+                bTouched = true;
+            }
+            TArray<UThermalUseComponent*> Uses;
+            Actor->GetComponents<UThermalUseComponent>(Uses);
+            for (UThermalUseComponent* Use : Uses)
+            {
+                DestroyFreeingName(Use);
                 ++Destroyed;
                 bTouched = true;
             }
@@ -5014,6 +5149,7 @@ FThermalAdvanceReport UThermalWorldSubsystem::AdvanceSeconds(double Seconds, flo
         if (!C || C->bSkipDynamics || C->IsDirectional()) { continue; }
         ++DynamicCount;
     }
+    DynamicCount += ThermalUses.Num();   // an object in use follows the clock too (RS ADR-0061)
     // An advance over 0 components but >0 LEVELS is a real advance (contract §6).
     if (DynamicCount == 0 && Levels.Num() == 0)
     {
@@ -5084,6 +5220,7 @@ FThermalAdvanceReport UThermalWorldSubsystem::AdvanceSeconds(double Seconds, flo
     Elapsed = Seconds;
     ThermalSeconds += Elapsed;
     SetTOD(Elapsed);
+    AdvanceThermalUses(Elapsed);   // one exact step: nothing it depends on changed on the way
 
     UE_LOG(LogThermalWorld, Log,
         TEXT("AdvanceSeconds: advanced %.3f s of thermal time in %d step(s) of %.4f s ")
