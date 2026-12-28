@@ -246,9 +246,12 @@ namespace RS::Thermal::Mirror
                     Out.GapFrom = Off[k] > 0.0 ? Big.Half[k] : Off[k] + Half[k];
                     Out.GapTo = Off[k] > 0.0 ? Off[k] - Half[k] : -Big.Half[k];
                 }
-                // A low wall is not joined to the road it stands on: the two would be flat together, and so the ground.
+                // A low wall is not joined to the road it stands on: the two would be flat together, and so the ground. A cornice, as
+                // flat as a road, lies on top.
                 constexpr double Low_cm = 30.0;
-                if (IsFlat(Big) != IsFlat(Small) && FMath::Max(Height_cm(Big), Height_cm(Small)) > Low_cm) { return false; }
+                const bool bBigFlat = IsFlat(Big);
+                if (bBigFlat != IsFlat(Small) && FMath::Max(Height_cm(Big), Height_cm(Small)) > Low_cm
+                    && (bBigFlat ? Big : Small).Centre.Z < (bBigFlat ? Small : Big).Centre.Z) { return false; }
 
                 const FVector Lo(FMath::Min(-Big.Half.X, Off.X - Half.X), FMath::Min(-Big.Half.Y, Off.Y - Half.Y), FMath::Min(-Big.Half.Z, Off.Z - Half.Z));
                 const FVector Hi(FMath::Max(Big.Half.X, Off.X + Half.X), FMath::Max(Big.Half.Y, Off.Y + Half.Y), FMath::Max(Big.Half.Z, Off.Z + Half.Z));
@@ -334,6 +337,38 @@ namespace RS::Thermal::Mirror
             TArray<int32> Inside;
         };
 
+        /** Draw the sides of a joined box in to where JoinReached of each is reached. */
+        void DrawIn(FJoined& Box, TConstArrayView<FPiece> Pieces)
+        {
+            const FBoxShape Was = Box.Shape;
+            FVector Lo = -Was.Half, Hi = Was.Half;
+            for (int32 k = 0; k < NumSides; ++k)
+            {
+                const int32 Axis = k / 2, a = (Axis + 1) % 3, b = (Axis + 2) % 3;
+                const double Way = k % 2 == 1 ? 1.0 : -1.0;
+                TArray<TPair<double, double>> Reaches;   // how far out each piece reaches, and how much of the side it covers
+                for (const int32 i : Box.Pieces)
+                {
+                    const FVector Off = Was.Turn.UnrotateVector(Pieces[i].Shape.Centre - Was.Centre);
+                    const FVector Half = HalfIn(Was.Turn, Pieces[i].Shape.Turn, Pieces[i].Shape.Half);
+                    Reaches.Emplace(FMath::Min(Way * Off[Axis] + Half[Axis], Was.Half[Axis]), Half[a] * Half[b] / (Was.Half[a] * Was.Half[b]));
+                }
+                Reaches.Sort([](const TPair<double, double>& A, const TPair<double, double>& B) { return A.Key != B.Key ? A.Key > B.Key : A.Value > B.Value; });
+                double Covered = 0.0;
+                for (const TPair<double, double>& Reach : Reaches)
+                {
+                    Covered += Reach.Value;
+                    if (Covered < JoinReached) { continue; }
+                    (Way > 0.0 ? Hi : Lo)[Axis] = Way * Reach.Key;
+                    break;
+                }
+            }
+            const FVector Half = (Hi - Lo) * 0.5;
+            if (Half.X < 1.0 || Half.Y < 1.0 || Half.Z < 1.0) { return; }
+            Box.Shape.Half = Half;
+            Box.Shape.Centre = Was.Centre + Was.Turn.RotateVector((Lo + Hi) * 0.5);
+        }
+
         /** A ray that starts in a box's own measure: where it enters and leaves, in the units of its direction, and by which side. */
         bool Meets(const FVector3f& From, const FVector3f& Along, float& OutIn, float& OutOut, int32& OutSide)
         {
@@ -403,7 +438,9 @@ namespace RS::Thermal::Mirror
         Joining.Run(true, SwallowSpread_C);
         // Too many for the list: a pane lost in its wall is a few degrees off, a wall lost from the list is a hole with cold sky in it.
         if (Joining.NumLive() > MaxBoxes) { Joining.Run(true, LooseSwallow_C); }
-        return Joining.Take();
+        TArray<FJoined> Out = Joining.Take();
+        for (FJoined& Box : Out) { if (Box.Pieces.Num() > 1) { DrawIn(Box, Pieces); } }
+        return Out;
     }
 
     bool IsFlat(const FBoxShape& Shape)

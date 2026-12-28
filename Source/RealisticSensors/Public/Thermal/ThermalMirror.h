@@ -103,6 +103,10 @@ namespace RS::Thermal::Mirror
     /** Two that do not touch are joined across a gap of up to this, cm, when other pieces fill at least half of the gap: the piers
      *  between the windows of a wall. A gap with nothing in it stays a gap: the alley between two houses. */
     inline constexpr double JoinAcross_cm = 300.0;
+    /** Each side of a joined box lies where its pieces cover this share of it: a cornice that stands out of a wall does not carry
+     *  the whole side out with it. The road at the foot of the wall would else stand in the box, not meet it (Neighbours), and show
+     *  a line of cold sky there. */
+    inline constexpr double JoinReached = 0.25;
 
     /**
      * Join pieces into boxes: from small to large, each box with the neighbour that it fills a common box with best, until no two

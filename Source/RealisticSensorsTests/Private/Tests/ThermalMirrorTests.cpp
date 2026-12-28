@@ -107,6 +107,14 @@ bool FRSThermalMirrorJoiningTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("the order of the pieces changes nothing"), bSame);
     }
     {
+        TArray<FPiece> Pieces = Wall(0.0, [](int32, int32) { return 12.0f; });
+        for (int32 x = 0; x < 36; ++x) { Add(Pieces, Box(FVector(100.0 * x + 50.0, -15.0, 1015.0), FVector(100.0, 50.0, 30.0)), 12.0f); }
+        const TArray<FJoined> Boxes = Join(Pieces);
+        TestEqual(TEXT("a wall with a cornice is one box"), Boxes.Num(), 1);
+        TestTrue(TEXT("whose side is the wall's, not the cornice's"), Boxes[0].Shape.Centre.Y - Boxes[0].Shape.Half.Y > -10.5);
+        TestTrue(TEXT("and whose top is the cornice's"), Boxes[0].Shape.Centre.Z + Boxes[0].Shape.Half.Z > 1029.0);
+    }
+    {
         TArray<FPiece> Houses;
         for (int32 House = 0; House < 2; ++House)
         {
