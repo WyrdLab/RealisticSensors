@@ -899,7 +899,9 @@ def set_scalar(mat_or_inst, name, value):
     if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
         if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, name) == float(value):
             return False
-        MEL.set_material_instance_scalar_parameter_value(mat_or_inst, name, float(value))
+        # NOTE: not MEL.set_material_instance_scalar_parameter_value: for each value it makes the whole level's render states
+        #       again. On a city of 2,500 instances that took an hour, and stopped the editor after twelve minutes of it.
+        unreal.RsThermalBranchPinLibrary.set_instance_scalar(mat_or_inst, name, float(value))
         return True
     node = parameter_node(mat_or_inst, name)
     if node is None:
@@ -1430,7 +1432,7 @@ def run_map(map_path, cfg, libs, report):
         if cfg.get("dry_run"):
             entry.update(state="would edit", column=column)
             continue
-        unreal.SystemLibrary.collect_garbage()   # between materials: the editor's handles do not run out on a city
+        unreal.RsThermalBranchPinLibrary.collect_garbage_now()   # between materials: the editor's handles do not run out on a city
         try:
             target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
                                        {usage_needed(c) for _, c, _, _ in uses} - {None}, report)
@@ -1612,7 +1614,7 @@ def run_sweep(cfg, libs, report):
             continue
         entry = report["materials"].setdefault(base_path, {"maps": [], "slots": 0})
         entry.setdefault("swept", []).extend(names)
-        unreal.SystemLibrary.collect_garbage()   # between materials, as in run_map
+        unreal.RsThermalBranchPinLibrary.collect_garbage_now()   # between materials, as in run_map
         try:
             if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set(), report):
                 changed.append(base.get_package())

@@ -465,6 +465,18 @@ bool URsThermalBranchPinLibrary::IsPartitionedWorld(UWorld* World)
     return World && World->IsPartitionedWorld();
 }
 
+void URsThermalBranchPinLibrary::SetInstanceScalar(UMaterialInstanceConstant* Instance, const FName Name, const float Value)
+{
+    if (!Instance) { return; }
+    Instance->Modify();
+    Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Name), Value);
+}
+
+void URsThermalBranchPinLibrary::CollectGarbageNow()
+{
+    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+}
+
 bool URsThermalBranchPinLibrary::DeleteExpressionInFunction(UMaterialFunction* Function, UMaterialExpression* Expression)
 {
     if (!Function || !Expression || !Function->GetExpressions().Contains(Expression)) { return false; }

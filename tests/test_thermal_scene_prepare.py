@@ -84,7 +84,7 @@ def test_a_failed_edit_is_put_back_refused_and_the_run_goes_on(tool, monkeypatch
     reloaded = [c.args[0] for c in unreal.EditorLoadingAndSavingUtils.reload_packages.call_args_list]
     assert reloaded == [[mats["/Game/B_Bad"].package]], "the failed one, and only it, is read again from its file"
     assert saved == ["/Game/A_Good", "/Game/C_Good"], "only the edited materials are saved"
-    assert unreal.SystemLibrary.collect_garbage.call_count >= 3, "garbage collected between materials"
+    assert unreal.RsThermalBranchPinLibrary.collect_garbage_now.call_count >= 3, "garbage collected between materials"
 
 
 def test_a_failed_edit_of_a_copy_this_run_made_deletes_the_copy(tool):
@@ -118,7 +118,7 @@ def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, m
     stored = {}
     unreal.MaterialEditingLibrary.get_material_instance_scalar_parameter_value.side_effect = \
         lambda i, n: stored.get(i.path, -1.0)
-    unreal.MaterialEditingLibrary.set_material_instance_scalar_parameter_value.side_effect = \
+    unreal.RsThermalBranchPinLibrary.set_instance_scalar.side_effect = \
         lambda i, n, v: stored.__setitem__(i.path, v)
     answer = unreal.RsColourMeasure
     measured = {"/Game/Paint": (answer.MEASURED, 0.41237, False, ""), "/Game/Car": (answer.MEASURED, 0.2, True, ""),

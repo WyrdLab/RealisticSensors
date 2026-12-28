@@ -244,6 +244,25 @@ public:
     static bool SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, float Value);
 
     /**
+     * Set a scalar parameter of an instance as UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue does, without
+     * making every render state of the level again: that call does so for each value (it updates the static permutation, which a
+     * number is no part of), which on a level of many thousand meshes takes a second a value and fills the engine's queues until
+     * it stops. Save the instance after.
+     * @param Instance  The instance; none changes nothing.
+     * @param Name      The parameter.
+     * @param Value     Its value.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static void SetInstanceScalar(UMaterialInstanceConstant* Instance, FName Name, float Value);
+
+    /**
+     * Collect garbage now, not at the next tick as SystemLibrary.collect_garbage does: a script that runs for an hour gives the
+     * engine no tick. Its handles and the texture streamer's queue, which it empties after a collection, would run out.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static void CollectGarbageNow();
+
+    /**
      * Take one expression out of a material function's graph, as UMaterialEditingLibrary::DeleteMaterialExpressionInFunction
      * does, also for a function the engine keeps rooted (one a class default object loaded at start, as the thermal
      * pass material's functions): the engine's call asserts there, marking a rooted object as garbage. The expression
