@@ -18,6 +18,9 @@ namespace RS::Thermal::Mirror
     {
         /** A thing no longer than this, cm, shows in no mirror. */
         constexpr double Smallest_cm = 15.0;
+        /** A thing longer than this, cm, is a dome with the sky on it or a backdrop, not a neighbour: it would fill the view from
+         *  everywhere and take the first place in the list. */
+        constexpr double Largest_cm = 100000.0;
         /** A component of more instances than this is a crowd of leaves or pebbles, not walls; all of it is left out. */
         constexpr int32 MostInstances = 20000;
         /** A line whose looks moved by this much, °C, since the boxes were joined has them joined again. */
@@ -89,7 +92,7 @@ namespace RS::Thermal::Mirror
         Things.Reset();
         Pieces.Reset();
         LooksOfLine.Reset();
-        NumTooSmall = NumInCrowds = 0;
+        NumTooSmall = NumTooLarge = NumInCrowds = 0;
 
         // The rows of each actor: parts of one actor with rows of their own stand inside one another's boxes (a windscreen in the
         // car's body), and the windscreen would mirror the body it sits in. So they give up their rows: a pixel that stands in a
@@ -149,6 +152,7 @@ namespace RS::Thermal::Mirror
                 FPiece Piece;
                 Piece.Shape = ShapeOf(Thing.Local, Thing.Last);
                 if (2.0 * Piece.Shape.Half.GetMax() < Smallest_cm) { ++NumTooSmall; continue; }
+                if (2.0 * Piece.Shape.Half.GetMax() > Largest_cm) { ++NumTooLarge; continue; }
                 Piece.Id = CityHash128to64(Uint128_64(Name, static_cast<uint64>(i)));
                 Piece.Row = ManyRows.Contains(Thing.Owner) ? 0 : Source.Row;
                 Piece.bAlone = Source.bInUse || Thing.bSkinned || Moved.Contains(Piece.Id);
@@ -327,8 +331,8 @@ namespace RS::Thermal::Mirror
         {
             bReport = false;
             Report = FString::Printf(TEXT("%d thing(s) stand around, in %d box(es) of which %d are listed; gathered in %.2f ms, joined in %.2f ms ")
-                TEXT("(left out: %d smaller than %.0f cm, %d in crowds of more than %d instances)"), Things.Num(), Boxes.Num(), Choice.Taken.Num(),
-                GatherMs, JoinMs, NumTooSmall, Smallest_cm, NumInCrowds, MostInstances);
+                TEXT("(left out: %d smaller than %.0f cm, %d longer than %.0f m, %d in crowds of more than %d instances)"), Things.Num(), Boxes.Num(), Choice.Taken.Num(),
+                GatherMs, JoinMs, NumTooSmall, Smallest_cm, NumTooLarge, Largest_cm / 100.0, NumInCrowds, MostInstances);
         }
         if (!bSaidLeftOut && Choice.NumAround + Choice.NumTooMany > 0)
         {

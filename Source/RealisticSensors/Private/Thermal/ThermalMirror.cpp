@@ -154,8 +154,9 @@ namespace RS::Thermal::Mirror
                 double GapFrom = 0.0, GapTo = 0.0;
             };
 
-            /** The grid's cell, cm; a box over more cells than MostCells is kept in a list that every search reads. */
-            static constexpr double Cell_cm = 400.0;
+            /** The grid's cell, cm; a box over more cells than MostCells is kept in a list that every search reads. As wide as a
+             *  storey is long: with cells of 4 m a city's walls were each over too many, and joining it took three times as long. */
+            static constexpr double Cell_cm = 1200.0;
             static constexpr int64 MostCells = 512;
 
             static FIntVector CellOf(const FVector& At)
@@ -183,6 +184,7 @@ namespace RS::Thermal::Mirror
                     for (int32 z = From.Z; z <= To.Z; ++z) { Grid.FindOrAdd(FIntVector(x, y, z)).Add(Index); }
                 }
                 Nodes.Add(MoveTemp(Node));
+                Live.Add(Index);
                 Seen.Add(0);
             }
 
@@ -202,7 +204,12 @@ namespace RS::Thermal::Mirror
                 const FIntVector From = CellOf(Lo), To = CellOf(Hi);
                 if (NumCells(From, To) > MostCells)
                 {
-                    for (int32 i = 0; i < Nodes.Num(); ++i) { Look(i); }
+                    // Among the live ones, or each such search would go through all that was joined away.
+                    for (int32 k = Live.Num() - 1; k >= 0; --k)
+                    {
+                        if (Nodes[Live[k]].bLive) { Look(Live[k]); }
+                        else { Live.RemoveAtSwap(k); }
+                    }
                     return;
                 }
                 for (const int32 i : Large) { Look(i); }
@@ -331,6 +338,7 @@ namespace RS::Thermal::Mirror
             TArray<FNode> Nodes;
             TMap<FIntVector, TArray<int32>> Grid;
             TArray<int32> Large;
+            TArray<int32> Live;   // and some joined away since the last search of all
             TArray<uint32> Seen;
             uint32 Search = 0;
             float Swallow_C = SwallowSpread_C;

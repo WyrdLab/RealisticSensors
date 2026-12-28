@@ -122,6 +122,6 @@ namespace RS::Thermal::Mirror
         FString Report, LeftOut;
         bool bReport = false, bSaidLeftOut = false;
         double GatherMs = 0.0, JoinMs = 0.0;
-        int32 NumTooSmall = 0, NumInCrowds = 0;
+        int32 NumTooSmall = 0, NumTooLarge = 0, NumInCrowds = 0;
     };
 }
