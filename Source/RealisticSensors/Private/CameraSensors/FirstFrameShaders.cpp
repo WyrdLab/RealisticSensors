@@ -22,7 +22,7 @@ namespace RS::FirstFrameShaders
         TSet<const UMaterialInterface*> Seen;
         TArray<UMaterialInterface*> Used;
         for (TObjectIterator<UPrimitiveComponent> It(RF_ClassDefaultObject | RF_ArchetypeObject,
-                 /*bIncludeDerivedClasses*/ true, EInternalObjectFlags::Garbage); It; ++It)
+                 EInternalObjectFlags::Garbage); It; ++It)
         {
             UPrimitiveComponent* Primitive = *It;
             // ShouldRender is the engine's own condition for a component to have render state; IsRegistered, that it is
