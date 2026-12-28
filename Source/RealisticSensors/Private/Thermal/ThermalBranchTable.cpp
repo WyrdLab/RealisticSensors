@@ -158,15 +158,20 @@ namespace RS::Thermal::Branch
         Put(9, FLinearColor(Scene.LandEnvFieldMin.X, Scene.LandEnvFieldMin.Y, Scene.LandEnvFieldSize.X,
                             Scene.LandEnvFieldSize.Y));
         Put(10, FLinearColor(Scene.LandEnvFieldActive, 0.0f, 0.0f, 0.0f));
-        if (bShine)
-        {
-            static_assert(ShineDirectionTexel + (SkyDirectionEntries + 3) / 4 <= LineTexels,
-                          "the surroundings end inside the scene line, after the past suns");
-            Line.V[ShineTexel * 4] = Shine.Ground;
-            FMemory::Memcpy(&Line.V[ShineTiltTexel * 4], Shine.SkyByTilt, sizeof(Shine.SkyByTilt));
-            FMemory::Memcpy(&Line.V[ShineDirectionTexel * 4], Shine.SkyByDirection, sizeof(Shine.SkyByDirection));
-        }
+        if (bShine) { PackSurroundings(Line.V, Shine); }
         return Line;
+    }
+
+    void PackSurroundings(TArrayView<float> Line, const FShineValues& Shine)
+    {
+        static_assert(ShineDirectionTexel + (SkyDirectionEntries + 3) / 4 <= LineTexels,
+                      "the surroundings end inside the scene line, after the past suns");
+        check(Line.Num() == LineFloats);
+        Line[ShineTexel * 4 + 0] = Shine.Ground;
+        Line[ShineTexel * 4 + 1] = static_cast<float>(Shine.NeighbourLine);
+        Line[ShineTexel * 4 + 2] = Shine.NeighbourLeast;
+        FMemory::Memcpy(&Line[ShineTiltTexel * 4], Shine.SkyByTilt, sizeof(Shine.SkyByTilt));
+        FMemory::Memcpy(&Line[ShineDirectionTexel * 4], Shine.SkyByDirection, sizeof(Shine.SkyByDirection));
     }
 
     float VolumeWeightAt(bool bEnabled, bool bUnbound, float BlendWeight, float BlendRadius, float DistanceToPoint)
@@ -259,7 +264,7 @@ namespace RS::Thermal::Branch
     {
         TArray<bool> Read;
         Read.Init(false, TableRows);
-        auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < FirstHeatLine) { Read[Line] = true; } };
+        auto Mark = [&Read](int32 Line) { if (Line > 0 && Line < FirstMirrorLine) { Read[Line] = true; } };
         for (int32 c = 0; c < IndexColumns; ++c) { Mark(Defaults[c]); }
         for (const TPair<FString, TArray<int32>>& Pair : CellsOfKey)
         {

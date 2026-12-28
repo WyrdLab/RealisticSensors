@@ -51,8 +51,13 @@ namespace RS::Thermal::Branch
     inline constexpr int32 TableRows = 4096;
     /** The heat lines of one sensor, from the values picture's last line down: an object in use takes one for every 24 spots. */
     inline constexpr int32 MaxHeatLines = 256;
-    /** The first heat line: value sets are lines 1 up to this one. */
+    /** The first heat line. */
     inline constexpr int32 FirstHeatLine = TableRows - MaxHeatLines;
+    /** The lines of what stands around a mirroring surface (Thermal/ThermalMirror.h), just before the heat lines. They are kept
+     *  whether a sensor lists neighbours or not, so its value sets have the same lines either way. */
+    inline constexpr int32 MirrorLines = 12;
+    /** The first of them: value sets are lines 1 up to this one. */
+    inline constexpr int32 FirstMirrorLine = FirstHeatLine - MirrorLines;
     /** The scene line's number in the values picture; value sets are lines 1 and up. */
     inline constexpr int32 SceneLine = 0;
 
@@ -98,8 +103,9 @@ namespace RS::Thermal::Branch
      *  four texels each (PackPastSuns). */
     inline constexpr int32 PastSunTexel = 11;
 
-    /** The scene line's surroundings, for a surface that mirrors (RS ADR-0060): texel ShineTexel = (the ground, 0, 0, 0);
-     *  then the sky by tilt and by direction (FShineValues), four entries to a texel. */
+    /** The scene line's surroundings, for a surface that mirrors (RS ADR-0060): texel ShineTexel = (the ground, the first line of
+     *  the neighbours' list or 0, the least change of a place worth its search, 0); then the sky by tilt and by direction
+     *  (FShineValues), four entries to a texel. */
     inline constexpr int32 ShineTexel = PastSunTexel + 1 + 4 * (MaxSuns - 1);
     inline constexpr int32 ShineTiltTexel = ShineTexel + 1;
     inline constexpr int32 ShineDirectionTexel = ShineTiltTexel + (TiltTableEntries + 3) / 4;
@@ -198,6 +204,10 @@ namespace RS::Thermal::Branch
         /** The radiances of place 0 and 1, in the sensor's radiance model's units; ReflectedWarm 0: not worked out yet. */
         float ReflectedCold = 0.0f;
         float ReflectedWarm = 0.0f;
+        /** The first line of the list of what stands around (FirstMirrorLine), 0: a mirror shows sky and ground alone. */
+        int32 NeighbourLine = 0;
+        /** A pixel whose reflected place no neighbour could change by more than this does not search the list. */
+        float NeighbourLeast = 0.0f;
         /** The environment, ground and spectral band all of it was worked out from: it holds until one of them changes. */
         float From[8] = {};
     };
@@ -239,6 +249,14 @@ namespace RS::Thermal::Branch
      * @return The scene line.
      */
     REALISTICSENSORS_API FLine PackSceneLine(const FSceneValues& Scene);
+
+    /**
+     * Put the surroundings into the scene line, over any it holds: PackSceneLine does it, and once more a sensor whose list of
+     * neighbours moved the ends of their scale.
+     * @param Line   The scene line's floats, LineFloats of them.
+     * @param Shine  The surroundings; its Strength is not written here.
+     */
+    REALISTICSENSORS_API void PackSurroundings(TArrayView<float> Line, const FShineValues& Shine);
 
     /**
      * The weight one post-process volume has at a view, as the engine's blend computes it (UWorld.cpp,
@@ -346,7 +364,7 @@ namespace RS::Thermal::Branch
 
         /**
          * The value sets' lines that row 0 or a held key reads.
-         * @return TableRows flags, true at each line read (false at the scene line and at every heat line).
+         * @return TableRows flags, true at each line read (false at the scene line, the neighbours' and every heat line).
          */
         TArray<bool> LinesRead() const;
 
