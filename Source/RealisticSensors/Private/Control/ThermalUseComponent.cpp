@@ -9,6 +9,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Thermal/ThermalBoneBox.h"
 #include "Thermal/ThermalUseRecipes.h"
 
 using namespace RS::Thermal::Use;
@@ -31,6 +32,31 @@ namespace
             }
         }
         return Prim.CalcBounds(ToFrame).GetBox();
+    }
+
+    /** What a bone of a mesh component moves. */
+    FBoneBox BoneBoxOn(const USkinnedMeshComponent& Skinned, const FName Bone)
+    {
+        const USkeletalMesh* const Mesh = Cast<USkeletalMesh>(Skinned.GetSkinnedAsset());
+        return Mesh ? BoxOfBone(*Mesh, Bone) : FBoneBox();
+    }
+
+    /** Lay a part a bone names where what the bone moves is now: its box in the pose the mesh was made in, moved as the bone has
+     *  moved since. One of no known size is a hinge. */
+    void TakeBone(FModelPart& Part, const USkinnedMeshComponent& Skinned, const FTransform& Frame)
+    {
+        const FBoneBox Bone = BoneBoxOn(Skinned, Part.Name);
+        Part.bHinge = !Bone.Box.IsValid;
+        if (Part.bHinge) { return; }
+        const FTransform ToFrame = Skinned.GetComponentTransform() * Frame.Inverse();
+        // The skin's own way from the pose it was made in to where it is now, and the same in the actor's axes.
+        const FTransform Moved = FTransform(CastChecked<USkeletalMesh>(Skinned.GetSkinnedAsset())->GetComposedRefPoseMatrix(Part.Name)).Inverse() * Skinned.GetSocketTransform(Part.Name, RTS_Component);
+        const FTransform InActor = ToFrame.Inverse() * Moved * ToFrame;
+        FVector Center;
+        Bone.Box.TransformBy(ToFrame).GetCenterAndExtents(Center, Part.HalfExtent);
+        Part.Center = InActor.TransformPosition(Center);
+        Part.HalfExtent *= InActor.GetScale3D().GetAbs();
+        Part.Turn = InActor.GetRotation();
     }
 
     /** Whether an axis is the shorter one of a model. A round thing's box is as wide as it is long, but for its corners. */
@@ -372,14 +398,26 @@ bool UThermalUseComponent::Place()
         Part.Scale = Scale;
         return &Part;
     };
+    auto NamesAPart = [Which](const FName Name)
+    {
+        const FString Text = Name.ToString();
+        return Which->Parts.ContainsByPredicate([&Text](const FThermalUsePart& Part) { return Part.Kind == EThermalUsePartKind::Part && GoesBy(Part, Text); });
+    };
     for (const USceneComponent* Component : Scene)
     {
         FModelPart* const Part = Take(Component->GetFName(), TEXT("component"), Component->GetComponentTransform(), Component->GetRelativeScale3D());
         if (!Part) { continue; }
-        if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Component)) { BoxIn(*Mesh, Frame).GetCenterAndExtents(Part->Center, Part->HalfExtent); }
+        if (const UMeshComponent* Mesh = Cast<UMeshComponent>(Component))
+        {
+            BoxIn(*Mesh, Frame).GetCenterAndExtents(Part->Center, Part->HalfExtent);
+            Part->Turn = FQuat::Identity;   // that box lies along the actor's axes
+        }
         else { Part->bOther = Component->GetClass() != USceneComponent::StaticClass() && !Component->IsA<UArrowComponent>(); }
     }
-    for (const bool bBones : { true, false })
+    // The bones in two rounds, those the skin itself shows the part of first: meshes that share a skeleton all have the bone, and
+    // one of them, the body, has the hood. A name counts once.
+    enum class ERound { BonesOfTheSkin, OtherBones, Sockets };
+    for (const ERound Round : { ERound::BonesOfTheSkin, ERound::OtherBones, ERound::Sockets })
     {
         for (const USceneComponent* Component : Scene)
         {
@@ -387,10 +425,14 @@ bool UThermalUseComponent::Place()
             for (const FName& Name : Component->GetAllSocketNames())
             {
                 const bool bBone = Skinned && Skinned->GetBoneIndex(Name) != INDEX_NONE;
-                if (bBone != bBones) { continue; }
+                // A wheel's bone is its hub, which is all a wheel needs; any other part's is where it turns, not where it is.
+                const bool bSized = bBone && NamesAPart(Name);
+                const ERound Its = !bBone ? ERound::Sockets : bSized && BoneBoxOn(*Skinned, Name).bByVertices ? ERound::BonesOfTheSkin : ERound::OtherBones;
+                if (Its != Round) { continue; }
                 // Its own scale, not that of the bones above it: a root bone scaled by 100 is common. A static mesh's socket has none above.
                 const ERelativeTransformSpace Own = Skinned ? RTS_ParentBoneSpace : RTS_Component;
-                Take(Name, bBone ? TEXT("bone") : TEXT("socket"), Component->GetSocketTransform(Name), Component->GetSocketTransform(Name, Own).GetScale3D());
+                FModelPart* const Part = Take(Name, bBone ? TEXT("bone") : TEXT("socket"), Component->GetSocketTransform(Name), Component->GetSocketTransform(Name, Own).GetScale3D());
+                if (Part && bSized) { TakeBone(*Part, *Skinned, Frame); }
             }
         }
     }

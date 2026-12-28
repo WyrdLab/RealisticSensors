@@ -14,7 +14,10 @@
 //                 exhausts are two; words that rule a name out; what is no mesh and no marker; a part that is never guessed.
 //   .OnActor      the same from an actor's own components and a mesh's socket, spots in the world, the log line; a camera
 //                 called HoodCam is no hood, nor is a hidden mesh.
-//   .Bones        a bone or a skeletal mesh's socket gives the guessed size by its own scale, not by those of the bones above it.
+//   .BoneBox      the part a bone moves: the points that follow it or a bone below it, else those bones, else nothing; never the
+//                 bone's own place.
+//   .Bones        a bone on an actor: its part is as large as what it moves, turns with it and is not at its hinge; a skeletal
+//                 mesh's socket gives the guessed size by its own scale, not by those of the bones above it.
 //   .ProjectRecipes  a project's asset beside the plugin's: its recipe of the same name goes first, a new one is known to the
 //                 tag; an unknown one is one Error; an edit of the asset is taken; a path that does not load is one Error; an
 //                 object without a mesh holds the assets; the editor opens the list of own spots where no recipe is named.
@@ -87,6 +90,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
+#include "Thermal/ThermalBoneBox.h"
 #include "Thermal/ThermalPictures.h"
 #include "Thermal/ThermalUse.h"
 #include "Thermal/ThermalUseRecipes.h"
@@ -324,7 +328,7 @@ bool FRSThermalUseRecipesTest::RunTest(const FString& Parameters)
     const FWant Car[] = {
         { TEXT("bonnet"),      12, 5, 3,    true, 10, 60, 2, 2,      EShape::Box, 0.4f, 0,       FVector(0.15, 0.5, 0.62), FVector(0.14, 0.42, 0.24) },
         { TEXT("bonnet_rear"), 24, 10, 6,   true, 10, 60, 2, 2,      EShape::Cylinder, 0.9f, 0,  FVector(0.21, 0.40, 0.60), FVector(0.11, 0.29, 0.50) },
-        { TEXT("grille"),      18, 18, 18,  true, 6, 20, 0.5f, 0.5f, EShape::Box, 0.5f, 0,       FVector(0.02, 0.5, 0.36), FVector(0.05, 0.30, 0.13) },
+        { TEXT("grille"),      18, 18, 18,  true, 6, 20, 0.5f, 0.5f, EShape::Box, 0.8f, 0,       FVector(0.02, 0.5, 0.43), FVector(0.10, 0.306, 0.132) },
         { TEXT("exhaust_tip"), 25, 30, 50,  true, 4, 8, 0, 0,        EShape::Ellipsoid, 0.7f, 0, FVector(0.995, 0.22, 0.19), FVector(0.045, 0.07, 0.07) },
         { TEXT("underbody"),   25, 25, 25,  true, 4, 10, 0, 0,       EShape::Box, 0.4f, 0,       FVector(0.5, 0.5, 0.12), FVector(0.40, 0.32, 0.08) },
         { TEXT("tyre_front_left"),  0, 12, 22, false, 0, 0, 6, 20,   EShape::Cylinder, 0.06f, 0.60f, FrontLeft, Tyre },
@@ -455,6 +459,20 @@ bool FRSThermalUseNamedTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("an unturned marker looks along the vehicle's front"), Spots.Num() == 1
         && Is(Spots[0], FVector(0, 90, 90), FVector(120, 10, 5)) && Spots[0].Local.GetUnitAxis(EAxis::X).Equals(FVector(0, -1, 0), 1e-6));
 
+    // A bone whose part is known: the part's own box where it is now, a hood raised by 90 degrees standing up from its hinge.
+    FModelPart Hood{ FName("hood_body"), TEXT("bone"), FVector(90, 0, 160), FVector(60, 70, 5), FRotator(90, 0, 0).Quaternion() };
+    Spots = Place({ Hood });
+    TestTrue(TEXT("a bone's part is as large as what the bone moves, and turned with it"), Spots.Num() == 1 && Is(Spots[0], FVector(90, 0, 220), FVector(120, 70, 5))
+        && Spots[0].RidesOn == FName("hood_body") && Places == TArray<FString>{ TEXT("hood by its name 'hood_body' (bone)") });
+    // A bone of no known size: the guess, riding on the bone, and never the hinge itself. Whatever else names the part goes before it.
+    Hood = FModelPart{ FName("hood_body"), TEXT("bone"), FVector(-60, 0, 95) };
+    Hood.bHinge = true;
+    Spots = Place({ Hood });
+    TestTrue(TEXT("a hinge says what the part rides on, not where it lies"), Spots.Num() == 1 && Is(Spots[0], FVector(20, 0, 75), FVector(40, 10, 5))
+        && Spots[0].RidesOn == FName("hood_body") && Places == TArray<FString>{ TEXT("hood guessed, riding on 'hood_body' (bone)") });
+    Spots = Place({ Hood, FModelPart{ FName("hood_mark"), TEXT("socket"), FVector(-150, 0, 90) } });
+    TestTrue(TEXT("a marker beside a hinge is the part"), Spots.Num() == 1 && Is(Spots[0], FVector(-130, 0, 90), FVector(40, 10, 5)) && Places.Num() == 1);
+
     // Two are two, by two names; what is ruled out, what is another kind of thing, and a name that comes twice.
     FModelPart Lamp{ FName("HoodLamp"), TEXT("component"), FVector(0, 0, 0) };
     Lamp.bOther = true;
@@ -467,6 +485,7 @@ bool FRSThermalUseNamedTest::RunTest(const FString& Parameters)
     // A part that is never guessed, and a spot turned within its part: a picture that looks out to the left of an upright box.
     Recipe.Parts[0].bGuess = false;
     TestTrue(TEXT("a part that is not named and not guessed is left out"), Place({}).Num() == 0 && Places == TArray<FString>{ TEXT("hood not named, left out") });
+    TestTrue(TEXT("...and one named by a hinge alone"), Place({ Hood }).Num() == 0 && Places == TArray<FString>{ TEXT("hood of no known size, left out") });
     Recipe.Parts[0].bGuess = true;
     Recipe.Parts[0].Spots[0].Place = FVector(0, -1, 0);
     Recipe.Parts[0].Spots[0].HalfSize = FVector(0.5, 0.25, 1);
@@ -556,6 +575,33 @@ bool FRSThermalUseOnActorTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseBoneBoxTest, "RealisticSensors.Thermal.Use.BoneBox", TestFlags)
+bool FRSThermalUseBoneBoxTest::RunTest(const FString& Parameters)
+{
+    // A car's skin of six points: root, a hood on its hinge with two bones that crumple it, a trunk lid.
+    enum { Root, Hood, CrumpleL, CrumpleR, Trunk };
+    const int32 Parents[] = { INDEX_NONE, Root, Hood, Hood, Root };
+    const FVector Places[] = { FVector::ZeroVector, FVector(90, 0, 100), FVector(180, -60, 90), FVector(150, 60, 92), FVector(-170, 0, 105) };
+    struct FPoint { FVector At; int32 A, B; double ShareOfA; };
+    const FPoint Points[] = {
+        { FVector(95, -70, 98), Hood, Root, 1.0 }, { FVector(230, 70, 80), CrumpleR, Root, 0.6 }, { FVector(200, 0, 88), Hood, CrumpleL, 0.3 },
+        { FVector(240, 0, 60), Hood, Root, 0.4 },   // the bumper's edge, which follows the hood a little
+        { FVector(-200, 0, 100), Trunk, Root, 1.0 }, { FVector(0, 0, 150), Root, Hood, 1.0 } };
+    auto BoxOf = [&](const int32 Bone, const int32 Num)
+    {
+        return BoxOfBone(Bone, Parents, Places, Num, [&](const int32 i) { return Points[i].At; },
+            [&](const int32 i, const TBitArray<>& On) { return (On[Points[i].A] ? Points[i].ShareOfA : 0.0) + (On[Points[i].B] ? 1.0 - Points[i].ShareOfA : 0.0); });
+    };
+    const FBoneBox BySkin = BoxOf(Hood, UE_ARRAY_COUNT(Points)), ByBones = BoxOf(Hood, 0);
+    TestTrue(FString::Printf(TEXT("what follows the hood or a bone below it by half: %s"), *BySkin.Box.ToString()), BySkin.bByVertices
+        && BySkin.Box.Min.Equals(FVector(95, -70, 80)) && BySkin.Box.Max.Equals(FVector(230, 70, 98)));
+    TestTrue(FString::Printf(TEXT("with no vertex to read, what the bones below it span, without the hinge: %s"), *ByBones.Box.ToString()), !ByBones.bByVertices
+        && ByBones.Box.Min.Equals(FVector(150, -60, 90)) && ByBones.Box.Max.Equals(FVector(180, 60, 92)));
+    TestFalse(TEXT("a bone with none below it has no size then"), BoxOf(Trunk, 0).Box.IsValid != 0);
+    TestFalse(TEXT("nor one the mesh does not have"), BoxOf(INDEX_NONE, UE_ARRAY_COUNT(Points)).Box.IsValid != 0);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalUseBonesTest, "RealisticSensors.Thermal.Use.Bones", TestFlags)
 bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
 {
@@ -566,6 +612,11 @@ bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
     const FOwnRecipes Own({ Lamps(TEXT("ByBone"), 1, TEXT("hand_l")), Lamps(TEXT("BySocket"), 1, TEXT("lamp_here")) });
     for (FThermalUseRecipe& Recipe : Own.Asset->Recipes) { Recipe.Parts[0].GuessHalfSize = FVector(0.1); Recipe.Parts[0].NotWords = { TEXT("ik_") }; }
     const FVector Guess = 0.1 * Figure->GetImportedBounds().GetBox().GetSize();
+    const FBoneBox Hand = BoxOfBone(*Figure, TEXT("hand_l"));
+    const FVector Wrist = Figure->GetComposedRefPoseMatrix(FName("hand_l")).GetOrigin(), InHand = Hand.Box.GetCenter();
+    // The figure stands with its arms down, a little out: its hand hangs below and beyond the wrist.
+    if (!TestTrue(FString::Printf(TEXT("precondition: the skin shows a hand of %s round %s, its wrist at %s"), *Hand.Box.GetSize().ToString(), *InHand.ToString(), *Wrist.ToString()),
+        Hand.bByVertices && Hand.Box.GetSize().GetMax() > 10.0 && Hand.Box.GetSize().GetMax() < 40.0 && FVector::Dist(InHand, Wrist) > 4.0)) { return false; }
     USkeletalMeshSocket* const Socket = NewObject<USkeletalMeshSocket>(Figure);
     Socket->SocketName = FName("lamp_here");
     Socket->BoneName = FName("hand_r");
@@ -574,7 +625,8 @@ bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
     Sockets.Add(Socket);
     Figure->RebuildSocketMap();
 
-    auto SizeOn = [&](const TCHAR* Recipe, const double RootScale, const double HandScale)
+    struct FGot { FVector Half = FVector(-1.0), At = FVector(1e6), Along = FVector::ZeroVector; };
+    auto Laid = [&](const TCHAR* Recipe, const double RootScale, const double HandScale, const FRotator& HandTurn = FRotator::ZeroRotator)
     {
         AActor* Actor = Fx.World->SpawnActor<AActor>();
         UPoseableMeshComponent* Mesh = NewObject<UPoseableMeshComponent>(Actor);
@@ -588,6 +640,8 @@ bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
         };
         Scale(Mesh->GetBoneName(0), RootScale);
         Scale(TEXT("hand_l"), HandScale);
+        FTransform& Its = Mesh->BoneSpaceTransforms[Mesh->GetBoneIndex(TEXT("hand_l"))];
+        Its.SetRotation(Its.GetRotation() * HandTurn.Quaternion());
         Mesh->MarkRefreshTransformDirty();
         Mesh->RefreshBoneTransforms();
         const double Hand = Mesh->GetSocketTransform(TEXT("hand_l"), RTS_Component).GetScale3D().X;
@@ -595,13 +649,20 @@ bool FRSThermalUseBonesTest::RunTest(const FString& Parameters)
         Actor->Tags = { FName(*FString::Printf(TEXT("RS_ThermalUse=%s"), Recipe)) };
         Thermal->RescanActorForThermalTags(Actor);
         const TArray<FDrawnSpot> Drawn = LiveUse(Actor)->DrawnSpots([](FName) { return INDEX_NONE; });
-        return Drawn.Num() == 1 ? Drawn[0].HalfExtent_cm : FVector(-1.0);
+        return Drawn.Num() == 1 ? FGot{ Drawn[0].HalfExtent_cm, Drawn[0].World.GetLocation(), Drawn[0].World.GetUnitAxis(EAxis::X) } : FGot();
     };
     auto Is = [this](const TCHAR* What, const FVector& Got, const FVector& Want) { TestTrue(FString::Printf(TEXT("%s: %s, wanted %s"), What, *Got.ToString(), *Want.ToString()), Got.Equals(Want, 0.001 * Want.GetMax())); };
-    Is(TEXT("a bone: as large as the guess"), SizeOn(TEXT("ByBone"), 1.0, 1.0), Guess);
-    Is(TEXT("...by its own scale"), SizeOn(TEXT("ByBone"), 1.0, 2.0), 2.0 * Guess);
-    Is(TEXT("...and not by the root's"), SizeOn(TEXT("ByBone"), 100.0, 1.0), Guess);
-    Is(TEXT("a skeletal mesh's socket: by its own alone too"), SizeOn(TEXT("BySocket"), 100.0, 1.0), Guess * FVector(1, 3, 1));
+    const FGot Plain = Laid(TEXT("ByBone"), 1.0, 1.0);
+    Is(TEXT("a bone: as large as what it moves"), Plain.Half, Hand.Box.GetExtent());
+    Is(TEXT("...round that part's middle, not the bone"), Plain.At, InHand);
+    Is(TEXT("...as much larger as the bone makes it"), Laid(TEXT("ByBone"), 1.0, 2.0).Half, 2.0 * Hand.Box.GetExtent());
+    Is(TEXT("...or the bones above it: the whole skin grows with those"), Laid(TEXT("ByBone"), 100.0, 1.0).Half, 100.0 * Hand.Box.GetExtent());
+    // A hand turned about a wrist takes the part's middle round with it.
+    const FGot Turned = Laid(TEXT("ByBone"), 1.0, 1.0, FRotator(0, 180, 0));
+    TestTrue(FString::Printf(TEXT("a bone that turns takes its part along: %s, from %s"), *Turned.At.ToString(), *Plain.At.ToString()),
+        FMath::IsNearlyEqual(FVector::Dist(Turned.At, Wrist), FVector::Dist(InHand, Wrist), 0.01) && FVector::Dist(Turned.At, Plain.At) > 4.0
+        && FVector::DotProduct(Turned.Along, Plain.Along) < 0.0 && Turned.Half.Equals(Plain.Half, 0.01));
+    Is(TEXT("a skeletal mesh's socket: by its own scale alone, not the root's"), Laid(TEXT("BySocket"), 100.0, 1.0).Half, Guess * FVector(1, 3, 1));
     Sockets.Remove(Socket);
     Figure->RebuildSocketMap();
     return true;

@@ -814,19 +814,19 @@ a star is a placeholder, for which no measurement was found (the sources: the re
   | Part of `Car` | Words | Guessed at |
   |---|---|---|
   | hood | hood, bonnet | the front quarter of the length |
-  | grille | grille, grill, radiator | the middle of the front |
+  | grille | grille, grill, radiator | the middle of the front, between the headlights |
   | exhaust | exhaust, tailpipe | the rear, low on the left |
   | underbody | underbody, undercarriage | the middle of the bottom |
   | wheels | wheel, tire, tyre (not steer, arch, well, house, base) | the four corners |
 
-  A name that holds camera or sensor is no part. **A mesh** gives the part its own box. **An empty component, a bone or a socket** has no size: the part is
+  A name that holds camera or sensor is no part. **A mesh** gives the part its own box, and **a bone** the box of what it moves: of the vertices that follow
+  it, else (a packaged game often cannot read them) of the bones below it; where neither tells a size the part is guessed, and rides on the bone. **An empty component or a socket** has no size: the part is
   then as large as the guess, times its own scale (not that of the bones above it), and turned as it is turned; one that is not turned looks along the vehicle's
   front. **Every match counts**: `exhaust_left` and `exhaust_right` are two exhausts; two parts of the same name count once, the first.
   A mesh that is hidden when the spots are placed names no part, nor do its bones and sockets. What is not named is guessed from the box of all the
   actor's meshes by the proportions of an ordinary car, which on a car with large wheels or a short tail misses the tyres a little.
   The log says once for each object how each part was found: `hood by its name 'hood' (component); exhaust guessed; ...`.
   Parts are looked for once; a recipe that found none at all is tried again when the actor gets another component.
-  A bone lies where the part turns, a bonnet's at its hinge: an empty component in the middle of the bonnet says it better.
 - **At run time:** the RPC `set_thermal_use` (`rs.thermal.set_use(actor, engine=False, speed_kmh=0)`) changes the state and answers with
   each spot's rise; with only the actor it just reads. In Blueprint and C++: `UThermalUseComponent`.
 - **Spots of your own on one object:** put a `UThermalUseComponent` on the actor by hand, `Recipe` = None, and list them: a place, a size, a shape, three
