@@ -32,6 +32,19 @@ namespace
         }
         return Prim.CalcBounds(ToFrame).GetBox();
     }
+
+    /** Whether an axis is the shorter one of a model. A round thing's box is as wide as it is long, but for its corners. */
+    bool IsAcross(const FVector& Size, const bool bAlongY)
+    {
+        constexpr double Wider = 1.05;
+        return bAlongY ? Size.X > Wider * Size.Y : Size.Y > Wider * Size.X;
+    }
+}
+
+bool UThermalUseComponent::DrivesAlongItsLength(const AActor& Actor, const EThermalUseFront Way)
+{
+    const FBox Box = ModelBox(Actor);
+    return !Box.IsValid || !IsAcross(Box.GetSize(), Way == EThermalUseFront::PlusY || Way == EThermalUseFront::MinusY);
 }
 
 UThermalUseComponent::UThermalUseComponent()
@@ -108,6 +121,7 @@ TConstArrayView<FThermalUseSpot> UThermalUseComponent::Active() const
 
 bool UThermalUseComponent::EnsureStarted()
 {
+    if (bOff) { return false; }
     if (!Recipe.IsNone())
     {
         if (bPlaced && RecipesAtEdit != UThermalUseRecipes::Edits) { StartOver(); }   // an editor changed a recipe
@@ -286,6 +300,15 @@ uint32 UThermalUseComponent::PartsKey() const
     return Key;
 }
 
+FBox UThermalUseComponent::ModelBox(const AActor& Actor)
+{
+    const FTransform Frame = NoScale(Actor.GetActorTransform());
+    TInlineComponentArray<UMeshComponent*> Meshes(&Actor);
+    FBox Box(ForceInit);
+    for (const UMeshComponent* Mesh : Meshes) { if (Mesh->IsRegistered() && Mesh->IsVisible()) { Box += BoxIn(*Mesh, Frame); } }
+    return Box;
+}
+
 bool UThermalUseComponent::Place()
 {
     const AActor* Owner = GetOwner();
@@ -309,12 +332,7 @@ bool UThermalUseComponent::Place()
     }
     const FTransform Frame = NoScale(Owner->GetActorTransform());
     TInlineComponentArray<USceneComponent*> Scene(Owner);
-    FBox Box(ForceInit);
-    for (const USceneComponent* Component : Scene)
-    {
-        const UMeshComponent* Mesh = Cast<UMeshComponent>(Component);
-        if (Mesh && Mesh->IsRegistered() && Mesh->IsVisible()) { Box += BoxIn(*Mesh, Frame); }
-    }
+    const FBox Box = ModelBox(*Owner);
     if (!Box.IsValid || Box.GetSize().GetMin() < MinSide_cm)
     {
         // Judged once: this is asked several times a picture, and the answer changes with the box alone.
@@ -377,6 +395,14 @@ bool UThermalUseComponent::Place()
         }
     }
 
+    if (IsByLabel())
+    {
+        if (const TOptional<EThermalUseFront> Named = FrontByParts(*Which, Box, Parts))
+        {
+            Front = *Named;
+            bFrontByParts = true;
+        }
+    }
     TArray<FString> Places;
     Placed = PlaceRecipe(*Which, Box, Front, Parts, Places);
     bPlaced = true;
@@ -398,11 +424,17 @@ bool UThermalUseComponent::Place()
         if (FindRide(Spot.RidesOn, Ride)) { Spot.Local = Spot.Local * Frame * Ride.Transform().Inverse(); }
     }
     const FVector Size = Box.GetSize();
+    FString What = Recipe.ToString();
+    if (IsByLabel())
+    {
+        const TCHAR* const Axes[] = { TEXT("+X"), TEXT("-X"), TEXT("+Y"), TEXT("-Y") };   // of EThermalUseFront; a packaged game has no display names
+        What += FString::Printf(TEXT(" by its label %s, seen to drive at %.0f km/h, its front %s (%s)"), *Label, GetSpeed_kmh(), Axes[static_cast<int32>(Front)],
+            bFrontByParts ? TEXT("by the parts it names") : bTurned ? TEXT("turned round, it has driven more that way by now") : TEXT("the way it drives"));
+    }
     UE_LOG(LogRealisticSensors, Log, TEXT("Heat from use on '%s': %s, %d spots on %.2f x %.2f x %.2f m; %s."),
-        *GetNameSafe(Owner), *Recipe.ToString(), Placed.Num(), Size.X / 100.0, Size.Y / 100.0, Size.Z / 100.0, *FString::Join(Places, TEXT("; ")));
+        *GetNameSafe(Owner), *What, Placed.Num(), Size.X / 100.0, Size.Y / 100.0, Size.Z / 100.0, *FString::Join(Places, TEXT("; ")));
     const bool bAlongY = Front == EThermalUseFront::PlusY || Front == EThermalUseFront::MinusY;
-    constexpr double Wider = 1.05;   // a round thing's box is as wide as it is long, but for its corners
-    if (bAlongY ? Size.X > Wider * Size.Y : Size.Y > Wider * Size.X)
+    if (IsAcross(Size, bAlongY))
     {
         UE_LOG(LogRealisticSensors, Warning, TEXT("Heat from use on '%s': it is wider than it is long along the front it was given; ")
             TEXT("say which way it points (front=+x, -x, +y or -y in its RS_ThermalUse= tag)."), *GetNameSafe(Owner));
@@ -476,6 +508,7 @@ bool UThermalUseComponent::FollowPart(FLive& Spot)
 void UThermalUseComponent::SetUse(const bool bEngine, const float Speed_kmh, const float Rise)
 {
     EnsureStarted();       // at the state declared until now
+    Label.Reset();         // ...and from now on it is as somebody says
     StepsToSettle = 0;     // what is said from now on is followed, not settled at
     bEngineOn = bEngine;
     SpeedOverride_kmh = Speed_kmh;
@@ -486,6 +519,7 @@ bool UThermalUseComponent::SetParkedSince(const float Minutes)
 {
     if (!(Minutes >= 0.0f) || !FMath::IsFinite(Minutes)) { return false; }
     bEngineOn = false;
+    Label.Reset();
     if (SpeedOverride_kmh > 0.0f) { SpeedOverride_kmh = -1.0f; }   // it stands, until it is seen to move
     StartParked_min = Minutes;
     bStarted = false;   // a car with no mesh yet takes it when it gets one
@@ -513,18 +547,44 @@ void UThermalUseComponent::Advance(const double Dt_s)
         RemovePrintsIf([](const FHeldPrint& P) { return !P.Ride.Component.IsValid() || P.Drawn().Share < RS::Thermal::Print::GoneShare; });
     }
     if (!EnsureStarted()) { return; }
-    const TConstArrayView<FThermalUseSpot> Now = Active();
-    const FDrive State = Drive();
-    for (int32 i = 0; i < Now.Num(); ++i) { Live[i].State = Step(Now[i], Live[i].State, State, Dt_s); }
+    auto Follow = [this](const double Span_s)
+    {
+        const TConstArrayView<FThermalUseSpot> Now = Active();
+        const FDrive State = Drive();
+        for (int32 i = 0; i < Now.Num(); ++i) { Live[i].State = Step(Now[i], Live[i].State, State, Span_s); }
+    };
+    double Left_s = Dt_s;
+    if (IsByLabel() && bEngineOn && !Driving.IsUnderWay() && Dt_s > 0.0 && FMath::IsFinite(Dt_s))
+    {
+        // It stands, its engine idling. It goes off within the step where that is due: a step of an hour gives what small ones give.
+        const UThermalWorldSubsystem* const World = CachedSubsystem.Get();
+        const double Idles_s = 60.0 * FMath::Max(0.0, World ? World->LabelledVehicleIdle_min : 0.0f), On_s = Idles_s - Stood_s;
+        Stood_s += Dt_s;
+        if (Stood_s >= Idles_s)
+        {
+            Follow(On_s);
+            bEngineOn = false;
+            Left_s -= FMath::Max(On_s, 0.0);
+        }
+    }
+    Follow(Left_s);
 }
 
 void UThermalUseComponent::MeasureSpeed(const float Dt_s)
 {
     const AActor* Owner = GetOwner();
     if (!Owner || !(Dt_s > 0.0f)) { return; }
-    constexpr double Smoothing_s = 1.0;
-    constexpr double JumpAbove_cm_per_s = 10000.0;
     const FVector Here = Owner->GetActorLocation();
+    if (IsByLabel())
+    {
+        SeeDriving(Dt_s);
+        MeasuredSpeed_kmh = static_cast<float>(Driving.Speed_kmh());
+        LastLocation = Here;   // for whoever says something about it later
+        // A script moves it by fits and starts, and a car sets off slowly: what its first second shows is its speed.
+        if (SettleFor_s > 0.0 && Driving.Moves()) { Settle(); }
+        SettleFor_s -= Dt_s;
+        return;
+    }
     if (LastLocation.IsSet())
     {
         const double Speed = FVector::Dist(Here, LastLocation.GetValue()) / Dt_s;   // cm/s
@@ -532,24 +592,76 @@ void UThermalUseComponent::MeasureSpeed(const float Dt_s)
         {
             --StepsToSettle;
             MeasuredSpeed_kmh = static_cast<float>(Speed * 0.036);
-            if (bStarted && SpeedOverride_kmh < 0.0f && StartParked_min < 0.0f && EnsureStarted())
-            {
-                const TConstArrayView<FThermalUseSpot> Now = Active();
-                for (int32 i = 0; i < Now.Num(); ++i) { Live[i].State = Settled(Now[i], Drive()); }
-            }
+            if (bStarted && SpeedOverride_kmh < 0.0f && StartParked_min < 0.0f) { Settle(); }
         }
         else if (Speed <= JumpAbove_cm_per_s)
         {
-            MeasuredSpeed_kmh += static_cast<float>((Speed * 0.036 - MeasuredSpeed_kmh) * (1.0 - FMath::Exp(-Dt_s / Smoothing_s)));
+            MeasuredSpeed_kmh += static_cast<float>((Speed * 0.036 - MeasuredSpeed_kmh) * (1.0 - FMath::Exp(-Dt_s / static_cast<float>(SpeedSmoothing_s))));
         }
     }
     LastLocation = Here;
+}
+
+void UThermalUseComponent::Settle()
+{
+    if (!EnsureStarted()) { return; }
+    const TConstArrayView<FThermalUseSpot> Now = Active();
+    for (int32 i = 0; i < Now.Num(); ++i) { Live[i].State = Settled(Now[i], Drive()); }
+}
+
+bool UThermalUseComponent::IsColdAgain() const
+{
+    constexpr double Cold_C = 0.005;   // less than a picture's storage step
+    return IsByLabel() && bStarted && !bEngineOn && !Driving.IsUnderWay()
+        && !Live.ContainsByPredicate([](const FLive& Spot) { return FMath::Abs(Spot.State.Rise_C) >= Cold_C; });
+}
+
+void UThermalUseComponent::StartAsSeen(const FString& InLabel, const FName InRecipe, const FDriving& Seen)
+{
+    FUseTag AsTagged;
+    AsTagged.Recipe = InRecipe;
+    AsTagged.Front = Seen.Front();
+    AppliedTag.Reset();
+    TakeUse(AsTagged);
+    Label = InLabel;
+    Driving = Seen;
+    Stood_s = 0.0;
+    bFrontByParts = bTurned = false;
+    MeasuredSpeed_kmh = static_cast<float>(Seen.Speed_kmh());
+    StepsToSettle = 0;   // the speed is known: the spots settle at it when they are placed
+    SettleFor_s = SpeedSmoothing_s;
+    if (const AActor* Owner = GetOwner()) { LastLocation = Owner->GetActorLocation(); }
+    EnsureStarted();     // now: whoever asks first may ask when it stands again
+}
+
+void UThermalUseComponent::SeeDriving(const double Dt_s)
+{
+    Driving.Step(GetOwner()->GetActorTransform(), Dt_s);
+    if (Driving.Moves())
+    {
+        Stood_s = 0.0;
+        if (Driving.Drives()) { bEngineOn = true; }
+    }
+    if (bFrontByParts || Driving.Front() == Front) { return; }
+    Front = Driving.Front();
+    bTurned = true;
+    Placed.Reset();    // placed again the other way round; each spot keeps its warmth by its name
+    bPlaced = false;
 }
 
 bool UThermalUseComponent::ApplyTag(const FUseTag& Tag, const FString& Text)
 {
     if (Text == AppliedTag) { return false; }
     AppliedTag = Text;
+    bOff = Tag.bOff;
+    if (!bOff) { TakeUse(Tag); }   // off: what it was told by hand stays for when the tag goes
+    return true;
+}
+
+void UThermalUseComponent::TakeUse(const FUseTag& Tag)
+{
+    bOff = false;
+    Label.Reset();
     Recipe = Tag.Recipe;
     Front = Tag.Front;
     bEngineOn = Tag.bEngineOn;
@@ -558,7 +670,6 @@ bool UThermalUseComponent::ApplyTag(const FUseTag& Tag, const FString& Text)
     StartParked_min = Tag.Parked_min;
     StartOver();
     StepsToSettle = SettlingSteps;
-    return true;
 }
 
 void UThermalUseComponent::AddPictures(TArray<UTexture*>& Out)

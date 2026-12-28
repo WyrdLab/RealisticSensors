@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "Thermal/ThermalDriving.h"
 #include "Thermal/ThermalPrint.h"
 #include "Thermal/ThermalUse.h"
 #include "ThermalUseComponent.generated.h"
@@ -47,6 +48,8 @@ struct FThermalUseReading
  *
  * One tag on the actor makes one (UThermalWorldSubsystem::RescanActorForThermalTags):
  *   RS_ThermalUse=<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]
+ *   RS_ThermalUse=off
+ * A labelled car without that tag gets one by itself once it is seen to drive (RS ADR-0064; StartAsSeen).
  * An actor carries one component; a second one on the same actor is not read. Of several good tags the first counts,
  * and a tag on an actor whose component was made by hand overrides that component's settings.
  */
@@ -99,7 +102,8 @@ public:
 
     /**
      * Change the state of use. The spots then follow it on the thermal clock, from the state they had before: a change
-     * that comes before the first picture starts them at the state declared until now.
+     * that comes before the first picture starts them at the state declared until now. An object that is warm by its label
+     * is from now on as this says: its engine no longer goes on and off by itself.
      * @param bEngine    The engine runs (bEngineOn).
      * @param Speed_kmh  SpeedOverride_kmh; below 0: the speed the actor is seen to move at.
      * @param Rise       RiseScale.
@@ -109,7 +113,7 @@ public:
 
     /**
      * Make it a car that was parked some time ago after a town drive: its engine goes off and every spot takes the
-     * rise it has then.
+     * rise it has then. As SetUse, it ends what the label does.
      * @param Minutes  How long ago; below 0 or not finite: nothing changes.
      * @return False when nothing changed.
      */
@@ -136,6 +140,8 @@ public:
      * The first speed seen is taken as it is, and the spots settle at it once more, whatever the thermal clock does: a
      * car that drives already when a recording starts is warm as driven, under a frozen clock too. Not where a speed or
      * a parking time was given, nor after SetUse.
+     *
+     * Of an object that is warm by its label it also sees whether it drives and which way round it is (StartAsSeen).
      * @param Dt_s  Seconds of the world's own clock.
      */
     void MeasureSpeed(float Dt_s);
@@ -149,8 +155,41 @@ public:
      */
     bool ApplyTag(const RS::Thermal::Use::FUseTag& Tag, const FString& Text);
 
+    /**
+     * Take the settings of a tag, or of what stands for one; the spots start over.
+     * @param Tag  The settings; without a recipe it has the spots of its own list.
+     */
+    void TakeUse(const RS::Thermal::Use::FUseTag& Tag);
+
+    /**
+     * Start as the vehicle its label says it is, seen to drive (RS ADR-0064): settled at the speed of its first second, its front by the parts it
+     * names, else by the way it drives. From then on its engine idles while it stands, goes off once it has stood for
+     * UThermalWorldSubsystem::LabelledVehicleIdle_min of the thermal clock, and runs again when it drives; its front is turned
+     * round once it has driven a clear way, and more, the other way (FDriving::Front).
+     * @param InLabel   The class name of its label.
+     * @param InRecipe  The recipe that stands for it.
+     * @param Seen      What was seen of its movement.
+     */
+    void StartAsSeen(const FString& InLabel, FName InRecipe, const RS::Thermal::Use::FDriving& Seen);
+
+    /** @return Whether it is warm by its label, and nothing has been said about it since: no tag, SetUse or SetParkedSince. */
+    bool IsByLabel() const { return !Label.IsEmpty(); }
+
+    /** @return Whether it was warm by its label and nothing is left of it: it stands, its engine is off and no spot is warmer than what is around it. */
+    bool IsColdAgain() const;
+
+    /**
+     * Whether a way of an actor's own axes is the way a vehicle of its shape drives.
+     * @param Actor  The actor.
+     * @param Way    The way.
+     * @return False across its length; true along it, and for a model as wide as it is long or without a visible mesh.
+     */
+    static bool DrivesAlongItsLength(const AActor& Actor, EThermalUseFront Way);
+
     /** The text of the tag last applied; empty: none. */
     FString AppliedTag;
+    /** An RS_ThermalUse=off tag that was on it is gone. */
+    void NoLongerOff() { bOff = false; }
     /** Made for a tag: it goes when the tag goes, unless it holds prints. */
     bool bMadeByTag = false;
     /** Made for a print: it goes with its last one. */
@@ -192,8 +231,8 @@ public:
     /** @return How many prints it holds. */
     int32 NumPrints() const { return Prints.Num(); }
 
-    /** @return Whether it has anything to draw or a use to follow: a recipe, spots or prints. */
-    bool HoldsAnything() const { return !Recipe.IsNone() || Spots.Num() > 0 || Prints.Num() > 0; }
+    /** @return Whether it has anything to draw or a use to follow: a recipe or spots that no tag switched off, or prints. */
+    bool HoldsAnything() const { return (!bOff && (!Recipe.IsNone() || Spots.Num() > 0)) || Prints.Num() > 0; }
 
     /** @return How many heat lines its spots and prints take (RS::Thermal::Use::LinesFor). A recipe is placed first. */
     int32 NumLines();
@@ -227,10 +266,16 @@ private:
     UFUNCTION()
     TArray<FName> RecipeOptions() const;
 
+    /** Take a step of the world into Driving: its engine runs again when it drives, and it is turned round when it drove more the other way. */
+    void SeeDriving(double Dt_s);
     /** Place a recipe's spots and give every spot its first state, once. When the list in force changed since, a spot
      *  whose name stays keeps its state, and a new one starts settled.
-     *  @return False while there is nothing to place them on. */
+     *  @return False while there is nothing to place them on, and while a tag says off. */
     bool EnsureStarted();
+    /** Give every spot the rise it has after a long time of what the object does now. */
+    void Settle();
+    /** @return The box of an actor's visible meshes in its own axes, without its scale, cm; not valid without one. */
+    static FBox ModelBox(const AActor& Actor);
     /** Place the recipe's spots on the actor's meshes (Placed). A box they cannot be placed on (none, or without a size)
      *  is judged once, and again when it is another box.
      *  @return False with no recipe of that name, no visible mesh or one without a size. */
@@ -329,6 +374,19 @@ private:
      *  it right. */
     static constexpr int32 SettlingSteps = 2;
     int32 StepsToSettle = SettlingSteps;
+
+    /** An RS_ThermalUse=off tag on a component made by hand: its spots are not there. */
+    bool bOff = false;
+    /** The class name of the label it is warm by; empty: not so (IsByLabel). */
+    FString Label;
+    /** What is seen of its movement, while it is warm by its label. */
+    RS::Thermal::Use::FDriving Driving;
+    /** How much longer its spots settle at the speed it is seen at, s of the world's clock. */
+    double SettleFor_s = 0.0;
+    /** How long it has stood with its engine on, s of the thermal clock. */
+    double Stood_s = 0.0;
+    /** Its front is where the parts it names have it, and is not turned; it was turned round. For the log too. */
+    bool bFrontByParts = false, bTurned = false;
 
     TWeakObjectPtr<UThermalWorldSubsystem> CachedSubsystem;
 };

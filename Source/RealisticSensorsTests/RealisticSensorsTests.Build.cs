@@ -65,6 +65,10 @@ public class RealisticSensorsTests : ModuleRules
                 // one with Nanite data (UStaticMeshDescription, FPolygonGroupID).
                 "MeshDescription",
                 "StaticMeshDescription",
+                // Thermal.Labelled.Sequence drives a car by a Level Sequence it makes.
+                "LevelSequence",
+                "MovieScene",
+                "MovieSceneTracks",
             }
         );
     }

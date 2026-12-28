@@ -12,6 +12,7 @@
 #include "Core/SensorExportUtils.h"
 #include "Core/SensorInterfaceUtils.h"
 #include "Control/SensorCaptureDriver.h"
+#include "Control/ThermalWorldSubsystem.h"
 #include "Utilities/RsActorOrder.h"
 #include "Components/MeshComponent.h"
 #include "Engine/World.h"
@@ -100,6 +101,7 @@ bool USensorWorldSubsystem::SetLabelDefinition(USemanticPaletteAsset* Palette, c
     LoadedLabelPalettePath = LabelPalette;
     UE_LOG(LogRealisticSensors, Log, TEXT("SensorWorldSubsystem: labels use the data asset '%s' and the tag prefix '%s'"),
         *GetNameSafe(Palette), *LabelTagPrefix);
+    if (UThermalWorldSubsystem* const Thermal = GetWorld() ? GetWorld()->GetSubsystem<UThermalWorldSubsystem>() : nullptr) { Thermal->ReadLabelsAgain(); }
     return true;
 }
 
@@ -715,6 +717,7 @@ void USensorWorldSubsystem::RelabelWorld(TArray<AActor*>* OutChanged)
         Labelled += Pair.Value.bTagged ? 1 : 0;
     }
     SayHandStencilled(Hand, ELogVerbosity::Warning);
+    if (UThermalWorldSubsystem* const Thermal = World->GetSubsystem<UThermalWorldSubsystem>()) { Thermal->ReadLabelsAgain(); }   // RS ADR-0064
     UE_LOG(LogRealisticSensors, Log, TEXT("SensorWorldSubsystem: labelled %d mesh(es) from tags of the prefix '%s'"),
         Labelled, *LabelTagPrefix);
 }

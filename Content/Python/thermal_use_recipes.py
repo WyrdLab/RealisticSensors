@@ -55,7 +55,7 @@ WHEEL = dict(name="wheel", size=(0.70, 0.70, 2.0), shape="CYLINDER", soft=0.5)
 WHEELS = dict(name="wheel", wheels=True, words=("wheel", "tire", "tyre"), not_words=("steer", "arch", "well", "house", "base"))
 
 RECIPES = [
-    dict(name="Car", note=NOTE, parts=[
+    dict(name="Car", for_labels=("Car",), note=NOTE, parts=[
         dict(HOOD, spots=[
             dict(BONNET, law="bonnet"),
             # Its soft edge is wide: it stands out from the bonnet's own warmth over about a third of the width. Upright and
@@ -119,6 +119,7 @@ def make_recipe(spec):
         parts.append(part)
     recipe = unreal.ThermalUseRecipe()
     recipe.set_editor_property("name", spec["name"])
+    recipe.set_editor_property("for_labels", list(spec.get("for_labels", ())))
     recipe.set_editor_property("note", spec.get("note", ""))
     recipe.set_editor_property("parts", parts)
     return recipe

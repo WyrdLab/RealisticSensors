@@ -93,6 +93,16 @@ struct REALISTICSENSORS_API FThermalUseRecipe
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     FName Name;
 
+    /** The labels it stands for: an object of such a class, as segmentation names it ("Car"), gets this recipe by itself once it
+     *  is seen to drive (RS ADR-0064). Upper and lower case are the same. Empty: by its name alone. A project's recipe that takes a
+     *  name of the plugin's takes its labels too: its own list counts, an empty one as well. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
+    TArray<FString> ForLabels;
+
+    /** @param Label  The class name of a label.
+     *  @return Whether it is one of ForLabels. */
+    bool StandsFor(const FString& Label) const;
+
     /** Where its numbers come from, and which of them are guesses. Not read by anything. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (MultiLine = "true"))
     FString Note;
@@ -173,6 +183,24 @@ namespace RS::Thermal::Use
      * @return True when it holds one of the part's words and none of those that rule it out.
      */
     REALISTICSENSORS_API bool GoesBy(const FThermalUsePart& Part, const FString& Name);
+
+    /**
+     * Which end of a vehicle a wheel belongs to, by its name.
+     * @param Part  The recipe's wheels.
+     * @param Name  A name that goes by them (GoesBy).
+     * @return 1 at the front (wheel_front_left, WheelFL, Tire_F_R), -1 at the rear (rear, back, RL, br), 0 when it does not say.
+     */
+    REALISTICSENSORS_API int32 EndOfWheel(const FThermalUsePart& Part, const FString& Name);
+
+    /**
+     * Which way a vehicle's front points, by the parts it names: from its rear wheels to its front ones; where its wheels do not
+     * say, the way that brings the others nearest to where the recipe has them (a hood lies in front, an exhaust behind).
+     * @param Recipe  The recipe.
+     * @param Box     The model's own box in the actor's axes, cm.
+     * @param Parts   Everything the model may name a part by, as PlaceRecipe takes it.
+     * @return The axis, or nothing when no part says.
+     */
+    REALISTICSENSORS_API TOptional<EThermalUseFront> FrontByParts(const FThermalUseRecipe& Recipe, const FBox& Box, TConstArrayView<FModelPart> Parts);
 
     /**
      * A recipe's spots, placed on a model. What the model names lies where it is; the rest is guessed from the proportions of

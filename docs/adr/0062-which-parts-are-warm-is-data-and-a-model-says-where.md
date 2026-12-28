@@ -1,7 +1,7 @@
 # 0062 — Which parts are warm in use is data, and a model says where they are
 
 > **Status: Accepted 2026-12-26.** Amends ADR-0061: its decision 6 (the two presets) and its limits. The rises, the time law and
-> the way to the pixel stand as they are there.
+> the way to the pixel stand as they are there. **ADR-0064** (2026-12-26): a recipe also names the labels it stands for.
 
 ## In plain terms
 

@@ -29,7 +29,7 @@ Measured copy (debug_measured_temp only):
 
 That is a matt surface. In material mode a smooth one mirrors: its ε falls toward a flat view and `T_env` is what lies in
 the mirrored direction ("Smooth surfaces that mirror" below). A car in use is warm at its engine,
-tyres, wheels and exhaust when its actor carries one tag ("An object in use: heat from use" below).
+tyres, wheels and exhaust when it is labelled as a car and drives, or when its actor carries one tag ("An object in use: heat from use" below).
 
 Fixed-temperature surfaces (e.g., skin at 37°C, sky at -40°C) bypass the surface temperature calculation entirely.
 
@@ -744,13 +744,34 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
 ### An object in use: heat from use
 
 A car on the road is warm where it is used: the grille and the bonnet, the tyres, the wheels where the brakes sit, the exhaust.
-In material mode one tag on the car's actor says so (RS ADR-0061):
+
+**A labelled car that drives is warm by itself.** In material mode an actor labelled as a car for segmentation (`RS_Seg=Car`) needs no thermal tag: once it is
+seen to drive, faster than 3 km/h, it is warm as a car that has driven at that speed for long. That takes five even moves in a row that go on as a car's do, or ten uneven ones, so it is warm from the sixth picture after it set off
+at a steady speed, and within a second where it eases in. A render that starts together with its sequence has those pictures cold: begin the sequence a little earlier, or tag the car. A car that a script only
+places, in one call or some, or puts somewhere else in every picture stays cold. It stays warm
+when it stops: its engine idles for two minutes of the thermal clock (`LabelledVehicleIdle_min`), then goes off, and runs again when it
+drives on; hours later it is cold and counts as one that never drove. Where the thermal clock stands, a car keeps the warmth of the speed of its first second: let the clock run, or tag it with `speed=`. A car that never moves stays cold. To keep one car out, tag it `RS_ThermalUse=off`; to switch it off for the project:
+
+```ini
+[/Script/RealisticSensors.ThermalWorldSubsystem]
+bWarmLabelledVehicles=False
+```
+
+Any other `RS_ThermalUse=` tag, a component made by hand and `set_thermal_use` go before the label. A car moved by a Level Sequence, by physics or by a script counts; one
+whose bones alone move away from its actor does not, nor do many cars drawn as instances of one mesh, nor a wheel or a door that is an actor of its own, attached to its car. Which way round it is, the wheels its
+model names say (`wheel_front_left`, `WheelRR`), else the way it drives: a car that backs out of its place first is warm at the wrong end until it has driven some
+metres forward. The log says it for each car: `Heat from use on 'Car_3': Car by its label Car, seen to drive at 38 km/h, its front +X (the way it drives), ...`. Trucks,
+buses and people have no recipe yet; a recipe of your own can stand for their labels (`ForLabels`, "Recipes of your own" below). Each car takes one of the 256 heat lines from when it first drives until it is cold again; 20 driving cars cost 0.7 to 0.9 ms of the game thread a frame, roughly
+measured on one machine. The rest: RS ADR-0064.
+
+**One tag on the actor** says it for any car, one that stands too (RS ADR-0061):
 
 ```
 RS_ThermalUse=Car                      the engine runs, and the speed is the one the actor is seen to move at
 RS_ThermalUse=Car,speed=40             ... or 40 km/h, wherever it stands
 RS_ThermalUse=Car,parked=5             its engine went off five minutes ago, after a drive through town
 RS_ThermalUse=ElectricCar,rise=0.5     tyres and wheels, hardly any bonnet; every rise halved
+RS_ThermalUse=off                      not in use, whatever its label says
 ```
 
 `Car` and `ElectricCar` are **recipes**: which parts are warm, how warm at which speed, how fast. They are data in an asset,
@@ -842,7 +863,7 @@ a star is a placeholder, for which no measurement was found (the sources: the re
   object with more takes the room of one for every 24. Where the room runs out the objects nearest to the camera are drawn, each whole,
   and the others as unused, with one Warning (one that is drawn warm stays so until another is a tenth nearer). Wheels that are actors of their own get no heat from the
   car's tag. A car whose meshes have no height, length or width is not drawn warm (one Warning). Not modelled: the warm patch on the road under a car, tyre tracks, hot air, the ribs of a bonnet, wind on a parked
-  car, brakes heated by the car's real braking, a warm person or building. A car without the tag is unused, whatever its label.
+  car, brakes heated by the car's real braking, a warm person or building.
   On a model that names no bonnet and whose windscreen reaches far forward, part of the bonnet's warmth lies on the glass.
 - **Cost:** about 0.3 ms of the game thread for eight cars, per sensor and capture; nothing measurable on the graphics card.
 
@@ -855,7 +876,8 @@ Make a Data Asset of the class `ThermalUseRecipes` in your project, add your rec
 UseRecipes=/Game/Thermal/DA_MyRecipes.DA_MyRecipes
 ```
 
-A packaged game gets it without another line. To change the car's figures, copy the recipe `Car` from the plugin's asset into yours and change
+A packaged game gets it without another line. `ForLabels` lists the segmentation classes a recipe stands for (`Truck`, `Bus`; a recipe named as one of the plugin's, `Car`, replaces that one's labels too, by none if its list is empty): an object of such a class
+is then warm by itself once it drives, as a car is; a recipe of yours goes before the plugin's there too. `off` is no name for a recipe. To change the car's figures, copy the recipe `Car` from the plugin's asset into yours and change
 it there: a recipe of yours goes before the plugin's of the same name, and an update of the plugin does not undo it. A recipe has **parts**; a
 part has its `Words` and `NotWords`, a guess (`bGuess`, `GuessPlace` from the nose, the left and the bottom, `GuessHalfSize`, all shares of the
 model's length, width and height) and its **spots**. A spot's `Place` and `HalfSize` are shares of half the part's box: `Place` (1, 0, 0) is
@@ -1016,8 +1038,8 @@ pointing at another project's. A slot no rule names falls through to the actor's
 
 A patch on a vehicle (a board, a sheet) is its own actor with its own type. Engine decals are not drawn by the
 thermal pass, and one slot holds one type, so a patch painted into the body's texture or slot is invisible to the
-sensor. The vehicle reads like a car of those materials that nobody has driven for hours. For its own heat (engine, tyres,
-brakes, exhaust) tag its actor `RS_ThermalUse=Car` ("An object in use: heat from use" above).
+sensor. The vehicle reads like a car of those materials that nobody has driven for hours. Its own heat (engine, tyres,
+brakes, exhaust) comes with its label once it drives, or with the tag `RS_ThermalUse=Car` ("An object in use: heat from use" above).
 
 ### Plugin assets
 
@@ -1059,7 +1081,7 @@ Absolute-mode textures (raw °C in R) will display solid red in the Content Brow
 | Preparation | the scene tool, once per project and after new content | none beyond the labels |
 | Texture-driven sub-mesh variation | ✅ via `RS_ThermalTex=` | ❌ class-level only |
 | Per-class baseline | ✅ via StencilClass fallback | ✅ default |
-| Warm engine, tyres, exhaust of a car in use (`RS_ThermalUse=`) | ✅ | ❌ one Warning |
+| Warm engine, tyres, exhaust of a car in use (`RS_ThermalUse=`, or its label) | ✅ | ❌ one Warning for what is tagged |
 | 256-class limit | N/A | yes |
 | Stencil pool exhaustion (>240 RS_Thermal overrides) | N/A | yes |
 | Capture passes per frame | 1; one more for the material-type picture, one more for the sun's depth picture | 1 |

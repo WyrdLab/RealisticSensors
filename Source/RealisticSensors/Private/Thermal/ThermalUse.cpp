@@ -92,6 +92,17 @@ namespace RS::Thermal::Use
         for (FString& Part : Parts) { Part.TrimStartAndEndInline(); }
         FUseTag Tag;
         const FString Asked = Parts.Num() > 0 ? Parts[0] : FString();
+        if (Asked.Equals(TEXT("off"), ESearchCase::IgnoreCase))
+        {
+            if (Parts.Num() > 1)
+            {
+                OutError = TEXT("'off' stands alone");
+                return false;
+            }
+            Tag.bOff = true;
+            Out = Tag;
+            return true;
+        }
         const FName* const Recipe = Recipes.FindByPredicate([&Asked](const FName Known) { return Known.ToString().Equals(Asked, ESearchCase::IgnoreCase); });
         if (!Recipe)
         {

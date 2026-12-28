@@ -960,7 +960,7 @@ namespace
             if (!Use || Use->bMadeForPrints)
             {
                 return Fail(RsErr_ActorNotFound, Actor
-                    ? FString::Printf(TEXT("'%s' carries no heat from use; give it an RS_ThermalUse= tag (set_actor_tags)"), *ActorId)
+                    ? FString::Printf(TEXT("'%s' carries no heat from use; give it an RS_ThermalUse= tag (set_actor_tags). A labelled car has it without one only once it was seen to drive"), *ActorId)
                     : FString::Printf(TEXT("no actor with FName or RS_Name '%s'"), *ActorId), RsReason::ActorNotFound, TEXT("actor"));
             }
 

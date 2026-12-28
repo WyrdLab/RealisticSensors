@@ -1,7 +1,7 @@
 # 0061 — An object in use is warm where it is used
 
-> **Status: Accepted 2026-12-25.** Only an object that carries the tag or the component is
-> drawn warm; whether a car is to be so by its label is not decided here. Amended 2026-12-26: more spots, in groups of 24, and a
+> **Status: Accepted 2026-12-25.** An object that carries the tag or the component is
+> drawn warm; a car that carries neither but is labelled as one, and drives, is so by **ADR-0064** (2026-12-26). Amended 2026-12-26: more spots, in groups of 24, and a
 > picture as a spot's shape (decisions 1, 7 and 9, and the limits). **Amended by ADR-0062** (2026-12-26): the presets of decision 6 are
 > recipes in an asset, and a model says where its parts are. **ADR-0063** (2026-12-26) adds prints, which use the same lines and come after the spots.
 
@@ -13,7 +13,7 @@ the exhaust. Until now a car of the thermal picture was a parked one that nobody
 tyre warms over minutes, and a bonnet gets warmer for some minutes *after* the car has stopped, because the engine is
 still hot and no wind cools it any more.
 
-An object without the tag is drawn as before, to the byte.
+An object without the tag is drawn as before, to the byte (since ADR-0064: unless it is labelled as a car and drives).
 
 ## Decision
 
@@ -96,7 +96,7 @@ Degrees above the same surface of an unused car. A star is a **placeholder**: no
 - **Not modelled:** the warm patch on the road under a car and the tracks its tyres leave; hot air; the ribs of a bonnet showing
   through; wind on a parked car; brakes heated by the car's real braking (the wheel centre follows the speed alone); a warm person
   or building.
-- **Nothing is warm by itself.** A car without the tag stays unused, whatever its label says.
+- **Nothing is warm by itself** but a labelled car that is seen to drive (ADR-0064). Every other object without the tag stays unused.
 - **The body does not know the heat.** A spot does not warm the surface beside it, its surroundings or the ground; the energy balance of
   the surface is untouched.
 - **A place found by proportions is a guess.** On a car with large wheels or a short tail the tyre's ring then lies beside the tyre. The

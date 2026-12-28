@@ -166,8 +166,10 @@ class ThermalOps:
     ) -> dict:
         """Change how an object in use is used, and read how warm that makes it.
 
-        For an actor that carries heat from use (an ``RS_ThermalUse=`` tag, RS ADR-0061): a car's
-        bonnet, grille, tyres, wheel centres and exhaust. What is left out stays as it is; with nothing
+        For an actor that carries heat from use (an ``RS_ThermalUse=`` tag, RS ADR-0061, or the label
+        of a car that was seen to drive, RS ADR-0064): a car's bonnet, grille, tyres, wheel centres
+        and exhaust. The engine of a car that is warm by its label goes on and off by itself until a
+        call changes something. What is left out stays as it is; with nothing
         but ``actor`` the call only reads. The spots move toward the new state on the thermal clock:
         with that clock frozen their rises stay, except that ``parked_minutes`` sets them at once.
 

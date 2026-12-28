@@ -8,6 +8,12 @@ const FThermalUseRecipe* UThermalUseRecipes::Find(const FName Name) const
     return Name.IsNone() ? nullptr : Recipes.FindByPredicate([Name](const FThermalUseRecipe& Recipe) { return Recipe.Name == Name; });
 }
 
+bool FThermalUseRecipe::StandsFor(const FString& Label) const
+{
+    const FString Asked = Label.TrimStartAndEnd();
+    return !Asked.IsEmpty() && ForLabels.ContainsByPredicate([&Asked](const FString& Known) { return Known.TrimStartAndEnd().Equals(Asked, ESearchCase::IgnoreCase); });
+}
+
 #if WITH_EDITOR
 void UThermalUseRecipes::PostEditChangeProperty(FPropertyChangedEvent& Event)
 {
@@ -33,6 +39,63 @@ namespace RS::Thermal::Use
     {
         auto Holds = [&Name](const FString& Word) { return !Word.IsEmpty() && Name.Contains(Word, ESearchCase::IgnoreCase); };
         return Part.Words.ContainsByPredicate(Holds) && !Part.NotWords.ContainsByPredicate(Holds);
+    }
+
+    int32 EndOfWheel(const FThermalUsePart& Part, const FString& Name)
+    {
+        FString Rest = Name.ToLower();
+        for (const FString& Word : Part.Words) { if (!Word.IsEmpty()) { Rest.ReplaceInline(*Word.ToLower(), TEXT(" ")); } }
+        if (Rest.Contains(TEXT("front"))) { return 1; }
+        if (Rest.Contains(TEXT("rear")) || Rest.Contains(TEXT("back"))) { return -1; }
+        for (TCHAR& C : Rest.GetCharArray()) { if (C && !FChar::IsAlpha(C)) { C = TEXT(' '); } }
+        TArray<FString> Short;
+        Rest.ParseIntoArrayWS(Short);
+        int32 Sides = 0;
+        for (const FString& One : Short)
+        {
+            if (One == TEXT("f") || One == TEXT("fl") || One == TEXT("fr") || One == TEXT("lf") || One == TEXT("rf")) { return 1; }
+            if (One == TEXT("b") || One == TEXT("bl") || One == TEXT("br") || One == TEXT("lb") || One == TEXT("rb")
+                || One == TEXT("rl") || One == TEXT("rr") || One == TEXT("lr")) { return -1; }
+            Sides += One == TEXT("l") || One == TEXT("r");
+        }
+        // NOTE: an r alone may be right as well as rear. With a second letter for the side one of the two is the rear.
+        return Sides >= 2 && Short.Contains(TEXT("r")) ? -1 : 0;
+    }
+
+    TOptional<EThermalUseFront> FrontByParts(const FThermalUseRecipe& Recipe, const FBox& Box, TConstArrayView<FModelPart> Parts)
+    {
+        if (!Box.IsValid) { return {}; }
+        const FVector Middle = Box.GetCenter();
+        FVector Wheels[2] = { FVector::ZeroVector, FVector::ZeroVector }, Others = FVector::ZeroVector;   // front and rear
+        int32 Num[2] = {};
+        for (const FThermalUsePart& Part : Recipe.Parts)
+        {
+            // How far in front of the middle the recipe has it, as a share of the length: 0.35 for a hood.
+            const double InFront = Part.bGuess ? 0.5 - Part.GuessPlace.X : 0.0;
+            for (const FModelPart& Model : Parts)
+            {
+                const FString Name = Model.Name.ToString();
+                if (!GoesBy(Part, Name)) { continue; }
+                if (Part.Kind == EThermalUsePartKind::Wheels)
+                {
+                    const int32 End = EndOfWheel(Part, Name);
+                    if (End == 0) { continue; }
+                    Wheels[End < 0] += Model.Center - Middle;
+                    ++Num[End < 0];
+                }
+                else if (!Model.bOther) { Others += InFront * (Model.Center - Middle); }
+            }
+        }
+        for (int32 i = 0; i < 2; ++i) { if (Num[i] > 0) { Wheels[i] /= Num[i]; } }   // an end without one: the middle
+        const bool bWheels = Num[0] + Num[1] > 0;
+        const FVector Way = bWheels ? Wheels[0] - Wheels[1] : Others;
+        // Along its length alone: the one wheel or pipe it names lies at a side too.
+        const FVector Size = Box.GetSize();
+        const bool bAlongY = Size.Y > Size.X;
+        const double Along = bAlongY ? Way.Y : Way.X;
+        // Too near the middle to say: a wheel's end by a tenth of the length, a hood that lies a tenth of it from the middle.
+        if (FMath::Abs(Along) < (bWheels ? 0.1 : 0.1 * 0.35) * (bAlongY ? Size.Y : Size.X)) { return {}; }
+        return bAlongY ? (Along > 0.0 ? EThermalUseFront::PlusY : EThermalUseFront::MinusY) : (Along > 0.0 ? EThermalUseFront::PlusX : EThermalUseFront::MinusX);
     }
 
     namespace

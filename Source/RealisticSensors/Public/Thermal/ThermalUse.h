@@ -255,6 +255,8 @@ namespace RS::Thermal::Use
     /** What an `RS_ThermalUse=` tag asks for. */
     struct FUseTag
     {
+        /** `off`: the object is not in use, whatever its label says (RS ADR-0064). Nothing else of the tag counts then. */
+        bool bOff = false;
         /** The recipe, as the list of known ones spells it. */
         FName Recipe;
         bool bEngineOn = true;
@@ -268,7 +270,7 @@ namespace RS::Thermal::Use
 
     /**
      * Read the value of an `RS_ThermalUse=` tag:
-     * `<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]`.
+     * `<recipe>[,engine=on|off][,speed=<km/h>][,parked=<minutes>][,rise=<factor>][,front=+x|-x|+y|-y]`, or `off` alone.
      * @param Value     The text after the `=`; upper and lower case are the same.
      * @param Recipes   The names of the recipes there are (UThermalWorldSubsystem::UseRecipeNames).
      * @param Out       What it asks for; written only on success.

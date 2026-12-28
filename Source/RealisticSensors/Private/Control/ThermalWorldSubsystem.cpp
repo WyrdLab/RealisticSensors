@@ -610,6 +610,8 @@ void UThermalWorldSubsystem::Deinitialize()
     FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
     LevelAddedHandle.Reset();
     LateActors.Reset();
+    LabelsToRead.Reset();
+    WatchedVehicles.Reset();
 
     if (ShadowHistory)
     {
@@ -660,6 +662,7 @@ void UThermalWorldSubsystem::HandleWorldBeginPlay()
     // rescan and before the first tick.
     RS::Thermal::EnvRunFile::ApplyAtBeginPlay(*this);
     RescanWorldForThermalTags();
+    if (bEnablePhysics) { ReadAllVehicleLabels(); }   // now, not at the tick: a sequence moves its cars in the first step already
 }
 
 void UThermalWorldSubsystem::NotifyOwnerMutated(UThermalObjectComponent* Component) const
@@ -775,6 +778,7 @@ void UThermalWorldSubsystem::RegisterThermalUse(UThermalUseComponent* Component)
 void UThermalWorldSubsystem::UnregisterThermalUse(UThermalUseComponent* Component)
 {
     ThermalUses.RemoveAll([Component](const TWeakObjectPtr<UThermalUseComponent>& Use) { return !Use.IsValid() || Use.Get() == Component; });
+    if (Component && !Component->bMadeForPrints) { ReadLabelLater(Component->GetOwner()); }   // nobody speaks for its actor any more: the label does
 }
 
 void UThermalWorldSubsystem::AdvanceThermalUses(const double Dt_s)
@@ -782,6 +786,12 @@ void UThermalWorldSubsystem::AdvanceThermalUses(const double Dt_s)
     for (const TWeakObjectPtr<UThermalUseComponent>& Use : ThermalUses)
     {
         if (Use.IsValid()) { Use->Advance(Dt_s); }
+    }
+    // A labelled car that has cooled off gives its heat line back, and is watched again (RS ADR-0064).
+    for (const TWeakObjectPtr<UThermalUseComponent>& Use : ThermalUses.FilterByPredicate([](const TWeakObjectPtr<UThermalUseComponent>& U) { return U.IsValid() && U->IsColdAgain(); }))
+    {
+        ReadLabelLater(Use->GetOwner());
+        EndUse(*Use);
     }
     DropEmptyPrintHolders();
 }
@@ -834,6 +844,12 @@ TArray<FName> UThermalWorldSubsystem::UseRecipeNames()
     return Names;
 }
 
+bool UThermalWorldSubsystem::HasUseTag(const AActor& Actor)
+{
+    FString Value;
+    return Actor.Tags.ContainsByPredicate([&Value](const FName& Tag) { return FSensorExportUtils::ParseRsTag(Tag.ToString(), GThermalUseTagKey, Value); });
+}
+
 bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
 {
     using namespace RS::Thermal::Use;
@@ -852,6 +868,12 @@ bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
                 *Text, *ActorLogName(&Actor), *Problem);
             continue;
         }
+        if (Parsed.bOff)
+        {
+            if (Component && (Component->bMadeByTag || Component->IsByLabel())) { EndUse(*Component); }
+            else if (Component && !Component->bMadeForPrints) { Component->ApplyTag(Parsed, Text); }
+            return true;
+        }
         if (!Component)
         {
             Component = NewObject<UThermalUseComponent>(&Actor);
@@ -859,7 +881,7 @@ bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
             Component->RegisterComponent();
             Actor.AddInstanceComponent(Component);
         }
-        if (Component->bMadeForPrints)   // the tag's from now on
+        if (Component->bMadeForPrints || Component->IsByLabel())   // the tag's from now on
         {
             Component->bMadeForPrints = false;
             Component->bMadeByTag = true;
@@ -869,16 +891,27 @@ bool UThermalWorldSubsystem::ReadUseTag(AActor& Actor)
     }
     if (!bHasTag && Component)
     {
-        if (Component->bMadeByTag && Component->NumPrints() == 0) { Component->DestroyComponent(); }
-        else if (Component->bMadeByTag)   // the prints stay
+        if (Component->bMadeByTag) { EndUse(*Component); }
+        else   // made by hand: it stays, and the same tag put back is read again
         {
-            Component->ApplyTag(FUseTag(), FString());
-            Component->bMadeByTag = false;
-            Component->bMadeForPrints = true;
+            Component->AppliedTag.Reset();
+            Component->NoLongerOff();
         }
-        else { Component->AppliedTag.Reset(); }   // made by hand: it stays, and the same tag put back is read again
     }
     return false;
+}
+
+void UThermalWorldSubsystem::EndUse(UThermalUseComponent& Component)
+{
+    if (Component.NumPrints() == 0)
+    {
+        Component.DestroyComponent();
+        return;
+    }
+    Component.TakeUse(RS::Thermal::Use::FUseTag());   // no recipe: the prints stay
+    Component.AppliedTag.Reset();
+    Component.bMadeByTag = false;
+    Component.bMadeForPrints = true;
 }
 
 void UThermalWorldSubsystem::RescanWorldForThermalTags()
@@ -907,6 +940,7 @@ void UThermalWorldSubsystem::RescanWorldForThermalTags()
         AActor* const Owner = Use.IsValid() ? Use->GetOwner() : nullptr;
         if (Owner && Owner->Tags.Num() == 0) { ReadUseTag(*Owner); }
     }
+    bReadAllLabels = true;
 
     UE_LOG(LogThermalWorld, Log,
         TEXT("RescanWorldForThermalTags: synthesized/updated %d component(s); registry=%d"),
@@ -928,7 +962,9 @@ void UThermalWorldSubsystem::HandleLevelAdded(ULevel* Level, UWorld* InWorld)
     if (!Level || InWorld != GetWorld() || !InWorld || !InWorld->HasBegunPlay()) { return; }
     for (AActor* Actor : Level->Actors)
     {
-        if (IsValid(Actor) && Actor->Tags.Num() > 0) { LateActors.Add(Actor); }
+        if (!IsValid(Actor)) { continue; }
+        if (Actor->Tags.Num() > 0) { LateActors.Add(Actor); }
+        ReadLabelLater(Actor);   // a mesh can carry the label too
     }
 }
 
@@ -944,6 +980,7 @@ void UThermalWorldSubsystem::ReadLateActorTags()
         if (!Actor) { continue; }
         if (!Actor->HasActorBegunPlay()) { LateActors.Add(Weak); continue; }
         if (Actor->Tags.Num() > 0) { ReadThermalTags(*Actor, /*bOnlyNew=*/true); }
+        ReadLabelLater(Actor);
     }
 }
 
@@ -951,6 +988,7 @@ bool UThermalWorldSubsystem::RescanActorForThermalTags(AActor* Actor)
 {
     if (!Actor) return false;
     LateActors.Remove(Actor);
+    ReadLabelLater(Actor);
     return ReadThermalTags(*Actor, /*bOnlyNew=*/false);
 }
 
@@ -1567,6 +1605,7 @@ void UThermalWorldSubsystem::Tick(float DeltaTime)
     }
 
     if (!bEnablePhysics) { return; }
+    WatchVehicles(DeltaTime);
 
     // A LOCAL strong reference: anything Sample() or the integration below reaches (a
     // listener, a level resolve) may clear or replace the owner, and the call in flight must
@@ -2238,7 +2277,11 @@ int32 UThermalWorldSubsystem::ClearAllStageAuthoring(bool bThermalScene, bool bS
             }
         }
 
-        if (bTouched) { ++ActorsTouched; }
+        if (bTouched)
+        {
+            ++ActorsTouched;
+            ReadLabelLater(Actor);   // nobody speaks for it any more: its label does (RS ADR-0064)
+        }
     }
 
     for (const TPair<FString, int32>& Entry : SkipMatches)

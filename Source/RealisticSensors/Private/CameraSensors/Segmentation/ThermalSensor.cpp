@@ -51,6 +51,7 @@
 #include "MaterialShared.h"                          // material mode: IsTranslucentBlendMode
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Algo/Count.h"
 #include "HAL/IConsoleManager.h"
 #include "RenderingThread.h"   // StageTiming mode 2: drain the render thread
 #include "RHICommandList.h"    // StageTiming mode 2: block until the GPU is idle
@@ -4858,12 +4859,18 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
         Captured.PatternMeanUnmeasuredMeshes = ThermalSubsys ? ThermalSubsys->GetPatternMeanUnmeasuredMeshCount() : 0;
         RecordHeatFromUse(Captured.HeatFromUse);
     });
-    if (Config.SourceMode != EThermalSourceMode::Material && !bSaidHeatNotDrawn && ThermalSubsys && ThermalSubsys->GetThermalUses().Num() > 0)
+    if (Config.SourceMode != EThermalSourceMode::Material && !bSaidHeatNotDrawn && ThermalSubsys)
     {
-        bSaidHeatNotDrawn = true;
-        UE_LOG(LogRealisticSensors, Warning,
-            TEXT("ThermalSensor %s: %d object(s) of this world carry heat from use, and stencil mode draws none of it (one ")
-            TEXT("temperature a class); set Config.SourceMode to Material."), *GetName(), ThermalSubsys->GetThermalUses().Num());
+        // Those somebody asked for: a car that is warm by its label alone was asked of nobody (RS ADR-0064).
+        const int32 Asked = Algo::CountIf(ThermalSubsys->GetThermalUses(),
+            [](const TWeakObjectPtr<UThermalUseComponent>& Use) { return Use.IsValid() && !Use->IsByLabel() && Use->HoldsAnything(); });
+        bSaidHeatNotDrawn = Asked > 0;
+        if (Asked > 0)
+        {
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor %s: %d object(s) of this world carry heat from use, and stencil mode draws none of it (one ")
+                TEXT("temperature a class); set Config.SourceMode to Material."), *GetName(), Asked);
+        }
     }
 }
 
@@ -7260,6 +7267,7 @@ void UThermalSensor::UpdateBranchHeatSlots(UWorld& World)
         const AActor* const Actor = Use ? Use->GetOwner() : nullptr;
         if (!Actor || Seen.Contains(Actor)) { continue; }
         Seen.Add(Actor);
+        if (!Use->HoldsAnything()) { continue; }   // switched off by its tag
         const bool bHolds = BranchHeatSlots.ContainsByPredicate([Use](const FBranchHeatSlot& Slot) { return Slot.Use.Get() == Use; });
         Wanted.Emplace(FVector::DistSquared(Actor->GetActorLocation(), GetComponentLocation()) * (bHolds ? Holding : 1.0), Use);
     }

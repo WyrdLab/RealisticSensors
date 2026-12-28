@@ -7,6 +7,7 @@
 #include "Thermal/ThermalLevelRegistry.h" // FThermalLevelKey / FThermalLevel (contract §§2/5)
 #include "Thermal/ThermalEquilibrium.h"  // FThermalEqInputs — what the resolvers below return
 #include "Control/ThermalTimeSource.h"   // IThermalTimeSource — an outside owner of the clock (ADR-0037)
+#include "Thermal/ThermalDriving.h"      // FDriving — what is seen of a labelled vehicle (ADR-0064)
 #include "ThermalWorldSubsystem.generated.h"
 
 struct FEngineShowFlags;
@@ -691,6 +692,18 @@ public:
         meta = (AllowedClasses = "/Script/RealisticSensors.ThermalUseRecipes"))
     FSoftObjectPath UseRecipes;
 
+    /** A labelled vehicle that is seen to drive is warm by itself (RS ADR-0064): an object of a class a recipe stands for
+     *  (FThermalUseRecipe::ForLabels; the plugin's Car for "Car") gets that recipe as an RS_ThermalUse= tag would give it.
+     *  One that never drives stays as it is. A tag, a component placed by hand and set_thermal_use go before it, and
+     *  RS_ThermalUse=off keeps one object out. Off: heat from use is for what is tagged alone. A change is taken at the next tick. */
+    UPROPERTY(Config, EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Environment")
+    bool bWarmLabelledVehicles = true;
+
+    /** How long the engine of such a vehicle idles after it last moved, minutes of the thermal clock, before it goes off: a
+     *  queue at a red light stays warm in front. A choice, not a measurement (RS ADR-0064). */
+    UPROPERTY(Config, EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Environment", meta = (ClampMin = "0.0"))
+    float LabelledVehicleIdle_min = 2.0f;
+
     //  ClampMin is 1.0, NOT 0.1, since ADR-0027 split this into `m · sin(elev)^(k-1)`. Below 1
     //  the exponent goes NEGATIVE and sin^(k-1) diverges as the sun reaches the horizon, while `m`
     //  does NOT fall with it for a curved body (a sphere's m is 0.25 at every elevation) — so a
@@ -1189,6 +1202,21 @@ public:
      *  @return The recipe, or null. Not to be kept: an edit of its asset moves it. */
     static const FThermalUseRecipe* FindUseRecipe(TConstArrayView<UThermalUseRecipes*> Assets, FName Name);
 
+    /** The recipe that stands for a label, the project's before the plugin's (RS ADR-0064). One whose name an asset before it has too
+     *  is not asked: that one replaces it, with its labels.
+     *  @param Assets  What LoadUseRecipes gave.
+     *  @param Label   The class name; upper and lower case are the same.
+     *  @return The recipe's name, or none. */
+    static FName FindUseRecipeForLabel(TConstArrayView<UThermalUseRecipes*> Assets, const FString& Label);
+
+    /** The world labelled its meshes again, or reads its labels another way: which of them are vehicles is read again at the next tick. */
+    void ReadLabelsAgain() { bReadAllLabels = true; }
+
+    /** @return How many labelled vehicles are watched and have not driven yet. */
+    int32 NumWatchedVehicles() const { return WatchedVehicles.Num(); }
+    /** @return How many actors wait for their label to be read at the next tick; every actor may wait besides (ReadLabelsAgain). */
+    int32 NumLabelsToRead() const { return LabelsToRead.Num(); }
+
     /** The recipes there are.
      *  @return Their names, each once: the plugin's first. */
     static TArray<FName> UseRecipeNames();
@@ -1267,7 +1295,9 @@ public:
      * [,front=+x|-x|+y|-y]` makes a `UThermalUseComponent` (heat from use, RS ADR-0061); the recipe is Car, ElectricCar or
      * one of the project's own (UseRecipes). A name nobody knows or a bad part is an Error and
      * nothing of the tag is applied. The same text again leaves the component as it is; a changed one starts it over;
-     * a tag taken off takes the component it made with it.
+     * a tag taken off takes the component it made with it. `RS_ThermalUse=off` keeps a labelled vehicle from getting one by
+     * itself, takes it from one that has it, and silences one made by hand while the tag is there (RS ADR-0064). The labels are
+     * read again too, at the next tick.
      *
      * Called automatically at world begin-play; an actor that comes later, spawned or with a
      * streamed level, is read by ReadLateActorTags. Can be re-invoked after
@@ -2249,6 +2279,54 @@ protected:
      *  @param Actor  The actor.
      *  @return True when a good tag was read. */
     bool ReadUseTag(AActor& Actor);
+    /** @return Whether the actor carries an RS_ThermalUse tag, a refused one too. */
+    static bool HasUseTag(const AActor& Actor);
+    /** Take the use from a component that a tag or a label made: it goes, or stays for its prints. */
+    static void EndUse(UThermalUseComponent& Component);
+
+    // ---- Labelled vehicles, warm by themselves once they drive (RS ADR-0064; ThermalLabelledVehicles.cpp) ----
+    /** A labelled vehicle that has not driven yet. */
+    struct FWatchedVehicle
+    {
+        /** The class name of its label, and the recipe that stands for it. */
+        FString Label;
+        FName Recipe;
+        RS::Thermal::Use::FDriving Driving;
+    };
+    TMap<TWeakObjectPtr<AActor>, FWatchedVehicle> WatchedVehicles;
+    /** The actors whose labels are to be read at the next tick: the world labels its meshes only after the thermal tags are read. */
+    TSet<TWeakObjectPtr<AActor>> LabelsToRead;
+    /** Every actor's labels are to be read at the next tick. */
+    bool bReadAllLabels = false;
+    /** bWarmLabelledVehicles, and UThermalUseRecipes::Edits, when they were read last. */
+    bool bWarmWhenRead = true;
+    int32 RecipesWhenRead = 0;
+    /** The recipe of each class met while labels are read: none for a class no recipe stands for. */
+    struct FLabelRecipes
+    {
+        TOptional<TArray<UThermalUseRecipes*>> Assets;
+        TMap<uint8, TPair<FName, FString>> OfClass;
+        /** Of the actors read: those that are watched or warm by their label, and those that draw many instances. */
+        int32 Vehicles = 0, Crowds = 0;
+    };
+    /** What the log said last of the labelled vehicles, and of those that are many instances of one actor. */
+    FIntPoint SaidVehicles = FIntPoint::ZeroValue;
+    /** Have an actor's label read at the next tick. Without the thermal physics there is none: every label is read when it comes back. */
+    void ReadLabelLater(AActor* Actor);
+    /** The recipe that stands for the label of an actor's meshes, and the label; none: it is no vehicle.
+     *  @param Actor   The actor.
+     *  @param Known   What was found for other actors.
+     *  @param bCrowd  Set where the vehicle is many instances of one component, and left as it is elsewhere. */
+    TPair<FName, FString> VehicleOf(const AActor& Actor, FLabelRecipes& Known, bool& bCrowd) const;
+    /** @return Whether an actor is attached to one that is a vehicle or has a use of its own: a wheel or a door that is an actor of its own. */
+    bool IsPartOfVehicle(const AActor& Actor, FLabelRecipes& Known) const;
+    /** Read the labels of one actor: watch it, leave it, or take from it what its old label gave. */
+    void ReadVehicleLabel(AActor& Actor, FLabelRecipes& Known);
+    /** Read the labels of every actor of the world. */
+    void ReadAllVehicleLabels();
+    /** Look where each watched vehicle is now; one that drives is in use from now on.
+     *  @param Dt_s  Seconds of the world's clock. */
+    void WatchVehicles(float Dt_s);
     /** What RescanActorForThermalTags does.
      *  @param Actor     The actor.
      *  @param bOnlyNew  Make the components its tags ask for, and leave each kind it has already as it is.
