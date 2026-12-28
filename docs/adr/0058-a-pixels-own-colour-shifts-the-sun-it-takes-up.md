@@ -2,7 +2,7 @@
 
 > **Status: Accepted 2026-12-25 — on by default (the owner's decision).** Proposed 2026-12-24, and off by default until
 > then. The physics was given to the building session by the session that planned it; where a choice below is the
-> building session's it says so.
+> building session's it says so. Amended 2026-12-28: the mean colour is measured on the surfaces that draw the material (decision 4).
 
 ## In plain terms
 
@@ -39,16 +39,31 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
    balance has no bulk sun term), so only the sun pattern moves its pixels.
 3. **A given temperature has no detail:** a fixed or textured surface, a pinned level, a heat source, a surface that
    reads the air.
-4. **`Yref` is the material's mean luminance**, so over one tile of its texture a surface keeps on average the
-   absorptivity its table gives. The scene tool measures it with the engine's material baking, over one tile of the
-   texture coordinates, of a masked material over the texels its cut-out leaves (at its own clip value), and writes it
-   as the material's parameter `ThermalColourMean`. A colour or a cut-out that depends on where or on what the surface
-   is, or on how it is looked at (world position, per-object or custom primitive data, a Fresnel term, the screen), is
-   not measured: −1, and the surface has no detail. Until 2026-12-25 `Yref = 1 − alpha` stood in there. With the
+4. **`Yref` is the material's mean luminance on the surfaces that draw it**, so a material keeps on average the
+   absorptivity its table gives. The scene tool measures it with the engine's material baking and writes it as the
+   material's parameter `ThermalColourMean`. *(Amended 2026-12-28; until then it was measured on a flat square, over one tile
+   of the texture coordinates.)* **How:** 16,384 points are spread by area over every mesh of the map that draws the
+   material, instances, skeletal and spline meshes included, and each is drawn as a small square that carries the point's own
+   texture coordinates, normal, tangent, vertex colour and place in the world. Of more than 1,024 instances (256 where the
+   colour reads what the object is) as many are chosen, each as often as its area says. The seed is fixed: the same scene gives
+   the same number. Of a masked material the points its cut-out leaves count, at its own clip value.
+   - **What no such drawing knows is taken for granted, and measured at the ends:** an instance's random number (0; also
+     0.37 and 1), its custom data (the instances' mean; also their least and most), the side it is looked at from (face on; also 40
+     and 60 degrees), the camera's distance (10 m; also 1 and 100 m), the place on the screen (the picture's halves
+     against each other). The tool makes a copy of the material in memory in which these are parameters. How far the mean moves is added up
+     over them: more than 0.05, and the colour counts as not measured. The tool lists what was taken (`colour_assumed`).
+   - **Not measured (−1, and the surface has no detail):** a colour or a cut-out that reads a landscape's layers, a runtime virtual texture, the
+     scene's other pictures, a mesh's painted texture, the local position, a particle, or the world position in the vertex
+     shader or under a screen derivative; one that hangs on an unknown by more than 0.05; one that reads such an unknown where the copy cannot replace it
+     (inside a function instance or a layer).
+   - **On nothing** (no mesh of the map draws the material, or it is a terrain's): over one tile of its texture coordinates on a flat
+     square, as before, vertex colour taken as white; one that reads the surface in any way is not measured.
+
+   The square left out too much: nearly nine in ten of a large city's materials read the surface (a blend by the normal alone in
+   six of ten), so its walls and roads had no detail at all. Until 2026-12-25 `Yref = 1 − alpha` stood in for
+   a colour that cannot be measured. With the
    detail on by default the stage tests showed what that does: the guess is far from the real colour, so the surface
-   moved as a whole and its texture with it (a pond 7 °C, blended terrain 4 °C warmer at noon). Vertex colour is taken as white instead: a mesh without it draws white,
-   and every material imported from glTF multiplies by it, so leaving those unmeasured left whole models shifted. The
-   tool lists such materials apart. A measuring that itself fails changes no stored value.
+   moved as a whole and its texture with it (a pond 7 °C, blended terrain 4 °C warmer at noon). A measuring that itself fails changes no stored value.
    The parameter sits in each material and is wired into `MF_ThermalSide`, as `ThermalColumn` is, not inside the
    function: a parameter inside a shared function has one default for every base material that calls it.
 5. **Colour misleads for some surfaces.** Green leaves are bright in the near infrared, where half the sun's heat is;
@@ -68,10 +83,11 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
 - The table's `alpha` covers the whole solar spectrum, the picture's colour only the visible part. For paint, mineral
   and wood the two go together; for leaves, some dyes and some dark "cool" paints they do not.
 - BaseColor may hold painted-in shade. A photograph's dark joints count as dark material.
-- The average holds over one texture tile, not over a view, and not over a mesh that uses only a part of its texture
-  (one texture for a whole car): the surface's average absorptivity then moves by up to the limit. Not handled.
-- Where vertex colour paints a mesh or blends its layers, the mean measured with white is wrong, and the surface shifts
-  as a whole by up to the limit.
+- The average holds over all the surfaces of the map that draw the material, not over a view and not over each of them: where
+  one material paints a pale wall and a dark one, the dark one is warmer as a whole, as it should be, and the two together keep the table's
+  average.
+- One material has one mean, measured in the first map of the run that draws it. Another map can show other parts of it.
+- The mean follows the scene as it stood when the tool ran. Meshes placed or repainted later do not move it until the next run.
 - A colour changed at run time on a dynamic material instance keeps its parent's mean, unless `ThermalColourMean` is set
   with it.
 - A level seeded under a frozen clock after sunset has no detail of its own; one on ground keeps what its ground gives,

@@ -393,7 +393,7 @@ happens: read the result file. In short, the tool:
 - wires the material's own colour into the thermal side and measures its mean (`ThermalColourMean`), for "Detail from
   the surface's own colour" below; an instance with a mean of its own carries it as its own parameter value.
   The result names each material and instance under what became of its mean: `colour_measured`,
-  `colour_vertex_white` (measured, with the mesh's vertex colour taken as white), `colour_unmeasured` (it cannot be
+  `colour_assumed` (measured, with something taken for granted: its mean and what), `colour_unmeasured` (it cannot be
   measured, with why) and `colour_failed` (the measuring itself failed, for instance the engine's baking module did not
   load: the value already there is kept). A material prepared by an earlier version gets that parameter and the two wires, and nothing else, at the next run;
 - wires the material's own roughness into the thermal side, for "Smooth surfaces that mirror" below, also into a material
@@ -604,19 +604,22 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   recording may lack them: a missing key means off.
 - **Materials must be prepared by a scene tool of this version.** One prepared earlier is drawn as before, and the
   sensor says once how many it met (editor runs; a packaged game cannot tell).
-- **The surface keeps its average over one tile of its texture:** the shift is counted from the material's measured
-  mean colour, of a masked material over what its cut-out leaves. A view, or a mesh that shows only a part of the
-  texture, can be darker or paler than that mean, and then runs warmer or colder as a whole, by the limit at most.
-- **A colour that cannot be measured** (it depends on world position, on each object's own data, on the screen) gives
+- **A material keeps its average over all the surfaces that draw it:** the shift is counted from its mean colour, which the
+  scene tool measures on the meshes of the map, by their area, with their own texture coordinates, normals, vertex colours and places; of a masked
+  material over what its cut-out leaves. One mesh, or a view, can be darker or paler than that mean, and then runs warmer or
+  colder as a whole, by the limit at most. Run the tool again after a large change of a scene.
+- **What the tool takes for granted.** An instance's random number and custom data, the side a surface is looked at from, the camera's
+  distance and the place on the screen are not known when it measures. It measures the mean at their ends too: where it moves by no more than 0.05
+  it is used, and `colour_assumed` says what was taken and how far the mean moves.
+- **A colour that cannot be measured** (the mean moves by more than that; or it reads a landscape's layers, a runtime virtual
+  texture, the scene's depth) gives
   no detail: the surface reads its one temperature. The scene tool names each such material with the reason
   (`colour_unmeasured`). If you know the mean luminance (linear) of its colour, set it as the material's scalar
   parameter `ThermalColourMean`: the detail is then on. The next run of the scene tool sets it back to -1.
   An instance outside the project's own content cannot be written: it is named there too and reads its parent's mean, so
   one of another colour than its parent can shift as a whole, by the limit at most.
-- **Vertex colour is taken as white** when the mean is measured. That is right for a mesh that has none (every
-  material imported from glTF multiplies its colour by it, whether or not the mesh has any). Where vertex colour paints a mesh or blends
-  its layers the mean is wrong, and the surface can shift as a whole: look at `colour_vertex_white` for the materials
-  this can touch, and set the type's `AbsorptionDetail` to 0 where it does.
+- **A material that no map of the run places** (`materials` and `folders` of the config) is measured on a flat square, one tile of its
+  texture, with a mesh's vertex colour taken as white (`colour_assumed` names it). One whose colour reads the surface has no detail.
 - **A colour changed while the game runs** on a dynamic material instance keeps the mean of the material or instance
   it was made from: painted darker, the surface runs warmer as a whole. Set the instance's scalar parameter
   `ThermalColourMean` to the new mean luminance (linear) with it.

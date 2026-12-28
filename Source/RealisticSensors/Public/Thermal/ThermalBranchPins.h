@@ -28,6 +28,7 @@ class ALandscapeProxy;
 class UActorComponent;
 class UWorld;
 class UMeshComponent;
+struct FExpressionInput;
 
 namespace RS::Thermal::Branch
 {
@@ -128,6 +129,14 @@ namespace RS::Thermal::Branch
      * @return True for a call of the side.
      */
     REALISTICSENSORS_API bool IsSideCall(const UMaterialExpression* Expression);
+
+    /**
+     * What feeds one own input of a material's MF_SensorSwitch call.
+     * @param Material   The base material.
+     * @param InputName  The input's name ("OwnBaseColor").
+     * @return The input, wired; null when the material has no such call or nothing is wired to it.
+     */
+    const FExpressionInput* SwitchInputOf(const UMaterial& Material, const TCHAR* InputName);
 
     /**
      * Whether a material's MF_ThermalSide call takes the material's own BaseColor (its OwnBaseColor input is wired), for
@@ -386,23 +395,28 @@ public:
     static FString WireOwnRoughnessToSide(UMaterial* Material, bool& OutWired);
 
     /**
-     * The mean linear luminance (Rec. 709 weights) of a material's or an instance's own BaseColor over one tile of its
-     * texture coordinates, drawn by the engine's material baking on a flat square; of a masked material, over the texels
-     * its cut-out leaves (at its own clip value). A mesh's vertex colour is taken as WHITE, which is right for a mesh that
-     * has none and wrong where it paints or blends layers: OutVertexColourAsWhite says so. NOT measurable: a colour or a
-     * cut-out that depends on where or on what the surface is, or on how it is looked at (world position, per-object or
-     * per-instance data, a parameter taken from custom primitive data, a landscape layer, a Fresnel term, the screen),
-     * which a flat square cannot show; the whole graph is read for that, called functions and material layers included.
-     * @param Material                A material the scene tool has edited, or an instance of one.
-     * @param OutMean                 The mean, 0..1; -1 unless Measured.
-     * @param OutVertexColourAsWhite  True when the mesh's vertex colour is part of the colour and was taken as white.
-     * @param OutWhy                  Empty when Measured; else why not.
+     * The mean linear luminance (Rec. 709 weights) of a material's or an instance's own BaseColor over the surfaces it is
+     * on, drawn by the engine's material baking: some 16,000 points spread by area over the slots given (static meshes with
+     * their instances, skeletal ones in their reference pose, at their real size and turn), each with its own texture
+     * coordinates, normal, tangent, vertex colour and place; of a masked material, over the points its cut-out leaves (at
+     * its own clip value). What such a drawing cannot know is drawn at its two ends and between them (the side a camera
+     * looks from: face on to 60 degrees; its distance: 1 to 100 m; an instance's random number: 0 to 1; its custom data: the
+     * least to the most the instances have; the place on the screen: the halves of the picture against each other), and a
+     * mean that moves by more than 0.05 over them is NOT measurable. Nor is a colour or a cut-out that reads what no drawing
+     * of ours has (a landscape layer, a virtual texture, the scene's own pictures). With no surface given: over one tile of
+     * the texture coordinates on a flat square, where nothing of the surface can be read at all.
+     * @param Material    A material the scene tool has edited, or an instance of one.
+     * @param Components  The components that draw it, one for each slot.
+     * @param Slots       The slot of each.
+     * @param OutMean     The mean, 0..1; -1 unless Measured.
+     * @param OutAssumed  When Measured: what was not known and what stood for it; empty when all was.
+     * @param OutWhy      Empty when Measured; else why not.
      * @return Measured; NotMeasurable, which is true of the material itself; or Failed: the measuring did not work here
      *         (an editor that draws nothing, the baking module not there), which says nothing about the material.
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
-    static ERsColourMeasure MeanOwnColour(UMaterialInterface* Material, float& OutMean, bool& OutVertexColourAsWhite,
-                                          FString& OutWhy);
+    static ERsColourMeasure MeanOwnColour(UMaterialInterface* Material, const TArray<UMeshComponent*>& Components,
+                                          const TArray<int32>& Slots, float& OutMean, FString& OutAssumed, FString& OutWhy);
 
     /**
      * The material slots some section of a mesh component draws (RS::Thermal::Branch::DrawnSlots): what the scene

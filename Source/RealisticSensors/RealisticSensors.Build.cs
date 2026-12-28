@@ -45,10 +45,12 @@ public class RealisticSensors : ModuleRules
             }
         );
 
-        // The scene tool's measure of a material's mean colour (Private/Thermal/ThermalBranchPins.cpp, MeanOwnColour):
-        // an editor-only module, loaded when first asked for, so nothing is linked to it.
+        // The scene tool's measure of a material's mean colour (Private/Thermal/ThermalColourMeasure.cpp, MeanOwnColour):
+        // the baking is an editor-only module, loaded when first asked for, so nothing is linked to it; the mesh it draws on
+        // is made of the other two.
         if (Target.bBuildEditor)
         {
+            PrivateDependencyModuleNames.AddRange(new string[] { "MeshDescription", "StaticMeshDescription" });
             PrivateIncludePathModuleNames.Add("MaterialBaking");
             DynamicallyLoadedModuleNames.Add("MaterialBaking");
         }
