@@ -896,7 +896,7 @@ bool FRSThermalSkyPresetHumidityTest::RunTest(const FString& Parameters)
                  bListed);
     }
     AddInfo(FString::Printf(TEXT("discovery: %d native UThermalClimateProfile classes found, %d listed"),
-                            Checked, UE_ARRAY_COUNT(Rows)));
+                            Checked, int32(UE_ARRAY_COUNT(Rows))));
     // If this ever trips, the count line above says which side is short.
     TestEqual(TEXT("the humidity table lists every native climate class, and no more"),
               Checked, (int32)UE_ARRAY_COUNT(Rows));
