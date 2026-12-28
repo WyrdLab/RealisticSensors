@@ -340,7 +340,9 @@ int32 URsThermalBranchPinLibrary::NumTexturesBound(UMaterialInterface* Material)
     int32 Num = 0;
     for (int32 Type = 0; Map && Type < static_cast<int32>(EMaterialTextureParameterType::Count); ++Type)
     {
-        Num += Map->GetUniformExpressionSet().GetNumTextures(static_cast<EMaterialTextureParameterType>(Type));
+        const EMaterialTextureParameterType Kind = static_cast<EMaterialTextureParameterType>(Type);
+        const int32 Each = Kind == EMaterialTextureParameterType::Virtual ? 2 : 1;   // its tiles, and the table that finds them
+        Num += Each * Map->GetUniformExpressionSet().GetNumTextures(Kind);
     }
     return Num;
 }
