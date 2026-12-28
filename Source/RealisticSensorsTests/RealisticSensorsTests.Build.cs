@@ -69,6 +69,7 @@ public class RealisticSensorsTests : ModuleRules
                 "LevelSequence",
                 "MovieScene",
                 "MovieSceneTracks",
+                "Niagara",
             }
         );
     }

@@ -7,7 +7,7 @@
 #include "GameFramework/Actor.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
-#include "Particles/ParticleSystemComponent.h"   // UFXSystemComponent
+#include "FXSystemComponent.h"
 
 namespace RS::Thermal
 {

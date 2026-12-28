@@ -123,7 +123,7 @@
 #include "../TestNullRhiReadback.h"
 #include "Thermal/ThermalNonSurface.h"
 #include "Components/MaterialBillboardComponent.h"
-#include "Particles/ParticleSystemComponent.h"
+#include "NiagaraComponent.h"
 #include "Api/SensorApiSubsystem.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -635,7 +635,7 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     UStaticMeshComponent* Dome = AddCube(Fx.World->SpawnActor<AActor>(), Sky);
     UStaticMeshComponent* Smoke = AddCube(Fx.World->SpawnActor<AActor>(), Additive);
     AActor* FxActor = Fx.World->SpawnActor<AActor>();
-    UParticleSystemComponent* Sparks = NewObject<UParticleSystemComponent>(FxActor);
+    UNiagaraComponent* Sparks = NewObject<UNiagaraComponent>(FxActor);
     FxActor->AddInstanceComponent(Sparks);
     Sparks->RegisterComponent();
     AActor* SpriteActor = Fx.World->SpawnActor<AActor>();
@@ -688,7 +688,7 @@ bool FRSThermalBranchKeepsNonSurfacesOutTest::RunTest(const FString& Parameters)
     // A switched mesh attached after the resolve, and an effect attached to a drawn surface's actor: the next resolve
     // puts the mesh on and leaves the effect off. (What makes the next capture resolve: .LateContent.)
     UStaticMeshComponent* Late = AddCube(Fx.World->SpawnActor<AActor>(), Switched);
-    UParticleSystemComponent* LateSparks = NewObject<UParticleSystemComponent>(Surface->GetOwner());
+    UNiagaraComponent* LateSparks = NewObject<UNiagaraComponent>(Surface->GetOwner());
     Surface->GetOwner()->AddInstanceComponent(LateSparks);
     LateSparks->RegisterComponent();
     Sensor->ResolveBranchRows(*Fx.World);
