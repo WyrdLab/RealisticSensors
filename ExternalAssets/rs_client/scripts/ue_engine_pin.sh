@@ -13,12 +13,13 @@
 # Engine/Build/Build.version at every run, never assumed from the install folder's name.
 
 # Major.Minor the runner accepts without an override.
-RS_UE_EXPECTED="5.8"
-# The binary UE 5.8 install, at Epic's default folder. Overridable from the environment so a
+RS_UE_EXPECTED="5.9"
+# The editor of the engine under UE_ROOT (the engine's WSL path; the caller's environment names it). Empty when
+# UE_ROOT is unset: the runner then refuses unless UE_EXE is given. Overridable from the environment so a
 # TEST HARNESS can point the default at a fake: a test whose case falls through to the default (a runner
 # older than the case it tests, or a refusal that did not fire) must never launch a REAL editor — one
 # did, and orphaned it. tests/conftest.py always sets it.
-RS_UE_DEFAULT_EXE="${RS_UE_DEFAULT_EXE:-/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor.exe}"
+RS_UE_DEFAULT_EXE="${RS_UE_DEFAULT_EXE:-${UE_ROOT:+$UE_ROOT/Engine/Binaries/Win64/UnrealEditor.exe}}"
 
 # rs_engine_root <engine exe>: the engine root (the folder holding Engine/), or return 1 when the
 # path is not an engine binary under <root>/Engine/Binaries/ (a wrapper script, say).

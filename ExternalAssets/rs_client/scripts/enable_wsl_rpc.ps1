@@ -25,7 +25,7 @@
 
 param(
     # The engine the program rule names, on a policy-managed machine.
-    [string]$EditorExe = "C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor.exe",
+    [string]$EditorExe = "<engine folder>\Engine\Binaries\Win64\UnrealEditor.exe",
     # RS's RPC port (the project's HttpPort).
     [int]$Port = 8991
 )
@@ -42,7 +42,7 @@ if ("$($Public.AllowLocalFirewallRules)" -eq "False") {
     Write-Host "over the VPN tunnel's IP (the VPN must be connected during runs). From an elevated PowerShell:"
     Write-Host "  New-NetFirewallRule -DisplayName 'UnrealEditor (RS RPC)' -Direction Inbound -Program '$EditorExe' -Protocol TCP -LocalPort $Port -Action Allow -Profile Domain"
     Write-Host "Other machines on the Domain network then reach port $Port too; RS listens there only with an ApiToken."
-    Write-Host "Pass -EditorExe for another engine install; each exe path needs its own rule."
+    Write-Host "Pass -EditorExe with your engine's UnrealEditor.exe to print the exact rule; each exe path needs its own rule."
     exit 2
 }
 

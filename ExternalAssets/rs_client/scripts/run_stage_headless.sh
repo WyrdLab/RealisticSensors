@@ -143,12 +143,12 @@ fi
 
 # --------------------------------------------------------------------------
 # Step 0: the engine. BEFORE anything else — a refused engine kills nothing and launches nothing.
-#   UE_EXE         what is launched (default: the binary UE 5.8 editor). May be a wrapper that
+#   UE_EXE         what is launched (default: the editor of the engine under UE_ROOT). May be a wrapper that
 #                  launches the engine itself (the thermal host project's tools/dds/launch_ue_ros.sh).
 #   RS_PACKAGED_EXE a packaged game build to launch INSTEAD (header: PACKAGED mode). UE_EXE may then
 #                  only be a wrapper, which launches the packaged binary through UE_ENGINE_EXE.
 #   UE_ENGINE_EXE  the engine binary whose version is checked, exported so a wrapper launches
-#                  exactly it. Default: UE_EXE when that is an engine binary, else the 5.8 default.
+#                  exactly it. Default: UE_EXE when that is an engine binary, else the UE_ROOT default.
 #                  Packaged mode: never set by the caller; exported as the packaged binary.
 # MUST be the engine the project was built against (BuildId trap: ue_engine_pin.sh). Development
 # config, NOT DebugGame — DebugGame hangs forever at "Live coding ready" during headless PDB scan.
@@ -219,6 +219,11 @@ if [[ ! -f "$UPROJECT_WSL" ]]; then
 fi
 
 UE_EXE="${UE_EXE:-$RS_UE_DEFAULT_EXE}"
+if [[ -z "$UE_EXE" ]]; then
+    echo "[run_stage] REFUSING: no engine is named. Set UE_ROOT to the engine's folder (its WSL path), or UE_EXE" \
+         "to its UnrealEditor.exe." >&2
+    exit 2
+fi
 if rs_engine_root "$UE_EXE" > /dev/null; then
     # UE_EXE IS the engine: that is what runs, so that is what is checked. A different
     # UE_ENGINE_EXE beside it would name an engine that is not launched — refuse the ambiguity.

@@ -1,4 +1,4 @@
-"""The headless runner launches binary UE 5.8 by default and REFUSES any other version
+"""The headless runner launches the UE 5.9 editor under UE_ROOT by default and REFUSES any other version
 unless told to.
 
 Before this, ``run_stage_headless.sh`` defaulted to UE 5.7 when ``UE_EXE`` was unset, and the
@@ -67,14 +67,23 @@ def _check(exe, env_extra=None):
                           capture_output=True, text=True, env=env, timeout=30)
 
 
-def test_default_is_the_binary_ue58():
+def test_the_default_is_the_editor_under_ue_root():
     # Sourced only (nothing launched): the harness's guard override (conftest.py) is removed to read the default.
-    env = {k: v for k, v in os.environ.items() if k != "RS_UE_DEFAULT_EXE"}
-    out = subprocess.run(["bash", "-c", f'source "{PIN}"; echo "$RS_UE_DEFAULT_EXE|$RS_UE_EXPECTED"'],
-                         capture_output=True, text=True, timeout=30, env=env).stdout.strip()
-    exe, expected = out.split("|")
-    assert expected == "5.8"
-    assert exe == "/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor.exe"
+    env = {k: v for k, v in os.environ.items() if k not in ("RS_UE_DEFAULT_EXE", "UE_ROOT")}
+    read = ["bash", "-c", f'source "{PIN}"; echo "$RS_UE_DEFAULT_EXE|$RS_UE_EXPECTED"']
+    out = subprocess.run(read, capture_output=True, text=True, timeout=30, env={**env, "UE_ROOT": "/x/My UE"})
+    assert out.stdout.strip() == "/x/My UE/Engine/Binaries/Win64/UnrealEditor.exe|5.9"
+    out = subprocess.run(read, capture_output=True, text=True, timeout=30, env=env)
+    assert out.stdout.strip() == "|5.9"            # no engine named: no guess at an install folder
+
+
+def test_the_runner_refuses_when_no_engine_is_named():
+    env = {k: v for k, v in os.environ.items() if k not in ("UE_EXE", "UE_ENGINE_EXE", "UE_ROOT", "RS_PACKAGED_EXE")}
+    # "${RS_UE_DEFAULT_EXE:-...}" reads an empty value as unset, so with no UE_ROOT the default stays empty.
+    r = subprocess.run(["bash", str(RUNNER), "S00_None"], capture_output=True, text=True, timeout=60,
+                       env={**env, "RS_UE_DEFAULT_EXE": ""})
+    assert r.returncode == 2 and "UE_ROOT" in r.stderr, r.stdout + r.stderr
+    assert "launching UE" not in r.stdout
 
 
 def test_the_default_engine_is_overridable_and_the_harness_overrides_it():
@@ -86,12 +95,12 @@ def test_the_default_engine_is_overridable_and_the_harness_overrides_it():
         "conftest.py must point RS_UE_DEFAULT_EXE at a fake for the whole session"
 
 
-def test_ue58_passes_and_prints_path_and_build_version(tmp_path):
-    exe = _engine(tmp_path, "UE_5.8", 5, 8, 2, 56702186)
+def test_ue59_passes_and_prints_path_and_build_version(tmp_path):
+    exe = _engine(tmp_path, "UE_5.9", 5, 9, 2, 56702186)
     r = _check(exe)
     assert r.returncode == 0, r.stderr
     assert f"engine: {exe}" in r.stdout
-    assert "Build.version: 5.8.2 CL 56702186" in r.stdout
+    assert "Build.version: 5.9.2 CL 56702186" in r.stdout
 
 
 def test_another_version_is_refused(tmp_path):
@@ -102,8 +111,8 @@ def test_another_version_is_refused(tmp_path):
 
 
 def test_the_folder_name_is_not_the_version(tmp_path):
-    """A folder named UE_5.8 holding a 5.7 engine is a 5.7 engine: Build.version decides."""
-    r = _check(_engine(tmp_path, "UE_5.8", 5, 7, 4))
+    """A folder named UE_5.9 holding a 5.7 engine is a 5.7 engine: Build.version decides."""
+    r = _check(_engine(tmp_path, "UE_5.9", 5, 7, 4))
     assert r.returncode == 1 and "REFUSING" in r.stderr
 
 
@@ -116,7 +125,7 @@ def test_matching_override_allows_that_version_only(tmp_path):
 
 
 def test_unreadable_version_is_refused(tmp_path):
-    r = _check(_engine(tmp_path, "UE_5.8", 5, 8, build_version=False))
+    r = _check(_engine(tmp_path, "UE_5.9", 5, 9, build_version=False))
     assert r.returncode == 2 and "cannot read" in r.stderr
 
 
@@ -188,21 +197,21 @@ def _ids(exe, proj):
 
 
 def test_matching_build_ids_pass(tmp_path):
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), _project(tmp_path))
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), _project(tmp_path))
     assert r.returncode == 0, r.stderr
     assert "engine BuildId B-1" in r.stdout
 
 
 def test_a_same_version_engine_with_another_build_id_is_refused(tmp_path):
-    """The 5.8.0 source tree is Major.Minor 5.8 and passes the version check; its BuildId does not
-    match binaries built by the 5.8.3 binary engine, and that is what UE compares."""
-    r = _ids(_engine(tmp_path, "UnrealEngine", 5, 8, 0, build_id="c12708cb-source"), _project(tmp_path))
+    """The 5.9.0 source tree is Major.Minor 5.9 and passes the version check; its BuildId does not
+    match binaries built by the 5.9.3 binary engine, and that is what UE compares."""
+    r = _ids(_engine(tmp_path, "UnrealEngine", 5, 9, 0, build_id="c12708cb-source"), _project(tmp_path))
     assert r.returncode == 1
     assert "REFUSING" in r.stderr and "BuildId mismatch" in r.stderr and "Plugins/P0" in r.stderr
 
 
 def test_one_plugin_built_elsewhere_is_named(tmp_path):
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), _project(tmp_path, plugin_ids=("B-1", "B-OLD")))
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), _project(tmp_path, plugin_ids=("B-1", "B-OLD")))
     assert r.returncode == 1 and "P1" in r.stderr and "P0" not in r.stderr
 
 
@@ -217,7 +226,7 @@ def test_a_nested_plugin_built_elsewhere_is_named(tmp_path):
     """Unreal finds a plugin at any depth under Plugins/ (a submodule holding several: Plugins/<Group>/<Plugin>)."""
     proj = _project(tmp_path)
     _plugin(proj / "Plugins" / "Group" / "Inner", "B-OLD")
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "BuildId mismatch" in r.stderr and "Plugins/Group/Inner" in r.stderr and "P0" not in r.stderr
 
@@ -225,7 +234,7 @@ def test_a_nested_plugin_built_elsewhere_is_named(tmp_path):
 def test_a_nested_plugin_that_matches_is_counted(tmp_path):
     proj = _project(tmp_path)
     _plugin(proj / "Plugins" / "Group" / "Inner", "B-1")
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 0, r.stderr
     assert "project + 3 plugin binary set(s) match" in r.stdout
 
@@ -236,7 +245,7 @@ def test_a_plugin_below_another_plugins_folder_is_not_looked_for(tmp_path):
     proj = _project(tmp_path)
     _plugin(proj / "Plugins" / "P", "B-1")
     _plugin(proj / "Plugins" / "P" / "Source" / "Inner", "B-OLD")
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 0, r.stderr
     assert "project + 3 plugin binary set(s) match" in r.stdout
 
@@ -246,7 +255,7 @@ def test_a_linked_plugin_folder_is_followed(tmp_path):
     proj = _project(tmp_path)
     _plugin(tmp_path / "Elsewhere" / "Linked", "B-OLD")
     (proj / "Plugins" / "Linked").symlink_to(tmp_path / "Elsewhere" / "Linked", target_is_directory=True)
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "BuildId mismatch" in r.stderr and "Plugins/Linked" in r.stderr
 
@@ -256,13 +265,13 @@ def test_dot_folders_and_Content_are_not_searched(tmp_path, skipped):
     """No plugin is found under a Content folder in any case (as Unreal's own discovery); dot-folders are skipped for cost."""
     proj = _project(tmp_path)
     _plugin(proj / "Plugins" / "Group" / skipped / "X", "B-OLD")
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 0, r.stderr
     assert "project + 2 plugin binary set(s) match" in r.stdout
 
 
 def test_the_projects_own_binaries_built_elsewhere_are_named(tmp_path):
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), _project(tmp_path, project_id="B-OLD"))
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), _project(tmp_path, project_id="B-OLD"))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "BuildId mismatch with the engine (B-1): Binaries/Win64/UnrealEditor.modules: BuildId B-OLD" in r.stderr
     assert "Plugins/P" not in r.stderr.split("BuildId mismatch")[1]      # the temp path itself may hold "Plugins/"
@@ -271,24 +280,24 @@ def test_the_projects_own_binaries_built_elsewhere_are_named(tmp_path):
 def test_a_project_without_binaries_of_its_own_says_so(tmp_path):
     proj = _project(tmp_path)
     (proj / "Binaries" / "Win64" / "UnrealEditor.modules").unlink()
-    r = _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2), proj)
+    r = _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2), proj)
     assert r.returncode == 0, r.stderr
     assert "2 plugin binary set(s) match; the project has no binaries of its own" in r.stdout
     assert "project +" not in r.stdout
 
 
 def test_unreadable_build_ids_are_refused(tmp_path):
-    assert _ids(_engine(tmp_path, "UE_5.8", 5, 8, 2, build_id=None), _project(tmp_path)).returncode == 2
+    assert _ids(_engine(tmp_path, "UE_5.9", 5, 9, 2, build_id=None), _project(tmp_path)).returncode == 2
     empty = tmp_path / "Unbuilt"
     empty.mkdir()
-    assert _ids(_engine(tmp_path, "UE_5.8b", 5, 8, 2), empty).returncode == 2
+    assert _ids(_engine(tmp_path, "UE_5.9b", 5, 9, 2), empty).returncode == 2
 
 
 @needs_host_binaries
 @needs_host
-def test_runner_refuses_a_58_engine_with_a_foreign_build_id(tmp_path):
-    """End to end against the REAL project's binaries: version 5.8 passes, the BuildId does not."""
-    exe = _engine(tmp_path, "UE_5.8", 5, 8, 0, build_id="not-this-projects")
+def test_runner_refuses_a_59_engine_with_a_foreign_build_id(tmp_path):
+    """End to end against the REAL project's binaries: version 5.9 passes, the BuildId does not."""
+    exe = _engine(tmp_path, "UE_5.9", 5, 9, 0, build_id="not-this-projects")
     r, marker = _run_runner(tmp_path, {"UE_EXE": str(exe)})
     assert r.returncode == 2, r.stdout + r.stderr
     assert "BuildId mismatch" in r.stderr
@@ -300,7 +309,7 @@ def test_runner_checks_UE_EXE_when_it_is_an_engine(tmp_path):
     """UE_EXE an engine binary + a different UE_ENGINE_EXE: ambiguous, refused — the check must be
     of the engine that is LAUNCHED. Old: it checked UE_ENGINE_EXE and launched UE_EXE."""
     launched = _engine(tmp_path, "UE_5.7", 5, 7, 4)
-    other = _engine(tmp_path, "UE_5.8", 5, 8, 2)
+    other = _engine(tmp_path, "UE_5.9", 5, 9, 2)
     r, marker = _run_runner(tmp_path, {"UE_EXE": str(launched), "UE_ENGINE_EXE": str(other)})
     assert r.returncode == 2 and "UE_ENGINE_EXE names another" in r.stderr
     assert "a wrapper" not in r.stdout
@@ -313,7 +322,7 @@ def _receipt(proj, name, patch, cl):
     path = proj / "Binaries" / "Win64" / f"{name}.target"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"TargetName": name.split("-")[0], "Version": {
-        "MajorVersion": 5, "MinorVersion": 8, "PatchVersion": patch, "Changelist": cl,
+        "MajorVersion": 5, "MinorVersion": 9, "PatchVersion": patch, "Changelist": cl,
         "CompatibleChangelist": 55116800, "BuildId": "55116800"}}))
 
 
@@ -323,14 +332,14 @@ def _receipts(exe, proj):
 
 
 def test_an_editor_receipt_from_another_engine_changelist_warns_and_names_it(tmp_path):
-    """5.8.2 and 5.8.3 share BuildId 55116800, so only the receipt's Changelist shows a 5.8.2-built editor target."""
+    """Two hotfixes share a BuildId (5.8.2 and 5.8.3 did: 55116800), so only the receipt's Changelist shows a 5.9.2-built editor target."""
     proj = _project(tmp_path)
     _receipt(proj, "ProjEditor", 2, 56702186)
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), proj)
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), proj)
     assert r.returncode == 0, r.stderr
     warnings = [l for l in r.stderr.splitlines() if "WARNING" in l]
     assert len(warnings) == 1, r.stderr
-    assert "ProjEditor.target" in warnings[0] and "5.8.2 CL 56702186" in warnings[0] and "CL 58210709" in warnings[0]
+    assert "ProjEditor.target" in warnings[0] and "5.9.2 CL 56702186" in warnings[0] and "CL 58210709" in warnings[0]
 
 
 def test_the_editor_receipt_of_the_runners_uproject_is_the_one_checked(tmp_path):
@@ -338,45 +347,45 @@ def test_the_editor_receipt_of_the_runners_uproject_is_the_one_checked(tmp_path)
     proj = _project(tmp_path)
     (proj / "Other.uproject").write_text("{}")
     _receipt(proj, "OtherEditor", 2, 56702186)
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), proj)
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), proj)
     assert "OtherEditor.target" in r.stderr and "WARNING" in r.stderr
 
 
 def test_a_stale_receipt_the_runner_does_not_load_is_silent(tmp_path):
-    """A DebugGame editor receipt (and a game target) at 5.8.2 must not warn on every run."""
+    """A DebugGame editor receipt (and a game target) at 5.9.2 must not warn on every run."""
     proj = _project(tmp_path)
     _receipt(proj, "ProjEditor", 3, 58210709)
     _receipt(proj, "ProjEditor-Win64-DebugGame", 2, 56702186)
     _receipt(proj, "Proj", 2, 56702186)
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), proj)
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), proj)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
 
 
 def test_a_matching_receipt_is_silent(tmp_path):
     proj = _project(tmp_path)
     _receipt(proj, "ProjEditor", 3, 58210709)
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), proj)
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), proj)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
 
 
 def test_no_receipt_is_silent(tmp_path):
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), _project(tmp_path))
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), _project(tmp_path))
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
 
 
-@pytest.mark.parametrize("body", ["[1, 2]", '{"Version": "5.8.2"}', '{"Version": {"Changelist": 1}}', "not json", ""])
+@pytest.mark.parametrize("body", ["[1, 2]", '{"Version": "5.9.2"}', '{"Version": {"Changelist": 1}}', "not json", ""])
 def test_a_malformed_receipt_is_silent(tmp_path, body):
     proj = _project(tmp_path)
     path = proj / "Binaries" / "Win64" / "ProjEditor.target"
     path.write_text(body)
-    r = _receipts(_engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709), proj)
+    r = _receipts(_engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709), proj)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "", r.stderr
 
 
 def test_a_malformed_engine_build_version_is_silent(tmp_path):
     proj = _project(tmp_path)
     _receipt(proj, "ProjEditor", 2, 56702186)
-    exe = _engine(tmp_path, "UE_5.8", 5, 8, 3, 58210709)
+    exe = _engine(tmp_path, "UE_5.9", 5, 9, 3, 58210709)
     (exe.parents[2] / "Build" / "Build.version").write_text("[1]")
     r = _receipts(exe, proj)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "", r.stderr
@@ -435,10 +444,10 @@ def _check_packaged(version, env_extra=None):
                 env_extra=env_extra)
 
 
-def test_packaged_ue58_passes_and_prints_its_version():
-    r = _check_packaged("5.8.2")
+def test_packaged_ue59_passes_and_prints_its_version():
+    r = _check_packaged("5.9.2")
     assert r.returncode == 0, r.stderr
-    assert "packaged engine version: 5.8.2" in r.stdout
+    assert "packaged engine version: 5.9.2" in r.stdout
 
 
 def test_packaged_other_version_is_refused_unless_overridden():
@@ -451,12 +460,12 @@ def test_packaged_other_version_is_refused_unless_overridden():
 def test_packaged_unreadable_version_is_refused():
     assert _check_packaged("").returncode == 2
     assert _check_packaged("0.0.0").returncode == 2        # an exe with no version resource reads as 0.0.0
-    assert _check_packaged("5.8.2-56702186+++UE5").returncode == 2   # only the numeric parts are accepted
+    assert _check_packaged("5.9.2-56702186+++UE5").returncode == 2   # only the numeric parts are accepted
 
 
 def test_runner_refuses_packaged_plus_an_engine_binary_UE_EXE_before_killing_or_launching(tmp_path):
     boot, _ = _package(tmp_path)
-    exe = _engine(tmp_path, "UE_5.8", 5, 8, 2)
+    exe = _engine(tmp_path, "UE_5.9", 5, 9, 2)
     r, marker = _run_runner(tmp_path, {"RS_PACKAGED_EXE": str(boot), "UE_EXE": str(exe)})
     assert r.returncode == 2, r.stdout + r.stderr
     assert "UE_EXE is a binary" in r.stderr and "not a wrapper" in r.stderr
