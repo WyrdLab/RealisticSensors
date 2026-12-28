@@ -331,7 +331,7 @@ bool URsThermalBranchPinLibrary::TypedPinValue(UMaterial* Material, const EMater
     return Material && RS::Thermal::Branch::TypedPinValue(*Material, Pin, OutValue);
 }
 
-TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterial* Material)
+TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterialInterface* Material)
 {
     if (!Material) { return { TEXT("no material") }; }
     FMaterialResource* Resource = Material->GetMaterialResource(GMaxRHIShaderPlatform);
@@ -348,6 +348,18 @@ TArray<FString> URsThermalBranchPinLibrary::CompileErrorsWhenCompiled(UMaterial*
         Errors.Add(TEXT("no shader map after compiling"));
     }
     return Errors;
+}
+
+int32 URsThermalBranchPinLibrary::NumTexturesBound(UMaterialInterface* Material)
+{
+    const FMaterialResource* const Resource = Material ? Material->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+    const FMaterialShaderMap* const Map = Resource ? Resource->GetGameThreadShaderMap() : nullptr;
+    int32 Num = 0;
+    for (int32 Type = 0; Map && Type < static_cast<int32>(EMaterialTextureParameterType::Count); ++Type)
+    {
+        Num += Map->GetUniformExpressionSet().GetNumTextures(static_cast<EMaterialTextureParameterType>(Type));
+    }
+    return Num;
 }
 
 bool URsThermalBranchPinLibrary::SetOpacityMaskClipOverride(UMaterialInstanceConstant* Instance, const float Value)

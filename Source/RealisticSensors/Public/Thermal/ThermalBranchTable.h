@@ -2,21 +2,27 @@
 //
 // Material mode swaps no material: the scene's own materials carry a switch (MF_SensorSwitch) and a thermal side
 // (MF_ThermalSide, Shaders/Private/ThermalSide.ush), which the thermal capture turns on with a bit of its own view's
-// post-process user flags. The thermal side reads every per-surface value from two render target assets of the plugin,
-// written by the sensor:
+// post-process user flags. The thermal side reads every per-surface value from one render target asset of the plugin
+// (ValuesPath, RGBA32F, TableColumns x TableRows), written by the sensor. It holds, from left to right:
 //
-//   the INDEX picture  (R32F, IndexColumns x TableRows): cell (column, row) = the number of a line of the values
-//                      picture, 0 = no line (the pixel draws as background). The ROW is one number on each object
-//                      (custom primitive data, URsThermalBranchSettings::RowSlot); row 0 = no number, the line of the
-//                      material's kind. The COLUMN is a scalar parameter of the material (ColumnParameterName): 0 for
-//                      a material of no library type, 1 + i for library type i. The last column, HeatColumn, is no
-//                      material's: there an object in use names its first heat line.
-//   the VALUES picture (RGBA32F, LineTexels x TableRows): line 0 is the SCENE line (sun, cast-shadow map, the id
+//   the VALUES picture (LineTexels x TableRows): line 0 is the SCENE line (sun, cast-shadow map, the id
 //                      pass's switch); every other line is one value set, the scalars one pass instance of material
 //                      mode holds, at the positions SurfaceScalarNames gives, then the value set's heat sources
 //                      (texels ScalarTexels and up: what material mode puts into the set's own heat-source texture).
 //                      The last MaxHeatLines lines are heat lines (RS ADR-0061): the warm spots of the objects in use, one
 //                      to ten lines each (RS::Thermal::Use::PackHeatLines). No value set ever takes one.
+//   the INDEX picture  (IndexColumns x TableRows, from texel FirstIndexTexel, its number in the red channel): cell
+//                      (column, row) = the number of a line of the values
+//                      picture, 0 = no line (the pixel draws as background). The ROW is one number on each object
+//                      (custom primitive data, URsThermalBranchSettings::RowSlot); row 0 = no number, the line of the
+//                      material's kind. The COLUMN is a scalar parameter of the material (ColumnParameterName): 0 for
+//                      a material of no library type, 1 + i for library type i. The last column, HeatColumn, is no
+//                      material's: there an object in use names its first heat line.
+//   the PAST suns' shadow maps (from texel TableColumns on), there only while a sensor has shadow memory on: the sheet is
+//                      made wider then (URsThermalShadowHistory, RS ADR-0059).
+//
+// NOTE: one sheet, not one for each. Every texture the thermal side binds is one that every prepared material binds, and a
+// shader takes 64: a large project's own materials come close to that by themselves, and one past it does not compile.
 //
 // The ROW an object carries belongs to its world, not to one sensor (TWorldRows): every material-mode sensor of a world
 // draws through the same numbers, and each writes its own index and values pictures before its own capture, its own
@@ -41,10 +47,16 @@ namespace RS::Thermal::Branch
     inline constexpr int32 LineTexels = ScalarTexels + 2 * HeatSourceSlots;
     /** Floats of one line. */
     inline constexpr int32 LineFloats = LineTexels * 4;
+    /** The sheet's asset (made by Content/Python/thermal_scene_build.py). */
+    inline constexpr const TCHAR* ValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
     /** Columns of the index picture: column 0 = no library type, 1 + i = library type i, the last one HeatColumn. */
     inline constexpr int32 IndexColumns = 64;
     /** The column where an object in use names its first heat line (RS ADR-0061); 0 there: it has none. No material's column. */
     inline constexpr int32 HeatColumn = IndexColumns - 1;
+    /** The sheet's column where the index picture starts: behind the values. */
+    inline constexpr int32 FirstIndexTexel = LineTexels;
+    /** Columns of the sheet without the past suns' maps. */
+    inline constexpr int32 TableColumns = FirstIndexTexel + IndexColumns;
     /** The most types of a material library the table has a column for. */
     inline constexpr int32 MaxLibraryTypes = HeatColumn - 1;
     /** Rows of both pictures: object rows of the index, lines of the values. */
@@ -172,14 +184,14 @@ namespace RS::Thermal::Branch
     struct FPastSun
     {
         FVector SunToward = FVector::UpVector;
-        /** Its square of the atlas, LiveSlot or NoSunSlot. */
+        /** Its square of the table, LiveSlot or NoSunSlot. */
         int32 Slot = LiveSlot;
         FVector Center = FVector::ZeroVector, Right = FVector::RightVector, Up = FVector::UpVector, Forward = FVector::ForwardVector;
     };
 
     /**
      * Put the past suns into the scene line. Sun k (kept time k + 1) takes the texels from PastSunTexel + 1 + 4k: three
-     * rows that turn a world position, counted from the first sun's centre, into a texel of its square of the atlas (x,
+     * rows that turn a world position, counted from the first sun's centre, into a texel of its square of the table (x,
      * y) and the depth to compare with (cm, the bias already taken off), then (the unit vector toward the sun, its Slot).
      * @param Line         The scene line.
      * @param Suns         The past suns, the newest first; at most MaxSuns - 1.
@@ -372,7 +384,7 @@ namespace RS::Thermal::Branch
         int32 NumKeys() const { return CellsOfKey.Num(); }
 
         /**
-         * The whole index picture, row-major: IndexColumns floats per row, TableRows rows. Row r reads the cells of the
+         * The whole index picture, row-major: IndexColumns numbers per row, TableRows rows. Row r reads the cells of the
          * key RowKey(r) gives; a row with no key of this sensor (free, or another sensor's object only) and every column
          * a key never named read the column's default, so an object drawn through another material of its own keeps
          * its kind's values, and an object carrying a stale number draws its kind's values, never another object's.

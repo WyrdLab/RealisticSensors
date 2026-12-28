@@ -160,7 +160,7 @@ def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(
     for name, value in (("is_edited", True), ("set_column", False), ("add_missing_pins", []), ("add_missing_colour", []),
                         ("switch_source", None), ("restore_typed_values", []),
                         ("clear_constant_pins", []), ("nearest_surface_settings", []), ("is_thin_glass", False),
-                        ("check_edit", None), ("measure_colour", False)):
+                        ("check_edit", None), ("check_instances", 9), ("measure_colour", False)):
         monkeypatch.setattr(scene, name, lambda *a, value=value: value)
 
     first, second = {}, {}
@@ -172,6 +172,27 @@ def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(
     unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side.side_effect = lambda m: ("no input", False)
     with pytest.raises(RuntimeError, match="roughness cannot be wired"):
         scene.edit_base(mat, 3, {}, [], [], scene.new_report())
+
+
+def test_a_material_past_the_texture_limit_is_refused_by_its_count(tool):
+    """Its own compile says so, or that of the instance whose switches turn the most textures on."""
+    scene, unreal = tool.scene, tool.unreal
+    said = "error: Shader is using too many SRVs: 66 (only 64 supported)"
+    assert "binds 66 textures" in scene.compile_failure(_Material("/Game/Wall"), [said])
+    assert "a shader takes 64" in scene.compile_failure(_Material("/Game/Wall"), [said])
+
+    base = _Material("/Game/Wall")
+    plain, most = _Instance("/Game/Plain"), _Instance("/Game/Damaged")
+    for inst in (plain, most):
+        inst.get_base_material = lambda: base
+    library = unreal.RsThermalBranchPinLibrary
+    library.num_textures_bound.side_effect = lambda m: {"/Game/Wall": 40, "/Game/Plain": 40, "/Game/Damaged": 66}[m.path]
+    library.compile_errors_when_compiled.return_value = []
+    assert scene.check_instances(base, [plain, most]) == 66, "one that compiles is let through"
+    library.compile_errors_when_compiled.assert_called_once_with(most)
+    library.compile_errors_when_compiled.return_value = [said]
+    with pytest.raises(RuntimeError, match="/Game/Damaged binds 66 textures"):
+        scene.check_instances(base, [plain, most])
 
 
 class _Node:

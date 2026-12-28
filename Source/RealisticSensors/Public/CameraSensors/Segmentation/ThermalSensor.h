@@ -1517,6 +1517,10 @@ protected:
     bool bLoggedMissingPassMaterial = false;
 
 public:
+    /** The thermal table's texture was made again (URsThermalShadowHistory gives it another width): it holds nothing, so
+     *  every sensor writes its index into it at its next capture. */
+    static void ForgetBranchTable();
+
     /** The non-directional UThermalObjectComponent that owns this actor's rendered
      *  temperature, or nullptr. THE test — ApplyMaterialModeBindingToActor and the
      *  pin guard both call it, so the bind path and the RPC that refuses a pin cannot
@@ -2269,7 +2273,7 @@ private:
 
     /** Queue the table write before this capture's render: the scene line and every value line of this sensor (heat
      *  sources included), read from the pass instances now; this sensor's index picture too when it was built again or
-     *  another sensor wrote the tables since (the tables serve every sensor of the process, each before its capture).
+     *  another sensor wrote the table since (the table serves every sensor of the process, each before its capture).
      *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass. */
     void EnqueueBranchTableWrite(float EmitMaterialId);
 
@@ -2334,7 +2338,7 @@ private:
     TArray<float> BranchIndexTexels;
     /** The world rows' generation BranchIndexTexels was built at (TWorldRows::GetGeneration); none before the first. */
     TOptional<uint32> BranchIndexGeneration;
-    /** True while BranchIndexTexels has not been written to the index table since it was built. */
+    /** True while BranchIndexTexels has not been written to the table since it was built. */
     bool bBranchIndexUnwritten = true;
     /** This capture's surroundings for the surfaces that mirror (RS ADR-0060): PrepareCapture, from the frame's copy. */
     RS::Thermal::Branch::FShineValues BranchShine;
@@ -2462,10 +2466,7 @@ private:
     /** The picture sheet asset (/RealisticSensors/Rendering/RT_ThermalPictures), loaded by LoadBranchTables. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> PictureSheetRT;
-    /** The index table asset (/RealisticSensors/Rendering/RT_ThermalBranchIndex), loaded by LoadBranchTables. */
-    UPROPERTY(Transient)
-    TObjectPtr<UTextureRenderTarget2D> BranchIndexRT;
-    /** The values table asset (/RealisticSensors/Rendering/RT_ThermalBranchValues), loaded by LoadBranchTables. */
+    /** The table's asset (RS::Thermal::Branch::ValuesPath: the values and the index), loaded by LoadBranchTables. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> BranchValuesRT;
     /** 1 = usable, 0 = not loaded yet, -1 = refused (logged once). */

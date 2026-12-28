@@ -24,8 +24,9 @@ Mode"). The **switch** is `MF_SensorSwitch`, the **thermal side** `MF_ThermalSid
 builds (`Content/Python/thermal_scene_build.py`). The **scene tool** is `Content/Python/thermal_scene_prepare.py`.
 A **value set** is one set of thermal values (emissivity, absorptivity, level, sun gain, sky view, pattern mean,
 heat sources): an actor's own, a class's, a library type's or the ambient one. A **row** is the number a drawn
-component carries; a **column** is the number a material carries (its library type). The **tables** are the two
-render targets the thermal side reads: the index (row, column) to a value set's line, and the lines themselves.
+component carries; a **column** is the number a material carries (its library type). The **tables** are what the
+thermal side reads: the index (row, column) to a value set's line, and the lines themselves; one picture holds both since 2026-12-28
+(two before), for a material may bind 64 textures and a city's took 66.
 
 ## Context
 

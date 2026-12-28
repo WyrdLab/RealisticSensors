@@ -98,8 +98,8 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
   9. edits the materials no map places, which the game puts on objects at run time: those `materials` names and every
      material under the folders `folders` names (run_sweep; reported under `swept`).
 
-A material whose edit fails its check (check_edit: a failed compile, past the 64-texture limit, a pin the switch does
-not feed) is put back (read again from its file, or a copy this run made deleted), refused by name with the reason,
+A material whose edit fails its check (check_edit: a failed compile, a pin the switch does not feed; it or an instance of
+it past the 64 textures a shader takes, named with its count: check_instances) is put back (read again from its file, or a copy this run made deleted), refused by name with the reason,
 and the run goes on (put_back_failed_edit). Garbage is collected between materials. The report is written whatever
 happens, with what the run did up to an exception.
 
@@ -134,6 +134,7 @@ value set for each material it draws, whatever its paint; the proper version giv
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import traceback
@@ -721,10 +722,10 @@ def measure_instances(instances, report, changed):
             changed.append(inst.get_package())
 
 
-def edit_base(target, column, entry, see_through_users, usage_flags, report):
+def edit_base(target, column, entry, drawn, usage_flags, report):
     """Edit one base material the project can save (or bring an earlier edit up to date): the switch and the thermal
     side, its column, the switched pins' constants cleared, its custom depth set up when it or an instance of it draws
-    see-through, the usage flags its users need; recompiled and checked (check_edit). Fills entry; True when the
+    see-through (drawn: the materials and instances the slots draw), the usage flags its users need; recompiled and checked (check_edit). Fills entry; True when the
     material changed."""
     if is_edited(target):
         target_changed = set_column(target, column)
@@ -752,7 +753,7 @@ def edit_base(target, column, entry, see_through_users, usage_flags, report):
     if cleared:
         entry["constant_pins_cleared"] = cleared
         target_changed = True
-    nearest = nearest_surface_settings(target, see_through_users)
+    nearest = nearest_surface_settings(target, any(is_see_through(m) for m in drawn))
     if nearest:
         entry["nearest_surface_set"] = nearest
         target_changed = True
@@ -771,6 +772,7 @@ def edit_base(target, column, entry, see_through_users, usage_flags, report):
         target_changed = True
     MEL.recompile_material(target)
     check_edit(target)
+    entry["textures"] = check_instances(target, drawn)
     # After the check: only a material that compiles has a colour to measure. The value is a parameter's default, which
     # a compiled material takes without its shaders compiling again; the recompile passes it on.
     if not colour_reported(path_of(target), report) and measure_colour(target, report):
@@ -798,7 +800,7 @@ def put_back_failed_edit(target, entry, error):
     for k in ("nodes_added", "pins_added", "typed_values_restored", "colour_added", "roughness_added",
               "constant_pins_cleared",
               "nearest_surface_set", "usage_set",
-              "thin_glass_routed", "pixel_instructions", "samplers", "copy", "copied"):
+              "thin_glass_routed", "pixel_instructions", "samplers", "textures", "copy", "copied"):
         entry.pop(k, None)
     entry.update(state="refused", why="its edit failed the check and was put back (%s): %s" % (back, error),
                  put_back=back)
@@ -890,8 +892,32 @@ def check_edit(mat):
                            "flag is set): the thermal view would draw a wrong number" % (path_of(mat), stuck))
     errs = [str(e) for e in unreal.RsThermalBranchPinLibrary.compile_errors_when_compiled(mat)]
     if errs:
-        raise RuntimeError("%s does not compile after the edit (it would draw the engine's default material): %s" %
-                           (path_of(mat), errs))
+        raise RuntimeError(compile_failure(mat, errs))
+
+
+def compile_failure(mat, errs):
+    """What to say of a material that does not compile after the edit; one past the texture limit by its count."""
+    past = next((m for m in (re.search(r"too many SRVs: (\d+) \(only (\d+) supported\)", e) for e in errs) if m), None)
+    if past:
+        return ("%s binds %s textures with the thermal side in it, and a shader takes %s: take some of its own out (it would draw "
+                "the engine's default material, in every camera)" % (path_of(mat), past.group(1), past.group(2)))
+    return "%s does not compile after the edit (it would draw the engine's default material): %s" % (path_of(mat), errs)
+
+
+def check_instances(target, drawn):
+    """Raise when a drawn instance is past the texture limit though its base is not: its static switches can turn on more
+    textures. NOTE: only the one that binds the most is compiled to its end here: a city's base has hundreds of instances.
+    Returns the most textures a graph of them binds."""
+    count = unreal.RsThermalBranchPinLibrary.num_textures_bound
+    most, own = target, count(target)
+    for path, inst in sorted({path_of(m): m for m in drawn if isinstance(m, unreal.MaterialInstanceConstant)}.items()):
+        if inst.get_base_material() == target and count(inst) > count(most):
+            most = inst
+    if count(most) > own:
+        errs = [str(e) for e in unreal.RsThermalBranchPinLibrary.compile_errors_when_compiled(most)]
+        if errs:
+            raise RuntimeError("its instance " + compile_failure(most, errs))
+    return count(most)
 
 
 def set_scalar(mat_or_inst, name, value):
@@ -900,7 +926,7 @@ def set_scalar(mat_or_inst, name, value):
         if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, name) == float(value):
             return False
         # NOTE: not MEL.set_material_instance_scalar_parameter_value: for each value it makes the whole level's render states
-        #       again. On a city of 2,500 instances that took an hour, and stopped the editor after twelve minutes of it.
+        #       again, which on a city of 2,500 instances ended the editor after twelve minutes ("lock free links").
         unreal.RsThermalBranchPinLibrary.set_instance_scalar(mat_or_inst, name, float(value))
         return True
     node = parameter_node(mat_or_inst, name)
@@ -1434,7 +1460,7 @@ def run_map(map_path, cfg, libs, report):
             continue
         unreal.RsThermalBranchPinLibrary.collect_garbage_now()   # between materials: the editor's handles do not run out on a city
         try:
-            target_changed = edit_base(target, column, entry, any(is_see_through(sl) for _, _, _, sl in uses),
+            target_changed = edit_base(target, column, entry, [sl for _, _, _, sl in uses],
                                        {usage_needed(c) for _, c, _, _ in uses} - {None}, report)
         except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
             put_back_failed_edit(target, entry, e)
@@ -1616,7 +1642,7 @@ def run_sweep(cfg, libs, report):
         entry.setdefault("swept", []).extend(names)
         unreal.RsThermalBranchPinLibrary.collect_garbage_now()   # between materials, as in run_map
         try:
-            if edit_base(base, column, entry, any(is_see_through(m) for m in mats), set(), report):
+            if edit_base(base, column, entry, mats, set(), report):
                 changed.append(base.get_package())
         except Exception as e:  # noqa: BLE001 - the material is refused by name, the run goes on
             put_back_failed_edit(base, entry, e)

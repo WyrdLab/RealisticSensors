@@ -5,21 +5,41 @@
 #include "Control/ThermalWorldLog.h"
 #include "Control/ThermalWorldSubsystem.h"
 
+#include "CameraSensors/Segmentation/ThermalSensor.h"   // ForgetBranchTable
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "EngineUtils.h"       // TActorIterator
 #include "GameFramework/Actor.h"
+#include "GlobalShader.h"
+#include "Misc/App.h"
+#include "PixelShaderUtils.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
 #include "RenderingThread.h"
-#include "RHIUtilities.h"      // TransitionAndCopyTexture
+#include "ShaderParameterStruct.h"
 #include "TextureResource.h"
+
+/** Lays one shadow map into the thermal table. */
+class FThermalShadowMapPackPS : public FGlobalShader
+{
+public:
+    DECLARE_GLOBAL_SHADER(FThermalShadowMapPackPS);
+    SHADER_USE_PARAMETER_STRUCT(FThermalShadowMapPackPS, FGlobalShader);
+    BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, Map)
+        SHADER_PARAMETER(FIntPoint, Corner)
+        RENDER_TARGET_BINDING_SLOTS()
+    END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FThermalShadowMapPackPS, "/RealisticSensors/Private/ThermalShadowHistory.usf", "PackPS", SF_Pixel);
 
 namespace
 {
-    /** The history whose maps the atlas holds: the atlas is one asset of the plugin, so one world of the process has
+    /** The history whose maps the table holds: the table is one asset of the plugin, so one world of the process has
      *  shadow memory at a time. */
-    TWeakObjectPtr<URsThermalShadowHistory> GAtlasOwner;
+    TWeakObjectPtr<URsThermalShadowHistory> GRoomOwner;
 
     /** Is this a surface whose shape moves: a skinned mesh, unless nothing can move its bones (no animation instance, no
      *  physics, no leader)? One like that, such as a parked car that was imported with its joints, stands as still as a
@@ -169,7 +189,7 @@ void URsThermalShadowHistory::Keep(UThermalWorldSubsystem& Subsystem, const USce
                                    const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags)
 {
     using namespace RS::Thermal::ShadowMemory;
-    if (!EnsureAtlas()) { return; }
+    if (!EnsureRoom()) { return; }
     const FVector Focus = Subsystem.FindSunShadowFocus(&SensorView);
     if (bAssume)
     {
@@ -315,74 +335,89 @@ void URsThermalShadowHistory::RenderMap(UThermalWorldSubsystem& Subsystem, const
         return;
     }
     if (Map.Slot < 0) { Map.Slot = FreeSlot(); }
+    if (!FApp::CanEverRender()) { return; }   // -nullrhi has no shaders to lay it with
     FTextureRenderTargetResource* const From = Tile->GameThread_GetRenderTargetResource();
-    FTextureRenderTargetResource* const To = Atlas->GameThread_GetRenderTargetResource();
-    FRHICopyTextureInfo Info;
-    Info.Size = FIntVector(TileTexels, TileTexels, 1);
-    Info.DestPosition = FIntVector((Map.Slot % TilesX) * TileTexels, (Map.Slot / TilesX) * TileTexels, 0);
-    ENQUEUE_RENDER_COMMAND(RsThermalPastShadowMap)([From, To, Info](FRHICommandListImmediate& RHICmdList)
+    FTextureRenderTargetResource* const To = Table->GameThread_GetRenderTargetResource();
+    const FIntPoint Size(TileTexels / 4, TileTexels);
+    const FIntPoint Corner(RS::Thermal::Branch::TableColumns + Map.Slot % TilesX * Size.X, Map.Slot / TilesX * Size.Y);
+    ENQUEUE_RENDER_COMMAND(RsThermalPastShadowMap)([From, To, Corner, Size](FRHICommandListImmediate& RHICmdList)
     {
-        FRHITexture* const Src = From ? From->GetRenderTargetTexture().GetReference() : nullptr;
-        FRHITexture* const Dst = To ? To->GetRenderTargetTexture().GetReference() : nullptr;
-        if (Src && Dst) { TransitionAndCopyTexture(RHICmdList, Src, Dst, Info); }
+        if (!From || !To) { return; }
+        // The table was just made wider: the clear it owes is done now, not by the next scene render, over what is laid here.
+        To->FlushDeferredResourceUpdate(RHICmdList);
+        FRHITexture* const Src = From->GetRenderTargetTexture().GetReference();
+        FRHITexture* const Dst = To->GetRenderTargetTexture().GetReference();
+        if (!Src || !Dst) { return; }
+        FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("RsThermalPastShadowMap"));
+        const FGlobalShaderMap* const Shaders = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+        FThermalShadowMapPackPS::FParameters* const P = GraphBuilder.AllocParameters<FThermalShadowMapPackPS::FParameters>();
+        P->Map = RegisterExternalTexture(GraphBuilder, Src, TEXT("RsThermalPastShadowMap"));
+        P->Corner = Corner;
+        P->RenderTargets[0] = FRenderTargetBinding(RegisterExternalTexture(GraphBuilder, Dst, TEXT("RsThermalTable")), ERenderTargetLoadAction::ELoad);
+        FPixelShaderUtils::AddFullscreenPass(GraphBuilder, Shaders, RDG_EVENT_NAME("Pack"), TShaderMapRef<FThermalShadowMapPackPS>(Shaders), P,
+            FIntRect(Corner, Corner + Size));
+        GraphBuilder.Execute();
     });
 }
 
-bool URsThermalShadowHistory::HasAtlasFor(const UWorld& World)
+bool URsThermalShadowHistory::HasRoomFor(const UWorld& World)
 {
     const UThermalWorldSubsystem* const Subsystem = World.GetSubsystem<UThermalWorldSubsystem>();
     const URsThermalShadowHistory* const Mine = Subsystem ? Subsystem->GetShadowHistory() : nullptr;
-    if (Mine && Mine->AtlasState != 0) { return Mine->AtlasState > 0; }
-    const UTextureRenderTarget2D* const Asset = LoadObject<UTextureRenderTarget2D>(nullptr, AtlasPath);
-    return !GAtlasOwner.IsValid() && Asset && Asset->GetFormat() == PF_R32_FLOAT;
+    if (Mine && Mine->RoomState != 0) { return Mine->RoomState > 0; }
+    const UTextureRenderTarget2D* const Asset = LoadObject<UTextureRenderTarget2D>(nullptr, RS::Thermal::Branch::ValuesPath);
+    return !GRoomOwner.IsValid() && Asset && Asset->GetFormat() == PF_A32B32G32R32F;
 }
 
-bool URsThermalShadowHistory::EnsureAtlas()
+bool URsThermalShadowHistory::EnsureRoom()
 {
-    if (AtlasState != 0) { return AtlasState > 0; }
-    AtlasState = -1;
-    if (URsThermalShadowHistory* const Owner = GAtlasOwner.Get(); Owner && Owner != this)
+    using namespace RS::Thermal::Branch;
+    if (RoomState != 0) { return RoomState > 0; }
+    RoomState = -1;
+    if (URsThermalShadowHistory* const Owner = GRoomOwner.Get(); Owner && Owner != this)
     {
         UE_LOG(LogThermalWorld, Warning,
-            TEXT("Shadow memory: another world of this process has it on, and there is one atlas: this world draws the ")
+            TEXT("Shadow memory: another world of this process has it on, and there is room for one world's maps: this world draws the ")
             TEXT("shadows of the instant."));
         return false;
     }
-    Atlas = LoadObject<UTextureRenderTarget2D>(nullptr, AtlasPath);
-    if (Atlas && Atlas->GetFormat() != PF_R32_FLOAT) { Atlas = nullptr; }   // refused before it is enlarged
-    if (Atlas) { Atlas->ResizeTarget(TilesX * TileTexels, TilesY * TileTexels); }
-    // NOTE: read back, never assumed, as the tables' sizes are (UThermalSensor::LoadBranchTables).
-    if (!Atlas || Atlas->SizeX != TilesX * TileTexels || Atlas->SizeY != TilesY * TileTexels)
+    Table = LoadObject<UTextureRenderTarget2D>(nullptr, ValuesPath);
+    if (Table && (Table->GetFormat() != PF_A32B32G32R32F || Table->SizeX != TableColumns || Table->SizeY != TableRows)) { Table = nullptr; }   // refused before it is enlarged
+    if (Table) { Table->ResizeTarget(WideColumns, TableRows); }
+    // NOTE: read back, never assumed, as the table's own size is (UThermalSensor::LoadBranchTables).
+    if (!Table || Table->SizeX != WideColumns || Table->SizeY != TableRows)
     {
         UE_LOG(LogThermalWorld, Warning,
-            TEXT("Shadow memory: the atlas '%s' is missing or not %d x %d R32F (run Content/Python/thermal_scene_build.py): ")
-            TEXT("the shadows of the instant are drawn."), AtlasPath, TilesX * TileTexels, TilesY * TileTexels);
-        Atlas = nullptr;
+            TEXT("Shadow memory: the table '%s' is missing, not %d x %d RGBA32F or cannot be made %d wide (run Content/Python/thermal_scene_build.py): ")
+            TEXT("the shadows of the instant are drawn."), ValuesPath, TableColumns, TableRows, WideColumns);
+        Table = nullptr;
         return false;
     }
+    UThermalSensor::ForgetBranchTable();
     Tile = NewObject<UTextureRenderTarget2D>(this);
     Tile->RenderTargetFormat = RTF_R32f;
     Tile->bAutoGenerateMips = false;
     Tile->InitAutoFormat(TileTexels, TileTexels);
     Tile->UpdateResourceImmediate(true);
-    GAtlasOwner = this;
-    AtlasState = 1;
-    UE_LOG(LogThermalWorld, Log, TEXT("Shadow memory: on, %d past maps of %d x %d in an atlas of %.0f MB."),
+    GRoomOwner = this;
+    RoomState = 1;
+    UE_LOG(LogThermalWorld, Log, TEXT("Shadow memory: on, %d past maps of %d x %d in %.0f MB more of the thermal table."),
         RS::Thermal::ShadowMemory::MaxPastMaps, TileTexels, TileTexels,
-        4.0 * Atlas->SizeX * Atlas->SizeY / (1024.0 * 1024.0));
+        16.0 * (WideColumns - TableColumns) * TableRows / (1024.0 * 1024.0));
     return true;
 }
 
 void URsThermalShadowHistory::Release()
 {
-    if (Atlas && GAtlasOwner.Get() == this)
+    if (Table && GRoomOwner.Get() == this)
     {
-        Atlas->ResizeTarget(TilesX, TilesY);
-        GAtlasOwner.Reset();
+        Table->ResizeTarget(RS::Thermal::Branch::TableColumns, RS::Thermal::Branch::TableRows);
+        UThermalSensor::ForgetBranchTable();
+        GRoomOwner.Reset();
     }
     if (Tile) { Tile->ReleaseResource(); }
-    Atlas = nullptr;
+    Table = nullptr;
     Tile = nullptr;
-    AtlasState = 0;
+    RoomState = 0;
     Maps.Reset();
 }

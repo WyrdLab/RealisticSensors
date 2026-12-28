@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
 #include "UObject/ObjectKey.h"
+#include "Thermal/ThermalBranchTable.h"
 #include "Thermal/ThermalShadowMemory.h"
 #include "ThermalShadowHistory.generated.h"
 
@@ -23,7 +24,7 @@ struct FThermalPastMap
     double Seconds = 0.0;
     /** The unit vector toward the sun at that time. */
     FVector SunToward = FVector::UpVector;
-    /** Its square of the atlas, 0 to MaxPastMaps - 1; -1 = nothing is rendered: the sun was down (HadSun), or the capture
+    /** Its square of the table, 0 to MaxPastMaps - 1; -1 = nothing is rendered: the sun was down (HadSun), or the capture
      *  could not be made. */
     int32 Slot = -1;
     /** Its footprint's middle and axes: the shadow capture's own, as the live map's (RenderSunShadowDepthForView). */
@@ -39,7 +40,8 @@ struct FThermalPastMap
 /**
  * The past shadow maps of one world, shared by its thermal sensors that have FThermalConfig::bShadowMemory on (RS
  * ADR-0059). It lives from the first such sensor's first capture to the last one's end (UThermalWorldSubsystem::
- * JoinShadowHistory, LeaveShadowHistory), and holds at most ShadowMemory::MaxPastMaps maps in one atlas.
+ * JoinShadowHistory, LeaveShadowHistory), and holds at most ShadowMemory::MaxPastMaps maps, in the thermal
+ * table's own texture (RS::Thermal::Branch::ValuesPath), behind its index.
  *
  * A capture calls Follow, then (after the live map is rendered) Keep. While the simulated clock runs, a new map of the
  * present is taken every ShadowMemory::MapInterval_s and the older ones are thinned out. Where the clock was set, solved
@@ -52,13 +54,15 @@ class REALISTICSENSORS_API URsThermalShadowHistory : public UObject
     GENERATED_BODY()
 
 public:
-    /** Squares of the atlas along x and y, and one square's side in texels. The atlas asset takes its full size while a
-     *  history lives, and goes back to one square texel after. */
-    static constexpr int32 TilesX = 4;
-    static constexpr int32 TilesY = 3;
+    /** Squares along x and y, and one square's side in texels. Four texels side by side lie in the four channels of one
+     *  of the table (ThermalShadowHistory.usf), so a square is TileTexels / 4 of its columns wide; TilesY of them fill its
+     *  height. The table is that much wider while a history lives, and as wide as it was after. */
+    static constexpr int32 TilesX = 3;
+    static constexpr int32 TilesY = 4;
     static constexpr int32 TileTexels = 1024;
-    /** Plugin content path of the atlas, which MF_ThermalSide samples (made by Content/Python/thermal_scene_build.py). */
-    static constexpr const TCHAR* AtlasPath = TEXT("/RealisticSensors/Rendering/RT_SunShadowHistory.RT_SunShadowHistory");
+    /** The table's width with the squares in it. */
+    static constexpr int32 WideColumns = RS::Thermal::Branch::TableColumns + TilesX * TileTexels / 4;
+    static_assert(TilesY * TileTexels == RS::Thermal::Branch::TableRows);
 
     /**
      * Look at the clock and at what moved since the last capture. Call it once per capture, before the objects' marks
@@ -115,16 +119,16 @@ public:
      *  @return True when its shadow stays out of a new map. */
     bool IsHiddenFromNewMap(const UPrimitiveComponent& Component) const;
 
-    /** Is there an atlas for this world: the asset is there in its format, and no other world of the process holds it? What
+    /** Is there room for this world's maps: the table is there in its format, and no other world of the process holds maps in it? What
      *  sensor_config.json goes by, before the first capture has asked.
      *  @param World  The world of the sensor that asks.
      *  @return False when shadow memory would draw the shadows of the instant. */
-    static bool HasAtlasFor(const UWorld& World);
+    static bool HasRoomFor(const UWorld& World);
 
     /** The number of sensors that use this history, and which sensor's view it follows (null: none). */
     TArray<TWeakObjectPtr<const USceneCaptureComponent2D>> Users;
 
-    /** Give the atlas back (its size, and the claim on it). Called when the last sensor leaves and when the world ends. */
+    /** Give the room back (the table's width, and the claim on it). Called when the last sensor leaves and when the world ends. */
     void Release();
 
 private:
@@ -140,8 +144,8 @@ private:
         bool bAnimated = false;
     };
 
-    /** Take the atlas: load it, claim it for this world, give it its full size. */
-    bool EnsureAtlas();
+    /** Take the room: load the table, claim it for this world's maps, make it as wide as they need. */
+    bool EnsureRoom();
     /** The past from the present geometry along the sun's own path, all maps at once. */
     void AssumePast(UThermalWorldSubsystem& Subsystem, const FVector& Focus,
                     const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags);
@@ -188,12 +192,12 @@ private:
     /** The frame the last single map was rendered in: one per frame. */
     uint64 RenderedFrame = MAX_uint64;
     /** 1 = usable, 0 = not asked yet, -1 = refused (said once). */
-    int32 AtlasState = 0;
+    int32 RoomState = 0;
 
-    /** The past maps' squares, the asset at AtlasPath; null while this world has not got it. */
+    /** The thermal table, which holds the past maps' squares; null while this world has no room in it. */
     UPROPERTY(Transient)
-    TObjectPtr<UTextureRenderTarget2D> Atlas;
-    /** One square, which the shadow capture renders into before it is copied to its place in the atlas. */
+    TObjectPtr<UTextureRenderTarget2D> Table;
+    /** One square, which the shadow capture renders into before it is laid into the table. */
     UPROPERTY(Transient)
     TObjectPtr<UTextureRenderTarget2D> Tile;
 };

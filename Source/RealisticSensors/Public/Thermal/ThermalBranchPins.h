@@ -227,11 +227,22 @@ public:
      * compiling (it waits for them, as UMaterialEditingLibrary::GetStatistics does), so the answer does not hang on
      * whether the compile that came before it ran to its end. A material that does not compile draws the engine's
      * default material, silently in a game.
-     * @param Material  The base material; none gives one error.
+     * @param Material  The material, or an instance (which compiles for itself when its static switches or overrides
+     *                  differ); none gives one error.
      * @return The errors; empty when it compiled.
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
-    static TArray<FString> CompileErrorsWhenCompiled(UMaterial* Material);
+    static TArray<FString> CompileErrorsWhenCompiled(UMaterialInterface* Material);
+
+    /**
+     * How many textures the graph of a material or an instance binds, as last translated. The engine's own (scene textures,
+     * reflections, the shadows of a see-through surface) come on top in some passes, so it ranks materials; what is past
+     * the 64 a shader takes, the compiler says (CompileErrorsWhenCompiled).
+     * @param Material  The material or the instance.
+     * @return The count; 0 when it has not been translated.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
+    static int32 NumTexturesBound(UMaterialInterface* Material);
 
     /**
      * Give Instance an opacity mask clip value of its own (an override, which editor Python cannot reach: the

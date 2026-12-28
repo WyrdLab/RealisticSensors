@@ -1046,9 +1046,9 @@ brakes, exhaust) comes with its label once it drives, or with the tag `RS_Therma
 - **`MF_SensorSwitch`**, **`MF_ThermalSide`**, **`MF_ThermalScene`** at `/RealisticSensors/Materials/MaterialFunctions/`:
   the switch, the thermal side and the scene values a landscape's thermal look reads. Built by
   `Content/Python/thermal_scene_build.py`; do not edit by hand.
-- **`RT_ThermalBranchIndex`** and **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the two tables (the
-  layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load them, or finds them the wrong size, logs an Error
-  and draws no thermal picture.
+- **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the table: the values, their index and, while a sensor has
+  shadow memory on, the past sun shadow maps (the layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load it, or
+  finds it the wrong size, logs an Error and draws no thermal picture.
 - **`RT_ThermalPictures`** at `/RealisticSensors/Rendering/`: the pictures of warm spots, 64 tiles of 256 x 256 (`Thermal/ThermalPictures.h`).
   Filled by the sensors; the same Error without it.
 - **`M_ThermalPass`** at `/RealisticSensors/Materials/M_ThermalPass`: the parent of the instances that hold the value

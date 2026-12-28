@@ -27,7 +27,7 @@
 //     moves.
 //   .Lifetime — the history goes with the last sensor that uses it, and with its world.
 //   .ConfigNamesIt — sensor_config.json carries shadow_memory always, true only while it is in force: on, with the sun's
-//     shadow map, and with the atlas not in another world's hands.
+//     shadow map, and with the room for its maps not in another world's hands.
 // What a picture shows of it needs a GPU: read off the testbed's street scene (Content/Scratch/ThermalStreet).
 //
 // HOW TO RUN
@@ -616,7 +616,7 @@ bool FRSThermalShadowMemoryTableTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("texel x"), Row(16, P), 768.0, 1.0e-2);
     TestEqual(TEXT("texel y"), Row(17, P), 512.0 - 102.4, 1.0e-2);
     TestEqual(TEXT("depth, cm"), Row(18, P), 60500.0 - 700.0 - 21000.0 / 1024.0, 0.05);
-    TestEqual(TEXT("its square of the atlas"), Rows.V[19 * 4 + 3], 5.0f);
+    TestEqual(TEXT("its square of the table"), Rows.V[19 * 4 + 3], 5.0f);
 
     for (const TCHAR* const Given : { TEXT("IsFixed"), TEXT("bUseThermalTexture") })
     {
@@ -648,7 +648,8 @@ bool FRSThermalShadowMemoryShaderNumbersTest::RunTest(const FString& Parameters)
     }
     const TPair<const TCHAR*, int32> Named[] = {
         { TEXT("GainTexel"), RS::Thermal::Branch::SunGainTexel }, { TEXT("PastTexel"), RS::Thermal::Branch::PastSunTexel },
-        { TEXT("Tile"), URsThermalShadowHistory::TileTexels }, { TEXT("TilesX"), URsThermalShadowHistory::TilesX } };
+        { TEXT("Tile"), URsThermalShadowHistory::TileTexels }, { TEXT("TilesX"), URsThermalShadowHistory::TilesX },
+        { TEXT("PastColumn"), RS::Thermal::Branch::TableColumns }, { TEXT("IndexTexel"), RS::Thermal::Branch::FirstIndexTexel } };
     for (const TPair<const TCHAR*, int32>& Number : Named)
     {
         const FString Want = FString::Printf(TEXT("const int %s = %d;"), Number.Key, Number.Value);
@@ -898,24 +899,25 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalShadowMemoryLifetimeTest,
 bool FRSThermalShadowMemoryLifetimeTest::RunTest(const FString& Parameters)
 {
     using namespace RsShadowMemoryTest;
-    UTextureRenderTarget2D* const Atlas = LoadObject<UTextureRenderTarget2D>(nullptr, URsThermalShadowHistory::AtlasPath);
-    if (!TestNotNull(TEXT("the atlas asset"), Atlas)) { return false; }
+    using namespace RS::Thermal::Branch;
+    UTextureRenderTarget2D* const Table = LoadObject<UTextureRenderTarget2D>(nullptr, ValuesPath);
+    if (!TestNotNull(TEXT("the table asset"), Table)) { return false; }
     {
         FStreet S(12.0f);
         S.Capture();
-        TestEqual(TEXT("the atlas in use"), Atlas->SizeX, 4096);
+        TestEqual(TEXT("the table with room for the maps"), Table->SizeX, URsThermalShadowHistory::WideColumns);
         USceneCaptureComponent2D* const Other = NewObject<USceneCaptureComponent2D>(S.Fx.HostActor);
         TestTrue(TEXT("the world's sensors share one history"), S.Subsys->JoinShadowHistory(*Other) == S.History);
         S.Subsys->LeaveShadowHistory(*S.View);
         TestTrue(TEXT("one still uses it"), S.Subsys->GetShadowHistory() == S.History);
         S.Subsys->LeaveShadowHistory(*Other);
         TestNull(TEXT("the last one gone: no history"), S.Subsys->GetShadowHistory());
-        TestEqual(TEXT("and its memory given back"), Atlas->SizeX, 4);
+        TestEqual(TEXT("and its memory given back"), Table->SizeX, TableColumns);
         S.History = S.Subsys->JoinShadowHistory(*S.View);
         S.Capture();
-        TestEqual(TEXT("in use again"), Atlas->SizeX, 4096);
+        TestEqual(TEXT("in use again"), Table->SizeX, URsThermalShadowHistory::WideColumns);
     }
-    TestEqual(TEXT("the world gone: given back"), Atlas->SizeX, 4);
+    TestEqual(TEXT("the world gone: given back"), Table->SizeX, TableColumns);
     return true;
 }
 
@@ -941,7 +943,7 @@ bool FRSThermalShadowMemoryConfigTest::RunTest(const FString& Parameters)
     {
         RsShadowMemoryTest::FStreet Other(12.0f);
         Other.Capture();
-        TestTrue(TEXT("another world has the atlas: not in force"), ConfigText().Contains(Off));
+        TestTrue(TEXT("another world has the room: not in force"), ConfigText().Contains(Off));
     }
     TestTrue(TEXT("and named again when it is free"), ConfigText().Contains(TEXT("\"shadow_memory\": true")));
     return true;

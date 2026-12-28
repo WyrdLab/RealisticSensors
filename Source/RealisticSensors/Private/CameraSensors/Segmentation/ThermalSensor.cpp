@@ -5352,8 +5352,8 @@ namespace
         return GBranchWorlds.FindOrAdd(&World);
     }
 
-    /** The sensor whose index and values the tables hold now: the tables are two assets of the plugin, so one pair
-     *  serves every sensor of the process, and each writes its own before its own capture. */
+    /** The sensor whose index and values the table holds now: the table is one asset of the plugin, so it serves every
+     *  sensor of the process, and each writes its own before its own capture. */
     TWeakObjectPtr<UThermalSensor> GBranchTableWriter;
 
     static_assert(RS::Thermal::Branch::HeatSourceSlots == UThermalWorldSubsystem::MaxHeatSourceSlots,
@@ -5366,8 +5366,6 @@ namespace
     /** The texture parameter of a heat-pattern texture: M_ThermalPass's, and MF_ThermalSide's. */
     const FName BranchTextureParameter(TEXT("ThermalDataTex"));
 
-    const TCHAR* const BranchIndexPath  = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchIndex.RT_ThermalBranchIndex");
-    const TCHAR* const BranchValuesPath = TEXT("/RealisticSensors/Rendering/RT_ThermalBranchValues.RT_ThermalBranchValues");
     const TCHAR* const PictureSheetPath = TEXT("/RealisticSensors/Rendering/RT_ThermalPictures.RT_ThermalPictures");
 
     /** The user flags a view at At takes from the world's post-process volumes, before a capture's own settings:
@@ -5454,6 +5452,11 @@ void UThermalSensor::ResetBranchRows()
     bBranchStatesValid = false;
     BranchTouchedActors.Reset();
     MarkBranchRowsDirty(TEXT("the rows were reset"));
+}
+
+void UThermalSensor::ForgetBranchTable()
+{
+    GBranchTableWriter.Reset();
 }
 
 void UThermalSensor::LeaveBranchWorld()
@@ -5592,28 +5595,21 @@ bool UThermalSensor::LoadBranchTables()
 {
     if (BranchTablesState != 0) { return BranchTablesState > 0; }
     using namespace RS::Thermal::Branch;
-    BranchIndexRT  = LoadObject<UTextureRenderTarget2D>(nullptr, BranchIndexPath);
-    BranchValuesRT = LoadObject<UTextureRenderTarget2D>(nullptr, BranchValuesPath);
+    BranchValuesRT = LoadObject<UTextureRenderTarget2D>(nullptr, ValuesPath);
     PictureSheetRT = LoadObject<UTextureRenderTarget2D>(nullptr, PictureSheetPath);
     // NOTE: the size is read back, never assumed: an unattended editor clamped a render target above 2048 silently when
-    // it was made, and a table resized at runtime read zero everywhere (the material keeps the old
-    // size), so a wrong one is refused here and the tables are never resized.
+    // it was made, so a wrong one is refused here. Only shadow memory resizes the table, and only its past maps' part,
+    // which the thermal side reads by texel (URsThermalShadowHistory::EnsureRoom).
     FString Why;
-    if (!BranchIndexRT || !BranchValuesRT || !PictureSheetRT)
+    if (!BranchValuesRT || !PictureSheetRT)
     {
         Why = TEXT("a table asset is missing (run Content/Python/thermal_scene_build.py)");
     }
-    else if (BranchIndexRT->SizeX != IndexColumns || BranchIndexRT->SizeY != TableRows
-             || BranchIndexRT->GetFormat() != PF_R32_FLOAT)
+    else if ((BranchValuesRT->SizeX != TableColumns && BranchValuesRT->SizeX != URsThermalShadowHistory::WideColumns)
+             || BranchValuesRT->SizeY != TableRows || BranchValuesRT->GetFormat() != PF_A32B32G32R32F)
     {
-        Why = FString::Printf(TEXT("the index is %dx%d %s, not %dx%d R32F"), BranchIndexRT->SizeX, BranchIndexRT->SizeY,
-                              GetPixelFormatString(BranchIndexRT->GetFormat()), IndexColumns, TableRows);
-    }
-    else if (BranchValuesRT->SizeX != LineTexels || BranchValuesRT->SizeY != TableRows
-             || BranchValuesRT->GetFormat() != PF_A32B32G32R32F)
-    {
-        Why = FString::Printf(TEXT("the values are %dx%d %s, not %dx%d RGBA32F"), BranchValuesRT->SizeX,
-                              BranchValuesRT->SizeY, GetPixelFormatString(BranchValuesRT->GetFormat()), LineTexels,
+        Why = FString::Printf(TEXT("the table is %dx%d %s, not %dx%d RGBA32F"), BranchValuesRT->SizeX,
+                              BranchValuesRT->SizeY, GetPixelFormatString(BranchValuesRT->GetFormat()), TableColumns,
                               TableRows);
     }
     else if (PictureSheetRT->SizeX != RS::Thermal::Pictures::SheetTexels || PictureSheetRT->SizeY != RS::Thermal::Pictures::SheetTexels
@@ -5623,8 +5619,7 @@ bool UThermalSensor::LoadBranchTables()
                               PictureSheetRT->SizeY, GetPixelFormatString(PictureSheetRT->GetFormat()), PictureSheetRT->bAutoGenerateMips ? TEXT("") : TEXT("out"),
                               RS::Thermal::Pictures::SheetTexels, RS::Thermal::Pictures::SheetTexels);
     }
-    else if (!BranchIndexRT->GameThread_GetRenderTargetResource() || !BranchValuesRT->GameThread_GetRenderTargetResource()
-             || !PictureSheetRT->GameThread_GetRenderTargetResource())
+    else if (!BranchValuesRT->GameThread_GetRenderTargetResource() || !PictureSheetRT->GameThread_GetRenderTargetResource())
     {
         Why = TEXT("a table has no render resource");
     }
@@ -7085,21 +7080,24 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     else if (!Config.bMirrorNeighbours) { Neighbours.Reset(); }
 
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
-    TArray<float> IndexTexels;
+    TArray<FLinearColor> IndexTexels;
     if (bBranchIndexUnwritten || GBranchTableWriter.Get() != this)
     {
-        IndexTexels = BranchIndexTexels;
+        IndexTexels.Reserve(BranchIndexTexels.Num());
+        for (const float Line : BranchIndexTexels) { IndexTexels.Emplace(Line, 0.0f, 0.0f, 0.0f); }
         bBranchIndexUnwritten = false;
     }
     GBranchTableWriter = this;
     FTextureRenderTargetResource* ValuesRes = BranchValuesRT->GameThread_GetRenderTargetResource();
-    FTextureRenderTargetResource* IndexRes = BranchIndexRT->GameThread_GetRenderTargetResource();
     // Queued BEFORE this capture's render (RenderCapturePass queues it later, on the same queue), so the capture reads
     // exactly this table, whatever another sensor wrote before.
     ENQUEUE_RENDER_COMMAND(RsThermalBranchTable)(
-        [ValuesRes, IndexRes, NumLines, Values = MoveTemp(Values), Heat = MoveTemp(Heat), Around = MoveTemp(Around), IndexTexels = MoveTemp(IndexTexels)]
+        [ValuesRes, NumLines, Values = MoveTemp(Values), Heat = MoveTemp(Heat), Around = MoveTemp(Around), IndexTexels = MoveTemp(IndexTexels)]
         (FRHICommandListImmediate& RHICmdList)
         {
+            // NOTE: a table just made (or made wider or narrower for shadow memory) is cleared by the first scene render after,
+            // which is the capture this write is for: it would wipe it. So that clear is done now.
+            if (ValuesRes) { ValuesRes->FlushDeferredResourceUpdate(RHICmdList); }
             if (FRHITexture* Tex = ValuesRes ? ValuesRes->GetTextureRHI() : nullptr)
             {
                 RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, 0, 0, 0, LineTexels, NumLines),
@@ -7115,12 +7113,11 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
                     RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, FirstMirrorLine, 0, 0, LineTexels, Around.Num() / LineFloats),
                         LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Around.GetData()));
                 }
-            }
-            if (FRHITexture* Tex = (IndexRes && IndexTexels.Num() == IndexColumns * TableRows) ? IndexRes->GetTextureRHI()
-                                                                                                : nullptr)
-            {
-                RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, 0, 0, 0, IndexColumns, TableRows),
-                    IndexColumns * sizeof(float), reinterpret_cast<const uint8*>(IndexTexels.GetData()));
+                if (IndexTexels.Num() == IndexColumns * TableRows)
+                {
+                    RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(FirstIndexTexel, 0, 0, 0, IndexColumns, TableRows),
+                        IndexColumns * sizeof(FLinearColor), reinterpret_cast<const uint8*>(IndexTexels.GetData()));
+                }
             }
         });
 }
@@ -8050,9 +8047,9 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
         ThermalObj->SetNumberField(TEXT("absorption_detail_strength"), Config.AbsorptionDetailStrength);
         ThermalObj->SetNumberField(TEXT("absorption_detail_limit"), Config.AbsorptionDetailLimit);
         // ADR-0059: shadows fade with the surface's own lag. As the vertex movement above, what is IN FORCE, not the live
-        // Config field: without the sun's shadow map, or without the atlas, the shadows of the instant are drawn.
+        // Config field: without the sun's shadow map, or without room for the past ones, the shadows of the instant are drawn.
         ThermalObj->SetBoolField(TEXT("shadow_memory"),
-            CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasAtlasFor(*GetWorld()));
+            CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasRoomFor(*GetWorld()));
         // ADR-0060: smooth surfaces mirror, at the strength ResolveShine uses. Written always, 0 = off.
         ThermalObj->SetNumberField(TEXT("shine_strength"),
             FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f);
