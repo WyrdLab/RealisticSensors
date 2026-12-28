@@ -608,9 +608,10 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   scene tool measures on the meshes of the map, by their area, with their own texture coordinates, normals, vertex colours and places; of a masked
   material over what its cut-out leaves. One mesh, or a view, can be darker or paler than that mean, and then runs warmer or
   colder as a whole, by the limit at most. Run the tool again after a large change of a scene.
-- **What the tool takes for granted.** An instance's random number and custom data, the side a surface is looked at from, the camera's
-  distance and the place on the screen are not known when it measures. It measures the mean at their ends too: where it moves by no more than 0.05
-  it is used, and `colour_assumed` says what was taken and how far the mean moves.
+- **What the tool takes for granted.** An instance's random number and custom data, an object's custom primitive data (0 to 1), the side a surface is
+  looked at from, the camera's distance and the place on the screen are not known when it measures. It measures the mean at their ends too: where it moves by no more than 0.05
+  it is used, and `colour_assumed` says what was taken and how far the mean moves. A paint that the game gives each car as such a number is no colour of
+  the material: it is not measured. Decals are left out.
 - **A colour that cannot be measured** (the mean moves by more than that; or it reads a landscape's layers, a runtime virtual
   texture, the scene's depth) gives
   no detail: the surface reads its one temperature. The scene tool names each such material with the reason

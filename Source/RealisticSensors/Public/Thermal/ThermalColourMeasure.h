@@ -20,9 +20,9 @@ namespace RS::Thermal::Colour
     /** What a colour's graph reads of the surface, by how well the measuring can show it. */
     enum class EColourRead : uint8
     {
-        /** The made points carry it: place, normal, tangent, vertex colour. */
+        /** The made points carry it: place, normal, tangent, vertex colour; and that no decal lies on them. */
         Point,
-        /** One value for a whole component: where the object is, its bounds, its own data. */
+        /** One value for a whole object: where it is, its bounds, its own space; its custom data, drawn at both ends as well. */
         Object,
         /** Not known here, but it has two ends to draw at: a view's side and distance, an instance's number and data. */
         Assumed,

@@ -16,7 +16,7 @@
 //   .MeanOfTheVisible — a masked material's mean colour counts only the texels its cut-out leaves, at its own clip value.
 //   .ColourThatDepends — what a colour or a cut-out reads of the surface it is on, by how the measuring can show it: a made
 //     point carries it, or a whole component does, or it is drawn at both ends, or it is refused; through functions, layers,
-//     static switches, vertex interpolators and derivatives. One that reads the surface has no mean without a surface, and an
+//     static switches, vertex interpolators, derivatives and material attributes, of which only the colour's own counts. One that reads the surface has no mean without a surface, and an
 //     editor that cannot measure says so of itself, not of the material.
 //   .SpreadByArea — points are spread over pieces of surface by their area, the same way each time.
 //   .InlineMultiplier — two inline slot overrides that differ only in AbsorptionDetail share one level and draw each with
@@ -43,7 +43,10 @@
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionGetMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionVertexColor.h"
@@ -508,7 +511,8 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         { TEXT("ScreenPosition"), EColourRead::Screen },
         { TEXT("RuntimeVirtualTextureSample"), EColourRead::Refused }, { TEXT("RuntimeVirtualTextureSampleParameter"), EColourRead::Refused },
         { TEXT("SceneTexture"), EColourRead::Refused }, { TEXT("MeshPaintTextureObject"), EColourRead::Refused },
-        { TEXT("MeshPaintTextureCoordinateIndex"), EColourRead::Refused }, { TEXT("LocalPosition"), EColourRead::Refused } })
+        { TEXT("MeshPaintTextureCoordinateIndex"), EColourRead::Refused }, { TEXT("LocalPosition"), EColourRead::Object },
+        { TEXT("DBufferTexture"), EColourRead::Point } })
     {
         UMaterial* Mat = New();
         UMaterialExpression* E = Add(Mat, Name);
@@ -517,15 +521,16 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         const FColourReads Got = ReadsOf(*Mat);
         TestTrue(FString::Printf(TEXT("%s: of its kind, and nothing else"), Name), Got.Kinds.Num() == 1 && Got.Names(Kind) == Name);
     }
-    // The place in the world is a point's own in a pixel shader only: the baking has another in its vertex shader, and one
-    // point has no slope.
+    // The place in the world is a point's own in a pixel shader only: the baking has another in its vertex shader. A made
+    // point has a slope, so a derivative of the place is its own as well.
     for (const TCHAR* Through : { TEXT("VertexInterpolator"), TEXT("DDX") })
     {
+        const bool bRefused = FCString::Strcmp(Through, TEXT("DDX")) != 0;
         UMaterial* Mat = New();
         UMaterialExpression* E = Add(Mat, Through);
         E->GetInput(0)->Connect(0, Add(Mat, TEXT("WorldPosition")));
         Wire(Mat, E);
-        TestTrue(FString::Printf(TEXT("the world position through %s: refused"), Through), Reads(Mat, EColourRead::Refused));
+        TestEqual(FString::Printf(TEXT("the world position through %s: refused"), Through), Reads(Mat, EColourRead::Refused), bRefused);
         E->GetInput(0)->Connect(0, Add(Mat, TEXT("VertexNormalWS")));
         TestTrue(FString::Printf(TEXT("the normal through %s: not"), Through), Reads(Mat, EColourRead::Point) && !Reads(Mat, EColourRead::Refused));
     }
@@ -577,6 +582,34 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         Switch->DefaultValue = true;
         Mat->UpdateCachedExpressionData();
         TestTrue(TEXT("on: it does"), Reads(Mat, EColourRead::Point));
+    }
+    // The same of a switch with a fixed tick.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionStaticSwitch* Switch = CastChecked<UMaterialExpressionStaticSwitch>(Add(Mat, TEXT("StaticSwitch")));
+        Switch->A.Connect(0, Add(Mat, TEXT("WorldPosition")));
+        Switch->B.Connect(0, Add(Mat, TEXT("Constant3Vector")));
+        Wire(Mat, Switch);
+        Switch->DefaultValue = false;
+        TestTrue(TEXT("a fixed switch that is off"), ReadsNothing(Mat));
+        Switch->DefaultValue = true;
+        TestTrue(TEXT("on"), Reads(Mat, EColourRead::Point));
+    }
+    // Of material attributes the colour's own, not what lies beside it.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionSetMaterialAttributes* Set = CastChecked<UMaterialExpressionSetMaterialAttributes>(Add(Mat, TEXT("SetMaterialAttributes")));
+        UMaterialExpression* Get = Add(Mat, TEXT("GetMaterialAttributes"));
+        CastChecked<UMaterialExpressionGetMaterialAttributes>(Get)->MaterialAttributes.Connect(0, Set);
+        const int32 Output = CastChecked<UMaterialExpressionGetMaterialAttributes>(Get)->CreateOrGetOutputAttribute(MP_BaseColor);
+        UMaterialExpression* Pass = Add(Mat, TEXT("Reroute"));
+        Pass->GetInput(0)->Connect(Output, Get);
+        Wire(Mat, Pass);
+        Set->ConnectInputAttribute(MP_BaseColor, Add(Mat, TEXT("Constant3Vector")));
+        Set->ConnectInputAttribute(MP_Normal, Add(Mat, TEXT("WorldPosition")));
+        TestTrue(TEXT("a normal by the place beside a plain colour"), ReadsNothing(Mat));
+        Set->ConnectInputAttribute(MP_BaseColor, Add(Mat, TEXT("WorldPosition")));
+        TestTrue(TEXT("a colour by the place"), Reads(Mat, EColourRead::Point));
     }
     // Of a called function, what feeds the output in use, and the inputs that reads.
     {

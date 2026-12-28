@@ -15,16 +15,19 @@
 #include "MaterialBakingStructures.h"
 #include "MaterialShared.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialAttributeDefinitionMap.h"
 #include "Materials/MaterialExpressionAdd.h"
+#include "Materials/MaterialExpressionBlendMaterialAttributes.h"
+#include "Materials/MaterialExpressionBreakMaterialAttributes.h"
 #include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "Materials/MaterialExpressionCameraVectorWS.h"
 #include "Materials/MaterialExpressionComposite.h"
 #include "Materials/MaterialExpressionCustom.h"
-#include "Materials/MaterialExpressionDDX.h"
-#include "Materials/MaterialExpressionDDY.h"
 #include "Materials/MaterialExpressionFresnel.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionGetMaterialAttributes.h"
+#include "Materials/MaterialExpressionLocalPosition.h"
 #include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialAttributeLayers.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
@@ -36,6 +39,9 @@
 #include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionReflectionVectorWS.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
+#include "Materials/MaterialExpressionStaticBool.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSample.h"
@@ -103,17 +109,9 @@ namespace RS::Thermal::Colour
 
     namespace
     {
-        /** How an expression is reached: what the engine's baking then gives it. */
-        enum class EVia : uint8
-        {
-            Pixel = 0,
-            /** In the vertex shader (a vertex interpolator, a customized texture coordinate), where the baking puts the
-             *  picture's place for the mesh's. */
-            Vertex = 1,
-            /** Under a screen derivative: a made point has one place in all its pixels, so a derivative of it is 0. */
-            Derivative = 2
-        };
-        ENUM_CLASS_FLAGS(EVia);
+        /** Where an expression is worked out: in the vertex shader (a vertex interpolator, a customized texture coordinate)
+         *  the baking puts the picture's place for the mesh's. */
+        enum class EVia : uint8 { Pixel, Vertex };
 
         FString ShortName(const UMaterialExpression& Expression)
         {
@@ -122,10 +120,35 @@ namespace RS::Thermal::Colour
             return Name;
         }
 
+        /** The engine's decal buffer, by the name its expression has. */
+        const TCHAR* const NoDecal = TEXT("DBufferTexture");
+        /** A turn between the world and the camera, by the name it is noted under. */
+        const TCHAR* const CameraTurn = TEXT("Transform to or from the camera");
+
+        /** The place in the mesh's own space, an instance's of many, and in the component's, by the names they are noted under. */
+        const TCHAR* const PlaceInMesh = TEXT("LocalPosition");
+        const TCHAR* const PlaceInComponent = TEXT("LocalPosition in the component");
+
+        /** What stands behind the name of a parameter that takes its value from the object's custom primitive data. */
+        const TCHAR* const FromObjectData = TEXT(" from custom primitive data");
+        /** The note on such a parameter in the measure's own copy of a material, where it is drawn at both ends (FCopy). */
+        const TCHAR* const AtBothEnds = TEXT("RS measure: at both ends");
+
+        /** Whether a node turns a direction between the world and the camera, and nothing else. */
+        bool TurnsToCamera(const UMaterialExpression& Expression)
+        {
+            const UMaterialExpressionTransform* const Turn = Cast<UMaterialExpressionTransform>(&Expression);
+            if (!Turn) { return false; }
+            const int32 From = Turn->TransformSourceType, To = Turn->TransformType;
+            static_assert(int32(TRANSFORM_View) == TRANSFORMSOURCE_View && int32(TRANSFORM_Camera) == TRANSFORMSOURCE_Camera);
+            auto Camera = [](const int32 Space) { return Space == TRANSFORMSOURCE_View || Space == TRANSFORMSOURCE_Camera; };
+            return (Camera(From) && To == TRANSFORMSOURCE_World) || (From == TRANSFORMSOURCE_World && Camera(To));
+        }
+
         /** What one expression reads of the surface, itself, not through its inputs. Unset for nothing. */
         TOptional<EColourRead> ReadOf(const UMaterialExpression& Expression, const EVia Via)
         {
-            const bool bVertex = EnumHasAnyFlags(Via, EVia::Vertex);
+            const bool bVertex = Via == EVia::Vertex;
             // A parameter that takes its value from the object's custom primitive data: a tint of each object's own.
             if (const UMaterialExpressionScalarParameter* Scalar = Cast<UMaterialExpressionScalarParameter>(&Expression))
             {
@@ -144,14 +167,16 @@ namespace RS::Thermal::Colour
             {
                 const bool bFromCamera = Position->WorldPositionShaderOffset == WPT_CameraRelative
                     || Position->WorldPositionShaderOffset == WPT_CameraRelativeNoOffsets;
-                return Via != EVia::Pixel || bFromCamera ? EColourRead::Refused : EColourRead::Point;
+                return bVertex || bFromCamera ? EColourRead::Refused : EColourRead::Point;
             }
+            if (Expression.IsA<UMaterialExpressionLocalPosition>()) { return bVertex ? EColourRead::Refused : EColourRead::Object; }
             auto OfSpaces = [](const bool bLocal, const bool bOther)
             {
                 return bOther ? EColourRead::Refused : bLocal ? EColourRead::Object : EColourRead::Point;
             };
             if (const UMaterialExpressionTransform* Turn = Cast<UMaterialExpressionTransform>(&Expression))
             {
+                if (TurnsToCamera(Expression)) { return bVertex ? EColourRead::Refused : EColourRead::Assumed; }
                 const int32 From = Turn->TransformSourceType, To = Turn->TransformType;
                 auto Known = [](const int32 Space) { return Space == TRANSFORMSOURCE_Tangent || Space == TRANSFORMSOURCE_Local || Space == TRANSFORMSOURCE_World; };
                 static_assert(int32(TRANSFORM_Tangent) == TRANSFORMSOURCE_Tangent && int32(TRANSFORM_Local) == TRANSFORMSOURCE_Local
@@ -175,6 +200,9 @@ namespace RS::Thermal::Colour
                 { TEXT("Bounds"), EColourRead::Object }, { TEXT("PreSkinnedLocalBounds"), EColourRead::Object },
                 // how far it has faded out: 1, for what is drawn at all
                 { TEXT("PerInstanceFadeAmount"), EColourRead::Point }, { TEXT("DistanceCullFade"), EColourRead::Point },
+                // the decals that lie on it: none, as for a material that does not ask and has them laid over it all the same.
+                // The baking's surface takes no decal, and the engine's lookup then answers "none" (MaterialTemplate.ush).
+                { NoDecal, EColourRead::Point },
                 // which one of many it is, and how it is looked at
                 { TEXT("PerInstanceRandom"), EColourRead::Assumed }, { TEXT("PerInstanceCustomData"), EColourRead::Assumed },
                 { TEXT("PerInstanceCustomData3Vector"), EColourRead::Assumed }, { TEXT("Fresnel"), EColourRead::Assumed },
@@ -182,9 +210,9 @@ namespace RS::Thermal::Colour
                 { TEXT("CameraPositionWS"), EColourRead::Assumed }, { TEXT("PixelDepth"), EColourRead::Assumed },
                 { TEXT("ScreenPosition"), EColourRead::Screen } };
             static const TSet<FString> Refused = {
-                TEXT("LocalPosition"), TEXT("PreSkinnedPosition"), TEXT("DynamicParameter"), TEXT("MaterialCache"), TEXT("SpeedTree"),
+                TEXT("PreSkinnedPosition"), TEXT("DynamicParameter"), TEXT("MaterialCache"), TEXT("SpeedTree"),
                 TEXT("LightVector"), TEXT("DepthFade"), TEXT("SceneTexture"), TEXT("UserSceneTexture"), TEXT("SceneColor"),
-                TEXT("SceneDepth"), TEXT("SceneDepthWithoutWater"), TEXT("DBufferTexture"), TEXT("DistanceToNearestSurface"),
+                TEXT("SceneDepth"), TEXT("SceneDepthWithoutWater"), TEXT("DistanceToNearestSurface"),
                 TEXT("DistanceFieldGradient"), TEXT("DistanceFieldApproxAO"), TEXT("PrecomputedAOMask"), TEXT("LightmapUVs") };
             // Whole families: a landscape's layers, a runtime virtual texture (what lies there in the world), the mesh's own
             // painted texture, a particle's values.
@@ -208,13 +236,15 @@ namespace RS::Thermal::Colour
         {
             FColourReads Reads;
 
-            /** Walk everything upstream of an input into this. Of a called function only what feeds the output in use counts,
+            /** Walk everything upstream of an input into this. Of material attributes only the one asked for is followed: a
+             *  car's glass bends what lies behind it by the camera, and its colour does not. Of a called function only what feeds the output in use counts,
              *  and only the inputs of the call that it reads (the body of an imported glTF material makes the normal beside
              *  the colour, and takes the camera's direction for it); of a static switch, the side in use; of a layer stack,
              *  every layer and blend the material (or instance) has.
              *  @param Material  Whose graph it is, the instance when one is asked about: it can have layers of its own.
-             *  @param Start     The input. */
-            void Walk(const UMaterialInterface& Material, const FExpressionInput& Start)
+             *  @param Start     The input.
+             *  @param Wanted    Of an input that carries material attributes, the one to follow. */
+            void Walk(const UMaterialInterface& Material, const FExpressionInput& Start, const FGuid& Wanted)
             {
                 // Inside a called function: the call it was entered by, and the place that call itself is in (-1: the material).
                 struct FCall
@@ -223,38 +253,35 @@ namespace RS::Thermal::Colour
                     int32 In = INDEX_NONE;
                     bool operator==(const FCall& Other) const = default;
                 };
-                using FAt = TTuple<UMaterialExpression*, int32 /*output*/, int32 /*into Calls*/, EVia>;
+                using FAt = TTuple<UMaterialExpression*, int32 /*output*/, int32 /*into Calls*/, EVia, FGuid /*attribute*/>;
                 TArray<FCall> Calls;
-                TArray<FAt> Open = { FAt(Start.Expression, Start.OutputIndex, INDEX_NONE, EVia::Pixel) };
+                TArray<FAt> Open = { FAt(Start.Expression, Start.OutputIndex, INDEX_NONE, EVia::Pixel, Wanted) };
                 TSet<FAt> Seen;
                 bool bInLayers = false;
                 const UMaterial* const Base = Material.GetMaterial();
                 while (Open.Num() > 0)
                 {
                     const FAt At = Open.Pop();
-                    auto [E, Output, In, Via] = At;
+                    auto [E, Output, In, Via, Attribute] = At;
                     bool bSeen = false;
                     Seen.Add(At, &bSeen);
                     if (!E || bSeen) { continue; }
-                    if (const TOptional<EColourRead> Read = ReadOf(*E, Via))
+                    if (const TOptional<EColourRead> Read = ReadOf(*E, Via); Read && E->Desc != AtBothEnds)
                     {
-                        FString Name = ShortName(*E);
+                        FString Name = TurnsToCamera(*E) ? CameraTurn : ShortName(*E);
+                        const UMaterialExpressionLocalPosition* const Local = Cast<UMaterialExpressionLocalPosition>(E);
+                        if (Local && Local->LocalOrigin == ELocalPositionOrigin::Primitive) { Name = PlaceInComponent; }
                         if (E->IsA<UMaterialExpressionScalarParameter>() || E->IsA<UMaterialExpressionVectorParameter>())
                         {
-                            Name += TEXT(" from custom primitive data");
+                            Name += FromObjectData;
                         }
-                        EColourRead& Kind = Reads.Kinds.FindOrAdd(Name, *Read);
-                        if (*Read == EColourRead::Refused) { Kind = *Read; return; }
+                        if (*Read == EColourRead::Refused && Via == EVia::Vertex) { Name += TEXT(" in the vertex shader"); }
+                        Reads.Kinds.Add(Name, *Read);
                     }
                     Reads.bVertexColour |= E->IsA<UMaterialExpressionVertexColor>();
-                    if (E->IsA<UMaterialExpressionVertexInterpolator>()) { Via |= EVia::Vertex; }
-                    const UMaterialExpressionCustom* const Custom = Cast<UMaterialExpressionCustom>(E);
-                    if (E->IsA<UMaterialExpressionDDX>() || E->IsA<UMaterialExpressionDDY>()
-                        || (Custom && (Custom->Code.Contains(TEXT("ddx")) || Custom->Code.Contains(TEXT("ddy")) || Custom->Code.Contains(TEXT("fwidth")))))
-                    {
-                        Via |= EVia::Derivative;
-                    }
+                    if (E->IsA<UMaterialExpressionVertexInterpolator>()) { Via = EVia::Vertex; }
                     WalkCustomizedUV(*Base, *E, Via, Open);
+                    if (WalkAttribute(*E, Output, In, Via, Attribute, Open)) { continue; }
 
                     if (const UMaterialExpressionMaterialFunctionCall* Call = Cast<UMaterialExpressionMaterialFunctionCall>(E))
                     {
@@ -263,7 +290,7 @@ namespace RS::Thermal::Colour
                         if (Gives)
                         {
                             const int32 Inside = Calls.AddUnique(FCall{ Call, In });
-                            Open.Add(FAt(Gives, 0, Inside, Via));
+                            Open.Add(FAt(Gives, 0, Inside, Via, Attribute));
                             continue;   // its inputs: from the function's own input nodes, below
                         }
                     }
@@ -274,33 +301,74 @@ namespace RS::Thermal::Colour
                             [E = E](const FFunctionExpressionInput& Input) { return Input.ExpressionInput == E; });
                         if (Given && Given->Input.Expression)
                         {
-                            Open.Add(FAt(Given->Input.Expression, Given->Input.OutputIndex, Entered.In, Via));
+                            Open.Add(FAt(Given->Input.Expression, Given->Input.OutputIndex, Entered.In, Via, Attribute));
                             continue;   // wired: not its own preview, which GetInput gives
                         }
                     }
-                    // Of a static switch parameter, the side the material draws. Both sides of any other switch, and of every
-                    // switch met once a layer is entered: a layer's parameters go by its place in the stack, not by name alone.
+                    // Of a static switch, the side the material draws. Both sides where that is not known, and of every switch
+                    // met once a layer is entered: a layer's parameters go by its place in the stack, not by name alone.
+                    auto SideOf = [&](const FExpressionInput& A, const FExpressionInput& B, const bool bOn)
+                    {
+                        const FExpressionInput& Side = bOn ? A : B;
+                        Open.Add(FAt(Side.Expression, Side.OutputIndex, In, Via, Attribute));
+                    };
                     bool bOn = false;
                     FGuid Unused;
                     const UMaterialExpressionStaticSwitchParameter* const Switch = Cast<UMaterialExpressionStaticSwitchParameter>(E);
                     if (Switch && !Switch->DynamicBranch && !bInLayers &&
                         Material.GetStaticSwitchParameterValue(FHashedMaterialParameterInfo(Switch->ParameterName), bOn, Unused))
                     {
-                        const FExpressionInput& Side = bOn ? Switch->A : Switch->B;
-                        Open.Add(FAt(Side.Expression, Side.OutputIndex, In, Via));
+                        SideOf(Switch->A, Switch->B, bOn);
                         continue;
                     }
+                    if (const UMaterialExpressionStaticSwitch* const Fixed = Cast<UMaterialExpressionStaticSwitch>(E); Fixed && !bInLayers)
+                    {
+                        // Its own tick, or what is wired to it, through the inputs of the functions around it.
+                        TOptional<bool> Value;
+                        const UMaterialExpression* From = Fixed->Value.Expression;
+                        if (!From) { Value = Fixed->DefaultValue; }
+                        for (int32 Call = In, Steps = 0; From && !Value && Steps < 32; ++Steps)
+                        {
+                            if (const UMaterialExpressionStaticBool* Bool = Cast<UMaterialExpressionStaticBool>(From)) { Value = Bool->Value; }
+                            else if (const UMaterialExpressionStaticBoolParameter* Named = Cast<UMaterialExpressionStaticBoolParameter>(From))
+                            {
+                                if (!Material.GetStaticSwitchParameterValue(FHashedMaterialParameterInfo(Named->ParameterName), bOn, Unused)) { break; }
+                                Value = bOn;
+                            }
+                            else if (const UMaterialExpressionFunctionInput* Pin = Cast<UMaterialExpressionFunctionInput>(From))
+                            {
+                                const FFunctionExpressionInput* const Given = !Calls.IsValidIndex(Call) ? nullptr : Calls[Call].Node->FunctionInputs.FindByPredicate(
+                                    [Pin](const FFunctionExpressionInput& Input) { return Input.ExpressionInput == Pin; });
+                                if (Given && Given->Input.Expression)
+                                {
+                                    From = Given->Input.Expression;
+                                    Call = Calls[Call].In;
+                                }
+                                else { From = Pin->Preview.Expression; }
+                            }
+                            else { break; }
+                        }
+                        if (Value)
+                        {
+                            SideOf(Fixed->A, Fixed->B, *Value);
+                            continue;
+                        }
+                    }
+                    // How sharp a texture is read (a mip level, the coordinates' derivatives) moves no mean.
+                    const UMaterialExpressionTextureSample* const Sample = Cast<UMaterialExpressionTextureSample>(E);
                     for (int32 i = 0; FExpressionInput* Input = E->GetInput(i); ++i)
                     {
-                        Open.Add(FAt(Input->Expression, Input->OutputIndex, In, Via));
+                        if (Sample && (Input == &Sample->MipValue || Input == &Sample->CoordinatesDX || Input == &Sample->CoordinatesDY
+                            || Input == &Sample->AutomaticViewMipBiasValue)) { continue; }
+                        Open.Add(FAt(Input->Expression, Input->OutputIndex, In, Via, Attribute));
                     }
                     if (const UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(E))
                     {
-                        Open.Add(FAt(Usage->Declaration, 0, In, Via));
+                        Open.Add(FAt(Usage->Declaration, 0, In, Via, Attribute));
                     }
                     else if (const UMaterialExpressionComposite* Composite = Cast<UMaterialExpressionComposite>(E))
                     {
-                        Open.Add(FAt(Composite->OutputExpressions, 0, In, Via));   // collapsed nodes: all they give out
+                        Open.Add(FAt(Composite->OutputExpressions, 0, In, Via, Attribute));   // collapsed nodes: all they give out
                     }
                     else if (const UMaterialExpressionMaterialAttributeLayers* Stack = Cast<UMaterialExpressionMaterialAttributeLayers>(E))
                     {
@@ -319,7 +387,7 @@ namespace RS::Thermal::Colour
                             if (!Body) { continue; }
                             for (UMaterialExpression* Inner : Body->GetExpressions())
                             {
-                                if (Inner && Inner->IsA<UMaterialExpressionFunctionOutput>()) { Open.Add(FAt(Inner, 0, INDEX_NONE, Via)); }
+                                if (Inner && Inner->IsA<UMaterialExpressionFunctionOutput>()) { Open.Add(FAt(Inner, 0, INDEX_NONE, Via, Attribute)); }
                             }
                         }
                     }
@@ -327,6 +395,61 @@ namespace RS::Thermal::Colour
             }
 
         private:
+            /** The attribute a pin of that name carries ("BaseColor"); not valid for none. */
+            static FGuid AttributeNamed(FString Name)
+            {
+                Name.RemoveSpacesInline();
+                for (const EMaterialProperty Property : { MP_BaseColor, MP_OpacityMask, MP_Normal, MP_Roughness, MP_Metallic, MP_Specular, MP_Opacity,
+                    MP_EmissiveColor, MP_AmbientOcclusion, MP_SubsurfaceColor })
+                {
+                    if (FMaterialAttributeDefinitionMap::GetAttributeName(Property) == Name) { return FMaterialAttributeDefinitionMap::GetID(Property); }
+                }
+                return FGuid();
+            }
+
+            /** Go on from a node that makes, changes, mixes or takes apart material attributes, along the one asked for.
+             *  @return False for any other node, and where it is not known which is asked for: all its inputs then. */
+            template <class FOpen>
+            static bool WalkAttribute(UMaterialExpression& E, const int32 Output, const int32 In, const EVia Via, const FGuid& Attribute, FOpen& Open)
+            {
+                auto Go = [&](const FExpressionInput& Input, const FGuid& Of) { Open.Emplace(Input.Expression, Input.OutputIndex, In, Via, Of); };
+                if (const UMaterialExpressionGetMaterialAttributes* Get = Cast<UMaterialExpressionGetMaterialAttributes>(&E))
+                {
+                    Go(Get->MaterialAttributes, Get->AttributeGetTypes.IsValidIndex(Output - 1) ? Get->AttributeGetTypes[Output - 1] : Attribute);
+                    return true;
+                }
+                if (const UMaterialExpressionBreakMaterialAttributes* Break = Cast<UMaterialExpressionBreakMaterialAttributes>(&E))
+                {
+                    Go(Break->MaterialAttributes, E.Outputs.IsValidIndex(Output) ? AttributeNamed(E.Outputs[Output].OutputName.ToString()) : FGuid());
+                    return true;
+                }
+                if (!Attribute.IsValid()) { return false; }
+                if (const UMaterialExpressionSetMaterialAttributes* Set = Cast<UMaterialExpressionSetMaterialAttributes>(&E))
+                {
+                    const int32 Pin = Set->AttributeSetTypes.IndexOfByKey(Attribute) + 1;   // 0: the attributes it changes
+                    if (Set->Inputs.IsValidIndex(Pin) && Pin > 0 && Set->Inputs[Pin].Expression) { Go(Set->Inputs[Pin], FGuid()); }
+                    else if (Set->Inputs.Num() > 0) { Go(Set->Inputs[0], Attribute); }
+                    return true;
+                }
+                if (const UMaterialExpressionBlendMaterialAttributes* Blend = Cast<UMaterialExpressionBlendMaterialAttributes>(&E))
+                {
+                    Go(Blend->A, Attribute);
+                    Go(Blend->B, Attribute);
+                    Go(Blend->Alpha, FGuid());
+                    return true;
+                }
+                if (E.IsA<UMaterialExpressionMakeMaterialAttributes>())
+                {
+                    for (int32 i = 0; const FExpressionInput* Input = E.GetInput(i); ++i)
+                    {
+                        if (AttributeNamed(E.GetInputName(i).ToString()) != Attribute) { continue; }
+                        Go(*Input, FGuid());
+                        return true;
+                    }
+                }
+                return false;
+            }
+
             /** A texture coordinate the material makes in its vertex shader is read by every node that names it. */
             template <class FOpen>
             static void WalkCustomizedUV(const UMaterial& Base, const UMaterialExpression& E, const EVia Via, FOpen& Open)
@@ -337,7 +460,7 @@ namespace RS::Thermal::Colour
                 {
                     if (!Sample->Coordinates.Expression) { Index = Sample->ConstCoordinate; }
                 }
-                if (Index < 0 || Index >= FMath::Min(Base.NumCustomizedUVs, 8) || EnumHasAnyFlags(Via, EVia::Vertex)) { return; }
+                if (Index < 0 || Index >= FMath::Min(Base.NumCustomizedUVs, 8) || Via == EVia::Vertex) { return; }
                 UMaterialEditorOnlyData* const Data = const_cast<UMaterial&>(Base).GetEditorOnlyData();
                 const FExpressionInput* Input = &Data->CustomizedUVs[Index];
                 if (Base.bUseMaterialAttributes)
@@ -346,19 +469,15 @@ namespace RS::Thermal::Colour
                         Cast<UMaterialExpressionMakeMaterialAttributes>(Data->MaterialAttributes.Expression);
                     Input = Make ? &Make->CustomizedUVs[Index] : nullptr;
                 }
-                if (Input && Input->Expression) { Open.Emplace(Input->Expression, Input->OutputIndex, INDEX_NONE, Via | EVia::Vertex); }
+                if (Input && Input->Expression) { Open.Emplace(Input->Expression, Input->OutputIndex, INDEX_NONE, EVia::Vertex, FGuid()); }
             }
         };
 
-        /** What feeds a material's cut-out (Opacity Mask), or null when nothing does or when the colour's own source gives it
-         *  too (attributes from anything but a Make node: walking the colour walks them whole). */
-        const FExpressionInput* CutOutOf(const UMaterial& Material)
+        /** What feeds a material's cut-out (Opacity Mask), the material's attributes when it has those. */
+        const FExpressionInput& CutOutOf(const UMaterial& Material)
         {
             UMaterialEditorOnlyData* const Data = const_cast<UMaterial&>(Material).GetEditorOnlyData();
-            if (!Material.bUseMaterialAttributes) { return Data->OpacityMask.Expression ? &Data->OpacityMask : nullptr; }
-            const UMaterialExpressionMakeMaterialAttributes* const Make =
-                Cast<UMaterialExpressionMakeMaterialAttributes>(Data->MaterialAttributes.Expression);
-            return Make && Make->OpacityMask.Expression ? &Make->OpacityMask : nullptr;
+            return Material.bUseMaterialAttributes ? static_cast<const FExpressionInput&>(Data->MaterialAttributes) : Data->OpacityMask;
         }
     }
 
@@ -368,12 +487,11 @@ namespace RS::Thermal::Colour
         const UMaterial* const Base = Material.GetMaterial();
         if (const FExpressionInput* const Own = Base ? Branch::SwitchInputOf(*Base, TEXT("OwnBaseColor")) : nullptr)
         {
-            Walk.Walk(Material, *Own);
+            Walk.Walk(Material, *Own, FGuid());
         }
-        const FExpressionInput* const CutOut = Base && Material.GetBlendMode() == BLEND_Masked ? CutOutOf(*Base) : nullptr;
-        if (CutOut && !Walk.Reads.Has(EColourRead::Refused))
+        if (Base && Material.GetBlendMode() == BLEND_Masked && !Walk.Reads.Has(EColourRead::Refused))
         {
-            Walk.Walk(Material, *CutOut);
+            Walk.Walk(Material, CutOutOf(*Base), FMaterialAttributeDefinitionMap::GetID(MP_OpacityMask));
             Walk.Reads.bOfCutOut = Walk.Reads.Has(EColourRead::Refused);
         }
         return MoveTemp(Walk.Reads);
@@ -392,6 +510,7 @@ namespace RS::Thermal::Colour
         constexpr int32 MostPlaces = 1024;                  // instances the points are spread over; of more, a fair choice
         constexpr int32 MostPlacesOfObjects = 256;          // the same where each component needs a draw of its own
         constexpr float MostMoved = 0.05f;                  // a mean that hangs on something not known by more is none
+        constexpr double StepCm = 0.2;                      // from pixel to pixel on a point: well above what a float holds of a place
         constexpr int32 Channels = 6;                       // texture coordinates the baking hands on
 
         /** One slot's triangles in one mesh, at the finest level of detail that is loaded. */
@@ -569,11 +688,15 @@ namespace RS::Thermal::Colour
         /** A point on a surface, as the material sees it there. */
         struct FPoint
         {
-            const UMeshComponent* Component = nullptr;
+            const FPlace* On = nullptr;
             FVector Place = FVector::ZeroVector;
             FVector Normal = FVector::UpVector, Tangent = FVector::ForwardVector;
             float BinormalSign = 1.0f;
             FVector2f UV[Channels];
+            /** From a pixel to the next, across and down the picture: a small real step on the surface, so that what a graph
+             *  works out from screen derivatives (a normal from the place and the coordinates) comes out as on the mesh. */
+            FVector Step[2];
+            FVector2f StepUV[Channels][2];
             FLinearColor Colour = FLinearColor::White;
         };
 
@@ -622,12 +745,24 @@ namespace RS::Thermal::Colour
                 const int32 UVs = FMath::Clamp<int32>(Vertices.GetNumTexCoords(), 0, Channels);
                 const FVector Scale = Place.ToWorld.GetScale3D();
                 const USplineMeshComponent* const Spline = Cast<USplineMeshComponent>(Place.Component);
+                // A place on the mesh as the world has it, bent along a spline first.
+                auto ToWorld = [&Place, Spline](FVector At)
+                {
+                    if (Spline)
+                    {
+                        const int32 Axis = Spline->GetForwardAxis();
+                        const FTransform Slice = Spline->CalcSliceTransform(At[Axis]);
+                        At[Axis] = 0.0;
+                        At = Slice.TransformPosition(At);
+                    }
+                    return Place.ToWorld.TransformPosition(At);
+                };
                 for (const int32 Triangle : SpreadByArea(Place.Surface->AreasAt(Scale), End - First, Random))
                 {
                     const float Root = FMath::Sqrt(Random.FRand()), Along = Random.FRand();
                     const float Share[3] = { 1.0f - Root, Root * (1.0f - Along), Root * Along };
                     FPoint& P = Out.AddDefaulted_GetRef();
-                    P.Component = Place.Component;
+                    P.On = &Place;
                     FVector At = FVector::ZeroVector, Normal = FVector::ZeroVector, Tangent = FVector::ZeroVector;
                     FVector2f UV[Channels] = {};
                     FVector4f Colour(0.0f, 0.0f, 0.0f, 0.0f);
@@ -657,19 +792,36 @@ namespace RS::Thermal::Colour
                     }
                     if (Spline)
                     {
-                        const int32 Axis = Spline->GetForwardAxis();
-                        const FTransform Slice = Spline->CalcSliceTransform(At[Axis]);
-                        At[Axis] = 0.0;
-                        At = Slice.TransformPosition(At);
+                        const FTransform Slice = Spline->CalcSliceTransform(At[Spline->GetForwardAxis()]);
                         Normal = Slice.TransformVectorNoScale(Normal);
                         Tangent = Slice.TransformVectorNoScale(Tangent);
                     }
                     // Turned, not stretched: the engine's vertex shader does no more to a normal (GetTangentToLocal, the
                     // matrix without its scale).
                     const FVector Signs = Scale.GetSignVector();
-                    P.Place = Place.ToWorld.TransformPosition(At);
+                    P.Place = ToWorld(At);
                     P.Normal = Place.ToWorld.TransformVectorNoScale(Normal * Signs).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
                     P.Tangent = Place.ToWorld.TransformVectorNoScale(Tangent * Signs).GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+                    // The steps to the next pixels, in the triangle's own plane, as seen from its lit side: across and then down
+                    // make up its normal. And how far the texture coordinates go with them.
+                    const FVector Corner = ToWorld(Surface.Corner(Triangle, 0));
+                    const FVector E1 = ToWorld(Surface.Corner(Triangle, 1)) - Corner, E2 = ToWorld(Surface.Corner(Triangle, 2)) - Corner;
+                    const FVector Plane = FVector::CrossProduct(E1, E2);
+                    const FVector Up = (FVector::DotProduct(Plane, P.Normal) < 0.0 ? -Plane : Plane).GetSafeNormal(UE_SMALL_NUMBER, P.Normal);
+                    P.Step[0] = StepCm * E1.GetSafeNormal(UE_SMALL_NUMBER, P.Tangent);
+                    P.Step[1] = FVector::CrossProduct(Up, P.Step[0]);
+                    for (int32 d = 0; d < 2; ++d)
+                    {
+                        const double Whole = FMath::Max(Plane.SizeSquared(), UE_DOUBLE_SMALL_NUMBER);
+                        const float A = static_cast<float>(FVector::DotProduct(FVector::CrossProduct(P.Step[d], E2), Plane) / Whole);
+                        const float B = static_cast<float>(FVector::DotProduct(FVector::CrossProduct(E1, P.Step[d]), Plane) / Whole);
+                        for (int32 k = 0; k < Channels; ++k)
+                        {
+                            const int32 Own = FMath::Min(k, UVs - 1);
+                            auto At0 = [&](const int32 c) { return Vertices.GetVertexUV(Surface.Corners[3 * Triangle + c], Own); };
+                            P.StepUV[k][d] = UVs > 0 ? A * (At0(1) - At0(0)) + B * (At0(2) - At0(0)) : FVector2f::ZeroVector;
+                        }
+                    }
                 }
                 First = End;
             }
@@ -678,24 +830,33 @@ namespace RS::Thermal::Colour
             return Out;
         }
 
-        /** What the baking draws on: one mesh, or one for each component where the graph reads what the object is. */
+        /** What counts as one object for the graph: nothing (it asks no such thing), a component, or each instance of one. */
+        enum class EObjects : uint8 { None, Components, Instances };
+
+        /** What the baking draws on: one mesh, or one for each object. */
         struct FMadeMeshes
         {
             TArray<TUniquePtr<FMeshDescription>> Meshes;
             TArray<TUniquePtr<FMeshData>> Settings;
         };
 
-        FMadeMeshes MadeMeshesOf(const TArray<FPoint>& Points, const bool bByObject)
+        FMadeMeshes MadeMeshesOf(const TArray<FPoint>& Points, const EObjects By)
         {
             FMadeMeshes Out;
-            TMap<const UMeshComponent*, TArray<int32>> Groups;
-            for (int32 i = 0; i < Points.Num(); ++i) { Groups.FindOrAdd(bByObject ? Points[i].Component : nullptr).Add(i); }
-            for (const TPair<const UMeshComponent*, TArray<int32>>& Group : Groups)
+            TMap<const void*, TArray<int32>> Groups;
+            for (int32 i = 0; i < Points.Num(); ++i)
             {
+                const FPlace* const On = Points[i].On;
+                Groups.FindOrAdd(By == EObjects::None ? nullptr : By == EObjects::Components ? static_cast<const void*>(On->Component) : On).Add(i);
+            }
+            for (const TPair<const void*, TArray<int32>>& Group : Groups)
+            {
+                const FPlace& On = *Points[Group.Value[0]].On;
                 FMeshDescription& Mesh = *Out.Meshes.Add_GetRef(MakeUnique<FMeshDescription>());
                 FMeshData& Data = *Out.Settings.Add_GetRef(MakeUnique<FMeshData>());
-                if (Group.Key) { Data.PrimitiveData.Emplace(Group.Key); }
-                const FMatrix ToWorld = Group.Key ? Data.PrimitiveData->LocalToWorld : FMatrix::Identity;
+                if (By != EObjects::None) { Data.PrimitiveData.Emplace(On.Component); }
+                if (By == EObjects::Instances) { Data.PrimitiveData->LocalToWorld = On.ToWorld.ToMatrixWithScale(); }
+                const FMatrix ToWorld = By != EObjects::None ? Data.PrimitiveData->LocalToWorld : FMatrix::Identity;
                 const FMatrix ToLocal = ToWorld.Inverse(), TurnBack = ToWorld.GetMatrixWithoutScale().GetTransposed();
                 FStaticMeshAttributes Attributes(Mesh);
                 Attributes.Register();
@@ -716,11 +877,13 @@ namespace RS::Thermal::Colour
                 for (const int32 i : Group.Value)
                 {
                     const FPoint& P = Points[i];
+                    // Two pixels a side with the point in the middle: a corner is one step off it each way.
+                    auto Side = [](const int32 Corner, const int32 d) { return (d == 0 ? Corner & 1 : Corner >> 1) == 0 ? -1.0f : 1.0f; };
                     FVertexID Corner[4];
-                    for (FVertexID& C : Corner)
+                    for (int32 c = 0; c < 4; ++c)
                     {
-                        C = Mesh.CreateVertex();
-                        Places[C] = FVector3f(FVector(ToLocal.TransformPosition(P.Place)));
+                        Corner[c] = Mesh.CreateVertex();
+                        Places[Corner[c]] = FVector3f(FVector(ToLocal.TransformPosition(P.Place + Side(c, 0) * P.Step[0] + Side(c, 1) * P.Step[1])));
                     }
                     // NOTE: the baking takes a normal through the inverse of the whole matrix, scale and all, and the shader back
                     // through the turn alone. What it is given makes up for that.
@@ -736,7 +899,7 @@ namespace RS::Thermal::Colour
                         Tangents[V] = Tangent;
                         Signs[V] = P.BinormalSign;
                         Colours[V] = FVector4f(P.Colour);
-                        for (int32 k = 0; k < Channels; ++k) { UVs.Set(V, k, P.UV[k]); }
+                        for (int32 k = 0; k < Channels; ++k) { UVs.Set(V, k, P.UV[k] + Side(q, 0) * P.StepUV[k][0] + Side(q, 1) * P.StepUV[k][1]); }
                         Data.CustomTextureCoordinates.Add((At + FVector2D(q & 1, q >> 1)) / GridSide);
                         Triangle.Add(V);
                         if (Triangle.Num() == 3)
@@ -810,15 +973,34 @@ namespace RS::Thermal::Colour
             return Out.Colours.Num() == Size.X * Size.Y && (!bMasked || Out.CutOut.Num() == Out.Colours.Num());
         }
 
-        const FName AngleParameter(TEXT("RsMeasureAngle")), DistanceParameter(TEXT("RsMeasureDistance")), RandomParameter(TEXT("RsMeasureRandom"));
+        /** Draw until the picture has come to rest: a virtual texture is read from the tiles that are there, coarse ones until the
+         *  finer that a draw asks for have come in. */
+        bool DrawSettled(UMaterialInterface& Material, const bool bMasked, const FMadeMeshes* Canvas, const float ClipValue, FPicture& Out)
+        {
+            if (!Draw(Material, bMasked, Canvas, Out)) { return false; }
+            const FMaterialResource* const Resource = Material.GetMaterialResource(GMaxRHIShaderPlatform);
+            const bool bTiles = Resource && Resource->GetUniformVirtualTextureExpressions().Num() > 0;
+            for (int32 i = 0; bTiles && i < 12; ++i)
+            {
+                const float Before = Out.Mean(ClipValue);
+                if (!Draw(Material, bMasked, Canvas, Out)) { return false; }
+                if (FMath::Abs(Out.Mean(ClipValue) - Before) < 0.0005f) { break; }
+            }
+            return true;
+        }
+
+        const FName AngleParameter(TEXT("RsMeasureAngle")), DistanceParameter(TEXT("RsMeasureDistance")), RandomParameter(TEXT("RsMeasureRandom")),
+            ObjectDataParameter(TEXT("RsMeasureObjectData")), ObjectDataUseParameter(TEXT("RsMeasureObjectDataUse"));
         FName DataParameter(const int32 Index, const bool bVector) { return FName(*FString::Printf(TEXT("RsMeasureData%d%s"), Index, bVector ? TEXT("V") : TEXT(""))); }
 
         /** A copy of a material in which what no drawing knows (EColourRead::Assumed) is a parameter, so that it can be drawn at
-         *  both ends. Only its own graph and the plain functions it calls are rewritten, not a function instance or a layer. */
+         *  both ends, and the place in the mesh is worked out from the place in the world: the baking gives its picture's for it. Only its own graph and the plain functions it calls are rewritten, not a function instance or a layer. */
         class FCopy
         {
         public:
             TStrongObjectPtr<UMaterial> Material;
+            /** The parameters that stand for an instance's custom data: which number, and what it is where an instance has none. */
+            TMap<FName, TPair<int32, FLinearColor>> InstanceData;
 
             explicit FCopy(const UMaterial& Original)
             {
@@ -864,10 +1046,11 @@ namespace RS::Thermal::Colour
         private:
             TMap<const UMaterialFunctionInterface*, UMaterialFunction*> Functions;   // null: used as it is
 
-            static bool IsAssumed(const UMaterialExpression* E)
+            static bool IsReplaced(const UMaterialExpression* E)
             {
                 const TOptional<EColourRead> Read = E ? ReadOf(*E, EVia::Pixel) : TOptional<EColourRead>();
-                return Read && *Read == EColourRead::Assumed;
+                return Read && (*Read == EColourRead::Assumed || (*Read == EColourRead::Object && (E->IsA<UMaterialExpressionLocalPosition>()
+                    || E->IsA<UMaterialExpressionScalarParameter>() || E->IsA<UMaterialExpressionVectorParameter>())));
             }
 
             /** A called function rewritten, or null when nothing in it has to be. */
@@ -881,7 +1064,7 @@ namespace RS::Thermal::Colour
                 for (UMaterialExpression* E : Original->GetExpressions())
                 {
                     const UMaterialExpressionMaterialFunctionCall* const Call = Cast<UMaterialExpressionMaterialFunctionCall>(E);
-                    bRewrite |= IsAssumed(E) || (Call && FunctionFor(Call->MaterialFunction));
+                    bRewrite |= IsReplaced(E) || (Call && FunctionFor(Call->MaterialFunction));
                 }
                 if (!bRewrite) { return nullptr; }
                 UMaterialFunction* const Copy = DuplicateObject<UMaterialFunction>(Original, GetTransientPackage());
@@ -947,13 +1130,35 @@ namespace RS::Thermal::Colour
                         if (UMaterialFunction* const Function = FunctionFor(Call->MaterialFunction)) { Call->SetMaterialFunction(Function); }
                         continue;
                     }
-                    if (!IsAssumed(E)) { continue; }
+                    if (!IsReplaced(E)) { continue; }
                     UMaterialExpression* Instead = nullptr;
-                    if (E->IsA<UMaterialExpressionPerInstanceRandom>()) { Instead = Number(RandomParameter, 0.0f); }
+                    if (E->IsA<UMaterialExpressionLocalPosition>())
+                    {
+                        UMaterialExpressionTransformPosition* const ToMesh = Add((UMaterialExpressionTransformPosition*)nullptr);
+                        ToMesh->Input.Connect(0, Add((UMaterialExpressionWorldPosition*)nullptr));
+                        ToMesh->TransformSourceType = TRANSFORMPOSSOURCE_World;
+                        ToMesh->TransformType = TRANSFORMPOSSOURCE_Local;
+                        Instead = ToMesh;
+                    }
+                    else if (E->IsA<UMaterialExpressionScalarParameter>() || E->IsA<UMaterialExpressionVectorParameter>())
+                    {
+                        // The object's own number as the map has it, or an end in its place.
+                        E->Desc = AtBothEnds;
+                        FExpressionInput Own;
+                        Own.Expression = E;   // no mask: all four numbers of a vector
+                        Instead = Code(TEXT("return Use > 0.5 ? End : Own;"), E->IsA<UMaterialExpressionVectorParameter>() ? CMOT_Float4 : CMOT_Float1,
+                            { { TEXT("Own"), Own }, { TEXT("End"), From(Number(ObjectDataParameter, 0.0f)) }, { TEXT("Use"), From(Number(ObjectDataUseParameter, 0.0f)) } });
+                    }
+                    else if (E->IsA<UMaterialExpressionPerInstanceRandom>()) { Instead = Number(RandomParameter, 0.0f); }
                     else if (E->IsA<UMaterialExpressionPixelDepth>()) { Instead = Number(DistanceParameter, 1000.0f); }
                     else if (const UMaterialExpressionPerInstanceCustomData* One = Cast<UMaterialExpressionPerInstanceCustomData>(E))
                     {
-                        if (!One->DefaultValue.Expression) { Instead = Number(DataParameter(One->DataIndex, false), One->ConstDefaultValue); }
+                        if (!One->DefaultValue.Expression)
+                        {
+                            const FName Name = DataParameter(One->DataIndex, false);
+                            Instead = Number(Name, One->ConstDefaultValue);
+                            InstanceData.Add(Name, { One->DataIndex, FLinearColor(One->ConstDefaultValue, 0.0f, 0.0f) });
+                        }
                     }
                     else if (const UMaterialExpressionPerInstanceCustomData3Vector* Three = Cast<UMaterialExpressionPerInstanceCustomData3Vector>(E))
                     {
@@ -963,6 +1168,7 @@ namespace RS::Thermal::Colour
                             V->ParameterName = DataParameter(Three->DataIndex, true);
                             V->DefaultValue = Three->ConstDefaultValue;
                             V->UpdateParameterGuid(true, false);
+                            InstanceData.Add(V->ParameterName, { static_cast<int32>(Three->DataIndex), Three->ConstDefaultValue });
                             Instead = V;
                         }
                     }
@@ -1000,6 +1206,16 @@ namespace RS::Thermal::Colour
                               { TEXT("Exponent"), Constant(Fresnel->ExponentIn, Fresnel->Exponent) },
                               { TEXT("Base"), Constant(Fresnel->BaseReflectFractionIn, Fresnel->BaseReflectFraction) } });
                     }
+                    else if (const UMaterialExpressionTransform* Turn = Cast<UMaterialExpressionTransform>(E))
+                    {
+                        // The camera's own axes, right, up and forward, of one that looks straight at the point.
+                        NeedView();
+                        const bool bToWorld = Turn->TransformType == TRANSFORM_World;
+                        Instead = Code(bToWorld
+                            ? TEXT("float3 F = -V, R = normalize(cross(abs(F.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0), F)), U = cross(F, R);\nreturn D.x * R + D.y * U + D.z * F;")
+                            : TEXT("float3 F = -V, R = normalize(cross(abs(F.z) < 0.99 ? float3(0, 0, 1) : float3(1, 0, 0), F)), U = cross(F, R);\nreturn float3(dot(D, R), dot(D, U), dot(D, F));"),
+                            CMOT_Float3, { { TEXT("D"), Turn->Input }, { TEXT("V"), From(ToCamera) } });
+                    }
                     if (!Instead) { continue; }
                     // Every wire from it, its channel mask kept.
                     auto Move = [E, Instead](FExpressionInput& Input)
@@ -1008,6 +1224,7 @@ namespace RS::Thermal::Colour
                     };
                     for (UMaterialExpression* Reader : TArray<UMaterialExpression*>(Collection.Expressions))
                     {
+                        if (Reader == Instead) { continue; }   // it may read the one it stands for
                         for (int32 i = 0; FExpressionInput* Input = Reader->GetInput(i); ++i) { Move(*Input); }
                     }
                     for (FExpressionInput* Pin : Pins) { Move(*Pin); }
@@ -1040,7 +1257,7 @@ namespace RS::Thermal::Colour
             TFunction<void(UMaterialInstanceDynamic&, int32)> Set;
         };
 
-        TArray<FUnknown> UnknownsOf(const FColourReads& Reads, const FPlaces& Places)
+        TArray<FUnknown> UnknownsOf(const FColourReads& Reads, const FPlaces& Places, const FCopy& Copy)
         {
             TArray<FUnknown> Out;
             auto One = [&Out](const TCHAR* Called, TArray<FString>&& Of, const FName Parameter, const float Taken, const float A, const float B)
@@ -1058,19 +1275,38 @@ namespace RS::Thermal::Colour
             {
                 One(TEXT("an instance's random number, 0 to 1"), MoveTemp(R), RandomParameter, 0.0f, 0.37f, 1.0f);
             }
-            if (TArray<FString> R = Reads1({ TEXT("PerInstanceCustomData"), TEXT("PerInstanceCustomData3Vector") }); R.Num() > 0 && Places.InstanceData.Num() > 0)
+            // NOTE: from 0 to 1 whatever the map's instances have, and further where they do: a crowd's or a traffic's numbers are
+            // given while the game runs (a car's paint), and the map's own copies of it have none.
+            if (TArray<FString> R = Reads1({ TEXT("PerInstanceCustomData"), TEXT("PerInstanceCustomData3Vector") }); R.Num() > 0 && Places.bInstances)
             {
-                Out.Add({ TEXT("the instances' custom data, least to most"), MoveTemp(R), [Data = Places.InstanceData](UMaterialInstanceDynamic& M, const int32 Place)
+                Out.Add({ TEXT("the instances' custom data, 0 to 1 at least"), MoveTemp(R), [Data = Places.InstanceData, Of = Copy.InstanceData](UMaterialInstanceDynamic& M, const int32 Place)
                 {
-                    auto At = [&Data, Place](const int32 i) { return Data.IsValidIndex(i) ? Data[i][Place == 0 ? 1 : Place == 1 ? 0 : 2] : 0.0f; };
-                    for (int32 i = 0; i < Data.Num(); ++i)
+                    for (const TPair<FName, TPair<int32, FLinearColor>>& Parameter : Of)
                     {
-                        M.SetScalarParameterValue(DataParameter(i, false), At(i));
-                        M.SetVectorParameterValue(DataParameter(i, true), FLinearColor(At(i), At(i + 1), At(i + 2)));
+                        FLinearColor Value;
+                        for (int32 c = 0; c < 4; ++c)
+                        {
+                            const int32 i = Parameter.Value.Key + c;
+                            const bool bHas = Data.IsValidIndex(i);
+                            Value.Component(c) = Place == 0 ? (bHas ? Data[i].Y : Parameter.Value.Value.Component(c))
+                                : Place == 1 ? FMath::Min(bHas ? Data[i].X : 0.0f, 0.0f) : FMath::Max(bHas ? Data[i].Z : 1.0f, 1.0f);
+                        }
+                        if (Parameter.Key.ToString().EndsWith(TEXT("V"))) { M.SetVectorParameterValue(Parameter.Key, Value); }
+                        else { M.SetScalarParameterValue(Parameter.Key, Value.R); }
                     }
                 } });
             }
-            if (TArray<FString> R = Reads1({ TEXT("Fresnel"), TEXT("CameraVectorWS"), TEXT("ReflectionVectorWS"), TEXT("CameraPositionWS") }); R.Num() > 0)
+            if (Reads1({ FString(TEXT("ScalarParameter")) + FromObjectData, FString(TEXT("VectorParameter")) + FromObjectData }).Num() > 0)
+            {
+                // Taken as each object has it. The parameter stays in the copy's graph; the note on it says that it is dealt with (FWalk).
+                Out.Add({ TEXT("the object's custom data, 0 to 1"), { FString(TEXT("ScalarParameter")) + FromObjectData, FString(TEXT("VectorParameter")) + FromObjectData },
+                    [](UMaterialInstanceDynamic& M, const int32 Place)
+                    {
+                        M.SetScalarParameterValue(ObjectDataUseParameter, Place == 0 ? 0.0f : 1.0f);
+                        M.SetScalarParameterValue(ObjectDataParameter, Place == 2 ? 1.0f : 0.0f);
+                    } });
+            }
+            if (TArray<FString> R = Reads1({ TEXT("Fresnel"), TEXT("CameraVectorWS"), TEXT("ReflectionVectorWS"), TEXT("CameraPositionWS"), CameraTurn }); R.Num() > 0)
             {
                 One(TEXT("the side it is looked at from, face on to 60 degrees"), MoveTemp(R), AngleParameter, 0.0f, 40.0f, 60.0f);
             }
@@ -1141,46 +1377,62 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     FPicture Picture;
     if (!bOnSurfaces)
     {
-        if (!Draw(*Material, bMasked, nullptr, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+        if (!DrawSettled(*Material, bMasked, nullptr, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
         OutMean = Picture.Mean(ClipValue);
         if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of one texture tile")); }
         if (Reads.bVertexColour) { OutAssumed = TEXT("the vertex colour, taken as white: it was given no surface"); }
         return ERsColourMeasure::Measured;
     }
 
-    const bool bByObject = Reads.Has(EColourRead::Object);
-    const TArray<FPoint> Points = PointsOn(Places, bByObject ? MostPlacesOfObjects : MostPlaces);
-    if (Points.Num() != NumPoints) { return Say(ERsColourMeasure::NotMeasurable, TEXT("the surfaces it is on have no area")); }
-    const FMadeMeshes Canvas = MadeMeshesOf(Points, bByObject);
-    const TArray<FUnknown> Unknowns = UnknownsOf(Reads, Places);
-    if (Unknowns.Num() == 0)
+    // NOTE: a graph that asks for an instance's own space gets each as an object by itself, one that asks what the object is gets
+    // the component, as the pixel shader does: not both at once where one component has many.
+    const bool bInMesh = Reads.Kinds.Contains(PlaceInMesh), bPlaceInside = bInMesh || Reads.Kinds.Contains(PlaceInComponent);
+    int32 OfObjects = 0;
+    for (const TPair<FString, EColourRead>& Read : Reads.Kinds) { OfObjects += Read.Value == EColourRead::Object ? 1 : 0; }
+    if (bInMesh && OfObjects > 1 && Places.bInstances)
     {
-        if (!Draw(*Material, bMasked, &Canvas, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+        return Say(ERsColourMeasure::NotMeasurable, FString::Printf(TEXT("its colour reads an instance's own space and its component's (%s)"),
+            *Reads.Names(EColourRead::Object)));
+    }
+    const EObjects By = bInMesh ? EObjects::Instances : OfObjects > 0 ? EObjects::Components : EObjects::None;
+    const TArray<FPoint> Points = PointsOn(Places, By != EObjects::None ? MostPlacesOfObjects : MostPlaces);
+    if (Points.Num() != NumPoints) { return Say(ERsColourMeasure::NotMeasurable, TEXT("the surfaces it is on have no area")); }
+    const FMadeMeshes Canvas = MadeMeshesOf(Points, By);
+    const bool bCopy = bPlaceInside || Reads.Has(EColourRead::Assumed) || Reads.Names(EColourRead::Object).Contains(FromObjectData);
+    if (!bCopy)
+    {
+        if (!DrawSettled(*Material, bMasked, &Canvas, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
         OutMean = Picture.Mean(ClipValue);
         if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of its surfaces")); }
     }
     // What is not known, at the place it is taken at and then each by itself at two more: how far the mean moves.
     float Moved = 0.0f;
     TArray<FString> Said;
-    if (Unknowns.Num() > 0)
+    if (Reads.Kinds.Contains(NoDecal)) { Said.Add(TEXT("no decal lies on it")); }
+    if (bCopy)
     {
-        UMaterialInstanceDynamic* const Copy = CopyOf(*Base).InstanceOf(*Material);
+        const FCopy& Rewritten = CopyOf(*Base);
+        const TArray<FUnknown> Unknowns = UnknownsOf(Reads, Places, Rewritten);
+        UMaterialInstanceDynamic* const Copy = Rewritten.InstanceOf(*Material);
         const TStrongObjectPtr<UMaterialInstanceDynamic> Held(Copy);
         if (!Copy || !Copy->GetMaterialResource(GMaxRHIShaderPlatform)) { return Say(ERsColourMeasure::Failed, TEXT("no copy of it could be made")); }
         const FColourReads Left = ReadsOf(*Copy);
+        TArray<FString> Gone;
+        if (bPlaceInside) { Gone = { PlaceInMesh, PlaceInComponent }; }
         for (const FUnknown& Unknown : Unknowns)
         {
-            for (const FString& Name : Unknown.Reads)
-            {
-                if (Left.Kinds.Contains(Name))
-                {
-                    return Say(ERsColourMeasure::NotMeasurable, FString::Printf(
-                        TEXT("its colour reads %s where it cannot be drawn at both ends (a function instance, a layer, a computed default)"), *Name));
-                }
-            }
+            Gone.Append(Unknown.Reads);
             Unknown.Set(*Copy, 0);
         }
-        if (!Draw(*Copy, bMasked, &Canvas, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+        for (const FString& Name : Gone)
+        {
+            if (Left.Kinds.Contains(Name))
+            {
+                return Say(ERsColourMeasure::NotMeasurable, FString::Printf(
+                    TEXT("its colour reads %s where it cannot be replaced (a function instance, a layer, a computed default)"), *Name));
+            }
+        }
+        if (!DrawSettled(*Copy, bMasked, &Canvas, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
         const float Taken = Picture.Mean(ClipValue);
         for (const FUnknown& Unknown : Unknowns)
         {
@@ -1189,7 +1441,7 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
             {
                 FPicture Other;
                 Unknown.Set(*Copy, Place);
-                if (!Draw(*Copy, bMasked, &Canvas, Other)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+                if (!DrawSettled(*Copy, bMasked, &Canvas, ClipValue, Other)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
                 const float Mean = Other.Mean(ClipValue);
                 Least = FMath::Min(Least, Mean);
                 Most = FMath::Max(Most, Mean);

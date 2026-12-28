@@ -400,8 +400,8 @@ public:
      * their instances, skeletal ones in their reference pose, at their real size and turn), each with its own texture
      * coordinates, normal, tangent, vertex colour and place; of a masked material, over the points its cut-out leaves (at
      * its own clip value). What such a drawing cannot know is drawn at its two ends and between them (the side a camera
-     * looks from: face on to 60 degrees; its distance: 1 to 100 m; an instance's random number: 0 to 1; its custom data: the
-     * least to the most the instances have; the place on the screen: the halves of the picture against each other), and a
+     * looks from: face on to 60 degrees; its distance: 1 to 100 m; an instance's random number: 0 to 1; its custom data and an
+     * object's custom primitive data: 0 to 1, or as far as the instances' go; the place on the screen: the halves of the picture against each other), and a
      * mean that moves by more than 0.05 over them is NOT measurable. Nor is a colour or a cut-out that reads what no drawing
      * of ours has (a landscape layer, a virtual texture, the scene's own pictures). With no surface given: over one tile of
      * the texture coordinates on a flat square, where nothing of the surface can be read at all.
