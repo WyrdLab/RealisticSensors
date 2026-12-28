@@ -5,7 +5,7 @@
 //                            held keep-alive discards nothing over many frames; every held cvar is back
 //                            at stop. Each half has a control proving the engine WOULD create / discard.
 //                            Fails on any engine other than the re-verified Major.Minor.Patch list
-//                            (5.8.2, 5.8.3, 5.8.4) until the semantics are re-read on that engine.
+//                            (5.9.0) until the semantics are re-read on that engine.
 //   IncrementalMatchesOracle the resident set after a capture is the ORACLE's (flush, then a force-sync
 //                            build at that pose with the engine's own bands) — for every pose, whatever
 //                            order the poses are visited in.
@@ -90,6 +90,7 @@
 #include "Core/SensorMetadata.h"
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -172,6 +173,13 @@ namespace
             V.EndCullDistance.Default = 2000;       V.EndCullDistanceQuality.Default = 2000;
 
             const int32 Verts = Quads + 1;
+            // A flat heightmap: registering a component makes the engine hash its heightmap's source.
+            TArray64<uint8> Flat;
+            Flat.SetNumZeroed(int64(Verts) * Verts * 4);
+            for (int64 i = 0; i < Flat.Num(); i += 4) { Flat[i + 2] = 128; }   // BGRA: R is the height's high byte
+            UTexture2D* Heightmap = NewObject<UTexture2D>(Landscape, NAME_None, RF_Transient);
+            Heightmap->Source.Init(Verts, Verts, 1, 1, TSF_BGRA8, Flat.GetData());
+
             for (int32 X = 0; X < N; ++X)
             {
                 for (int32 Y = 0; Y < N; ++Y)
@@ -197,6 +205,11 @@ namespace
                     D.WeightOffsets.Add(FName(TEXT("G")), Verts * Verts * 2);
                     FMemory::Memset(D.HeightWeightData.GetData() + Verts * Verts * 2, 255, Verts * Verts);
                     Landscape->LandscapeComponents.Add(C);
+                    // Registered, as a real landscape's are: UE 5.9's UpdateGrass skips a component that is not.
+                    // Hidden, so no scene proxy is made: there is no render data to draw.
+                    C->SetHeightmap(Heightmap);
+                    C->SetVisibility(false);
+                    C->RegisterComponent();
                 }
             }
             return Landscape;
@@ -254,30 +267,18 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSLandscapeGrassEngineFreezeTest,
 
 bool FRSLandscapeGrassEngineFreezeTest::RunTest(const FString& Parameters)
 {
-    // THE PIN. Every semantic below was read from UE 5.8.2's LandscapeGrass.cpp (ADR-0036). Another
+    // THE PIN. Every semantic below was read from the engine's LandscapeGrass.cpp (ADR-0036). Another
     // engine may keep the names and change the meaning; re-read the cited lines, re-run this test,
     // then add the version — never add it to make the test pass. Pinned to the PATCH level, so a
     // hotfix fails here loudly: a hotfix keeps Major.Minor and the BuildId, and can still touch grass.
     // NOTE: the RUNNING engine's version (FEngineVersion::Current), not ENGINE_*_VERSION: a module
-    // compiled against 5.8.2 headers loads into 5.8.3 (same BuildId), and the semantics live in the
+    // compiled against one hotfix's headers loads into the next (same BuildId), and the semantics live in the
     // engine's Landscape module, not in ours.
-    // Re-verified: 5.8.2 (CL 56702186, ADR-0036's read). 5.8.3 (CL 58210709; 2026-09-30):
-    // of the CITED sources, LandscapeGrass.cpp changed one comment line (no cited line
-    // moved); LandscapeSubsystem.cpp and Engine UnrealClient.cpp are unchanged. A full diff -rq of
-    // Runtime/Landscape against 5.8.2 shows 15 changed files: LandscapeGrassMapsBuilder.cpp/.h (uncited)
-    // gained defensive component-validity checks and a null-component priority key only; the other 12
-    // change no grass, guard-band, cull-distance or tick-interval line — Nanite material usage, Transient
-    // NonTransactional flags, shadow-depth shader names, a layer-blend material-attribute default, a
-    // target-layer settings lookup, a foliage-snapping setting, and placed-foliage snapping /
-    // collision-box updates on edit.
-    // 5.8.4 (CL 58902052; 2026-10-29), diffed against the same 5.8.2 copy: the cited sources differ as in 5.8.3
-    // (LandscapeGrass.cpp the one comment line; LandscapeSubsystem.cpp, UnrealClient.cpp, SceneRendering.cpp and
-    // GameEngine.cpp unchanged; LaunchEngineLoop.cpp gained 6 lines after both cited lines). Runtime/Landscape now
-    // differs in 18 files: LandscapeGrassMapsBuilder.cpp/.h are the 5.8.3 change; the rest touch Nanite material
-    // usage, Transient NonTransactional flags, shadow-depth shader names, a target-layer lookup, layer-blend
-    // material expressions, foliage moves, collision, and component registration (an overlap warning, edit-layer
-    // flags re-armed) — no grass, guard-band, cull-distance or tick-interval line.
-    static const TCHAR* VerifiedEngines[] = { TEXT("5.8.2"), TEXT("5.8.3"), TEXT("5.8.4") };
+    // Re-verified on 5.9.0 (CL 61469031; 2026-12-28) against 5.8.4: UpdateGrass now skips a landscape component that is
+    // not registered (an ensure), and ULandscapeSubsystem::RegenerateGrass waits while every component is being
+    // re-registered. The bands, the keep-alive, the trim, the caps, the tick interval and the tick's cameras are
+    // unchanged; UnrealClient.cpp's view registration too. The reads on 5.8.2 to 5.8.4 are in ADR-0036.
+    static const TCHAR* VerifiedEngines[] = { TEXT("5.9.0") };
     const FEngineVersion& Running = FEngineVersion::Current();
     const FString RunningVersion = FString::Printf(TEXT("%u.%u.%u"), Running.GetMajor(), Running.GetMinor(), Running.GetPatch());
     bool bVerified = false;

@@ -1,6 +1,7 @@
 // LandscapeGrassControl.cpp — see the header and RS ADR-0036.
 //
-// Ref: UE 5.8.2 (CL 56702186) engine source, the behaviour this relies on (line numbers unchanged in 5.8.3, 5.8.4):
+// Ref: UE 5.8.2 (CL 56702186) engine source, the behaviour this relies on (5.9.0: the same code, up to 23 lines
+// further down in LandscapeGrass.cpp):
 //   Landscape/Private/LandscapeSubsystem.cpp  ~727-752  the grass tick's cameras = streaming views
 //                                             ~895-901  tick → Proxy->UpdateGrass(Cameras), amortised
 //   Engine/Private/UnrealClient.cpp           ~1771-1780 only a drawn VIEWPORT registers a view origin
@@ -20,7 +21,7 @@
 //                                             ~989   grass.TickInterval is clamped to 1..60: the tick
 //                                                    cannot be switched off, only starved
 // The freeze semantics are pinned by RealisticSensors.LandscapeGrass.EngineFreeze: it fails on any engine
-// Major.Minor.Patch not on its re-verified list. Re-verified on 5.8.3 (2026-09-30), 5.8.4 (2026-10-29).
+// Major.Minor.Patch not on its re-verified list. Re-verified on 5.9.0 (2026-12-28).
 
 #include "Control/LandscapeGrassControl.h"
 

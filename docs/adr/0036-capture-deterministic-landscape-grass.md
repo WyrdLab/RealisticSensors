@@ -8,7 +8,10 @@
 > changed by one comment line and the rest are unchanged; the defensive component-validity changes are in the uncited
 > LandscapeGrassMapsBuilder.cpp. Re-verified on 5.8.4 (CL 58902052, 2026-10-29, the testbed) against the same 5.8.2
 > copy: the cited sources differ exactly as in 5.8.3; Runtime/Landscape differs in 18 files, none in a grass,
-> guard-band, cull-distance or tick-interval line.
+> guard-band, cull-distance or tick-interval line. Re-verified on 5.9.0 (CL 61469031, 2026-12-28, the testbed) against
+> 5.8.4: `UpdateGrass` skips a landscape component that is not registered, and `RegenerateGrass` waits while every
+> component is being re-registered; the bands, keep-alive, trim, caps, tick interval and cameras are unchanged. The pin
+> now names 5.9.0 only.
 
 ## In plain terms
 
@@ -139,7 +142,7 @@ NOT covered:
   records `"uncovered"`; warned once per session).
 - **Unverified**: platforms other than Win64, cooked/packaged builds, World Partition / streamed
   landscape proxies (the member seed covers one proxy), runtime grass-map generation, engines other than
-  5.8 (the pinned test fails).
+  5.9.0 (the pinned test fails).
 - **Many widely separated cameras** — the build and the thermal walk grow with the resident area.
 
 **RULE: for those cases, use placed instanced foliage or static-mesh actors.** They are stable in every
