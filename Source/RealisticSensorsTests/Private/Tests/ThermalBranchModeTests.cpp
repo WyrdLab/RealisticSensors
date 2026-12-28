@@ -138,6 +138,7 @@
 #include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "StaticMeshDescription.h"
 #include "Engine/StaticMeshActor.h"
+#include "EngineUtils.h"
 #include "Control/ThermalWorldSubsystem.h"
 #include "Thermal/ThermalLevelRegistry.h"
 #include "Thermal/ThermalLevelKeys.h"
@@ -1230,7 +1231,9 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
 
     // A city's components: 50,000 Nanite meshes of six slots (500 actors of 100). Asking a Nanite mesh component for a
     // slot's material audits every slot of it (the Nanite override, UStaticMeshComponent::GetMaterial), so a check that
-    // asks for each slot grows with the slots squared. Judged: 10 ms or less, median of 11.
+    // asks for each slot grows with the slots squared. Judged: 10 ms or less, median of 11. Beside it, in turn, a plain
+    // walk of the same components that reads one field (the mesh) and one material pointer per slot: the ratio of the two
+    // is the hash's own cost, whatever the machine.
     RealisticSensorsTests::FControllerFixture City;
     UStaticMesh* Six = MakeBuiltMesh(/*Drawn*/ 6, /*Slots*/ 6, /*bNanite*/ true);
     AddInfo(FString::Printf(TEXT("the six-slot mesh carries Nanite data: %s"), Six->HasValidNaniteData() ? TEXT("yes") : TEXT("no")));
@@ -1251,18 +1254,39 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
     AddInfo(FString::Printf(TEXT("a component of it draws through Nanite here: %s"),
                             NaniteOne && NaniteOne->UseNaniteOverrideMaterials() ? TEXT("yes") : TEXT("no")));
     const uint64 N0 = UThermalSensor::SceneComponentsHash(*City.World);
-    TArray<double> NaniteMs;
+    TArray<double> NaniteMs, WalkMs;
+    int64 Walked = 0;
+    UPTRINT Read = 0;   // used below, so the walk is not optimised away
     for (int32 k = 0; k < 11; ++k)
     {
+        const double W0 = FPlatformTime::Seconds();
+        for (TActorIterator<AActor> It(City.World); It; ++It)
+        {
+            It->ForEachComponent<UStaticMeshComponent>(/*bIncludeFromChildActors=*/false, [&Walked, &Read](UStaticMeshComponent* Comp)
+            {
+                ++Walked;
+                Read ^= UPTRINT(Comp->GetStaticMesh().Get());
+                for (const TObjectPtr<UMaterialInterface>& Own : Comp->OverrideMaterials) { Read += UPTRINT(Own.Get()); }
+            });
+        }
         const double T0 = FPlatformTime::Seconds();
         UThermalSensor::SceneComponentsHash(*City.World);
         NaniteMs.Add(1000.0 * (FPlatformTime::Seconds() - T0));
+        WalkMs.Add(1000.0 * (T0 - W0));
     }
     NaniteMs.Sort();
+    WalkMs.Sort();
+    TestTrue(TEXT("the plain walk meets the same 50,000 components"), Walked == 11 * 50000 && Read != 0);
     const FString Told = FString::Printf(TEXT("SceneHashCost: 50000 Nanite mesh components of 6 slots, hash median %.3f ms, max %.3f ms (11 runs)"),
                                          NaniteMs[5], NaniteMs.Last());
     UE_LOG(LogTemp, Display, TEXT("%s"), *Told);
     AddInfo(Told);
+    const FString Ratio = FString::Printf(TEXT("SceneHashCost: hash median %.3f ms, plain walk median %.3f ms, ratio hash / walk %.2f"),
+                                          NaniteMs[5], WalkMs[5], NaniteMs[5] / FMath::Max(WalkMs[5], 1.0e-6));
+    UE_LOG(LogTemp, Display, TEXT("%s"), *Ratio);
+    AddInfo(Ratio);
+    // TODO(thermal): judge the ratio, not the milliseconds, once its limit is set from the measurements of both
+    // development machines. Until then the 10 ms stays the guard; it fails on a slower CPU (16 ms on a Xeon Silver 4216).
     TestTrue(FString::Printf(TEXT("the check costs 10 ms or less at 50,000 such components (median %.3f ms)"), NaniteMs[5]),
              NaniteMs[5] <= 10.0);
     NaniteOne->SetMaterial(5, NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestHashCostNanitePlain"), RF_Transient));
