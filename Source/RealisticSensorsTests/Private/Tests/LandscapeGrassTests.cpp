@@ -71,7 +71,8 @@
 //
 // The fixture builds the landscape by hand — components with a grass type and synthetic grass maps
 // (flat heights, full weight) — so no editor landscape tools, material compile or GPU grass-map
-// render is needed, and it runs under -nullrhi.
+// render is needed, and it runs under -nullrhi. Every fixture first proves that the engine grows grass on it
+// (GrassLandscape::RequireGrass); a test on a landscape without grass errors.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -214,6 +215,22 @@ namespace
             }
             return Landscape;
         }
+
+        /** Errors the running test unless the engine builds grass instances on Landscape at a camera over it: a test that
+         *  finds no grass resident can otherwise pass on a landscape that never grows any. Leaves none resident. Call
+         *  before anything holds the grass cvars. */
+        void RequireGrass(ALandscape* Landscape)
+        {
+            Landscape->UpdateGrass({ FVector(3150, 3150, 200) }, /*bForceSync=*/true);
+            const FRSLandscapeGrassFrame Grown = FRSLandscapeGrassControl::Describe(Landscape->GetWorld());
+            Landscape->FlushGrassComponents(nullptr, /*bFlushGrassMaps=*/false);
+            FAutomationTestBase* Test = FAutomationTestFramework::Get().GetCurrentTest();
+            if (Test && (Grown.Components <= 0 || Grown.Instances <= 0))
+            {
+                Test->AddError(FString::Printf(TEXT("FIXTURE: the hand-built landscape grows no grass (%d components, %lld "
+                    "instances at a camera over it), so this test judges nothing"), Grown.Components, int64(Grown.Instances)));
+            }
+        }
     }
 
     /** The controller fixture's world plus GrassLandscape. grass.MaxInstancesPerComponent 1024 (the
@@ -230,6 +247,7 @@ namespace
             if (!bWithGrass) { return; }
             if (MaxPerComp) { MaxPerComp->Set(TEXT("1024"), ECVF_SetByCode); }
             Landscape = GrassLandscape::Spawn(World);
+            GrassLandscape::RequireGrass(Landscape);
         }
 
         ~FGrassWorld()
@@ -1520,7 +1538,7 @@ bool FRSGrassPieStartRecording::Update()
         return false;   // let the map's own content start first (PieSettleFrames)
     }
     GPieWaitStart = FPlatformTime::Seconds();
-    GrassLandscape::Spawn(Pie);
+    GrassLandscape::RequireGrass(GrassLandscape::Spawn(Pie));
     if (!FRSLandscapeGrassControl::WorldHasLandscapeGrass(Pie))
     {
         Test->AddError(TEXT("FIXTURE: the PIE world has no landscape grass after GrassLandscape::Spawn, so PIE stop "
