@@ -60,7 +60,7 @@ namespace RS::Thermal::Mirror
         bool IsGiven(const Branch::FLine& Line) { return Line.V[3] >= 0.5f || Line.V[12] >= 0.5f; }
 
         /** How much a black surface's radiance grows with one °C. */
-        float PerC(const FThermalRadianceModel& Radiance, const float T_C) { return Radiance.EnvEndpoint(T_C + 0.5f) - Radiance.EnvEndpoint(T_C - 0.5f); }
+        float RadiancePerC(const FThermalRadianceModel& Radiance, const float T_C) { return Radiance.EnvEndpoint(T_C + 0.5f) - Radiance.EnvEndpoint(T_C - 0.5f); }
 
         double Surface(const FVector& Half) { return Half.X * Half.Y + Half.Y * Half.Z + Half.Z * Half.X; }
     }
@@ -387,12 +387,12 @@ namespace RS::Thermal::Mirror
 
         const float Ground_C = Radiance.ApparentTempC(FMath::Lerp(Own.ReflectedCold, Own.ReflectedWarm, Own.Ground));
         const float Read_C = FMath::Min(In.Air_C, Ground_C);
-        const float Warm = WarmEnd(Cold, Own.ReflectedWarm, Hottest, PerC(Radiance, Read_C));
+        const float Warm = WarmEnd(Cold, Own.ReflectedWarm, Hottest, RadiancePerC(Radiance, Read_C));
         Rescale(Shine, Cold, Warm);
         Shine.NeighbourLine = Branch::FirstMirrorLine;
         // A pixel reads its change of radiance over how much a degree is worth where it reads. The colder, the less: so where a wet
         // surface on a clear night reads, 15 degrees below the air.
-        Shine.NeighbourLeast = LeastChange_C * PerC(Radiance, Read_C - 15.0f) / FMath::Max(Warm - Cold, 1.0e-6f * Warm);
+        Shine.NeighbourLeast = LeastChange_C * RadiancePerC(Radiance, Read_C - 15.0f) / FMath::Max(Warm - Cold, 1.0e-6f * Warm);
         return PackBoxes(List, In.Camera, Cold, Warm);
     }
 
