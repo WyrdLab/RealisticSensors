@@ -18,7 +18,7 @@ how a test gives "the engine" a Windows PID; or only from the runner's second ne
 before its launch), which is how a test starts a foreign process inside that window; and a taskkill ends the shim's
 process. The powershell shim answers a Win32_Process query with the command line a test gave that PID (an engine
 of THIS run carries its token, ``_ours``; an owner's editor does not, ``OWNER_CMDLINE``; none given = unreadable), in
-the same visibility phases, and logs each PID it was asked about; any other query gets the version "5.8.2". ``kill`` is
+the same visibility phases, and logs each PID it was asked about; any other query gets the version "5.9.2". ``kill`` is
 a bash builtin, so the runner's kill of its WSL launch process is seen by its effect: the fake
 engine (whose PID it writes to $FAKE_PID) is gone.
 
@@ -199,7 +199,7 @@ def _build_project(parent, engine_ini=None):
     scripts.mkdir(parents=True)
     for script in (RUNNER, PIN):
         shutil.copy2(script, scripts / script.name)
-    (project / "RsTestbed.uproject").write_text(json.dumps({"FileVersion": 3, "EngineAssociation": "5.8"}))
+    (project / "RsTestbed.uproject").write_text(json.dumps({"FileVersion": 3, "EngineAssociation": "5.9"}))
     (project / ".gitignore").write_text("Binaries/\n")
     (plugin / "RealisticSensors.uplugin").write_text(json.dumps({"FileVersion": 3}))
     (plugin / "Source").mkdir()
@@ -287,13 +287,13 @@ exit 0
 # the visible `pid|when|cmdline` rows for that PID, nothing when none; the Public profile's AllowLocalFirewallRules
 # query (_rs_public_ignores_local_rules) prints $FAKE_PUBLIC_ALLOW_LOCAL (default True), CRLF-ended as PowerShell does;
 # an -EncodedCommand call (the relay's Windows half, rs_client/relay.py) runs tests/fake_windows_relay.py; any other
-# query (rs_exe_product_version) "5.8.2".
+# query (rs_exe_product_version) "5.9.2".
 POWERSHELL_SHIM = VISIBLE + """\
 case "$*" in
     *-EncodedCommand*) exec "{py}" "{fake_relay}" "$@" ;;
     *AllowLocalFirewallRules*) printf '%s\\r\\n' "${FAKE_PUBLIC_ALLOW_LOCAL:-True}"; exit 0 ;;
     *Win32_Process*) ;;
-    *) echo 5.8.2; exit 0 ;;
+    *) echo 5.9.2; exit 0 ;;
 esac
 pid="$(printf '%s' "$*" | sed -n 's/.*ProcessId=\\([0-9]*\\).*/\\1/p')"
 echo "$pid" >> "$FAKE_PS_QUERIES"
@@ -307,11 +307,11 @@ exit 0
 def _ours(pid, when="always"):
     """A cmdlines row: <pid> is THIS run's engine — its command line carries the run's token (as a real one does,
     unquoted: measured on a WSL-launched process 2026-10-22)."""
-    return (f"{pid}|{when}|C:\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor.exe D:\\P\\P.uproject {BOOT_MAP} -game "
+    return (f"{pid}|{when}|C:\\UE_5.9\\Engine\\Binaries\\Win64\\UnrealEditor.exe D:\\P\\P.uproject {BOOT_MAP} -game "
             f"{INI} {BIND}")
 
 
-OWNER_CMDLINE = ("C:\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor.exe "
+OWNER_CMDLINE = ("C:\\UE_5.9\\Engine\\Binaries\\Win64\\UnrealEditor.exe "
                  "D:\\Projects\\RealisticSensorsTestbed\\RealisticSensorsTestbed.uproject")
 
 
@@ -436,21 +436,21 @@ def _current_stamp():
     change)."""
     if _STAMP_CACHE.get("root") != str(PROJECT):
         _STAMP_CACHE.clear()
-        _STAMP_CACHE.update({"built_utc": "2026-09-28T00:00:00Z", "engine_version": "5.8.2 CL 56702186",
+        _STAMP_CACHE.update({"built_utc": "2026-09-28T00:00:00Z", "engine_version": "5.9.2 CL 56702186",
                              "project": _repo_state("rs_project_state", PROJECT),
                              "plugin": _repo_state("rs_plugin_state", PLUGIN), "root": str(PROJECT)})
     return {k: v for k, v in json.loads(json.dumps(_STAMP_CACHE)).items() if k != "root"}
 
 
 def _fake_engine(tmp_path):
-    """A fake UE 5.8.2 engine tree whose BuildId is the copied project's own, so the editor pin passes."""
-    root = tmp_path / "UE_5.8"
+    """A fake UE 5.9.2 engine tree whose BuildId is the copied project's own, so the editor pin passes."""
+    root = tmp_path / "UE_5.9"
     exe = root / "Engine" / "Binaries" / "Win64" / "UnrealEditor.exe"
     _write_exe(exe)
     (exe.parent / "UnrealEditor.modules").write_text(json.dumps({"BuildId": BUILD_ID, "Modules": {}}))
     bv = root / "Engine" / "Build" / "Build.version"
     bv.parent.mkdir(parents=True)
-    bv.write_text(json.dumps({"MajorVersion": 5, "MinorVersion": 8, "PatchVersion": 2, "Changelist": 56702186}))
+    bv.write_text(json.dumps({"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 2, "Changelist": 56702186}))
     return exe
 
 
