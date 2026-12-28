@@ -34,6 +34,12 @@ namespace RS::Thermal
     struct FFrameResult;
 }
 
+namespace RS::Thermal::Mirror
+{
+    // Private/CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h: what stands around, for the surfaces that mirror it.
+    class FNeighbourList;
+}
+
 // ============================================================================
 // Source Mode (M3.10)
 // ============================================================================
@@ -275,12 +281,20 @@ struct REALISTICSENSORS_API FThermalConfig
      *  angle reflects the cold sky, or the ground, of the one direction it mirrors, and reflects more of it than from
      *  above. How smooth a surface is, is its material's own roughness: the mirrored share is this times (1 - roughness)
      *  squared, so 1 (the default) = by the surface law alone. 0 = off: every surface reflects as a matt one. Surface
-     *  temperatures do not change. A mirror shows sky and ground, not the objects beside it. Needs materials prepared by a
-     *  scene tool of this version or later; the log counts the others. (RS ADR-0060.) */
+     *  temperatures do not change. A mirror shows sky and ground, and with bMirrorNeighbours what stands beside it. Needs
+     *  materials prepared by a scene tool of this version or later; the log counts the others. (RS ADR-0060.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Shine (Mirrored Sky)",
                 EditCondition = "SourceMode == EThermalSourceMode::Material"))
     float ShineStrength = 1.0f;
+
+    /** Smooth surfaces mirror what stands around them too (material mode): a wall, a car or a person beside a wet road, as a box
+     *  with the temperature of each of its sides, and the warm parts of an object in use. At most the 64 boxes that fill most of
+     *  the view around the camera; pieces of a wall are joined into one. False = a mirror shows sky and ground alone. Needs
+     *  ShineStrength above 0. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (DisplayName = "Mirror Neighbours", EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    bool bMirrorNeighbours = false;
 
     // ========================================================================
     // Display / Normalization
@@ -2326,6 +2340,19 @@ private:
     RS::Thermal::Branch::FShineValues BranchShine;
     /** True once the Warning that nothing mirrors without a resolved sky was given. */
     bool bSaidNoSkyToMirror = false;
+    /** What stands around, for the surfaces that mirror it: null while Config.bMirrorNeighbours is off. */
+    TSharedPtr<RS::Thermal::Mirror::FNeighbourList> Neighbours;
+    /** The resolve and the generation of the world's rows it was gathered at. */
+    uint32 NeighboursResolve = 0, NeighboursGeneration = 0;
+    /** The ends of the scale this capture's list moved the reflected radiances onto, for the frame's copy; Warm 0: none did. */
+    float MirrorCold = 0.0f, MirrorWarm = 0.0f;
+    /** Make this capture's list of what stands around, and move the scene line's surroundings onto the scale that takes it in.
+     *  @param Values  The lines, packed; the scene line first.
+     *  @param Scene   What the scene line was packed from.
+     *  @param Spots   The warm spots of each actor in use.
+     *  @return The list's lines, line i for RS::Thermal::Branch::FirstMirrorLine + i; empty when nothing is listed. */
+    TArray<float> ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
+                                 const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots);
     /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
     TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
     /** True once the Warning that shadow memory needs the sun's shadow map was given. */
@@ -2491,6 +2518,7 @@ private:
         FString Key;                   // its cells' key (FSensorCells::KeyFor, or a hidden one's kept key); empty: none
         FBranchLeftOutEntry LeftOut;   // when bLeftOut
         TArray<FThermalLevelKey, TInlineAllocator<2>> Members;   // the member levels its slots resolved to
+        TArray<TPair<int32, int32>, TInlineAllocator<2>> SlotLines;   // a visible mesh's slots, each with its line of the values
         bool bDrawn = false;           // drawn through the switch: on BranchDrawn, else on BranchHidden
         bool bLeftOut = false;
         bool bLeftOutCounted = false;  // left out as a fault, drawable: in the Warning's count
@@ -2508,6 +2536,8 @@ private:
     TMap<TObjectKey<AActor>, uint64> BranchActorHashes;
     /** True once a resolve filled BranchStates for the world's rows this sensor holds; false after a reset or a leave. */
     bool bBranchStatesValid = false;
+    /** How many resolves there were: the list of what stands around is gathered again after each. */
+    uint32 BranchResolves = 0;
     /** The actors told of a change since the last resolve (NoteBranchActorChanged, FindBranchChangedActors): the next
      *  capture walks them alone, unless bBranchRowsDirty asks for every actor. */
     TSet<TObjectKey<AActor>> BranchTouchedActors;

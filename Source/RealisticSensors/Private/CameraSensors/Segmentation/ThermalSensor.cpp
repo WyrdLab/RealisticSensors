@@ -2,6 +2,7 @@
 #include "Serialization/ObjectWriter.h"   // BranchSettingsHash
 #include "Hash/CityHash.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"   // one frame's computing, on the frame worker
+#include "CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h"  // what stands around, for the surfaces that mirror it
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalShadowHistory.h"
 #include "Control/ThermalUseComponent.h"   // heat from use (RS ADR-0061)
@@ -4725,6 +4726,7 @@ void UThermalSensor::PrepareCapture(const FSensorTimingInfo& TimingInfo)
     // copy of it, and the shared untagged-fallback MIDs read it here. Per-actor bindings
     // resolve their own at the actor centroid in PushPerActorEnvironmentToMIDs.
     CapturedEnvironment = ResolveThermalEnvironmentAt(GetComponentLocation());
+    MirrorCold = MirrorWarm = 0.0f;   // ListNeighbours sets them, for this capture alone
 
     // ADR-0032 decision 2: the ground half of a tilted surface's hemisphere. Resolved HERE, with
     // the rest of the view, because the landscape level integrates while this frame's pixels are
@@ -4858,6 +4860,12 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
         Captured.RenderSetComponentCount = PendingRenderSetComponentCount;
         Captured.PatternMeanUnmeasuredMeshes = ThermalSubsys ? ThermalSubsys->GetPatternMeanUnmeasuredMeshCount() : 0;
         RecordHeatFromUse(Captured.HeatFromUse);
+        // The pass was drawn with places on the scale that takes in what stands around: the frame is decoded on it too.
+        if (MirrorWarm > 0.0f)
+        {
+            Captured.ReflectedCold = MirrorCold;
+            Captured.ReflectedWarm = MirrorWarm;
+        }
     });
     if (Config.SourceMode != EThermalSourceMode::Material && !bSaidHeatNotDrawn && ThermalSubsys)
     {
@@ -5438,6 +5446,7 @@ void UThermalSensor::ResetBranchRows()
     BranchLeftOutList.Reset();
     BranchHeatTexels.Reset();
     BranchHeatSlots.Reset();
+    Neighbours.Reset();
     RS::Thermal::Pictures::SetUsesPictures(*this, false);
     BranchStates.Reset();
     BranchActorStates.Reset();
@@ -5668,7 +5677,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         if (!MID) { return 0; }
         const TObjectKey<UMaterialInstanceDynamic> Key(MID);
         if (const int32* Found = BranchLineOf.Find(Key)) { return *Found; }
-        if (BranchFreeLines.Num() == 0 && 1 + BranchLineMIDs.Num() >= FirstHeatLine)
+        if (BranchFreeLines.Num() == 0 && 1 + BranchLineMIDs.Num() >= FirstMirrorLine)
         {
             ++LinesLost;
             return INDEX_NONE;
@@ -6339,6 +6348,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     const int32 Line = LineFor(SlotMID);
                     if (Line == INDEX_NONE) { continue; }   // no line left: the column's default, the kind's values
                     Cells.Add(FCell{ Column, Line });
+                    if (Line > 0) { State->SlotLines.Emplace(i, Line); }
                 }
                 State->Members.Append(MemberKeysThisMesh.Array());
                 if (bHide && !bAnyValueSet)
@@ -6525,6 +6535,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     }
     BranchSceneHash = SumHash;
     bBranchStatesValid = true;
+    ++BranchResolves;
     BranchTouchedActors.Reset();
 
     UE_LOG(LogRealisticSensors, Log,
@@ -6775,7 +6786,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     {
         UE_LOG(LogRealisticSensors, Error,
             TEXT("ThermalSensor[material] %s: the table has %d value lines and %d value set(s) found none left; the ")
-            TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), FirstHeatLine - 1,
+            TEXT("surfaces of those sets draw their kind's values instead of their own."), *GetName(), FirstMirrorLine - 1,
             LinesLost);
     }
 }
@@ -7008,7 +7019,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 
     // Every line this sensor's index reads, each capture (the values move every capture); lines past them are read by
     // no row of this sensor's index picture, which is written whole whenever another sensor wrote the tables since.
-    const int32 NumLines = FMath::Min(1 + BranchLineMIDs.Num(), FirstHeatLine);
+    const int32 NumLines = FMath::Min(1 + BranchLineMIDs.Num(), FirstMirrorLine);
     TArray<float> Values;
     Values.SetNumZeroed(NumLines * LineFloats);
     FMemory::Memcpy(Values.GetData(), PackSceneLine(Scene).V, sizeof(float) * LineFloats);
@@ -7039,6 +7050,8 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     // starts at the highest place in use. The id picture has no temperature and reads none.
     TArray<float> Heat;
     bool bPictures = false;
+    const bool bNeighbours = EmitMaterialId == 0.0f && Config.bMirrorNeighbours && Scene.Shine.Strength > 0.0f;   // the id picture mirrors nothing
+    TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>> SpotsOf;
     if (EmitMaterialId == 0.0f && BranchHeatSlots.Num() > 0)
     {
         int32 HeatLines = 0;
@@ -7060,10 +7073,16 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
             {
                 FMemory::Memcpy(Heat.GetData() + (HeatLines - 1 - Slot.Lines[i]) * LineFloats, Lines[i].V, sizeof(float) * LineFloats);
             }
+            if (bNeighbours) { SpotsOf.Add(Actor, MoveTemp(Spots)); }
         }
         RS::Thermal::Pictures::EnqueueDraws(*PictureSheetRT, MoveTemp(Pictures));
     }
     if (EmitMaterialId == 0.0f) { RS::Thermal::Pictures::SetUsesPictures(*this, bPictures); }
+
+    // What stands around, for the surfaces that mirror it: last, for it reads the value lines and the spots just packed.
+    TArray<float> Around;
+    if (bNeighbours) { Around = ListNeighbours(Values, Scene, SpotsOf); }
+    else if (!Config.bMirrorNeighbours) { Neighbours.Reset(); }
 
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
     TArray<float> IndexTexels;
@@ -7078,7 +7097,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
     // Queued BEFORE this capture's render (RenderCapturePass queues it later, on the same queue), so the capture reads
     // exactly this table, whatever another sensor wrote before.
     ENQUEUE_RENDER_COMMAND(RsThermalBranchTable)(
-        [ValuesRes, IndexRes, NumLines, Values = MoveTemp(Values), Heat = MoveTemp(Heat), IndexTexels = MoveTemp(IndexTexels)]
+        [ValuesRes, IndexRes, NumLines, Values = MoveTemp(Values), Heat = MoveTemp(Heat), Around = MoveTemp(Around), IndexTexels = MoveTemp(IndexTexels)]
         (FRHICommandListImmediate& RHICmdList)
         {
             if (FRHITexture* Tex = ValuesRes ? ValuesRes->GetTextureRHI() : nullptr)
@@ -7091,6 +7110,11 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
                     RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, TableRows - HeatLines, 0, 0, LineTexels, HeatLines),
                         LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Heat.GetData()));
                 }
+                if (Around.Num() > 0)
+                {
+                    RHICmdList.UpdateTexture2D(Tex, 0, FUpdateTextureRegion2D(0, FirstMirrorLine, 0, 0, LineTexels, Around.Num() / LineFloats),
+                        LineTexels * sizeof(FLinearColor), reinterpret_cast<const uint8*>(Around.GetData()));
+                }
             }
             if (FRHITexture* Tex = (IndexRes && IndexTexels.Num() == IndexColumns * TableRows) ? IndexRes->GetTextureRHI()
                                                                                                 : nullptr)
@@ -7099,6 +7123,60 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
                     IndexColumns * sizeof(float), reinterpret_cast<const uint8*>(IndexTexels.GetData()));
             }
         });
+}
+
+TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
+                                             const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots)
+{
+    using namespace RS::Thermal::Branch;
+    using namespace RS::Thermal::Mirror;
+    UWorld* const World = GetWorld();
+    if (!World) { return {}; }
+    const FBranchWorld& Shared = BranchWorldOf(*World);
+    if (!Neighbours || NeighboursResolve != BranchResolves || NeighboursGeneration != Shared.Rows.GetGeneration())
+    {
+        if (!Neighbours) { Neighbours = MakeShared<FNeighbourList>(); }
+        NeighboursResolve = BranchResolves;
+        NeighboursGeneration = Shared.Rows.GetGeneration();
+        TArray<FNeighbourList::FSource> Sources;
+        for (const TPair<TObjectKey<UPrimitiveComponent>, FBranchComponentState>& Pair : BranchStates)
+        {
+            const FBranchComponentState& State = Pair.Value;
+            UMeshComponent* const Mesh = Cast<UMeshComponent>(State.Prim.Get());
+            const AActor* const Owner = Mesh ? Mesh->GetOwner() : nullptr;
+            // A landscape's grass is the ground's, and a mirror shows the ground already.
+            if (!Owner || !State.bDrawn || State.bHidden || State.SlotLines.Num() == 0 || Owner->IsA<ALandscapeProxy>()) { continue; }
+            FNeighbourList::FSource& Source = Sources.AddDefaulted_GetRef();
+            Source.Mesh = Mesh;
+            Source.Row = Shared.Rows.RowOfObject(Pair.Key);
+            Source.bInUse = BranchHeatSlotOf(*Owner) != INDEX_NONE;
+            Source.SlotLines.Append(State.SlotLines);
+        }
+        Neighbours->Gather(Sources);
+    }
+
+    FSun Sun;
+    Sun.Toward = FVector(Scene.SunDirectionToward.R, Scene.SunDirectionToward.G, Scene.SunDirectionToward.B).GetSafeNormal();
+    Sun.Visibility = Scene.SunVisibility;
+    FShineValues Shine = Scene.Shine;   // a copy: the sensor's own stay on their own scale, for the next capture
+    Neighbours->UseBand(Config.SpectralMode == EThermalSpectralMode::RBand, Config.BandLowMicrons, Config.BandHighMicrons);
+    const TArray<FLine> Lines = Neighbours->Build({ GetComponentLocation(), Values, Sun, CapturedEnvironment.AirTemperature_C, Spots }, Shine);
+    if (const FString Report = Neighbours->TakeReport(); !Report.IsEmpty())
+    {
+        UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[material] %s: for the mirrors, %s."), *GetName(), *Report);
+    }
+    if (const FString LeftOut = Neighbours->TakeLeftOut(); !LeftOut.IsEmpty())
+    {
+        UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[material] %s: no mirror shows %s (said once)."), *GetName(), *LeftOut);
+    }
+    if (Lines.Num() == 0) { return {}; }
+
+    PackSurroundings(Values.Left(LineFloats), Shine);
+    MirrorCold = Shine.ReflectedCold;
+    MirrorWarm = Shine.ReflectedWarm;
+    TArray<float> Out;
+    Out.Append(Lines[0].V, Lines.Num() * LineFloats);
+    return Out;
 }
 
 uint64 UThermalSensor::ComponentHash(const UPrimitiveComponent& Prim)
@@ -7978,6 +8056,8 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
         // ADR-0060: smooth surfaces mirror, at the strength ResolveShine uses. Written always, 0 = off.
         ThermalObj->SetNumberField(TEXT("shine_strength"),
             FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f);
+        // Those mirrors show what stands around them too. Written always.
+        ThermalObj->SetBoolField(TEXT("mirror_neighbours"), Config.bMirrorNeighbours);
     }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);
