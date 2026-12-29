@@ -12,6 +12,9 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "UObject/Package.h"   // GetTransientPackage
+#include "UObject/UObjectIterator.h"
+#include "Core/LogCategories.h"
+#include "Engine/Engine.h"   // the worlds that run
 #include "MaterialShared.h"   // FMaterialResource: CompileErrorsWhenCompiled
 #include "Materials/MaterialAttributeDefinitionMap.h"   // a Set node's attribute by its id
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform
@@ -462,15 +465,37 @@ bool URsThermalBranchPinLibrary::IsPartitionedWorld(UWorld* World)
     return World && World->IsPartitionedWorld();
 }
 
+namespace
+{
+    /** Whether a game runs, by itself or in the editor; then a Warning that names the tool's call, which the engine would stop at. */
+    bool RefusedInGame(const TCHAR* Call)
+    {
+        bool bGame = !GIsEditor && !IsRunningCommandlet();
+        if (GEngine)
+        {
+            for (const FWorldContext& Context : GEngine->GetWorldContexts()) { bGame |= Context.WorldType == EWorldType::Game || Context.WorldType == EWorldType::PIE; }
+        }
+        if (bGame) { UE_LOG(LogRealisticSensors, Warning, TEXT("%s is for the scene tool in the editor: it does nothing while a game runs."), Call); }
+        return bGame;
+    }
+}
+
 void URsThermalBranchPinLibrary::SetInstanceScalar(UMaterialInstanceConstant* Instance, const FName Name, const float Value)
 {
-    if (!Instance) { return; }
+    if (!Instance || RefusedInGame(TEXT("SetInstanceScalar"))) { return; }
     Instance->Modify();
     Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Name), Value);
+    // Its children draw with what they worked out from it before, until told: the engine's own editing of an instance does the
+    // same for them (RecacheMaterialInstanceUniformExpressions, which no module can call).
+    for (TObjectIterator<UMaterialInstance> It(RF_ClassDefaultObject, /*bIncludeDerivedClasses*/ true, EInternalObjectFlags::Garbage); It; ++It)
+    {
+        if (*It != Instance && It->IsChildOf(Instance)) { It->RecacheUniformExpressions(/*bRecreateUniformBuffer*/ false); }
+    }
 }
 
 void URsThermalBranchPinLibrary::CollectGarbageNow()
 {
+    if (RefusedInGame(TEXT("CollectGarbageNow"))) { return; }
     CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 }
 

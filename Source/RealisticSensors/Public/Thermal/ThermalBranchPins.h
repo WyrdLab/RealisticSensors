@@ -267,7 +267,8 @@ public:
      * Set a scalar parameter of an instance as UMaterialEditingLibrary::SetMaterialInstanceScalarParameterValue does, without
      * making every render state of the level again: that call does so for each value (it updates the static permutation, which a
      * number is no part of), which on a level of many thousand meshes takes a second a value and fills the engine's queues until
-     * it stops. Save the instance after.
+     * it stops. The instances below it that have no value of their own show the new one too. Does nothing, with a Warning, while a
+     * game runs. Save the instance after.
      * @param Instance  The instance; none changes nothing.
      * @param Name      The parameter.
      * @param Value     Its value.
@@ -277,7 +278,8 @@ public:
 
     /**
      * Collect garbage now, not at the next tick as SystemLibrary.collect_garbage does: a script that runs for an hour gives the
-     * engine no tick. Its handles and the texture streamer's queue, which it empties after a collection, would run out.
+     * engine no tick. Its handles and the texture streamer's queue, which it empties after a collection, would run out. Does
+     * nothing, with a Warning, while a game runs.
      */
     UFUNCTION(BlueprintCallable, Category = "Realistic Sensors|Thermal Scene Tool")
     static void CollectGarbageNow();
