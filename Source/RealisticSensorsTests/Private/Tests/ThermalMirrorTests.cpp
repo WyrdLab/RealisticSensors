@@ -380,6 +380,9 @@ bool FRSThermalMirrorPackingTest::RunTest(const FString& Parameters)
     }
     TestTrue(*FString::Printf(TEXT("every side comes back with its radiance (%.6f off)"), Largest), Largest < 1.0e-4f);
     TestTrue(TEXT("and every box with its spots"), bSpots);
+    FListed Cool = Listed(Box(FVector::ZeroVector, FVector(100.0)), 0, 5.0f);
+    Cool.Spots.Add({ FVector(-1.0, 0.0, 0.0), FVector(0.1), Cold });
+    TestEqual(TEXT("a spot colder than every side is the least a mirror may show"), PackBoxes({ Cool }, Middle, Cold, Warm)[0].V[4], 0.0f);
     TestEqual(TEXT("an empty list is one line that names no group"), PackBoxes({}, Middle, Cold, Warm)[0].V[0], 0.0f);
 
     Branch::FShineValues Shine;
@@ -538,6 +541,12 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     B->DestroyComponent();
     W.Next();
     TestEqual(TEXT("one destroyed is gone"), W.LookNorth(1000.0), Nothing);
+    Pavement->SetVisibility(false);   // on another piece of ground than the canopy, which is not joined again
+    W.Next();
+    TestEqual(TEXT("without the pavement the canopy is the ground"), W.Look(FVector(500.0, -1000.0, 50.0), FVector::UpVector), Nothing);
+    Pavement->SetVisibility(true);
+    W.Next();
+    TestEqual(TEXT("and with it again a canopy"), W.Look(FVector(500.0, -1000.0, 50.0), FVector::UpVector), 5.0f, Near);
     Pavement->SetWorldLocation(FVector(0.0, 0.0, -25.0));   // it stands alone from now on
     W.Next();
     TestEqual(TEXT("a pavement that moved is still what lies under the canopy"), W.Look(FVector(500.0, -1000.0, 50.0), FVector::UpVector), 5.0f, Near);
@@ -578,6 +587,13 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     Front.Next();
     const float Between_C = Front.LookNorth(50.0, 50.0);
     TestEqual(TEXT("a door 2.5 C warmer than its wall is half on its way in"), Front.LookNorth(150.0, 100.0), 0.5f * (Between_C + 14.5f), Near);
+
+    // A wall over the border of two pieces of ground, a cold window on either side of it: each half reaches into the other.
+    FSmallWorld Border;
+    for (int32 y = 0; y < 20; ++y) { for (int32 z = 0; z < 3; ++z) { Border.Add<UStaticMeshComponent>(FVector(500.0, 1000.0 + 100.0 * y + 50.0, 100.0 * z + 50.0), FVector(20.0, 100.0, 100.0), z == 1 && (y == 9 || y == 10) ? 7.0f : 12.0f); } }
+    Border.List.Gather(Border.Sources);
+    Border.Next();
+    TestTrue(TEXT("a window beside the border is seen on both halves"), FMath::IsNearlyEqual(Border.LookNorth(1960.0, 150.0), 7.0f, Near) && FMath::IsNearlyEqual(Border.LookNorth(2040.0, 150.0), 7.0f, Near));
 
     // A crowd: each person is a thing, and between two there is nothing.
     if (USkeletalMesh* const Person = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube")))
