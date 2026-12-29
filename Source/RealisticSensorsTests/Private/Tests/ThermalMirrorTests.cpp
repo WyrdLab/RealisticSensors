@@ -417,6 +417,8 @@ namespace RsMirrorTest
         FVector Camera = FVector(0.0, 0.0, 200.0);
         TArray<Branch::FLine> Lines;
         Branch::FShineValues Shine;
+        TMap<const AActor*, TArray<Use::FDrawnSpot>> Spots;   // what is warm on an actor in use
+        FSun Sun;
 
         FSmallWorld()
         {
@@ -454,8 +456,7 @@ namespace RsMirrorTest
             Shine.ReflectedCold = Radiance.EnvEndpoint(-60.0f);
             Shine.ReflectedWarm = Radiance.EnvEndpoint(15.0f);
             Shine.Ground = 1.0f;
-            const TMap<const AActor*, TArray<Use::FDrawnSpot>> NoSpots;
-            Lines = Of.Build({ Camera, Values, FSun(), 15.0f, NoSpots, Capture, [](const FVector&, double&) { return false; } }, Shine);
+            Lines = Of.Build({ Camera, Values, Sun, 15.0f, Spots, Capture, [](const FVector&, double&) { return false; } }, Shine);
             return FNeighbourList::GetNumJoined() - Before;
         }
         int64 Next() { return Next(List); }
@@ -594,6 +595,38 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     Border.List.Gather(Border.Sources);
     Border.Next();
     TestTrue(TEXT("a window beside the border is seen on both halves"), FMath::IsNearlyEqual(Border.LookNorth(1960.0, 150.0), 7.0f, Near) && FMath::IsNearlyEqual(Border.LookNorth(2040.0, 150.0), 7.0f, Near));
+
+    // A car in use, half bare metal and half paint, the metal first: its grille is warmer in a mirror than the side it lies on, by
+    // night and in the sun, and by as much of its rise as the paint sends.
+    FSmallWorld Used;
+    UStaticMeshComponent* const Car = Used.Add<UStaticMeshComponent>(FVector(500.0, 0.0, 50.0), FVector(100.0), 15.0f);
+    Used.Values[Branch::LineFloats] = 0.1f;
+    Used.Values.AddZeroed(Branch::LineFloats);
+    float* const Paint = &Used.Values[2 * Branch::LineFloats];
+    Paint[0] = 1.0f;
+    Paint[4] = 15.0f;
+    Used.Sources[0].SlotLines.Emplace(0, 2);
+    Used.Sources[0].bInUse = true;
+    Use::FDrawnSpot& Grille = Used.Spots.Add(Car->GetOwner()).AddDefaulted_GetRef();
+    Grille.World.SetLocation(FVector(450.0, 0.0, 50.0));
+    Grille.HalfExtent_cm = FVector(10.0);
+    Grille.Shape = EThermalUseShape::Box;
+    Grille.Rise_C = 20.0f;
+    Used.List.Gather(Used.Sources);
+    Used.Next();
+    FThermalRadianceModel Radiance;
+    Radiance.InitRGrey();
+    auto Sends = [&](const double Y) { return Radiance.EnvEndpoint(Used.LookNorth(Y)); };
+    TestTrue(TEXT("precondition: the car is met beside its grille"), Used.LookNorth(40.0) != Nothing);
+    const float Warmer = 0.55f * (Radiance.EnvEndpoint(35.0f) - Radiance.EnvEndpoint(15.0f));   // of half metal and half paint
+    TestEqual(TEXT("a grille stands in a mirror by the rise of all the car's materials"), Sends(0.0) - Sends(40.0), Warmer, 0.02f * Warmer);
+    Paint[1] = 0.8f;
+    Paint[5] = 0.02f;
+    Used.Sun.Toward = FVector(-1.0, 0.0, 0.2).GetSafeNormal();
+    Used.Sun.Visibility = 1000.0f;   // 16 C on what faces the sun
+    Used.Next();
+    TestTrue(TEXT("precondition: the sun warms that side"), Used.LookNorth(40.0) > 17.0f);
+    TestTrue(TEXT("and in the sun the grille is still the warmer by its rise"), Sends(0.0) - Sends(40.0) > Warmer);
 
     // A crowd: each person is a thing, and between two there is nothing.
     if (USkeletalMesh* const Person = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube")))

@@ -1064,8 +1064,7 @@ namespace RS::Thermal::Mirror
                 Size = Volume;
             }
             const FLines& Lines = LinesOf(Taken[On]);
-            const Branch::FLine* const Line = Lines.Num() > 0 ? LineAt(In.Values, Lines[0].Key) : nullptr;
-            if (!Line || IsGiven(*Line)) { continue; }
+            if (!Lines.ContainsByPredicate([&In](const TPair<int32, float>& Part) { const Branch::FLine* const Line = LineAt(In.Values, Part.Key); return Line && !IsGiven(*Line); })) { continue; }
             const FBoxShape& Shape = List[On].Shape;
             FListedSpot One;
             One.Middle = Shape.Turn.UnrotateVector(Spot.World.GetLocation() - Shape.Centre) / Shape.Half;
@@ -1079,8 +1078,10 @@ namespace RS::Thermal::Mirror
             // On the side it lies nearest to.
             const FVector At = One.Middle.GetAbs();
             const int32 Axis = At.X >= At.Y && At.X >= At.Z ? 0 : At.Y >= At.Z ? 1 : 2;
-            const FVector Normal = SideNormal(Shape, 2 * Axis + (One.Middle[Axis] > 0.0 ? 1 : 0));
-            One.Radiance = SideRadiance(*Line, SideTemperature_C(*Line, Normal, In.Sun, 0.0f) + Spot.Rise_C, Normal, Around);
+            const int32 Side = 2 * Axis + (One.Middle[Axis] > 0.0 ? 1 : 0);
+            // Of all the materials and in the same sun as the side it lies on: by one alone a car whose first is bare metal had a
+            // cold sky for a warm bonnet.
+            One.Radiance = RadianceOf(In, Around, Lines, SideNormal(Shape, Side), SunOnSide.Num() > 0 ? SunOnSide[NumSides * On + Side] : 0.0f, Spot.Rise_C);
             Found.Emplace(Spot.Rise_C * static_cast<float>(Surface(Half)), TPair<int32, FListedSpot>(On, One));
         }
         // Of too many on one box those that show most: warm and large.
@@ -1092,14 +1093,14 @@ namespace RS::Thermal::Mirror
         }
     }
 
-    float FNeighbourList::RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, const float Lit)
+    float FNeighbourList::RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, const float Lit, const float Rise_C)
     {
         float Sum = 0.0f, All = 0.0f;
         for (const TPair<int32, float>& Part : Lines)
         {
             const Branch::FLine* const Line = LineAt(In.Values, Part.Key);
             if (!Line) { continue; }
-            Sum += Part.Value * SideRadiance(*Line, SideTemperature_C(*Line, Normal, In.Sun, Lit), Normal, Around);
+            Sum += Part.Value * SideRadiance(*Line, SideTemperature_C(*Line, Normal, In.Sun, Lit) + (IsGiven(*Line) ? 0.0f : Rise_C), Normal, Around);
             All += Part.Value;
         }
         return All > 0.0f ? Sum / All : Around.Shine.ReflectedCold;
@@ -1140,7 +1141,7 @@ namespace RS::Thermal::Mirror
                 Looks.Reset();
                 for (const FMadeOf& One : MadeOf)
                 {
-                    const float Sends = RadianceOf(In, Around, Kinds[One.Kind].Lines, Normal, Lit);
+                    const float Sends = RadianceOf(In, Around, Kinds[One.Kind].Lines, Normal, Lit, 0.0f);
                     Looks.Add(FLook{ Sends, Radiance.ApparentTempC(Sends), One.Share });
                 }
                 Sorted = Looks;
@@ -1297,7 +1298,7 @@ namespace RS::Thermal::Mirror
             const FLines& Lines = LinesOf(Taken[i]);
             for (int32 k = 0; k < NumSides; ++k)
             {
-                List[i].Radiance[k] = RadianceOf(In, Around, Lines, SideNormal(List[i].Shape, k), SunOnSide.Num() > 0 ? SunOnSide[NumSides * i + k] : 0.0f);
+                List[i].Radiance[k] = RadianceOf(In, Around, Lines, SideNormal(List[i].Shape, k), SunOnSide.Num() > 0 ? SunOnSide[NumSides * i + k] : 0.0f, 0.0f);
             }
             const AActor* const Owner = Taken[i].Cell ? nullptr : Components[Taken[i].Ref.Component].Owner;
             if (!Owner || !In.Spots.Contains(Owner)) { continue; }

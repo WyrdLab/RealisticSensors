@@ -233,8 +233,8 @@ namespace RS::Thermal::Mirror
          *  @param Was      The boxes as they were joined, before their seams were closed.
          *  @param Reaches  What CloseSeams gave. */
         void AddInsets(const FCapture& In, const FSurroundings& Around, TConstArrayView<FBoxShape> Was, TConstArrayView<TPair<int32, int32>> Reaches, TArray<FListed>& List);
-        /** What a side sends whose pixels are drawn with these lines. */
-        static float RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, float Lit);
+        /** What a side sends whose pixels are drawn with these lines, each warmer by Rise_C but those of a given temperature. */
+        static float RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, float Lit, float Rise_C);
         const FLines& LinesOf(const FOffered& One) const;
 
         FThermalRadianceModel Radiance;
