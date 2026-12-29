@@ -60,8 +60,10 @@
 #include "Misc/App.h"
 #include "Misc/OutputDevice.h"
 #include "Modules/ModuleManager.h"
+#include "RHICommandList.h"
 #include "RHIShaderPlatform.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
 #include "ShaderCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshComponentLODInfo.h"
@@ -1041,6 +1043,9 @@ namespace RS::Thermal::Colour
                 Baking->BakeMaterials(Materials, Meshes, Output);
                 Out.bCompiled = !Failures.bHeard;
             }
+            // The buffers of a draw are free again some frames later, and a run of the scene tool is one long frame: without this, some
+            // 10 MB a draw stay, and a city of 2,500 materials runs out of memory.
+            ENQUEUE_RENDER_COMMAND(RsColourMeasureEndFrame)([](FRHICommandListImmediate& RHICmdList) { RHICmdList.EndFrame(); });
             Out.Colours = Output.PropertyData.FindRef(MP_BaseColor);
             Out.CutOut = Output.PropertyData.FindRef(MP_OpacityMask);
             Out.bLinear = Output.PropertyIsLinearColor.FindRef(MP_BaseColor);
