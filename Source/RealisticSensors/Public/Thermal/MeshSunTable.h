@@ -21,6 +21,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "Thermal/MeshBoxes.h"
 #include "MeshSunTable.generated.h"
 
 class UStaticMesh;
@@ -85,6 +86,12 @@ struct REALISTICSENSORS_API FRsMeshSunTable
     /** LOD0 triangles the bake folded — provenance only. */
     UPROPERTY(VisibleAnywhere, Category = "Mesh Sun Table")
     int32 NumTriangles = 0;
+
+    /** The mesh as a few boxes, the one round all of it first (Mirror::FitBoxes), for the surfaces that mirror it. A second
+     *  reading of the same triangles, kept here because a packaged game cannot read them. Empty in a table of an older bake,
+     *  which the next bake fills. */
+    UPROPERTY(VisibleAnywhere, Category = "Mesh Sun Table")
+    TArray<FRsMeshBox> Boxes;
 };
 
 /** The project's ONE store of baked mesh sun-exposure tables (ADR-0038 decision 2). Written only
@@ -232,6 +239,21 @@ namespace RS::Thermal::MeshSun
      */
     REALISTICSENSORS_API FResolved Resolve(const UStaticMesh* Mesh);
 
+    /**
+     * A mesh as a few boxes: the library's when its table is fresh and has them; else, in an editor build, from the triangles now;
+     * else from the mesh's simple collision shapes; else its bounds. A generated sub-object (IsGeneratedSubObjectMesh) never has a
+     * table, so in every build it goes by its collision shapes or its bounds. Cached per mesh object. Game thread only.
+     * @param Mesh  The mesh; null gives null.
+     * @return The boxes, the one round all of it first, then its parts (one at least); null for a mesh without bounds. Boxes that
+     *         are not from triangles have no SlotAreas.
+     */
+    REALISTICSENSORS_API TSharedPtr<const TArray<FRsMeshBox>> ResolveBoxes(const UStaticMesh* Mesh);
+
+    /** ResolveBoxes for many meshes at once, so that those worked out from triangles are worked out on all threads; the call
+     *  returns when they are done.
+     *  @param Meshes  The meshes. */
+    REALISTICSENSORS_API void PrepareBoxes(TConstArrayView<const UStaticMesh*> Meshes);
+
     /** The configured library asset (`UThermalWorldSubsystem::MeshSunTableLibrary`).
      *  @return The subsystem class default's MeshSunTableLibrary path; null when it is not set. */
     REALISTICSENSORS_API FSoftObjectPath GetConfiguredLibraryPath();
@@ -276,7 +298,7 @@ namespace RS::Thermal::MeshSun
     REALISTICSENSORS_API uint64 ComputeGeometryKey(const UStaticMesh* Mesh);
 
     /**
-     * THE triangle walk (ADR-0038 decision 1) — the ONLY code in RS that reads mesh triangles.
+     * THE triangle walk (ADR-0038 decision 1); BuildBoxes takes the same one, and no other code in RS reads mesh triangles.
      * Folds `Mesh`'s LOD0 FACE normals, taken through `Xf`, into a table: the bake passes the
      * identity (a LOCAL table); the parity test passes a world transform to get the direct
      * reference. Face normals, not vertex normals; UE's outward winding; a negative-determinant
@@ -295,6 +317,13 @@ namespace RS::Thermal::MeshSun
      */
     REALISTICSENSORS_API bool BuildFromTriangles(const UStaticMesh* Mesh, const FTransform& Xf,
                                                  FRsMeshSunTable& Out, FString* OutWhyNot = nullptr);
+
+    /** A mesh as a few boxes, from its LOD0 triangles (Mirror::FitBoxes). Reads the mesh and writes nothing of it.
+     *  @param Mesh       The mesh.
+     *  @param Out        The boxes; empty on failure.
+     *  @param OutWhyNot  When not null, receives the reason on failure.
+     *  @return false when the triangles cannot be read (as BuildFromTriangles) or there are none. */
+    REALISTICSENSORS_API bool BuildBoxes(const UStaticMesh* Mesh, TArray<FRsMeshBox>& Out, FString* OutWhyNot = nullptr);
 
     /** The editor's freshness rule — the one `Resolve` applies: the table's fingerprint matches the
      *  live mesh AND its geometry key equals the recomputed one (0 is never fresh). The bake uses

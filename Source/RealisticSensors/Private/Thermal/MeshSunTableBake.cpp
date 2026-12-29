@@ -395,7 +395,8 @@ namespace RS::Thermal::MeshSun
             if (IsGeneratedSubObjectMesh(Mesh)) { Drop.Add(Path); continue; }   // never baked (A5)
             ++Report.MeshesSeen;
             const int32* Existing = Index.Find(Path);
-            if (Existing && IsTableFreshForMesh(Library.Tables[*Existing], Mesh))
+            // A table of an older bake has no boxes (Mirror::FitBoxes): it is baked again.
+            if (Existing && Library.Tables[*Existing].Boxes.Num() > 0 && IsTableFreshForMesh(Library.Tables[*Existing], Mesh))
             {
                 ++Report.Fresh;
                 Keep.Add(Path);
@@ -403,7 +404,7 @@ namespace RS::Thermal::MeshSun
             }
             FRsMeshSunTable Table;
             FString WhyNot;
-            if (!BuildFromTriangles(Mesh, FTransform::Identity, Table, &WhyNot))
+            if (!BuildFromTriangles(Mesh, FTransform::Identity, Table, &WhyNot) || !BuildBoxes(Mesh, Table.Boxes, &WhyNot))
             {
                 // Never keep the OLD table of a mesh the builder can no longer read: a packaged
                 // build would fold it as if fresh. Dropped; the bake already fails (review A6).

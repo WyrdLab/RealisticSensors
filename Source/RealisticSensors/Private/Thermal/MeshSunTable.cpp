@@ -3,9 +3,11 @@
 // The bake that writes the library asset is MeshSunTableBake.cpp.
 #include "Thermal/MeshSunTable.h"
 
+#include "Async/ParallelFor.h"
 #include "Control/ThermalWorldSubsystem.h"   // MeshSunTableLibrary — the configured asset path
 #include "Engine/StaticMesh.h"
 #include "Misc/PackageName.h"
+#include "PhysicsEngine/BodySetup.h"   // a mesh's simple collision shapes
 #include "StaticMeshResources.h"   // FStaticMeshRenderData: the fingerprint's cached counts + bounds (no triangles)
 #include "UObject/Package.h"
 #include "UObject/WeakObjectPtr.h"
@@ -114,8 +116,16 @@ namespace RS::Thermal::MeshSun
             return false;
         }
 
+        /** The boxes of one mesh, and in an editor the geometry key they were found for (as FCacheEntry). */
+        struct FBoxesEntry
+        {
+            TSharedPtr<const TArray<FRsMeshBox>> Boxes;
+            uint64 GeometryKey = 0;
+        };
+
         struct FResolverState
         {
+            TMap<TWeakObjectPtr<const UStaticMesh>, FBoxesEntry> Boxes;
             TMap<TWeakObjectPtr<const UStaticMesh>, FCacheEntry> Cache;
             TMap<FSoftObjectPath, TSharedPtr<const FRsMeshSunTable>> LibraryTables;
             bool bLibraryLoaded = false;
@@ -277,6 +287,99 @@ namespace RS::Thermal::MeshSun
     }
 
     // ------------------------------------------------------------------------------------------
+    namespace
+    {
+        /** A mesh without readable triangles: its simple collision shapes as boxes when they are few enough, else its bounds. */
+        TArray<FRsMeshBox> BoxesOfCollision(const UStaticMesh& Mesh)
+        {
+            TArray<FBox> Shapes;
+            if (const UBodySetup* const Body = Mesh.GetBodySetup())
+            {
+                const FKAggregateGeom& Geom = Body->AggGeom;
+                for (const FKBoxElem& One : Geom.BoxElems) { Shapes.Add(One.CalcAABB(FTransform::Identity, 1.0f)); }
+                for (const FKSphereElem& One : Geom.SphereElems) { Shapes.Add(One.CalcAABB(FTransform::Identity, 1.0f)); }
+                for (const FKSphylElem& One : Geom.SphylElems) { Shapes.Add(One.CalcAABB(FTransform::Identity, 1.0f)); }
+                for (const FKConvexElem& One : Geom.ConvexElems) { Shapes.Add(One.ElemBox.TransformBy(One.GetTransform())); }
+            }
+            Shapes.RemoveAll([](const FBox& Box) { return !Box.IsValid; });
+            auto AsBox = [](const FBox& Box)
+            {
+                FRsMeshBox Out;
+                Out.Centre = FVector3f(Box.GetCenter());
+                Out.Half = FVector3f(Box.GetExtent());
+                return Out;
+            };
+            const FBox Bounds = Mesh.GetBoundingBox();
+            TArray<FRsMeshBox> Out;
+            if (!Bounds.IsValid) { return Out; }
+            Out.Add(AsBox(Bounds));
+            if (Shapes.Num() == 0 || Shapes.Num() > Mirror::MaxMeshBoxes) { Shapes = { Bounds }; }
+            for (const FBox& Shape : Shapes) { Out.Add(AsBox(Shape)); }
+            return Out;
+        }
+
+        /** The library's boxes of a mesh whose table is fresh (as Resolve asks it), or null. */
+        TSharedPtr<const TArray<FRsMeshBox>> BoxesOfLibrary(FResolverState& S, const UStaticMesh& Mesh, [[maybe_unused]] const uint64 LiveKey)
+        {
+            EnsureLibraryLoaded(S);
+            const TSharedPtr<const FRsMeshSunTable> Table = S.LibraryTables.FindRef(FSoftObjectPath(&Mesh));
+            FString Why;
+            if (!Table || Table->Boxes.Num() == 0 || !FingerprintMatches(*Table, ReadFingerprint(&Mesh), Why)) { return nullptr; }
+#if WITH_EDITOR
+            if (LiveKey == 0 || Table->GeometryKey != LiveKey) { return nullptr; }
+#endif
+            return TSharedPtr<const TArray<FRsMeshBox>>(Table, &Table->Boxes);
+        }
+    }
+
+    void PrepareBoxes(TConstArrayView<const UStaticMesh*> Meshes)
+    {
+        struct FWork
+        {
+            const UStaticMesh* Mesh = nullptr;
+            uint64 Key = 0;
+            TArray<FRsMeshBox> Boxes;
+        };
+        FResolverState& S = State();
+        TArray<FWork> Work;
+        for (const UStaticMesh* const Mesh : Meshes)
+        {
+            if (!Mesh) { continue; }
+            uint64 Key = 0;
+#if WITH_EDITOR
+            Key = ComputeGeometryKey(Mesh);   // waits for a mesh still being built, so what follows reads a finished one
+#endif
+            if (const FBoxesEntry* const Known = S.Boxes.Find(Mesh); Known && Known->GeometryKey == Key) { continue; }
+            if (IsGeneratedSubObjectMesh(Mesh))   // it never has a table, and every build must find the same boxes
+            {
+                S.Boxes.Add(Mesh, FBoxesEntry{ MakeShared<const TArray<FRsMeshBox>>(BoxesOfCollision(*Mesh)), Key });
+            }
+            else if (const TSharedPtr<const TArray<FRsMeshBox>> Stored = BoxesOfLibrary(S, *Mesh, Key)) { S.Boxes.Add(Mesh, FBoxesEntry{ Stored, Key }); }
+            else { Work.Add(FWork{ Mesh, Key, {} }); }
+        }
+        if (Work.Num() == 0) { return; }
+#if WITH_EDITOR
+        if (S.bInMemoryBakeEnabled)
+        {
+            ParallelFor(TEXT("RsMeshBoxes"), Work.Num(), 1, [&Work](const int32 i) { BuildBoxes(Work[i].Mesh, Work[i].Boxes); });
+        }
+#endif
+        for (FWork& One : Work)
+        {
+            if (One.Boxes.Num() == 0) { One.Boxes = BoxesOfCollision(*One.Mesh); }
+            S.Boxes.Add(One.Mesh, FBoxesEntry{ MakeShared<const TArray<FRsMeshBox>>(MoveTemp(One.Boxes)), One.Key });
+        }
+        for (auto It = S.Boxes.CreateIterator(); It; ++It) { if (!It.Key().IsValid()) { It.RemoveCurrent(); } }
+    }
+
+    TSharedPtr<const TArray<FRsMeshBox>> ResolveBoxes(const UStaticMesh* const Mesh)
+    {
+        if (!Mesh) { return nullptr; }
+        PrepareBoxes(MakeArrayView(&Mesh, 1));
+        const FBoxesEntry* const Found = State().Boxes.Find(Mesh);
+        return Found && Found->Boxes && Found->Boxes->Num() > 1 ? Found->Boxes : nullptr;
+    }
+
     FSoftObjectPath GetConfiguredLibraryPath()
     {
         return GetDefault<UThermalWorldSubsystem>()->MeshSunTableLibrary;
@@ -286,6 +389,7 @@ namespace RS::Thermal::MeshSun
     {
         FResolverState& S = State();
         S.Cache.Reset();
+        S.Boxes.Reset();
         S.LibraryTables.Reset();
         S.bLibraryLoaded = false;
         S.bLoggedMissingLibrary = false;
@@ -431,6 +535,48 @@ namespace RS::Thermal::MeshSun
     }
 
 #if WITH_EDITOR
+    namespace
+    {
+        /** Every triangle of a mesh's LOD0 with valid corners, and where its three indices start.
+         *  @return false (and why) when LOD0 is absent or the CPU cannot read it. */
+        bool ForEachTriangle(const UStaticMesh& Mesh, FString& OutWhyNot, TFunctionRef<void(const FVector3f (&P)[3], int32 FirstIndex)> Each)
+        {
+            const FStaticMeshRenderData* RD = Mesh.GetRenderData();
+            if (!RD || RD->LODResources.Num() == 0) { OutWhyNot = TEXT("no LOD0 render data"); return false; }
+
+            const FStaticMeshLODResources& LOD = RD->LODResources[0];
+            const FPositionVertexBuffer&   PVB = LOD.VertexBuffers.PositionVertexBuffer;
+            const FRawStaticIndexBuffer&   IB  = LOD.IndexBuffer;
+
+            // CPU RESIDENCY. GetNumIndices() and GetNumVertices() report CACHED counts that survive the
+            // CPU copy being discarded, so neither is a residency test; GetAllowCPUAccess() is the flag
+            // the discard is driven from and GetIndexDataSize() the index storage's real byte count.
+            // An editor build keeps the CPU copies, which is why the bake runs there (ADR-0038).
+            if (IB.GetNumIndices() == 0 || IB.GetIndexDataSize() == 0
+                || PVB.GetNumVertices() == 0 || !PVB.GetAllowCPUAccess())
+            {
+                OutWhyNot = FString::Printf(
+                    TEXT("LOD0 render data is not CPU-readable (indices %d/%d bytes, verts %u, CPU access %d)"),
+                    IB.GetNumIndices(), IB.GetIndexDataSize(), PVB.GetNumVertices(),
+                    PVB.GetAllowCPUAccess() ? 1 : 0);
+                return false;
+            }
+
+            const FIndexArrayView Indices = IB.GetArrayView();
+            const int32  NumIdx = Indices.Num();
+            const uint32 NumVts = PVB.GetNumVertices();
+
+            for (int32 i = 0; i + 2 < NumIdx; i += 3)
+            {
+                const uint32 I0 = Indices[i], I1 = Indices[i + 1], I2 = Indices[i + 2];
+                if (I0 >= NumVts || I1 >= NumVts || I2 >= NumVts) { continue; }
+                const FVector3f P[3] = { PVB.VertexPosition(I0), PVB.VertexPosition(I1), PVB.VertexPosition(I2) };
+                Each(P, i);
+            }
+            return true;
+        }
+    }
+
     uint64 ComputeGeometryKey(const UStaticMesh* Mesh)
     {
         // WHY the render data's derived-data key: it is the engine's own identity for "the render
@@ -476,30 +622,6 @@ namespace RS::Thermal::MeshSun
             Out.BoundsExtent    = F.Extent;
         }
 
-        const FStaticMeshRenderData* RD = Mesh->GetRenderData();
-        if (!RD || RD->LODResources.Num() == 0) { return Fail(TEXT("no LOD0 render data")); }
-
-        const FStaticMeshLODResources& LOD = RD->LODResources[0];
-        const FPositionVertexBuffer&   PVB = LOD.VertexBuffers.PositionVertexBuffer;
-        const FRawStaticIndexBuffer&   IB  = LOD.IndexBuffer;
-
-        // CPU RESIDENCY. GetNumIndices() and GetNumVertices() report CACHED counts that survive the
-        // CPU copy being discarded, so neither is a residency test; GetAllowCPUAccess() is the flag
-        // the discard is driven from and GetIndexDataSize() the index storage's real byte count.
-        // An editor build keeps the CPU copies, which is why the bake runs there (ADR-0038).
-        if (IB.GetNumIndices() == 0 || IB.GetIndexDataSize() == 0
-            || PVB.GetNumVertices() == 0 || !PVB.GetAllowCPUAccess())
-        {
-            return Fail(FString::Printf(
-                TEXT("LOD0 render data is not CPU-readable (indices %d/%d bytes, verts %u, CPU access %d)"),
-                IB.GetNumIndices(), IB.GetIndexDataSize(), PVB.GetNumVertices(),
-                PVB.GetAllowCPUAccess() ? 1 : 0));
-        }
-
-        const FIndexArrayView Indices = IB.GetArrayView();
-        const int32  NumIdx = Indices.Num();
-        const uint32 NumVts = PVB.GetNumVertices();
-
         // A MIRRORED transform (negative-determinant scale) reverses triangle winding, so the cross
         // product below comes out pointing INWARD; negating it recovers the outward normal.
         // Ref: FTransform::GetDeterminant — the sign of the scale product. NOTE: a mesh AUTHORED
@@ -508,27 +630,60 @@ namespace RS::Thermal::MeshSun
         const double NormalSign = (Xf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
 
         FBinAccumulator Acc;
-        for (int32 i = 0; i + 2 < NumIdx; i += 3)
+        FString Why;
+        const bool bRead = ForEachTriangle(*Mesh, Why, [&](const FVector3f (&P)[3], const int32)
         {
-            const uint32 I0 = Indices[i], I1 = Indices[i + 1], I2 = Indices[i + 2];
-            if (I0 >= NumVts || I1 >= NumVts || I2 >= NumVts) { continue; }
-
-            const FVector V0 = Xf.TransformPosition(FVector(PVB.VertexPosition(I0)));
-            const FVector V1 = Xf.TransformPosition(FVector(PVB.VertexPosition(I1)));
-            const FVector V2 = Xf.TransformPosition(FVector(PVB.VertexPosition(I2)));
+            const FVector V0 = Xf.TransformPosition(FVector(P[0]));
+            const FVector V1 = Xf.TransformPosition(FVector(P[1]));
+            const FVector V2 = Xf.TransformPosition(FVector(P[2]));
 
             // UE's winding: the OUTWARD face normal is (V2-V0) x (V1-V0). Ref: the engine's own
             // GetTriangleNormal, Developer/NaniteUtilities/Public/AdaptiveTessellatorMesh.h:223 —
             // `(Edge01 ^ Edge20)`, the same product with the sign carried by Edge20.
             const FVector Cross = FVector::CrossProduct(V2 - V0, V1 - V0) * NormalSign;
             const double  Mag   = Cross.Size();
-            if (Mag <= UE_DOUBLE_SMALL_NUMBER) { continue; }   // degenerate triangle
+            if (Mag <= UE_DOUBLE_SMALL_NUMBER) { return; }   // degenerate triangle
 
             Acc.Add(FVector3f(Cross / Mag), (float)(0.5 * Mag));
             ++Out.NumTriangles;
-        }
+        });
+        if (!bRead) { return Fail(MoveTemp(Why)); }
         Acc.Compact(Out.BinNormals, Out.BinAreas, Out.TotalArea);
         return true;
+    }
+
+    bool BuildBoxes(const UStaticMesh* Mesh, TArray<FRsMeshBox>& Out, FString* OutWhyNot)
+    {
+        Out.Reset();
+        auto Fail = [OutWhyNot](FString Why) { if (OutWhyNot) { *OutWhyNot = MoveTemp(Why); } return false; };
+        if (!Mesh) { return Fail(TEXT("no mesh")); }
+        // The slot of each triangle: a section is a run of the index buffer.
+        const FStaticMeshRenderData* const Data = Mesh->GetRenderData();
+        if (!Data || Data->LODResources.Num() == 0) { return Fail(TEXT("no LOD0 render data")); }
+        const FStaticMeshSectionArray& Sections = Data->LODResources[0].Sections;
+        TArray<bool> Holes;
+        for (int32 Slot = 0; Slot < Mesh->GetStaticMaterials().Num(); ++Slot)
+        {
+            const UMaterialInterface* const Material = Mesh->GetMaterial(Slot);
+            Holes.Add(Material && Material->IsMasked());
+        }
+        TArray<Mirror::FMeshTriangle> Triangles;
+        FString Why;
+        const bool bRead = ForEachTriangle(*Mesh, Why, [&](const FVector3f (&P)[3], const int32 FirstIndex)
+        {
+            Mirror::FMeshTriangle& One = Triangles.AddDefaulted_GetRef();
+            for (int32 k = 0; k < 3; ++k) { One.P[k] = P[k]; }
+            for (const FStaticMeshSection& Section : Sections)
+            {
+                if (FirstIndex < static_cast<int32>(Section.FirstIndex) || FirstIndex >= static_cast<int32>(Section.FirstIndex + 3 * Section.NumTriangles)) { continue; }
+                One.Slot = Section.MaterialIndex;
+                One.bHoles = Holes.IsValidIndex(One.Slot) && Holes[One.Slot];
+                break;
+            }
+        });
+        if (!bRead) { return Fail(MoveTemp(Why)); }
+        Out = Mirror::FitBoxes(Triangles);
+        return Out.Num() > 0 || Fail(TEXT("no triangles"));
     }
 #endif // WITH_EDITOR
 }
