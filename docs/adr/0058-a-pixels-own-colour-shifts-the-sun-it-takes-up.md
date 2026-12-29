@@ -63,7 +63,8 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
      The tool lists what was averaged and what was tried, with the moves (`colour_assumed`).
    - **Not measured (−1, and the surface has no detail):** a colour or a cut-out that reads a landscape's layers, a runtime virtual texture, the
      scene's other pictures, a mesh's painted texture, a particle, or the place in the vertex shader; one that hangs on what is tried by more than 0.05; one that reads such a number where the copy cannot replace it
-     (inside a function instance or a layer); written shader code that names the pixel's parameters or the view; a surface more than 20 km from the world's origin
+     (inside a function instance or a layer); written shader code that names the pixel's parameters or the view; one the baking cannot compile, which it draws black without
+     a word (on 5.8 a clear coat with a normal of its own is one: many a car paint); a surface more than 20 km from the world's origin
      (where the colour reads what the object is, also one that reaches more than 5 km from its own). Only what the colour itself takes counts: of material attributes
      the BaseColor, of a static switch the side in use, and not how sharp a texture is read.
    - **On nothing** (no mesh of the map draws the material, or it is a terrain's): over one tile of its texture coordinates on a flat

@@ -58,9 +58,11 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MeshDescription.h"
 #include "Misc/App.h"
+#include "Misc/OutputDevice.h"
 #include "Modules/ModuleManager.h"
 #include "RHIShaderPlatform.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "ShaderCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshComponentLODInfo.h"
 #include "StaticMeshResources.h"
@@ -957,6 +959,7 @@ namespace RS::Thermal::Colour
         {
             TArray<FColor> Colours, CutOut;
             bool bLinear = false;
+            bool bCompiled = true;   // false: the picture is black, whatever the colour
 
             float Mean(const float ClipValue) const { return Branch::MeanVisibleLuminance(Colours, bLinear, CutOut, ClipValue); }
 
@@ -989,10 +992,30 @@ namespace RS::Thermal::Colour
             }
         };
 
+        /** Hears a material fail to compile. The baking says nothing of it and gives a black picture. */
+        class FCompileFailures : public FOutputDevice
+        {
+        public:
+            std::atomic<bool> bHeard = false;
+
+            FCompileFailures()
+            {
+                GShaderCompilingManager->FinishAllCompilation();   // so that it hears of no other material
+                GLog->AddOutputDevice(this);
+            }
+            virtual ~FCompileFailures() override { GLog->RemoveOutputDevice(this); }
+            virtual void Serialize(const TCHAR* Text, ELogVerbosity::Type, const FName&) override
+            {
+                if (FCString::Strstr(Text, TEXT("Failed to compile Material"))) { bHeard = true; }
+            }
+            virtual bool CanBeUsedOnAnyThread() const override { return true; }
+            virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
+        };
+
         /** Draw a material's colour (and its cut-out) on a canvas, or on the baking's own flat square, one tile of the texture
          *  coordinates. The switch's flag is off in this view, so the colour is the material's own. The cut-out is drawn beside
          *  the colour, not applied to it: the module's own masked draw cuts at 0.5, whatever the material's clip value.
-         *  @return False when it baked nothing. */
+         *  @return False when it baked nothing, or a picture that says nothing (FPicture::bCompiled). */
         bool Draw(UMaterialInterface& Material, const bool bMasked, const FMadeMeshes* Canvas, FPicture& Out)
         {
             IMaterialBakingModule* const Baking = FModuleManager::Get().LoadModulePtr<IMaterialBakingModule>(TEXT("MaterialBaking"));
@@ -1013,11 +1036,15 @@ namespace RS::Thermal::Colour
             TArray<FMaterialData*> Materials;
             Materials.Init(&Settings, Meshes.Num());
             FBakeOutput Output;   // one for all: every mesh is drawn into the same picture
-            Baking->BakeMaterials(Materials, Meshes, Output);
+            {
+                const FCompileFailures Failures;
+                Baking->BakeMaterials(Materials, Meshes, Output);
+                Out.bCompiled = !Failures.bHeard;
+            }
             Out.Colours = Output.PropertyData.FindRef(MP_BaseColor);
             Out.CutOut = Output.PropertyData.FindRef(MP_OpacityMask);
             Out.bLinear = Output.PropertyIsLinearColor.FindRef(MP_BaseColor);
-            return Out.Colours.Num() == Size.X * Size.Y && (!bMasked || Out.CutOut.Num() == Out.Colours.Num());
+            return Out.bCompiled && Out.Colours.Num() == Size.X * Size.Y && (!bMasked || Out.CutOut.Num() == Out.Colours.Num());
         }
 
         /** Draw until the picture has come to rest: a virtual texture is read from the tiles that are there, coarse ones until the
@@ -1045,7 +1072,8 @@ namespace RS::Thermal::Colour
         using FValues = TMap<FName, float>;
 
         /** A copy of a material in which what no drawing knows (EColourRead::Assumed) is a parameter, so that a draw can set it,
-         *  and the place in the mesh is worked out from the place in the world: the baking gives its picture's for it. Only its own graph and the plain functions it calls are rewritten, not a function instance or a layer. */
+         *  and the place in the mesh is worked out from the place in the world: the baking gives its picture's for it. Only its own graph and
+         *  the plain functions it calls are rewritten, not a function instance or a layer. */
         class FCopy
         {
         public:
@@ -1476,9 +1504,14 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     const bool bMasked = Material->GetBlendMode() == BLEND_Masked;
     const float ClipValue = Material->GetOpacityMaskClipValue();
     FPicture Picture;
+    auto NoPicture = [&Say](const FPicture& Drawn)
+    {
+        return Drawn.bCompiled ? Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour"))
+            : Say(ERsColourMeasure::NotMeasurable, TEXT("it does not compile for the engine's baking"));
+    };
     if (!bOnSurfaces)
     {
-        if (!DrawSettled(*Material, bMasked, nullptr, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+        if (!DrawSettled(*Material, bMasked, nullptr, ClipValue, Picture)) { return NoPicture(Picture); }
         OutMean = Picture.Mean(ClipValue);
         if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of one texture tile")); }
         if (Reads.bVertexColour) { OutAssumed = TEXT("the vertex colour, taken as white: it was given no surface"); }
@@ -1508,7 +1541,7 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     const bool bCopy = bPlaceInside || Reads.Has(EColourRead::Assumed) || Reads.Names(EColourRead::Object).Contains(FromObjectData);
     if (!bCopy)
     {
-        if (!DrawSettled(*Material, bMasked, &Canvas, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+        if (!DrawSettled(*Material, bMasked, &Canvas, ClipValue, Picture)) { return NoPicture(Picture); }
         OutMean = Picture.Mean(ClipValue);
         if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of its surfaces")); }
     }
@@ -1543,7 +1576,12 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
         const FCopy& Rewritten = CopyOf(*Base);
         const TStrongObjectPtr<UMaterialInterface> Parent(Rewritten.ParentFor(*Material));
         const TStrongObjectPtr<UMaterialInstanceDynamic> Copy(Parent ? FCopy::InstanceWith(*Parent, *Material, {}) : nullptr);
-        if (!Copy || !Copy->GetMaterialResource(GMaxRHIShaderPlatform)) { return Say(ERsColourMeasure::Failed, TEXT("no copy of it could be made")); }
+        const FMaterialResource* const Compiled = Copy ? Copy->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+        if (!Compiled) { return Say(ERsColourMeasure::Failed, TEXT("no copy of it could be made")); }
+        if (Compiled->GetCompileErrors().Num() > 0)
+        {
+            return Say(ERsColourMeasure::NotMeasurable, TEXT("no copy of it compiles: ") + Compiled->GetCompileErrors()[0]);
+        }
         for (const TPair<FString, EColourRead>& Left : ReadsOf(*Copy).Kinds)
         {
             if (Left.Value == EColourRead::Assumed || Left.Key == PlaceInMesh || Left.Key == PlaceInComponent || Left.Key.EndsWith(FromObjectData))
@@ -1566,7 +1604,7 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
         for (const FShare& Share : Shares)
         {
             FPicture& Drawn = Pictures.AddDefaulted_GetRef();
-            if (!DrawWith(Share.Values, Drawn)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+            if (!DrawWith(Share.Values, Drawn)) { return NoPicture(Drawn); }
             const float Mean = Means.Add_GetRef(Drawn.Mean(ClipValue));
             const double Seen = Share.Weight * Drawn.Visible(ClipValue);
             if (Mean < 0.0f) { continue; }   // its cut-out leaves nothing of these
@@ -1593,7 +1631,7 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
                 FPicture Other;
                 FValues Values = Shares[Usual].Values;
                 Values.Append(Try);
-                if (!DrawWith(Values, Other)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+                if (!DrawWith(Values, Other)) { return NoPicture(Other); }
                 const float Mean = Other.Mean(ClipValue);
                 Least = FMath::Min(Least, Mean);
                 Most = FMath::Max(Most, Mean);
