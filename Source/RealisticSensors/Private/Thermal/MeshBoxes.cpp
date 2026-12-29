@@ -10,6 +10,11 @@ namespace RS::Thermal::Mirror
         /** A cut is made when it leaves out at least this share of the room round the whole mesh: the room over a car's bonnet is
          *  worth it, a ball's corners are not. */
         constexpr float WorthACut = 0.08f;
+        /** A side of a cut part moves in past what is sparse there, a branch that sticks out, the leaves at a crown's rim, a car's
+         *  mirror: while no more than this share of the part's surface lies outside it, and less than SparseHalf of what would lie
+         *  there if the surface were spread evenly from end to end. */
+        constexpr float SparseShare = 0.06f;
+        constexpr float SparseHalf = 0.5f;
         /** Outlines are drawn with this many points a side. */
         constexpr int32 OutlinePoints = 64;
 
@@ -209,12 +214,44 @@ namespace RS::Thermal::Mirror
             }
         };
 
+        /** Move the sides in past what is sparse (SparseShare). Areas: each polygon's surface. */
+        void LeaveOutSparse(FBounds& Bounds, TConstArrayView<TArray<FVector3f, TInlineAllocator<12>>> Polygons, TConstArrayView<float> Areas)
+        {
+            float All = 0.0f;
+            for (const float Area : Areas) { All += Area; }
+            const FBounds Was = Bounds;
+            TArray<TPair<float, float>> Reaches;   // how far in from the side a polygon's outer end lies, and its surface
+            for (int32 Side = 0; Side < 6; ++Side)
+            {
+                const int32 k = Side / 2;
+                const float Size = Was.Hi[k] - Was.Lo[k];
+                Reaches.Reset();
+                for (int32 i = 0; i < Polygons.Num(); ++i)
+                {
+                    float In = MAX_flt;
+                    for (const FVector3f& P : Polygons[i]) { In = FMath::Min(In, Side % 2 == 0 ? P[k] - Was.Lo[k] : Was.Hi[k] - P[k]); }
+                    Reaches.Emplace(In, Areas[i]);
+                }
+                Reaches.Sort([](const TPair<float, float>& A, const TPair<float, float>& B) { return A.Key < B.Key; });
+                float Outside = 0.0f, Move = 0.0f;
+                for (const TPair<float, float>& One : Reaches)
+                {
+                    if (Outside > SparseShare * All) { break; }
+                    if (Outside * Size < SparseHalf * One.Key * All) { Move = One.Key; }
+                    Outside += One.Value;
+                }
+                (Side % 2 == 0 ? Bounds.Lo : Bounds.Hi)[k] = Side % 2 == 0 ? Was.Lo[k] + Move : Was.Hi[k] - Move;
+            }
+            for (int32 k = 0; k < 3; ++k) { if (Bounds.Lo[k] > Bounds.Hi[k]) { Bounds.Lo[k] = Was.Lo[k]; Bounds.Hi[k] = Was.Hi[k]; } }
+        }
+
         /** The box round what of the mesh lies in a room. */
         FRsMeshBox BoxOf(TConstArrayView<FMeshTriangle> Triangles, const FBounds& Room, const bool bCut)
         {
             FBounds Exact;
             TArray<TArray<FVector3f, TInlineAllocator<12>>> Polygons;
             TArray<int32> Of;
+            TArray<float> Areas;
             FRsMeshBox Out;
             for (int32 t = 0; t < Triangles.Num(); ++t)
             {
@@ -235,12 +272,14 @@ namespace RS::Thermal::Mirror
                 for (int32 i = 2; i < Polygon.Num(); ++i) { Area += FVector3f::CrossProduct(Polygon[i - 1] - Polygon[0], Polygon[i] - Polygon[0]); }
                 const int32 Slot = FMath::Max(Triangle.Slot, 0);
                 if (Slot >= Out.SlotAreas.Num()) { Out.SlotAreas.SetNumZeroed(Slot + 1); }
-                Out.SlotAreas[Slot] += 0.5f * Area.Size();
+                Areas.Add(0.5f * Area.Size());
+                Out.SlotAreas[Slot] += Areas.Last();
                 for (const FVector3f& P : Polygon) { Exact.Add(P); }
                 Polygons.Add(MoveTemp(Polygon));
                 Of.Add(t);
             }
             if (Exact.IsEmpty()) { return Out; }
+            if (bCut) { LeaveOutSparse(Exact, Polygons, Areas); }
             Out.Centre = (Exact.Lo + Exact.Hi) * 0.5f;
             Out.Half = (Exact.Hi - Exact.Lo) * 0.5f;
             FOutlines Outlines(Exact);
