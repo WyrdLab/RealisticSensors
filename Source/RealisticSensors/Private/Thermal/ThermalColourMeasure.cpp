@@ -318,7 +318,7 @@ namespace RS::Thermal::Colour
                     {
                         const FCall Entered = Calls[In];
                         const FFunctionExpressionInput* const Given = Entered.Node->FunctionInputs.FindByPredicate(
-                            [E = E](const FFunctionExpressionInput& Input) { return Input.ExpressionInput == E; });
+                            [Node = E](const FFunctionExpressionInput& Input) { return Input.ExpressionInput == Node; });
                         if (Given && Given->Input.Expression)
                         {
                             Open.Add(FAt(Given->Input.Expression, Given->Input.OutputIndex, Entered.In, Via, Attribute));
