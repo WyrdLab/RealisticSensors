@@ -1231,9 +1231,10 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
 
     // A city's components: 50,000 Nanite meshes of six slots (500 actors of 100). Asking a Nanite mesh component for a
     // slot's material audits every slot of it (the Nanite override, UStaticMeshComponent::GetMaterial), so a check that
-    // asks for each slot grows with the slots squared. Judged: 10 ms or less, median of 11. Beside it, in turn, a plain
-    // walk of the same components that reads one field (the mesh) and one material pointer per slot: the ratio of the two
-    // is the hash's own cost, whatever the machine.
+    // asks for each slot grows with the slots squared. Beside it, in turn, a plain walk of the same components that reads
+    // one field (the mesh) and one material pointer per slot: the ratio of the two medians of 11 is the hash's own cost,
+    // whatever the machine. Judged: 3 or less. Measured 1.30 to 1.35 on one machine (hash 4 to 5 ms, Unreal 5.8.4) and 1.38
+    // and 1.39 on another (17 ms, 5.9.0); a hash that asks GetMaterial for each slot: 11.2 (39 ms, 5.8.4).
     RealisticSensorsTests::FControllerFixture City;
     UStaticMesh* Six = MakeBuiltMesh(/*Drawn*/ 6, /*Slots*/ 6, /*bNanite*/ true);
     AddInfo(FString::Printf(TEXT("the six-slot mesh carries Nanite data: %s"), Six->HasValidNaniteData() ? TEXT("yes") : TEXT("no")));
@@ -1281,14 +1282,12 @@ bool FRSThermalBranchSceneHashCostTest::RunTest(const FString& Parameters)
                                          NaniteMs[5], NaniteMs.Last());
     UE_LOG(LogTemp, Display, TEXT("%s"), *Told);
     AddInfo(Told);
+    const double HashPerWalk = NaniteMs[5] / FMath::Max(WalkMs[5], 1.0e-6);
     const FString Ratio = FString::Printf(TEXT("SceneHashCost: hash median %.3f ms, plain walk median %.3f ms, ratio hash / walk %.2f"),
-                                          NaniteMs[5], WalkMs[5], NaniteMs[5] / FMath::Max(WalkMs[5], 1.0e-6));
+                                          NaniteMs[5], WalkMs[5], HashPerWalk);
     UE_LOG(LogTemp, Display, TEXT("%s"), *Ratio);
     AddInfo(Ratio);
-    // TODO(thermal): judge the ratio, not the milliseconds, once its limit is set from the measurements of both
-    // development machines. Until then the 10 ms stays the guard; it fails on a slower CPU (16 ms on a Xeon Silver 4216).
-    TestTrue(FString::Printf(TEXT("the check costs 10 ms or less at 50,000 such components (median %.3f ms)"), NaniteMs[5]),
-             NaniteMs[5] <= 10.0);
+    TestTrue(FString::Printf(TEXT("the check costs 3 plain walks or less at 50,000 such components (%.2f)"), HashPerWalk), HashPerWalk <= 3.0);
     NaniteOne->SetMaterial(5, NewObject<UMaterial>(GetTransientPackage(), TEXT("RsBranchTestHashCostNanitePlain"), RF_Transient));
     TestNotEqual(TEXT("one slot's material replaced among them changes it"), UThermalSensor::SceneComponentsHash(*City.World), N0);
     return true;
