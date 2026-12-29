@@ -23,6 +23,17 @@ class USceneCaptureComponent;
 
 namespace RS::Thermal::Mirror
 {
+    /** A line of the values picture with its share of a surface. */
+    struct FLineShare
+    {
+        int32 Line = 0;
+        float Share = 0.0f;
+        /** The column of the material that is drawn with it, which a warm spot may be for alone; of what is in no use it is not
+         *  asked, and 0. */
+        int32 Column = 0;
+        bool operator==(const FLineShare&) const = default;
+    };
+
     class REALISTICSENSORS_API FNeighbourList
     {
     public:
@@ -37,8 +48,8 @@ namespace RS::Thermal::Mirror
             int32 Row = 0;
             /** Its actor carries warm spots this sensor draws. */
             bool bInUse = false;
-            /** Its material slots with the line of the values picture each draws with. */
-            TArray<TPair<int32, int32>, TInlineAllocator<4>> SlotLines;
+            /** Its material slots with the column of each one's material and the line of the values picture it draws with. */
+            TArray<TPair<int32, Branch::FCell>, TInlineAllocator<4>> SlotLines;
         };
 
         /** What one capture's list is made from. */
@@ -56,6 +67,8 @@ namespace RS::Thermal::Mirror
             const USceneCaptureComponent* Capture = nullptr;
             /** The terrain's height under a point, cm; false where there is none. */
             TFunctionRef<bool(const FVector& From, double& OutTop)> Terrain;
+            /** Another number once Terrain may answer differently (FTerrain::GetState). */
+            uint64 TerrainState = 0;
         };
 
         /** Take the world's drawn meshes as the resolve left them; one that is as it was keeps its boxes.
@@ -86,7 +99,7 @@ namespace RS::Thermal::Mirror
 
     private:
         /** Lines of the values picture, each with its share of a surface. */
-        using FLines = TArray<TPair<int32, float>, TInlineAllocator<2>>;
+        using FLines = TArray<FLineShare, TInlineAllocator<2>>;
 
         /** One thing: a component, or one instance of an instanced one. */
         struct FThing
@@ -124,7 +137,7 @@ namespace RS::Thermal::Mirror
             /** The boxes of its mesh, the whole one first (FitBoxes); null: Local alone. */
             TSharedPtr<const TArray<FRsMeshBox>> Boxes;
             float Filled = 1.0f;
-            TArray<TPair<int32, int32>, TInlineAllocator<4>> SlotLines;
+            TArray<TPair<int32, Branch::FCell>, TInlineAllocator<4>> SlotLines;
             FLines Lines;
             /** The lines of each of Boxes but the first. */
             TArray<FLines> PartLines;
@@ -158,6 +171,7 @@ namespace RS::Thermal::Mirror
         {
             int32 Kind = 0;        // as a place in Kinds
             float Share = 0.0f;    // of the box's surface
+            double Area = 0.0;     // the same as Surface has it, of all its pieces, shown or not
             bool bLarge = false;   // it has a piece of a size to be seen
             /** Those of its pieces that show on each side of the box, once somebody asked. */
             TOptional<TArray<FInset>> On[NumSides];
@@ -210,6 +224,7 @@ namespace RS::Thermal::Mirror
         void Follow(int32 Component, const FSighting& Now);
         void TakePlace(int32 Component, int32 Thing, const FTransform& World);
         void FollowInstances(int32 Component, uint64 Hash);
+        /** Into its cell, or among those that stand alone; nothing when it is there already or does not fit. */
         void Enter(int32 Component, int32 Thing);
         void Leave(int32 Component, int32 Thing);
         void Remove(int32 Component);
@@ -233,8 +248,8 @@ namespace RS::Thermal::Mirror
          *  @param Was      The boxes as they were joined, before their seams were closed.
          *  @param Reaches  What CloseSeams gave. */
         void AddInsets(const FCapture& In, const FSurroundings& Around, TConstArrayView<FBoxShape> Was, TConstArrayView<TPair<int32, int32>> Reaches, TArray<FListed>& List);
-        /** What a side sends whose pixels are drawn with these lines, each warmer by Rise_C but those of a given temperature. */
-        static float RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, float Lit, float Rise_C);
+        /** What a side sends whose pixels are drawn with these lines, each that a spot of OnlyColumn warms (Warms) by Rise_C warmer. */
+        static float RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, float Lit, float Rise_C, int32 OnlyColumn = INDEX_NONE);
         const FLines& LinesOf(const FOffered& One) const;
 
         FThermalRadianceModel Radiance;
@@ -264,6 +279,8 @@ namespace RS::Thermal::Mirror
         /** Each cell with its bounds, side by side: every flat box asks all of them. */
         TArray<TPair<FBox, FCell*>> Rooms;
         TArray<FBoxShape> FloorsAlone;
+        /** The terrain that what the cells know of their flat boxes was asked of. */
+        uint64 TerrainAsked = 0;
 
         /** How much of the sun reaches each side of the listed boxes, empty without one, and what it was found from. */
         TArray<float> SunOnSide;
@@ -273,6 +290,6 @@ namespace RS::Thermal::Mirror
         FString Report, LeftOut;
         bool bReport = true, bSaidLeftOut = false;
         double GatherMs = 0.0;
-        int32 NumTooSmall = 0, NumTooLarge = 0, NumInCrowds = 0;
+        int32 NumInCrowds = 0;
     };
 }

@@ -328,6 +328,7 @@ namespace RS::Thermal::Branch
     {
         int32 Column = 0;
         int32 Line   = 0;
+        bool operator==(const FCell&) const = default;
     };
 
     /**

@@ -3,6 +3,7 @@
 #include "Hash/CityHash.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"   // one frame's computing, on the frame worker
 #include "CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h"  // what stands around, for the surfaces that mirror it
+#include "CameraSensors/Segmentation/Thermal/ThermalTerrain.h"        // the terrain it stands on
 #include "Control/ThermalObjectComponent.h"
 #include "Control/ThermalShadowHistory.h"
 #include "Control/ThermalUseComponent.h"   // heat from use (RS ADR-0061)
@@ -6336,7 +6337,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     const int32 Line = LineFor(SlotMID);
                     if (Line == INDEX_NONE) { continue; }   // no line left: the column's default, the kind's values
                     Cells.Add(FCell{ Column, Line });
-                    if (Line > 0) { State->SlotLines.Emplace(i, Line); }
+                    if (Line > 0) { State->SlotLines.Emplace(i, FCell{ Column, Line }); }
                 }
                 State->Members.Append(MemberKeysThisMesh.Array());
                 if (bHide && !bAnyValueSet)
@@ -7150,23 +7151,10 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
     Sun.Visibility = Scene.SunVisibility;
     FShineValues Shine = Scene.Shine;   // a copy: the sensor's own stay on their own scale, for the next capture
     Neighbours->UseBand(Config.SpectralMode == EThermalSpectralMode::RBand, Config.BandLowMicrons, Config.BandHighMicrons);
-    TOptional<TArray<const ALandscapeProxy*>> Terrains;   // looked up when a flat thing asks what lies under it, which few captures do
-    auto Terrain = [World, &Terrains](const FVector& From, double& OutTop)
-    {
-        if (!Terrains)
-        {
-            Terrains.Emplace();
-            for (TActorIterator<ALandscapeProxy> It(World); It; ++It) { Terrains->Add(*It); }
-        }
-        for (const ALandscapeProxy* const One : *Terrains)
-        {
-            const TOptional<float> Height = One->GetHeightAtLocation(From);
-            if (Height && *Height < From.Z) { OutTop = *Height; return true; }
-        }
-        return false;
-    };
+    const FTerrain Terrain(*World);
+    auto TerrainUnder = [&Terrain](const FVector& From, double& OutTop) { return Terrain.HeightUnder(From, OutTop); };
     // This runs inside the pass: the capture's lists are the ones the pass draws with (CaptureBranchPass).
-    const TArray<FLine> Lines = Neighbours->Build({ GetComponentLocation(), Values, Sun, CapturedEnvironment.AirTemperature_C, Spots, this, Terrain }, Shine);
+    const TArray<FLine> Lines = Neighbours->Build({ GetComponentLocation(), Values, Sun, CapturedEnvironment.AirTemperature_C, Spots, this, TerrainUnder, Terrain.GetState() }, Shine);
     if (const FString Report = Neighbours->TakeReport(); !Report.IsEmpty())
     {
         UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[material] %s: for the mirrors, %s."), *GetName(), *Report);

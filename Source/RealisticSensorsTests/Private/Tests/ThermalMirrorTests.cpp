@@ -17,7 +17,10 @@
 //   .World — a small world: a thing hidden, moved, added or taken away is hidden, moved, there or gone in the next list, and only
 //     its own piece of ground is joined again; a second sensor joins nothing again; the order the world lists its things in
 //     changes no number. In a wall of plates a warm door and a cold window are seen at their own temperatures, the wall between them
-//     at its own; a vent, too small to be seen, and a plate behind the wall are not.
+//     at its own; a vent, too small to be seen, and a plate behind the wall are not. Many vents warm their wall as much beside a door
+//     of their material as without one. A warm spot for one material warms that one's part of the side.
+//   .Changes — what did not fit a mirror when it was first seen, a thing of no size or an instance in a pool, is there once it does.
+//     A canopy that was the ground while no landscape lay under it is a canopy once one does, and the other way round.
 //   .FrameScale — a frame's copy is decoded on the scale its list was packed on.
 //   .ShaderNumbers — the positions and sizes the shader names again are the C++ ones.
 // What the shader itself draws needs a GPU, and no test here has one.
@@ -32,12 +35,15 @@
 #include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h"
+#include "CameraSensors/Segmentation/Thermal/ThermalTerrain.h"
 #include "Components/InstancedSkinnedMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Landscape.h"
+#include "LandscapeDataAccess.h"
 #include "../TestJudgesOwnLogLines.h"
 #include "../TestPolledSensors.h"
 #include "../TestSwitchedMaterial.h"
@@ -442,7 +448,7 @@ namespace RsMirrorTest
             FNeighbourList::FSource& Source = Sources.AddDefaulted_GetRef();
             Source.Mesh = Mesh;
             Source.Row = Sources.Num();
-            Source.SlotLines.Emplace(0, Line);
+            Source.SlotLines.Emplace(0, Branch::FCell{ 0, Line });
             return Mesh;
         }
 
@@ -456,7 +462,8 @@ namespace RsMirrorTest
             Shine.ReflectedCold = Radiance.EnvEndpoint(-60.0f);
             Shine.ReflectedWarm = Radiance.EnvEndpoint(15.0f);
             Shine.Ground = 1.0f;
-            Lines = Of.Build({ Camera, Values, Sun, 15.0f, Spots, Capture, [](const FVector&, double&) { return false; } }, Shine);
+            const FTerrain Terrain(*Fx.World);
+            Lines = Of.Build({ Camera, Values, Sun, 15.0f, Spots, Capture, [&Terrain](const FVector& From, double& OutTop) { return Terrain.HeightUnder(From, OutTop); }, Terrain.GetState() }, Shine);
             return FNeighbourList::GetNumJoined() - Before;
         }
         int64 Next() { return Next(List); }
@@ -589,6 +596,37 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     const float Between_C = Front.LookNorth(50.0, 50.0);
     TestEqual(TEXT("a door 2.5 C warmer than its wall is half on its way in"), Front.LookNorth(150.0, 100.0), 0.5f * (Between_C + 14.5f), Near);
 
+    // A front of 12 x 6 m of plates of 12 C with 192 vents of 45 cm at 18 C on its upper part, too small to be seen, and a door in
+    // its foot. Made of the vents' material the door is seen for itself; the vents stay in the wall's mean.
+    auto UpperWall_C = [&](const bool bDoorOfVents)
+    {
+        FSmallWorld Vented;
+        Vented.Camera = FVector(-800.0, 600.0, 200.0);
+        auto Put = [&Vented](const FVector& At, const FVector& Size, const float T_C, const int32 Line)
+        {
+            Vented.Add<UStaticMeshComponent>(At, Size, T_C);
+            Vented.Sources.Last().SlotLines[0].Value.Line = Line;   // one material: one line
+        };
+        constexpr int32 Wall = 1, Vents = 2;   // of the first two things
+        Put(FVector(500.0, 50.0, 50.0), FVector(20.0, 100.0, 100.0), 12.0f, Wall);
+        Put(FVector(495.0, 250.0, 100.0), FVector(20.0, 100.0, 200.0), 18.0f, bDoorOfVents ? Vents : Wall);
+        for (int32 y = 0; y < 12; ++y)
+        {
+            for (int32 z = 0; z < 6; ++z)
+            {
+                if ((y > 0 || z > 0) && !(y == 2 && z < 2)) { Put(FVector(500.0, 100.0 * y + 50.0, 100.0 * z + 50.0), FVector(20.0, 100.0, 100.0), 12.0f, Wall); }
+                for (int32 k = 0; z >= 2 && k < 4; ++k) { Put(FVector(488.0, 100.0 * y + 25.0 + 50.0 * (k & 1), 100.0 * z + 25.0 + 50.0 * (k >> 1)), FVector(10.0, 45.0, 45.0), 18.0f, Vents); }
+            }
+        }
+        Vented.List.Gather(Vented.Sources);
+        Vented.Next();
+        if (bDoorOfVents) { TestEqual(TEXT("precondition: the door is seen for itself"), Vented.LookNorth(250.0, 100.0), 18.0f, Near); }
+        return Vented.LookNorth(850.0, 400.0);
+    };
+    const float WithVents_C = UpperWall_C(false);
+    TestTrue(TEXT("precondition: the vents warm the wall they sit in"), WithVents_C > 14.0f && WithVents_C < 14.5f);
+    TestEqual(TEXT("and as much when a door is of their material"), UpperWall_C(true), WithVents_C, 0.1f);
+
     // A wall over the border of two pieces of ground, a cold window on either side of it: each half reaches into the other.
     FSmallWorld Border;
     for (int32 y = 0; y < 20; ++y) { for (int32 z = 0; z < 3; ++z) { Border.Add<UStaticMeshComponent>(FVector(500.0, 1000.0 + 100.0 * y + 50.0, 100.0 * z + 50.0), FVector(20.0, 100.0, 100.0), z == 1 && (y == 9 || y == 10) ? 7.0f : 12.0f); } }
@@ -605,7 +643,9 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     float* const Paint = &Used.Values[2 * Branch::LineFloats];
     Paint[0] = 1.0f;
     Paint[4] = 15.0f;
-    Used.Sources[0].SlotLines.Emplace(0, 2);
+    constexpr int32 MetalColumn = 3, PaintColumn = 4;
+    Used.Sources[0].SlotLines[0].Value.Column = MetalColumn;
+    Used.Sources[0].SlotLines.Emplace(0, Branch::FCell{ PaintColumn, 2 });
     Used.Sources[0].bInUse = true;
     Use::FDrawnSpot& Grille = Used.Spots.Add(Car->GetOwner()).AddDefaulted_GetRef();
     Grille.World.SetLocation(FVector(450.0, 0.0, 50.0));
@@ -620,6 +660,14 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("precondition: the car is met beside its grille"), Used.LookNorth(40.0) != Nothing);
     const float Warmer = 0.55f * (Radiance.EnvEndpoint(35.0f) - Radiance.EnvEndpoint(15.0f));   // of half metal and half paint
     TestEqual(TEXT("a grille stands in a mirror by the rise of all the car's materials"), Sends(0.0) - Sends(40.0), Warmer, 0.02f * Warmer);
+    const float PaintWarmer = 0.5f * (Radiance.EnvEndpoint(35.0f) - Radiance.EnvEndpoint(15.0f));
+    Grille.OnlyColumn = PaintColumn;
+    Used.Next();
+    TestEqual(TEXT("one that warms the paint alone, by the paint's half"), Sends(0.0) - Sends(40.0), PaintWarmer, 0.02f * PaintWarmer);
+    Grille.OnlyColumn = 9;
+    Used.Next();
+    TestEqual(TEXT("and one for a material the car has not, not at all"), Used.LookNorth(0.0), Used.LookNorth(40.0), Near);
+    Grille.OnlyColumn = INDEX_NONE;
     Paint[1] = 0.8f;
     Paint[5] = 0.02f;
     Used.Sun.Toward = FVector(-1.0, 0.0, 0.2).GetSafeNormal();
@@ -645,6 +693,78 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
 }
 
 #if WITH_EDITOR
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorChangesTest, RealisticSensorsTests::FRSJudgesOwnLogLinesTest, "RealisticSensors.Thermal.Mirror.Changes", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorChangesTest::RunTest(const FString& Parameters)
+{
+    WatchRsLines();
+    ON_SCOPE_EXIT { StopWatchingRsLines(); };
+    using namespace RsMirrorTest;
+    constexpr float Near = 0.05f, Nothing = FSmallWorld::Nothing;
+
+    // A thing of no size, one of 10 cm, one of 1200 m and three instances, two of them in a pool; then each of a size that shows.
+    FSmallWorld W;
+    if (!TestNotNull(TEXT("precondition: the engine's cube"), W.Cube)) { return false; }
+    UStaticMeshComponent* const Flat = W.Add<UStaticMeshComponent>(FVector(500.0, 0.0, 50.0), FVector(0.0), 20.0f);
+    UStaticMeshComponent* const Small = W.Add<UStaticMeshComponent>(FVector(500.0, 1000.0, 50.0), FVector(10.0), 25.0f);
+    UStaticMeshComponent* const Huge = W.Add<UStaticMeshComponent>(FVector(500.0, 1500.0, 50.0), FVector(120000.0, 100.0, 100.0), 30.0f);
+    UInstancedStaticMeshComponent* const Pool = W.Add<UInstancedStaticMeshComponent>(FVector(500.0, 2500.0, 50.0), FVector(100.0), 35.0f);
+    Pool->AddInstance(FTransform::Identity);
+    for (int32 i = 1; i < 3; ++i) { Pool->AddInstance(FTransform(FQuat::Identity, FVector(0.0, 300.0 * i, 0.0), FVector::ZeroVector)); }
+    W.List.Gather(W.Sources);
+    W.Next();
+    const FString Report = W.List.TakeReport();
+    TestTrue(*FString::Printf(TEXT("one stands around, five do not fit, each counted once: %s"), *Report),
+        Report.StartsWith(TEXT("1 thing(s) stand around")) && Report.Contains(TEXT("left out: 4 smaller than 15 cm, 1 longer than")));
+    TestTrue(TEXT("precondition: what does not fit is in no mirror"), W.LookNorth(0.0) == Nothing && W.LookNorth(1000.0) == Nothing && W.LookNorth(1500.0) == Nothing
+        && W.LookNorth(2800.0) == Nothing && FMath::IsNearlyEqual(W.LookNorth(2500.0), 35.0f, Near));
+    for (UStaticMeshComponent* const One : { Flat, Small, Huge }) { One->SetWorldScale3D(FVector::OneVector); }
+    Pool->UpdateInstanceTransform(1, FTransform(FVector(0.0, 300.0, 0.0)));   // where it was
+    Pool->UpdateInstanceTransform(2, FTransform(FVector(0.0, 1000.0, 0.0)));  // elsewhere
+    W.Next();
+    TestEqual(TEXT("a thing scaled up from nothing is there"), W.LookNorth(0.0), 20.0f, Near);
+    TestEqual(TEXT("one grown past 15 cm"), W.LookNorth(1000.0), 25.0f, Near);
+    TestEqual(TEXT("one shrunk below 1000 m"), W.LookNorth(1500.0), 30.0f, Near);
+    TestEqual(TEXT("an instance scaled up in its place"), W.LookNorth(2800.0), 35.0f, Near);
+    TestEqual(TEXT("and one put elsewhere"), W.LookNorth(3500.0), 35.0f, Near);
+    TestEqual(TEXT("and nothing is joined after that"), W.Next(), static_cast<int64>(0));
+
+    // A canopy of 25 C, seen from the ground up; the landscape under it comes in later, is lifted over it, sinks back and goes.
+    FSmallWorld Land;
+    Land.Camera = FVector(-1500.0, 0.0, 800.0);
+    Land.Add<UStaticMeshComponent>(FVector(500.0, 0.0, 400.0), FVector(1200.0, 1200.0, 30.0), 25.0f);
+    Land.List.Gather(Land.Sources);
+    auto Underside = [&Land] { return Land.Look(FVector(300.0, 0.0, 250.0), FVector::UpVector); };
+    Land.Next();
+    TestEqual(TEXT("precondition: with nothing under it a canopy is the ground"), Underside(), Nothing);
+    TestEqual(TEXT("precondition: a world without a landscape has no terrain"), FTerrain(*Land.Fx.World).GetState(), static_cast<uint64>(0));
+    constexpr int32 Quads = 7, Verts = Quads + 1;
+    ALandscape* const Landscape = Land.Fx.World->SpawnActor<ALandscape>(FVector(-3500.0, -3500.0, 100.0), FRotator::ZeroRotator);
+    Landscape->SetActorScale3D(FVector(1000.0, 1000.0, 100.0));
+    TMap<FGuid, TArray<uint16>> Heights;
+    Heights.Add(FGuid()).Init(LandscapeDataAccess::GetTexHeight(0.0f), Verts * Verts);
+    TMap<FGuid, TArray<FLandscapeImportLayerInfo>> Layers;
+    Layers.Add(FGuid());
+    Landscape->Import(FGuid::NewGuid(), 0, 0, Quads, Quads, 1, Quads, Heights, nullptr, Layers, ELandscapeImportAlphamapType::Additive, TArrayView<const FLandscapeLayer>());
+    double Top = 0.0;
+    if (!TestTrue(TEXT("precondition: the landscape is found under a point"), FTerrain(*Land.Fx.World).HeightUnder(FVector(500.0, 0.0, 300.0), Top) && FMath::IsNearlyEqual(Top, 100.0, 1.0))) { return false; }
+    const uint64 There = FTerrain(*Land.Fx.World).GetState();
+    TestEqual(TEXT("a landscape that stays as it is, is the same"), FTerrain(*Land.Fx.World).GetState(), There);
+    Land.Next();
+    TestEqual(TEXT("over a landscape that came in it is a canopy"), Underside(), 25.0f, Near);
+    Landscape->ForEachComponent<USceneComponent>(false, [](USceneComponent* const Part) { Part->SetMobility(EComponentMobility::Movable); });   // a static one is not moved
+    Landscape->SetActorLocation(FVector(-3500.0, -3500.0, 700.0));
+    TestTrue(TEXT("precondition: the landscape was lifted"), FTerrain(*Land.Fx.World).HeightUnder(FVector(500.0, 0.0, 1000.0), Top) && FMath::IsNearlyEqual(Top, 700.0, 1.0));
+    Land.Next();
+    TestEqual(TEXT("not with the landscape over it"), Underside(), Nothing);
+    Landscape->SetActorLocation(FVector(-3500.0, -3500.0, 100.0));
+    Land.Next();
+    TestEqual(TEXT("again with it back"), Underside(), 25.0f, Near);
+    Landscape->Destroy();
+    Land.Next();
+    TestEqual(TEXT("and not once it is gone"), Underside(), Nothing);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorFrameScaleTest, "RealisticSensors.Thermal.Mirror.FrameScale", RsMirrorTest::TestFlags)
 bool FRSThermalMirrorFrameScaleTest::RunTest(const FString& Parameters)
 {

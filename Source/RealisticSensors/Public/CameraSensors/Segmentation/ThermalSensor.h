@@ -2521,7 +2521,7 @@ private:
         FString Key;                   // its cells' key (FSensorCells::KeyFor, or a hidden one's kept key); empty: none
         FBranchLeftOutEntry LeftOut;   // when bLeftOut
         TArray<FThermalLevelKey, TInlineAllocator<2>> Members;   // the member levels its slots resolved to
-        TArray<TPair<int32, int32>, TInlineAllocator<2>> SlotLines;   // a visible mesh's slots, each with its line of the values
+        TArray<TPair<int32, RS::Thermal::Branch::FCell>, TInlineAllocator<2>> SlotLines;   // a visible mesh's slots, each with its material's column and its line of the values
         bool bDrawn = false;           // drawn through the switch: on BranchDrawn, else on BranchHidden
         bool bLeftOut = false;
         bool bLeftOutCounted = false;  // left out as a fault, drawable: in the Warning's count
