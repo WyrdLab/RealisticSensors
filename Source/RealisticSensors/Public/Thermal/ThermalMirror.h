@@ -6,8 +6,10 @@
 // (Shaders/Private/ThermalSide.ush, RsThermalNeighbours).
 //
 // What happens here, in the order a capture does it:
-//   Join         many pieces (a wall of 300) become few boxes. Run again only when the things or their temperatures change.
-//   Choose       of all boxes, those that fill most of the surroundings as seen from the camera.
+//   Join         the many pieces of one piece of ground (a wall of 300) become few boxes. Run again only for ground whose pieces
+//                came, went or moved, or grew apart in temperature.
+//   IsFlat, IsOpenUnder   a road is the ground, which a mirror shows already; a canopy is not.
+//   FChooser     of all boxes, those that fill most of the surroundings as seen from the camera.
 //   SideRadiance what one side sends, from the values its pixels are drawn with.
 //   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing.
 //   PackBoxes    the list, as lines of the values picture; Neighbours is the shader's search over them, for the tests.
@@ -31,8 +33,11 @@ namespace RS::Thermal::Mirror
     inline constexpr int32 NumSides = 6;
 
     /** The texels of one box: three rows that turn a point into the box's own measure (-1 to 1 inside), then
-     *  (its object's row, its first spot, its number of spots, 0), then the places of its six sides. */
+     *  (its object's row, SpotBase times its first spot plus its number of spots, its rank, how solid it is along X), then the
+     *  places of its six sides, then how solid it is along Y and Z. */
     inline constexpr int32 BoxTexels = 6;
+    /** What a box's first spot is multiplied by, so that its number of spots fits into the same number. */
+    inline constexpr int32 SpotBase = 16;
     /** The texels of one spot: (its middle, its place), (its half sizes, 0), in its box's measure. */
     inline constexpr int32 SpotTexels = 2;
     inline constexpr int32 BoxesPerLine = Branch::LineTexels / BoxTexels;
@@ -62,17 +67,17 @@ namespace RS::Thermal::Mirror
         float Sun_C = 0.0f;
     };
 
-    /** One thing that may stand in a mirror: a drawn component, or one instance of an instanced one. */
+    /** One thing that may stand in a mirror and stands still: a drawn component, or one instance of an instanced one. */
     struct FPiece
     {
         FBoxShape Shape;
         /** Its own number, the same from capture to capture. */
         uint64 Id = 0;
-        /** The row its pixels carry; 0: none, or one that does not tell it from its own neighbours. */
-        int32 Row = 0;
         FLooks Looks;
-        /** It is never joined to another: it moves, or it carries warm spots of its own. */
-        bool bAlone = false;
+        /** Seen along each axis of its box, how much of the box's outline it covers, 0 to 1: a railing is not a wall. */
+        FVector3f Solid = FVector3f::OneVector;
+        /** How much of the box the boxes of its mesh take up (Thermal/MeshBoxes.h), 0 to 1. */
+        float Filled = 1.0f;
     };
 
     /** A box of one piece, or of several joined. */
@@ -81,8 +86,8 @@ namespace RS::Thermal::Mirror
         FBoxShape Shape;
         /** The least of its pieces' numbers. */
         uint64 Id = 0;
-        /** Its piece's row; 0 when it was joined, for its pixels then carry many. */
-        int32 Row = 0;
+        /** As FPiece::Solid, for all its pieces together. */
+        FVector3f Solid = FVector3f::OneVector;
         /** The pieces, as places in Join's list. */
         TArray<int32> Pieces;
     };
@@ -90,12 +95,21 @@ namespace RS::Thermal::Mirror
     /** Two pieces are joined only while all of the joined box's pieces look alike within this, °C (in shade, and in sun). */
     inline constexpr float JoinSpread_C = 3.0f;
     /** A piece that ends up inside a joined box may differ by this much, °C, and vanishes in it: a window pane in a wall. One
-     *  that differs more forbids the box: a hot thing in a cold wall is seen in the mirror, so it stays a box of its own. */
+     *  that differs more forbids the box: a hot thing in a cold wall is seen in the mirror, so it stays a box of its own. The
+     *  same everywhere and always: a limit that rises with the number of boxes in the world changes a wall here when a house
+     *  is built there. */
     inline constexpr float SwallowSpread_C = 10.0f;
-    /** The same where the boxes that are left are more than the list holds. */
-    inline constexpr float LooseSwallow_C = 20.0f;
     /** What a joined box holds must fill this share of it at least. */
     inline constexpr double JoinFill = 0.75;
+    /** The same for a box no longer than SmallBox_cm: a thing of that size is seen as itself. A car's body and its cabin
+     *  fill 0.78 of a common box, and the bonnet would lose its windscreen in it. */
+    inline constexpr double JoinFillSmall = 0.9;
+    inline constexpr double SmallBox_cm = 600.0;
+    /** What vanishes in a joined box may stick out of it by JoinTouch_cm and this share of the box's half size: a cornice does, a
+     *  car's body does not vanish in a box round its four wheels. */
+    inline constexpr double JoinBeyond = 0.2;
+    /** Two are joined only when they are solid alike within this: a tree is not part of the wall behind it. */
+    inline constexpr float JoinSolid = 0.25f;
     /** For that count every box is at least this thick, cm: a cornice or a pillar on a wall is no reason to keep it apart. */
     inline constexpr double JoinThickness_cm = 50.0;
     /** Pieces that reach one another within this, cm, touch. */
@@ -108,13 +122,22 @@ namespace RS::Thermal::Mirror
      *  a line of cold sky there. */
     inline constexpr double JoinReached = 0.25;
 
+    /** Of more pieces than this in one Join, those no longer than PileSize_cm are first heaped, PileSize_cm by PileSize_cm by
+     *  PileSize_cm of ground to a heap where they look alike: 19,000 stones are a bed of stones, and none of them is worth a
+     *  search of its own. */
+    inline constexpr int32 PileFrom = 512;
+    inline constexpr double PileSize_cm = 100.0;
+
     /**
      * Join pieces into boxes: from small to large, each box with the neighbour that it fills a common box with best, until no two
      * fit any more. The common box has the turn of the larger of the two.
-     * @param Pieces  The things, in any order; the result does not depend on it as long as their numbers (Id) differ.
-     * @return The boxes; every piece is in exactly one.
+     * @param Pieces  The things, in any order: they are taken by size and place, so the order changes nothing.
+     * @return The boxes, by the first of their pieces in that order; every piece is in exactly one.
      */
     REALISTICSENSORS_API TArray<FJoined> Join(TConstArrayView<FPiece> Pieces);
+
+    /** The order Join takes pieces in: by size, then place, then number. @param Pieces  The pieces. @return Their places in it. */
+    REALISTICSENSORS_API TArray<int32> JoinOrder(TConstArrayView<FPiece> Pieces);
 
     /**
      * Whether a box is flat, as a road, a pavement, a painted line or a terrain tile is.
@@ -123,6 +146,27 @@ namespace RS::Thermal::Mirror
      *         area), so that a road that climbs counts and a low hall does not.
      */
     REALISTICSENSORS_API bool IsFlat(const FBoxShape& Shape);
+
+    /** What lies this far below a flat box, cm, leaves it open: a car or a person fits between. */
+    inline constexpr double OpenGap_cm = 100.0;
+
+    /**
+     * Whether there is something open under a flat box: a canopy, a bridge, an upper floor. It is no ground then, though the
+     * camera sees it from above. A slab with nothing at all under it is ground.
+     * @param Flat   The box.
+     * @param Below  Given a point, the height of the first thing under it, cm; false when there is none.
+     * @return True when under a third of it or more the first thing lies more than OpenGap_cm down.
+     */
+    REALISTICSENSORS_API bool IsOpenUnder(const FBoxShape& Flat, TFunctionRef<bool(const FVector& From, double& OutTop)> Below);
+
+    /**
+     * Where a plumb line meets a box.
+     * @param Shape   The box.
+     * @param From    The line's upper end.
+     * @param OutTop  Out: the height where it enters the box, cm.
+     * @return False when it misses the box, or the box reaches up to the point or above it.
+     */
+    REALISTICSENSORS_API bool TopUnder(const FBoxShape& Shape, const FVector& From, double& OutTop);
 
     /**
      * How much of the surroundings a box fills, seen from a point: the solid angle of a disc of its shadow's area at its nearest
@@ -133,27 +177,60 @@ namespace RS::Thermal::Mirror
      */
     REALISTICSENSORS_API double Fills_sr(const FBoxShape& Shape, const FVector& From);
 
-    /** What Choose took, and what it did not. */
-    struct FChoice
+    /** One that holds a place in the list gives it only to one that fills this many times as much, or two of nearly one size
+     *  would take turns and blink. */
+    inline constexpr double Holding = 1.25;
+
+    /** So many of the boxes that fill most are looked at more closely when there are too many, and along so many lines of sight. */
+    inline constexpr int32 MaxCandidates = 256;
+    inline constexpr int32 SightLines = 512;
+
+    /** Chooses what the list holds: of the boxes it is offered at most MaxBoxes, those that fill most of the surroundings seen from
+     *  the camera, each counted by how solid it is and, when there are too many, by how much of it shows past the others: a wall
+     *  behind a wall wants no place. The order they are offered in changes nothing. */
+    class REALISTICSENSORS_API FChooser
     {
-        /** The boxes in the list, as places in the given boxes. */
-        TArray<int32> Taken;
+    public:
+        explicit FChooser(const FVector& InCamera) : Camera(InCamera) {}
+
+        /**
+         * One box.
+         * @param Shape  It.
+         * @param Solid  How solid it is.
+         * @param Id     Its number: settles which of two that fill the same goes first.
+         * @param bHeld  It was in the last list.
+         * @param Tag    The caller's name for it.
+         */
+        void Offer(const FBoxShape& Shape, const FVector3f& Solid, uint64 Id, bool bHeld, int64 Tag);
+
+        /** @return What a box must fill to be taken as things stand, steradians: less is not worth an offer. */
+        double Least_sr() const { return Best.Num() < MaxCandidates ? 0.0 : Best[0].Fills; }
+
+        /** Count boxes that were not offered because they fill less than Least_sr. @param Num  How many. */
+        void Skip(const int32 Num) { NumTooMany += Num; }
+
+        /** @return The tags of the boxes taken, the one that counts most first. */
+        TArray<int64> Take();
+
         /** Left out because the camera stands in them: a room, a hollow mesh, a street in one mesh. */
         int32 NumAround = 0;
         /** Left out because the list is full. */
         int32 NumTooMany = 0;
-    };
 
-    /**
-     * Choose what the list holds: at most MaxBoxes, those that fill most of the surroundings seen from the camera. Flat ones below
-     * the camera are the ground, which a mirror shows already: they are left out and not counted.
-     * @param Boxes   All boxes.
-     * @param Camera  Where the camera is.
-     * @param Held    The numbers of the last list's boxes: one of them gives its place only to one that fills a quarter more, or
-     *                two of nearly one size would take turns and blink.
-     * @return The choice, the largest first.
-     */
-    REALISTICSENSORS_API FChoice Choose(TConstArrayView<FJoined> Boxes, const FVector& Camera, const TSet<uint64>& Held);
+    private:
+        struct FOffer
+        {
+            double Fills = 0.0;
+            uint64 Id = 0;
+            int64 Tag = 0;
+            int32 Shape = 0;       // its place in Shapes
+            bool bHides = false;   // solid enough that what is behind it does not show
+        };
+        void CountWhatShows();
+        FVector Camera;
+        TArray<FOffer> Best;   // a heap, the least first
+        TArray<FBoxShape> Shapes;   // of every offer that had a place, for a time or for good
+    };
 
     /** The sun, as the thermal side reads it from the scene line. */
     struct FSun
@@ -209,6 +286,8 @@ namespace RS::Thermal::Mirror
     {
         FBoxShape Shape;
         int32 Row = 0;
+        /** How much of its outline is solid, seen along each of its axes; what lies behind it takes the rest. */
+        FVector3f Solid = FVector3f::OneVector;
         /** What each side sends, in the radiance model's units. */
         float Radiance[NumSides] = {};
         TArray<FListedSpot, TInlineAllocator<MaxSpots>> Spots;
@@ -223,14 +302,14 @@ namespace RS::Thermal::Mirror
     REALISTICSENSORS_API FVector SideNormal(const FBoxShape& Shape, int32 Side);
 
     /**
-     * Whether the way from a point to the sun meets a box of the list: the side it is the middle of lies in shade.
+     * How much of the sun reaches a point past the boxes of the list: the side it is the middle of lies in light or shade.
      * @param Boxes   The list.
      * @param Own     The box the point is on: not looked at.
      * @param From    The point.
      * @param Toward  Toward the sun.
-     * @return True when one stands in the way.
+     * @return 1 in the open, 0 behind a solid box, between them behind a tree.
      */
-    REALISTICSENSORS_API bool IsInShade(TConstArrayView<FListed> Boxes, int32 Own, const FVector& From, const FVector& Toward);
+    REALISTICSENSORS_API float SunPast(TConstArrayView<FListed> Boxes, int32 Own, const FVector& From, const FVector& Toward);
 
     /** The steps a reflected radiance's place travels in, ends to ends (ThermalPixelEncode.ush, RsThermalEncodeMirrorPixel). */
     inline constexpr float PlaceSteps = 1024.0f;
@@ -258,9 +337,26 @@ namespace RS::Thermal::Mirror
      */
     REALISTICSENSORS_API void Rescale(Branch::FShineValues& Shine, float Cold, float Warm);
 
+    /** A box is lengthened by this much, cm, into one that goes on where it ends. */
+    inline constexpr double SeamLap_cm = 100.0;
+
+    /**
+     * Close the seams of the list: a wall cut where one piece of ground ends is two boxes end to end, and a rough surface, which
+     * softens every box's edge, would show a line of sky between them. So a box is lengthened into the one it ends at, where that
+     * one takes the added piece in whole: nothing stands anywhere that nothing stood before.
+     * @param Boxes  The list; its shapes are lengthened.
+     * @param Alike  Whether two of them, by their places in the list, look so alike that it does not matter which of them is seen.
+     */
+    REALISTICSENSORS_API void CloseSeams(TArrayView<FListed> Boxes, TFunctionRef<bool(int32 A, int32 B)> Alike);
+
+    /** The order a list is packed in, so that where a pixel stands in two boxes, or two sides lie in one plane, the smaller box is
+     *  met: by size, then place, whatever order they were chosen in.
+     *  @param Boxes  The list; sorted. */
+    REALISTICSENSORS_API void SortBySize(TArray<FListed>& Boxes);
+
     /**
      * Write the list into lines of the values picture.
-     * @param Boxes   At most MaxBoxes.
+     * @param Boxes   At most MaxBoxes, as SortBySize left them: a box's place is its rank.
      * @param Origin  The point all positions count from (the camera).
      * @param Cold    The radiance of place 0.
      * @param Warm    The radiance of place 1; a hotter one is written as 1.
@@ -273,14 +369,20 @@ namespace RS::Thermal::Mirror
     inline constexpr float SpreadPerCm = 1.04719755f;
     /** How far behind the side of its box a warm spot is still seen, cm: a bonnet lies lower than the roof its box ends at. */
     inline constexpr float SpotReach_cm = 30.0f;
-    /** A pixel this near outside a box without a row stands in it: the pixel is on that box's own surface. */
+    /** A pixel this near outside a box stands in it: it is on that box's own surface. */
     inline constexpr float StandingMargin_cm = 1.0f;
+    /** Every step of a box's rank puts it this much farther away, cm: enough to settle a tie, too little to see. */
+    inline constexpr float RankStep_cm = 0.001f;
+    /** The nearest boxes on a ray that are looked at: each takes its share, the last one leaves the rest to sky and ground. */
+    inline constexpr int32 MaxMet = 3;
 
     /**
      * The shader's search (ThermalSide.ush, RsThermalNeighbours, line for line): what a mirrored ray meets.
-     *   A box of the pixel's own row is never met. A box without a row is not met by a pixel that stands in it: it may be the
-     *   pixel's own. A box of another row is met at once by a pixel that stands in it: the road under a car whose box dips into it.
-     *   A rougher surface softens the edges: of the two nearest boxes each counts by how far inside its edge the ray passes.
+     *   A pixel does not meet the box it stands in when that box may be its own: it carries the pixel's row, or none (joined
+     *   things). It does meet the other boxes of its own object: that gives a bonnet its windscreen. A box of another row is met
+     *   at once by a pixel that stands in it: the road under a car whose box dips into it.
+     *   Of the nearest boxes each takes its share, by how solid it is and how far inside its edge the ray passes (a rougher
+     *   surface softens the edges), and leaves the rest to what lies behind.
      * @param Lines      The list, as PackBoxes wrote it.
      * @param At         The pixel's place.
      * @param Toward     The mirrored direction, a unit vector.

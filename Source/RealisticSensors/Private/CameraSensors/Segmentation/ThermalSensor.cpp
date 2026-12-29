@@ -4726,7 +4726,6 @@ void UThermalSensor::PrepareCapture(const FSensorTimingInfo& TimingInfo)
     // copy of it, and the shared untagged-fallback MIDs read it here. Per-actor bindings
     // resolve their own at the actor centroid in PushPerActorEnvironmentToMIDs.
     CapturedEnvironment = ResolveThermalEnvironmentAt(GetComponentLocation());
-    MirrorCold = MirrorWarm = 0.0f;   // ListNeighbours sets them, for this capture alone
 
     // ADR-0032 decision 2: the ground half of a tilted surface's hemisphere. Resolved HERE, with
     // the rest of the view, because the landscape level integrates while this frame's pixels are
@@ -4860,12 +4859,6 @@ void UThermalSensor::CapturePasses(const FSensorTimingInfo& CaptureTimingInfo)
         Captured.RenderSetComponentCount = PendingRenderSetComponentCount;
         Captured.PatternMeanUnmeasuredMeshes = ThermalSubsys ? ThermalSubsys->GetPatternMeanUnmeasuredMeshCount() : 0;
         RecordHeatFromUse(Captured.HeatFromUse);
-        // The pass was drawn with places on the scale that takes in what stands around: the frame is decoded on it too.
-        if (MirrorWarm > 0.0f)
-        {
-            Captured.ReflectedCold = MirrorCold;
-            Captured.ReflectedWarm = MirrorWarm;
-        }
     });
     if (Config.SourceMode != EThermalSourceMode::Material && !bSaidHeatNotDrawn && ThermalSubsys)
     {
@@ -6988,7 +6981,7 @@ void UThermalSensor::PackShadowMemory(TArray<float>& Values, const int32 NumLine
     }
 }
 
-void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
+void UThermalSensor::EnqueueBranchTableWrite(const float EmitMaterialId, const int64 Frame)
 {
     using namespace RS::Thermal::Branch;
     UWorld* World = GetWorld();
@@ -7076,7 +7069,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 
     // What stands around, for the surfaces that mirror it: last, for it reads the value lines and the spots just packed.
     TArray<float> Around;
-    if (bNeighbours) { Around = ListNeighbours(Values, Scene, SpotsOf); }
+    if (bNeighbours) { Around = ListNeighbours(Values, Scene, SpotsOf, Frame); }
     else if (!Config.bMirrorNeighbours) { Neighbours.Reset(); }
 
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
@@ -7123,7 +7116,7 @@ void UThermalSensor::EnqueueBranchTableWrite(float EmitMaterialId)
 }
 
 TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
-                                             const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots)
+                                             const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, const int64 Frame)
 {
     using namespace RS::Thermal::Branch;
     using namespace RS::Thermal::Mirror;
@@ -7157,7 +7150,23 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
     Sun.Visibility = Scene.SunVisibility;
     FShineValues Shine = Scene.Shine;   // a copy: the sensor's own stay on their own scale, for the next capture
     Neighbours->UseBand(Config.SpectralMode == EThermalSpectralMode::RBand, Config.BandLowMicrons, Config.BandHighMicrons);
-    const TArray<FLine> Lines = Neighbours->Build({ GetComponentLocation(), Values, Sun, CapturedEnvironment.AirTemperature_C, Spots }, Shine);
+    TOptional<TArray<const ALandscapeProxy*>> Terrains;   // looked up when a flat thing asks what lies under it, which few captures do
+    auto Terrain = [World, &Terrains](const FVector& From, double& OutTop)
+    {
+        if (!Terrains)
+        {
+            Terrains.Emplace();
+            for (TActorIterator<ALandscapeProxy> It(World); It; ++It) { Terrains->Add(*It); }
+        }
+        for (const ALandscapeProxy* const One : *Terrains)
+        {
+            const TOptional<float> Height = One->GetHeightAtLocation(From);
+            if (Height && *Height < From.Z) { OutTop = *Height; return true; }
+        }
+        return false;
+    };
+    // This runs inside the pass: the capture's lists are the ones the pass draws with (CaptureBranchPass).
+    const TArray<FLine> Lines = Neighbours->Build({ GetComponentLocation(), Values, Sun, CapturedEnvironment.AirTemperature_C, Spots, this, Terrain }, Shine);
     if (const FString Report = Neighbours->TakeReport(); !Report.IsEmpty())
     {
         UE_LOG(LogRealisticSensors, Log, TEXT("ThermalSensor[material] %s: for the mirrors, %s."), *GetName(), *Report);
@@ -7169,8 +7178,12 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
     if (Lines.Num() == 0) { return {}; }
 
     PackSurroundings(Values.Left(LineFloats), Shine);
-    MirrorCold = Shine.ReflectedCold;
-    MirrorWarm = Shine.ReflectedWarm;
+    // The pixels of this pass travel as places on the scale that takes in what stands around: the frame is decoded on it too.
+    EditCapturedFrame(Frame, [&Shine](FThermalFrameSettings& Captured)
+    {
+        Captured.ReflectedCold = Shine.ReflectedCold;
+        Captured.ReflectedWarm = Shine.ReflectedWarm;
+    });
     TArray<float> Out;
     Out.Append(Lines[0].V, Lines.Num() * LineFloats);
     return Out;
@@ -7704,7 +7717,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchTable);
-        EnqueueBranchTableWrite(0.0f);   // after the shadow map: it sets the SunShadow_* values the scene line reads
+        EnqueueBranchTableWrite(0.0f, TimingInfo.FrameNumber);   // after the shadow map: it sets the SunShadow_* values the scene line reads
     }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, CaptureThermal);
@@ -7718,7 +7731,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
     {
         {
             RS_THERMAL_STAGE_SCOPE(StageClock, IdPass);
-            EnqueueBranchTableWrite(1.0f);
+            EnqueueBranchTableWrite(1.0f, TimingInfo.FrameNumber);
             TextureTarget = ThermalIdRT;
             RenderCapturePass();
         }

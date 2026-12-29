@@ -1941,6 +1941,7 @@ private:
     friend class FRSThermalAbsorptionDetailOwnColourWireTest;
     friend class FRSThermalShineOwnRoughnessWireTest;
     friend class FRSThermalShineSurroundingsTest;   // the scene line's surroundings beside the frame's copy
+    friend class FRSThermalMirrorFrameScaleTest;    // the list of what stands around beside the frame's copy
     friend class FRSThermalAbsorptionDetailOldTablesTest;
     /** RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier mints inline value sets as the resolve walk does, pushes
      *  them as a capture does, and reads their scalars. */
@@ -2274,8 +2275,9 @@ private:
     /** Queue the table write before this capture's render: the scene line and every value line of this sensor (heat
      *  sources included), read from the pass instances now; this sensor's index picture too when it was built again or
      *  another sensor wrote the table since (the table serves every sensor of the process, each before its capture).
-     *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass. */
-    void EnqueueBranchTableWrite(float EmitMaterialId);
+     *  @param EmitMaterialId  1 for the id pass (its pixels carry MaterialTypeId), 0 for the thermal pass.
+     *  @param Frame           The frame being captured. */
+    void EnqueueBranchTableWrite(float EmitMaterialId, int64 Frame);
 
     /** The terrain's values of this capture (ComputeLandscapePassValues), for the scene line. */
     RS::Thermal::Branch::FSceneValues BranchLand;
@@ -2348,15 +2350,15 @@ private:
     TSharedPtr<RS::Thermal::Mirror::FNeighbourList> Neighbours;
     /** The resolve and the generation of the world's rows it was gathered at. */
     uint32 NeighboursResolve = 0, NeighboursGeneration = 0;
-    /** The ends of the scale this capture's list moved the reflected radiances onto, for the frame's copy; Warm 0: none did. */
-    float MirrorCold = 0.0f, MirrorWarm = 0.0f;
-    /** Make this capture's list of what stands around, and move the scene line's surroundings onto the scale that takes it in.
+    /** Make this capture's list of what stands around, and move the scene line's surroundings, and the frame's copy that its
+     *  pixels are decoded with, onto the scale that takes it in.
      *  @param Values  The lines, packed; the scene line first.
      *  @param Scene   What the scene line was packed from.
      *  @param Spots   The warm spots of each actor in use.
+     *  @param Frame   The frame being captured.
      *  @return The list's lines, line i for RS::Thermal::Branch::FirstMirrorLine + i; empty when nothing is listed. */
     TArray<float> ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
-                                 const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots);
+                                 const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, int64 Frame);
     /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
     TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
     /** True once the Warning that shadow memory needs the sun's shadow map was given. */

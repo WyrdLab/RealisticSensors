@@ -1,15 +1,22 @@
 // ThermalMirrorTests.cpp — a smooth surface mirrors what stands around it (FThermalConfig::bMirrorNeighbours).
 //
 //   .Joining — a wall of 324 pieces with doors and windows becomes a few boxes that cover it and nothing else; two houses
-//     with an alley between them stay two; a hot piece in a cold wall stays a box of its own, and the mirror still meets it;
-//     the order the pieces come in changes nothing. Of too many boxes the largest seen from the camera are listed, one in
-//     the list keeps its place against one of nearly its size, the road is no box, and a room round the camera is left out.
-//   .Neighbours — the C++ copy of the shader's search: the nearest box is met; a box of the pixel's own row never; a box
-//     without a row not by a pixel that stands in it; another object's box at once by a pixel that stands in it; a warm spot
-//     only behind the side of its own box; a rough surface softens an edge.
+//     with an alley between them stay two; a piece 12 C warmer in a cold wall stays a box of its own, and the mirror still meets
+//     it, one 8 C warmer vanishes; the order the pieces come in changes nothing. Of too many boxes those that show most from the
+//     camera are listed, one in the list keeps its place against one of nearly its size, a room round the camera is left out.
+//   .Sides — what a side sends: warmer in the sun than turned away from it or in shade, and the more of the surroundings the
+//     less it is a black body.
+//   .Neighbours — the C++ copy of the shader's search: the nearest box is met, the second behind it where the first is not
+//     solid; a pixel does not meet the box of its own object, or one without a row, that it stands in; another object's box at
+//     once by a pixel that stands in it; of two at one place the smaller; a warm spot only behind the side of its own box; a
+//     rough surface softens an edge, and none where a wall goes on in the next box.
 //   .Packing — a full list of turned boxes with all their spots goes into its lines and comes back: every box is met on each
 //     of its sides with that side's radiance. Surroundings moved onto a wider scale keep their radiances, and the scale
 //     stops where the cold sky would come in steps.
+//   .World — a small world: a thing hidden, moved, added or taken away is hidden, moved, there or gone in the next list, and only
+//     its own piece of ground is joined again; a second sensor joins nothing again; the order the world lists its things in
+//     changes no number.
+//   .FrameScale — a frame's copy is decoded on the scale its list was packed on.
 //   .ShaderNumbers — the positions and sizes the shader names again are the C++ ones.
 // What the shader itself draws needs a GPU, and no test here has one.
 //
@@ -17,9 +24,21 @@
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal.Mirror; Quit"
 
+#include "Algo/Reverse.h"
 #include "Misc/AutomationTest.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
+#include "CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h"
+#include "Components/InstancedSkinnedMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
+#include "../TestPolledSensors.h"
+#include "../TestSwitchedMaterial.h"
+#include "../TestWorldHelpers.h"
+#include "Control/ThermalWorldSubsystem.h"
 #include "Thermal/ThermalMirror.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -42,7 +61,6 @@ namespace RsMirrorTest
         FPiece Piece;
         Piece.Shape = Shape;
         Piece.Id = 1 + To.Num();
-        Piece.Row = 1 + To.Num();
         Piece.Looks = { T_C, T_C };
         To.Add(Piece);
     }
@@ -91,7 +109,6 @@ bool FRSThermalMirrorJoiningTest::RunTest(const FString& Parameters)
             Held += B.Pieces.Num();
             Area += 4.0 * B.Shape.Half.X * B.Shape.Half.Z;
             TestTrue(TEXT("and is as thin as the wall"), B.Shape.Half.Y <= 15.0);
-            TestTrue(TEXT("a joined box has no row"), B.Pieces.Num() == 1 || B.Row == 0);
         }
         TestEqual(TEXT("every piece is in one box"), Held, Pieces.Num());
         TestTrue(*FString::Printf(TEXT("the boxes cover the wall and no more: %.0f of 360 square metres"), Area / 1.0e4), Area > 0.8 * 360.0e4 && Area < 1.02 * 360.0e4);
@@ -115,6 +132,38 @@ bool FRSThermalMirrorJoiningTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("and whose top is the cornice's"), Boxes[0].Shape.Centre.Z + Boxes[0].Shape.Half.Z > 1029.0);
     }
     {
+        // A front of 15 x 12 m with windows, a door and a cornice. On the way a box takes in a column of tiles that sticks out of it.
+        TArray<FPiece> Front;
+        for (int32 x = 0; x < 15; ++x)
+        {
+            for (int32 z = 0; z < 12; ++z)
+            {
+                const int32 Floor = z / 4, Row = z % 4;
+                if (Floor == 0 && Row < 3 && (x == 6 || x == 7)) { continue; }
+                if (x % 3 == 1 && (Row == 1 || Row == 2))
+                {
+                    if (Row == 1) { Add(Front, Box(FVector(100.0 * x + 50.0, -2.5, 100.0 * z + 100.0), FVector(100.0, 5.0, 200.0)), 9.5f); }
+                    continue;
+                }
+                Add(Front, Box(FVector(100.0 * x + 50.0, 0.0, 100.0 * z + 50.0), FVector(100.0, 30.0, 100.0)), 14.0f + 0.4f * Floor);
+            }
+            Add(Front, Box(FVector(100.0 * x + 50.0, -12.5, 1215.0), FVector(100.0, 55.0, 30.0)), 13.0f);
+        }
+        const TArray<FJoined> Boxes = Join(Front);
+        double From = MAX_dbl, To = -MAX_dbl;
+        for (const FJoined& B : Boxes) { From = FMath::Min(From, B.Shape.Centre.X - B.Shape.Half.X); To = FMath::Max(To, B.Shape.Centre.X + B.Shape.Half.X); }
+        TestTrue(*FString::Printf(TEXT("a front of 15 m reaches from its first tile to its last: %.0f to %.0f cm"), From, To), FMath::Abs(From) < 1.0 && FMath::Abs(To - 1500.0) < 1.0);
+    }
+    {
+        // A road 2 cm thick beside a pavement of 30 cm.
+        TArray<FPiece> Ground;
+        Add(Ground, Box(FVector(0.0, 0.0, 0.0), FVector(6000.0, 700.0, 2.0)), 12.0f);
+        Add(Ground, Box(FVector(0.0, 475.0, 0.0), FVector(6000.0, 250.0, 30.0)), 12.0f);
+        const TArray<FJoined> Boxes = Join(Ground);
+        TestEqual(TEXT("a road and its pavement, as warm as each other, are one box"), Boxes.Num(), 1);
+        TestTrue(TEXT("as wide as both"), FMath::IsNearlyEqual(Boxes[0].Shape.Half.Y, 475.0, 1.0) && FMath::IsNearlyEqual(Boxes[0].Shape.Centre.Y, 125.0, 1.0));
+    }
+    {
         TArray<FPiece> Houses;
         for (int32 House = 0; House < 2; ++House)
         {
@@ -122,44 +171,93 @@ bool FRSThermalMirrorJoiningTest::RunTest(const FString& Parameters)
         }
         TestEqual(TEXT("two houses with an alley of 2 m stay two"), Join(Houses).Num(), 2);
     }
+    for (const float Warmer : { 8.0f, 12.0f })
     {
-        // One plate of 40 C in the wall of 12 C.
-        const TArray<FPiece> Pieces = Wall(0.0, [](const int32 X, const int32 Z) { return X == 15 && Z == 3 ? 40.0f : 12.0f; });
+        // One warmer plate in the wall of 12 C: past the limit it is seen for itself, below it vanishes in the wall.
+        const TArray<FPiece> Pieces = Wall(0.0, [Warmer](const int32 X, const int32 Z) { return X == 15 && Z == 3 ? 12.0f + Warmer : 12.0f; });
         const TArray<FJoined> Boxes = Join(Pieces);
         TArray<FListed> List;
         bool bOwn = false;
         for (const FJoined& B : Boxes)
         {
-            const bool bHot = Pieces[B.Pieces[0]].Looks.Shade_C > 30.0f;
-            bOwn |= bHot && B.Pieces.Num() == 1;
-            List.Add(Listed(B.Shape, B.Row, bHot ? 1.0f : 0.25f));
+            const bool bHot = Pieces[B.Pieces[0]].Looks.Shade_C > 13.0f && B.Pieces.Num() == 1;
+            bOwn |= bHot;
+            List.Add(Listed(B.Shape, 0, bHot ? 1.0f : 0.25f));
         }
-        TestTrue(TEXT("a hot piece in a cold wall stays its own"), bOwn);
+        TestEqual(*FString::Printf(TEXT("a plate %.0f C warmer than its wall is its own: past 10 C"), Warmer), bOwn, Warmer > 10.0f);
         TestTrue(*FString::Printf(TEXT("and the wall round it still fits the list (%d boxes)"), List.Num()), List.Num() <= 20);
         const TArray<Branch::FLine> Lines = PackBoxes(List, FVector::ZeroVector, 0.0f, 1.0f);
-        TestEqual(TEXT("the mirror meets it"), Neighbours(Lines, FVector(1550.0, -900.0, 350.0), FVector::RightVector, 0, 0.0f, 0.0f), 1.0f, 1.0e-4f);
+        TestEqual(TEXT("the mirror shows it, or the wall"), Neighbours(Lines, FVector(1550.0, -900.0, 350.0), FVector::RightVector, 0, 0.0f, 0.0f), bOwn ? 1.0f : 0.25f, 1.0e-4f);
         TestEqual(TEXT("and the wall beside it"), Neighbours(Lines, FVector(1850.0, -900.0, 350.0), FVector::RightVector, 0, 0.0f, 0.0f), 0.25f, 1.0e-4f);
     }
     {
-        // A row of 80 posts, a road, and a room round the camera.
-        TArray<FJoined> Boxes;
-        auto Thing = [&Boxes](const FBoxShape& Shape) { Boxes.AddDefaulted_GetRef().Shape = Shape; Boxes.Last().Id = Boxes.Num(); };
+        // Posts all round the camera, each farther than the last, none before another; and a room round the camera.
         const FVector Camera(0.0, 0.0, 150.0);
-        for (int32 i = 0; i < 80; ++i) { Thing(Box(FVector(1000.0 + 100.0 * i, 0.0, 100.0), FVector(50.0, 50.0, 200.0))); }
-        Thing(Box(FVector(5000.0, 0.0, -5.0), FVector(10000.0, 800.0, 10.0)));
-        Thing(Box(FVector(0.0, 0.0, 200.0), FVector(800.0, 800.0, 400.0)));
-        FChoice Choice = Choose(Boxes, Camera, TSet<uint64>());
-        TestEqual(TEXT("the list is full"), Choice.Taken.Num(), MaxBoxes);
-        TestEqual(TEXT("the others are counted, the road is not"), Choice.NumTooMany, 80 - MaxBoxes);
-        TestEqual(TEXT("the room is left out and counted"), Choice.NumAround, 1);
-        TestFalse(TEXT("the farthest go first"), Choice.Taken.Contains(MaxBoxes));
-        TSet<uint64> Held;
-        Held.Add(Boxes[MaxBoxes].Id);
-        Choice = Choose(Boxes, Camera, Held);
-        TestTrue(TEXT("one that holds a place keeps it"), Choice.Taken.Contains(MaxBoxes) && !Choice.Taken.Contains(MaxBoxes - 1));
-        Held.Add(Boxes[79].Id);
-        TestFalse(TEXT("but not against those that are clearly larger"), Choose(Boxes, Camera, Held).Taken.Contains(79));
+        auto Post = [](const int32 i) { const double Turn = UE_DOUBLE_TWO_PI * i / 80.0; return Box(FVector((2000.0 + 20.0 * i) * FMath::Cos(Turn), (2000.0 + 20.0 * i) * FMath::Sin(Turn), 100.0), FVector(50.0, 50.0, 200.0)); };
+        auto Chosen = [&](const TSet<int32>& Held, const bool bBackward, int32& OutAround, int32& OutTooMany)
+        {
+            FChooser Chooser(Camera);
+            for (int32 k = 0; k < 80; ++k)
+            {
+                const int32 i = bBackward ? 79 - k : k;
+                Chooser.Offer(Post(i), FVector3f::OneVector, 100 + i, Held.Contains(i), i);
+            }
+            Chooser.Offer(Box(FVector(0.0, 0.0, 200.0), FVector(800.0, 800.0, 400.0)), FVector3f::OneVector, 99, false, 80);
+            const TArray<int64> Out = Chooser.Take();
+            OutAround = Chooser.NumAround;
+            OutTooMany = Chooser.NumTooMany;
+            return Out;
+        };
+        int32 Around = 0, TooMany = 0;
+        const TArray<int64> First = Chosen({}, false, Around, TooMany);
+        TestEqual(TEXT("the list is full"), First.Num(), MaxBoxes);
+        TestEqual(TEXT("the others are counted"), TooMany, 80 - MaxBoxes);
+        TestEqual(TEXT("the room is left out and counted"), Around, 1);
+        TestTrue(TEXT("the farthest go first"), First.Contains(0) && !First.Contains(79));
+        TestTrue(TEXT("offered backward, the same are taken"), Chosen({}, true, Around, TooMany) == First);
+        TestTrue(TEXT("one that holds a place keeps it"), Chosen({ MaxBoxes }, false, Around, TooMany).Contains(MaxBoxes));
     }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorSidesTest, "RealisticSensors.Thermal.Mirror.Sides", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorSidesTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorTest;
+    // The positions are SurfaceScalarNames': a value set of 10 C, up to 30 C more where the sun stands straight on it.
+    Branch::FLine Values;
+    Values.V[0] = 0.8f;
+    Values.V[1] = 0.6f;
+    Values.V[4] = 10.0f;
+    Values.V[5] = 50.0f;
+    Values.V[6] = 1.0f;
+    const FBoxShape Shape = Box(FVector::ZeroVector, FVector(400.0, 200.0, 300.0));
+    FSun Sun;
+    Sun.Toward = FVector(1.0, 0.0, 1.0).GetSafeNormal();
+    Sun.Visibility = 1.0f;
+    const float Toward = SideTemperature_C(Values, SideNormal(Shape, 1), Sun, 1.0f), Away = SideTemperature_C(Values, SideNormal(Shape, 0), Sun, 1.0f);
+    TestEqual(TEXT("the side toward the sun is warm by its slant"), Toward, 10.0f + 30.0f * UE_INV_SQRT_2, 1.0e-3f);
+    TestEqual(TEXT("the side away from it is not"), Away, 10.0f, 1.0e-3f);
+    TestEqual(TEXT("nor the one toward it in shade"), SideTemperature_C(Values, SideNormal(Shape, 1), Sun, 0.0f), 10.0f, 1.0e-3f);
+
+    // Another box toward the sun shades it, and only when it stands that way; one half solid takes half.
+    TArray<FListed> Two = { Listed(Shape, 1, 0.0f), Listed(Box(FVector(500.0, 0.0, 300.0), FVector(200.0, 200.0, 400.0)), 2, 0.0f) };
+    const FVector Middle(200.0, 0.0, 0.0);
+    TestEqual(TEXT("shaded by what stands toward the sun"), SunPast(Two, 0, Middle, Sun.Toward), 0.0f, 1.0e-4f);
+    TestEqual(TEXT("not by what stands away from it"), SunPast(Two, 0, Middle, FVector(-1.0, 0.0, 1.0).GetSafeNormal()), 1.0f, 1.0e-4f);
+    Two[1].Solid = FVector3f(0.5f);
+    TestEqual(TEXT("half by a tree"), SunPast(Two, 0, Middle, Sun.Toward), 0.5f, 1.0e-4f);
+
+    // The rest of a side's radiance comes from around it: at a wall half of the ground, half of the sky.
+    Branch::FShineValues Shine;
+    Shine.ReflectedCold = 2.0f;
+    Shine.ReflectedWarm = 12.0f;
+    Shine.Ground = 1.0f;
+    for (float& Sky : Shine.SkyByTilt) { Sky = 0.0f; }
+    auto RadianceOf = [](const float T_C) { return 0.5f * T_C; };
+    const FSurroundings Around{ Shine, RadianceOf };
+    TestEqual(TEXT("a wall reflects half ground, half sky"), SideRadiance(Values, 20.0f, SideNormal(Shape, 1), Around), 0.8f * 10.0f + 0.2f * 7.0f, 1.0e-3f);
+    TestEqual(TEXT("a roof the sky"), SideRadiance(Values, 20.0f, SideNormal(Shape, 5), Around), 0.8f * 10.0f + 0.2f * 2.0f, 1.0e-3f);
     return true;
 }
 
@@ -183,8 +281,28 @@ bool FRSThermalMirrorNeighboursTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("the far one over it"), Look(FVector(0.0, 0.0, 250.0), North), 0.75f, Exact);
     TestEqual(TEXT("past both the sky"), Look(FVector(0.0, 0.0, 250.0), Up), Sky, Exact);
     TestEqual(TEXT("and behind the pixel nothing"), Look(FVector(0.0, 0.0, 50.0), -North), Sky, Exact);
-    TestEqual(TEXT("a pixel never meets its own row"), Look(FVector(0.0, 0.0, 50.0), North, 7), 0.75f, Exact);
+    TestEqual(TEXT("a pixel does not meet the box of its own object it is on"), Look(FVector(900.5, 0.0, 50.0), North, 7), 0.75f, Exact);
+    TestEqual(TEXT("but another box of its own object: a bonnet and its windscreen"), Look(FVector(0.0, 0.0, 50.0), North, 7), 0.5f, Exact);
     TestEqual(TEXT("another object's box is met at once by a pixel that stands in it"), Look(FVector(1000.0, 0.0, 5.0), Up), 0.5f, Exact);
+
+    // The nearer one half solid, a tree: half of what lies behind it shows, box or sky.
+    TArray<FListed> Tree = Two;
+    Tree[0].Solid = FVector3f(0.5f, 1.0f, 1.0f);
+    Lines = PackBoxes(Tree, FVector::ZeroVector, 0.0f, 1.0f);
+    TestEqual(TEXT("through a tree the box behind it"), Look(FVector(0.0, 0.0, 50.0), North), 0.5f * 0.5f + 0.5f * 0.75f, Exact);
+    TestEqual(TEXT("and from the other side the tree behind the box is hidden"), Look(FVector(3000.0, 0.0, 50.0), -North), 0.75f, Exact);
+
+    // Two that a pixel stands in, or whose sides lie in one plane: the smaller, whatever order they were chosen in.
+    const TArray<FListed> Nested = { Listed(Box(FVector(1000.0, 0.0, 200.0), FVector(200.0, 400.0, 400.0)), 7, 0.5f), Listed(Box(FVector(1000.0, 0.0, 100.0), FVector(200.0)), 8, 0.75f) };
+    for (const bool bTurned : { false, true })
+    {
+        TArray<FListed> Both = Nested;
+        if (bTurned) { Both.Swap(0, 1); }
+        SortBySize(Both);
+        Lines = PackBoxes(Both, FVector::ZeroVector, 0.0f, 1.0f);
+        TestEqual(TEXT("of two in one plane the smaller"), Look(FVector(0.0, 0.0, 50.0), North), 0.75f, Exact);
+        TestEqual(TEXT("and of two it stands in"), Look(FVector(1000.0, 0.0, 5.0), Up), 0.75f, Exact);
+    }
 
     // The same two without rows: a pixel that stands in one, or on its surface, looks past it.
     TArray<FListed> NoRows = Two;
@@ -199,6 +317,13 @@ bool FRSThermalMirrorNeighboursTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("a smooth surface sees a sharp edge"), Look(FVector(0.0, 0.0, 200.0 - 0.5 * Width), North), 0.5f, Exact);
     TestEqual(TEXT("a rougher one a soft edge"), Look(FVector(0.0, 0.0, 200.0 - 0.5 * Width), North, 0, 0.2f), 0.25f, 1.0e-3f);
     TestEqual(TEXT("and the box itself further in"), Look(FVector(0.0, 0.0, 200.0 - 1.1 * Width), North, 0, 0.2f), 0.5f, 1.0e-3f);
+
+    // A wall cut in two, looked at where the halves meet: no sky between them, and nothing past their ends.
+    TArray<FListed> Halves = { Listed(Box(FVector(1000.0, -500.0, 100.0), FVector(20.0, 1000.0, 200.0)), 0, 0.5f), Listed(Box(FVector(1000.0, 500.0, 100.0), FVector(20.0, 1000.0, 200.0)), 0, 0.5f) };
+    CloseSeams(Halves, [](int32, int32) { return true; });
+    Lines = PackBoxes(Halves, FVector::ZeroVector, 0.0f, 1.0f);
+    TestEqual(TEXT("a wall in two halves has no seam in a rough mirror"), Look(FVector(0.0, 0.0, 100.0), North, 0, 0.2f), 0.5f, Exact);
+    TestEqual(TEXT("and ends where it ended"), Look(FVector(0.0, 1000.5, 100.0), North), Sky, Exact);
 
     // A warm spot on the south side: seen there, not from the north, and not past its box though it stands out of it.
     TArray<FListed> Warm = { Two[0] };
@@ -262,6 +387,242 @@ bool FRSThermalMirrorPackingTest::RunTest(const FString& Parameters)
     return true;
 }
 
+namespace RsMirrorTest
+{
+    /** A world of cubes and one sensor's list of it, looked at with the shader's search: each thing has a value set of its own
+     *  temperature, so a look tells what it met. Black bodies, so nothing around them counts; a look that meets nothing gives Nothing. */
+    struct FSmallWorld
+    {
+        static constexpr float Nothing = -1.0f;
+        RealisticSensorsTests::FControllerFixture Fx;
+        UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));   // 1 m
+        TArray<FNeighbourList::FSource> Sources;
+        TArray<float> Values;
+        FNeighbourList List;
+        USceneCaptureComponent2D* Capture = nullptr;
+        FVector Camera = FVector(0.0, 0.0, 200.0);
+        TArray<Branch::FLine> Lines;
+        Branch::FShineValues Shine;
+
+        FSmallWorld()
+        {
+            Values.SetNumZeroed(Branch::LineFloats);
+            Capture = NewObject<USceneCaptureComponent2D>(Fx.HostActor);
+        }
+
+        template <typename T> T* Add(const FVector& At, const FVector& Size, const float T_C, const double Yaw_deg = 0.0)
+        {
+            AActor* const Actor = Fx.World->SpawnActor<AActor>();
+            T* const Mesh = NewObject<T>(Actor);
+            if constexpr (std::is_base_of_v<UStaticMeshComponent, T>) { Mesh->SetStaticMesh(Cube); }
+            Actor->SetRootComponent(Mesh);
+            Mesh->SetMobility(EComponentMobility::Movable);
+            Mesh->SetWorldTransform(FTransform(FRotator(0.0, Yaw_deg, 0.0), At, Size / 100.0));
+            Mesh->RegisterComponent();
+            const int32 Line = Values.Num() / Branch::LineFloats;
+            Values.AddZeroed(Branch::LineFloats);
+            Values[Line * Branch::LineFloats] = 1.0f;
+            Values[Line * Branch::LineFloats + 4] = T_C;
+            FNeighbourList::FSource& Source = Sources.AddDefaulted_GetRef();
+            Source.Mesh = Mesh;
+            Source.Row = Sources.Num();
+            Source.SlotLines.Emplace(0, Line);
+            return Mesh;
+        }
+
+        /** The next capture's list. @return How many pieces of ground it joined. */
+        int64 Next(FNeighbourList& Of)
+        {
+            const int64 Before = FNeighbourList::GetNumJoined();
+            Shine = Branch::FShineValues();
+            FThermalRadianceModel Radiance;
+            Radiance.InitRGrey();
+            Shine.ReflectedCold = Radiance.EnvEndpoint(-60.0f);
+            Shine.ReflectedWarm = Radiance.EnvEndpoint(15.0f);
+            Shine.Ground = 1.0f;
+            const TMap<const AActor*, TArray<Use::FDrawnSpot>> NoSpots;
+            Lines = Of.Build({ Camera, Values, FSun(), 15.0f, NoSpots, Capture, [](const FVector&, double&) { return false; } }, Shine);
+            return FNeighbourList::GetNumJoined() - Before;
+        }
+        int64 Next() { return Next(List); }
+
+        /** The temperature met from a point, °C; Nothing for none. */
+        float Look(const FVector& From, const FVector& Toward) const
+        {
+            const float Place = Lines.Num() > 0 ? Neighbours(Lines, From, Toward.GetSafeNormal(), 0, 0.0f, -1.0f) : -1.0f;
+            if (Place < 0.0f) { return Nothing; }
+            FThermalRadianceModel Radiance;
+            Radiance.InitRGrey();
+            return Radiance.ApparentTempC(FMath::Lerp(Shine.ReflectedCold, Shine.ReflectedWarm, Place));
+        }
+        float LookNorth(const double Y, const double Z = 50.0) const { return Look(FVector(-500.0, Y, Z), FVector::ForwardVector); }
+    };
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorWorldTest, "RealisticSensors.Thermal.Mirror.World", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorTest;
+    constexpr float Near = 0.05f, Nothing = FSmallWorld::Nothing;
+    FSmallWorld W;
+    if (!TestNotNull(TEXT("precondition: the engine's cube"), W.Cube)) { return false; }
+    // Three cubes in a row, 10 m apart; ten on the next piece of ground, one component; a pavement; a canopy 3 m over it.
+    UStaticMeshComponent* const A = W.Add<UStaticMeshComponent>(FVector(500.0, 0.0, 50.0), FVector(100.0), 20.0f);
+    UStaticMeshComponent* const B = W.Add<UStaticMeshComponent>(FVector(500.0, 1000.0, 50.0), FVector(100.0), 25.0f);
+    UStaticMeshComponent* const C = W.Add<UStaticMeshComponent>(FVector(500.0, 1900.0, 50.0), FVector(100.0), 30.0f);
+    UInstancedStaticMeshComponent* const Many = W.Add<UInstancedStaticMeshComponent>(FVector(500.0, 2500.0, 50.0), FVector(100.0), 35.0f);
+    for (int32 i = 0; i < 4; ++i) { Many->AddInstance(FTransform(FVector(0.0, 300.0 * i, 0.0))); }
+    UStaticMeshComponent* const Pavement = W.Add<UStaticMeshComponent>(FVector(0.0, 0.0, -5.0), FVector(10000.0, 10000.0, 10.0), 12.0f);
+    W.Add<UStaticMeshComponent>(FVector(500.0, -1000.0, 150.0), FVector(400.0, 400.0, 10.0), 5.0f);
+    W.List.Gather(W.Sources);
+    TestTrue(TEXT("the first list joins"), W.Next() > 0);
+    TestEqual(TEXT("a cube is met"), W.LookNorth(0.0), 20.0f, Near);
+    TestEqual(TEXT("an instance is met"), W.LookNorth(2800.0), 35.0f, Near);
+    TestEqual(TEXT("the pavement is the ground, no box"), W.Look(FVector(-500.0, 500.0, 50.0), FVector(1.0, 0.0, -1.0)), Nothing);
+    TestEqual(TEXT("a canopy seen from above is one"), W.Look(FVector(500.0, -1000.0, 50.0), FVector::UpVector), 5.0f, Near);
+    TestEqual(TEXT("nothing changed, nothing is joined"), W.Next(), static_cast<int64>(0));
+
+    // The order the world lists its things in, and a second sensor.
+    const TArray<Branch::FLine> Was = W.Lines;
+    FNeighbourList Second;
+    Algo::Reverse(W.Sources);
+    Second.Gather(W.Sources);
+    TestEqual(TEXT("a second sensor joins nothing again"), W.Next(Second), static_cast<int64>(0));
+    TestTrue(TEXT("and has the same list, though the world was listed backward"), Was.Num() == W.Lines.Num() && FMemory::Memcmp(Was.GetData(), W.Lines.GetData(), Was.Num() * sizeof(Branch::FLine)) == 0);
+
+    // Hidden: by the game, by its component, by the capture's lists.
+    A->GetOwner()->SetActorHiddenInGame(true);
+    TestTrue(TEXT("one change joins one piece of ground"), W.Next() <= 1);
+    TestEqual(TEXT("a hidden actor stands in no mirror"), W.LookNorth(0.0), Nothing);
+    TestEqual(TEXT("the others do"), W.LookNorth(1000.0), 25.0f, Near);
+    A->GetOwner()->SetActorHiddenInGame(false);
+    W.Capture->HiddenActors.Add(B->GetOwner());
+    W.Next();
+    TestEqual(TEXT("one shown again does"), W.LookNorth(0.0), 20.0f, Near);
+    TestEqual(TEXT("one on the capture's hidden list does not"), W.LookNorth(1000.0), Nothing);
+    W.Capture->HiddenActors.Reset();
+    W.Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+    W.Capture->ShowOnlyComponents.Add(B);
+    W.Next();
+    TestTrue(TEXT("of a show-only list what is on it"), W.LookNorth(0.0) == Nothing && FMath::IsNearlyEqual(W.LookNorth(1000.0), 25.0f, Near));
+    W.Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_LegacySceneCapture;
+    W.Next();
+
+    // Added, taken away, moved.
+    Many->RemoveInstance(1);   // the last one takes its number
+    Many->AddInstance(FTransform(FVector(0.0, 1500.0, 0.0)));
+    TestEqual(TEXT("one piece of ground is joined again"), W.Next(), static_cast<int64>(2));   // 2800 lies on one, 4000 on the next
+    TestEqual(TEXT("an instance taken away is gone"), W.LookNorth(2800.0), Nothing);
+    TestEqual(TEXT("the one that took its number stays"), W.LookNorth(3400.0), 35.0f, Near);
+    TestEqual(TEXT("a new one is there"), W.LookNorth(4000.0), 35.0f, Near);
+    C->SetWorldLocation(FVector(500.0, -400.0, 50.0));
+    TestEqual(TEXT("a thing that moves: the ground it left is joined again"), W.Next(), static_cast<int64>(1));
+    TestTrue(TEXT("and it stands where it went"), W.LookNorth(1900.0) == Nothing && FMath::IsNearlyEqual(W.LookNorth(-400.0), 30.0f, Near));
+    C->SetWorldLocation(FVector(500.0, 1500.0, 50.0));
+    TestEqual(TEXT("moving on, no ground"), W.Next(), static_cast<int64>(0));
+    TestEqual(TEXT("and it stands there"), W.LookNorth(1500.0), 30.0f, Near);
+    B->DestroyComponent();
+    W.Next();
+    TestEqual(TEXT("one destroyed is gone"), W.LookNorth(1000.0), Nothing);
+    Pavement->SetWorldLocation(FVector(0.0, 0.0, -25.0));   // it stands alone from now on
+    W.Next();
+    TestEqual(TEXT("a pavement that moved is still what lies under the canopy"), W.Look(FVector(500.0, -1000.0, 50.0), FVector::UpVector), 5.0f, Near);
+    TestEqual(TEXT("and still the ground, no box"), W.Look(FVector(-500.0, 500.0, 50.0), FVector(1.0, 0.0, -1.0)), Nothing);
+
+    // All of them warmer by the same: the boxes take the new temperatures and stay.
+    for (int32 i = 1; i < W.Values.Num() / Branch::LineFloats; ++i) { W.Values[i * Branch::LineFloats + 4] += 6.0f; }
+    TestEqual(TEXT("a day that warms everything joins nothing again"), W.Next(), static_cast<int64>(0));
+    TestEqual(TEXT("and is seen"), W.LookNorth(0.0), 26.0f, Near);
+
+    // A wall of 60 m, turned by a quarter of a degree: 13 cm at its end.
+    FSmallWorld Turning;
+    UStaticMeshComponent* const Wall = Turning.Add<UStaticMeshComponent>(FVector(1000.0, 0.0, 200.0), FVector(20.0, 6000.0, 400.0), 20.0f);
+    Turning.List.Gather(Turning.Sources);
+    Turning.Next();
+    const FVector AtEnd(500.0, 2950.0, 200.0);
+    TestEqual(TEXT("precondition: a ray past the wall's end"), Turning.Look(AtEnd + FVector(480.0, 60.0, 0.0), FVector::ForwardVector), Nothing);
+    Wall->SetWorldRotation(FRotator(0.0, 1.5, 0.0));
+    Turning.Next();
+    TestEqual(TEXT("a turned wall's end is where it turned to"), Turning.Look(FVector(923.0, 2950.0, 200.0) - FVector(15.0, 0.0, 0.0), FVector(0.0, 1.0, 0.0)), Nothing);
+    TestEqual(TEXT("and met there"), Turning.Look(FVector(890.0, 2950.0, 200.0), FVector::ForwardVector), 20.0f, Near);
+
+    // A crowd: each person is a thing, and between two there is nothing.
+    if (USkeletalMesh* const Person = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/EngineMeshes/SkeletalCube.SkeletalCube")))
+    {
+        FSmallWorld Crowd;
+        UInstancedSkinnedMeshComponent* const People = Crowd.Add<UInstancedSkinnedMeshComponent>(FVector(500.0, 0.0, 0.0), FVector(100.0), 33.0f);
+        People->SetSkinnedAssetAndUpdate(Person);
+        for (int32 i = 0; i < 3; ++i) { People->AddInstance(FTransform(FVector(0.0, 1000.0 * i, 0.0)), 0); }
+        Crowd.List.Gather(Crowd.Sources);
+        Crowd.Next();
+        const double Z = Person->GetBounds().Origin.Z, Y = Person->GetBounds().Origin.Y;
+        TestEqual(TEXT("a person of a crowd is met"), Crowd.LookNorth(1000.0 + Y, Z), 33.0f, Near);
+        TestEqual(TEXT("between two of them nothing is"), Crowd.LookNorth(500.0 + Y, Z), Nothing);
+    }
+    return true;
+}
+
+#if WITH_EDITOR
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorFrameScaleTest, "RealisticSensors.Thermal.Mirror.FrameScale", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorFrameScaleTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* const Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    UThermalClimateProfile* const Climate = NewObject<UThermalClimateProfile>(Fx.World);
+    Climate->AirTemperatureMean_C = 10.0f;
+    Climate->AirTemperatureRange_C = 0.0f;
+    Climate->CloudCover_frac = 0.0f;
+    Subsys->DefaultClimateProfile = Climate;
+    AActor* const Actor = Fx.World->SpawnActor<AActor>();
+    UStaticMeshComponent* const Mesh = NewObject<UStaticMeshComponent>(Actor);
+    Mesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+    Mesh->SetMaterial(0, RealisticSensorsTests::MakeSwitchedMaterial(TEXT("RsMirrorTestSwitched")));
+    Actor->SetRootComponent(Mesh);
+    Mesh->SetWorldLocation(FVector(500.0, 0.0, 0.0));
+    Actor->Tags.Add(TEXT("RS_Thermal=30,1"));   // a value set of its own
+    Mesh->RegisterComponent();
+
+    UThermalSensor* const Sensor = NewObject<UTestQueuedThermalSensor>(Fx.HostActor);
+    Sensor->Config.SourceMode = EThermalSourceMode::Material;
+    Sensor->Config.ShineStrength = 1.0f;
+    Sensor->Config.bMirrorNeighbours = true;
+    Sensor->Config.AbsorptionDetailStrength = 0.0f;
+    AddExpectedMessagePlain(TEXT("before their thermal side took their own roughness"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);   // the test's material
+    Fx.HostActor->AddInstanceComponent(Sensor);
+    Sensor->RegisterComponent();
+    FSensorTimingInfo Timing;
+    Timing.FrameNumber = 7;
+    Sensor->RecordFrameSettings(Timing.FrameNumber);
+    Sensor->PrepareCapture(Timing);
+    TestEqual(TEXT("precondition: the cube has a value set"), Sensor->ApplyMaterialModeBindingToActor(Actor), EThermalBindOutcome::Bound);
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->UpdateBranchWorldRows(*Fx.World);
+
+    // A cube 20 C warmer than anything in the surroundings: the scale must stretch for it, and the frame's copy with it.
+    Branch::FSceneValues Scene;
+    Scene.Shine = Sensor->BranchShine;
+    TArray<float> Values;
+    Values.SetNumZeroed((1 + Sensor->BranchLineMIDs.Num()) * Branch::LineFloats);
+    for (int32 i = 1; i <= Sensor->BranchLineMIDs.Num(); ++i)
+    {
+        Values[i * Branch::LineFloats] = 1.0f;
+        Values[i * Branch::LineFloats + 4] = 30.0f;
+    }
+    const TArray<float> Around = Sensor->ListNeighbours(Values, Scene, {}, Timing.FrameNumber);
+    if (!TestTrue(TEXT("precondition: the cube is listed"), Around.Num() > 0)) { return false; }
+    FThermalFrameSettings Copy;
+    TestTrue(TEXT("the frame's copy is there"), Sensor->CapturedFrames.Take(Timing.FrameNumber, Copy));
+    const float Place = Neighbours(MakeArrayView(reinterpret_cast<const Branch::FLine*>(Around.GetData()), Around.Num() / Branch::LineFloats),
+        FVector::ZeroVector, FVector::ForwardVector, 0, 0.0f, 0.0f);
+    FThermalRadianceModel Radiance;
+    Radiance.InitRGrey();
+    TestEqual(TEXT("a pixel that mirrors the cube is decoded as the cube"), Radiance.ApparentTempC(FMath::Lerp(Copy.ReflectedCold, Copy.ReflectedWarm, Place)), 30.0f, 0.02f);
+    return true;
+}
+#endif
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorShaderNumbersTest, "RealisticSensors.Thermal.Mirror.ShaderNumbers", RsMirrorTest::TestFlags)
 bool FRSThermalMirrorShaderNumbersTest::RunTest(const FString& Parameters)
 {
@@ -282,6 +643,8 @@ bool FRSThermalMirrorShaderNumbersTest::RunTest(const FString& Parameters)
         FString::Printf(TEXT("static const int MirrorMaxGroups = %d;"), MaxBoxes / GroupSize),
         FString::Printf(TEXT("static const int MirrorGroupSize = %d;"), GroupSize),
         FString::Printf(TEXT("static const int MirrorMaxSpots = %d;"), MaxSpots),
+        FString::Printf(TEXT("static const int MirrorSpotBase = %d;"), SpotBase),
+        FString::Printf(TEXT("static const float MirrorRankStepCm = %.3f;"), RankStep_cm),
         FString::Printf(TEXT("static const int MirrorFirstBoxLine = %d;"), FirstBoxLine),
         FString::Printf(TEXT("static const int MirrorFirstSpotLine = %d;"), FirstSpotLine),
         FString::Printf(TEXT("static const float MirrorSpreadPerCm = %.8f;"), SpreadPerCm),
