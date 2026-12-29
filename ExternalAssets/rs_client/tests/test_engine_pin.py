@@ -77,6 +77,7 @@ def test_the_default_is_the_editor_under_ue_root():
     assert out.stdout.strip() == "|5.9"            # no engine named: no guess at an install folder
 
 
+@needs_host
 def test_the_runner_refuses_when_no_engine_is_named():
     env = {k: v for k, v in os.environ.items() if k not in ("UE_EXE", "UE_ENGINE_EXE", "UE_ROOT", "RS_PACKAGED_EXE")}
     # "${RS_UE_DEFAULT_EXE:-...}" reads an empty value as unset, so with no UE_ROOT the default stays empty.
