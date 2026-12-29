@@ -487,7 +487,7 @@ void URsThermalBranchPinLibrary::SetInstanceScalar(UMaterialInstanceConstant* In
     Instance->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(Name), Value);
     // Its children draw with what they worked out from it before, until told: the engine's own editing of an instance does the
     // same for them (RecacheMaterialInstanceUniformExpressions, which no module can call).
-    for (TObjectIterator<UMaterialInstance> It(RF_ClassDefaultObject, /*bIncludeDerivedClasses*/ true, EInternalObjectFlags::Garbage); It; ++It)
+    for (TObjectIterator<UMaterialInstance> It(RF_ClassDefaultObject, EInternalObjectFlags::Garbage); It; ++It)
     {
         if (*It != Instance && It->IsChildOf(Instance)) { It->RecacheUniformExpressions(/*bRecreateUniformBuffer*/ false); }
     }
