@@ -65,11 +65,12 @@ on in its own view. This tool puts them into the materials a map uses. Per map i
      naming it draws, over one tile of its texture coordinates) and writes it as ThermalColourMean, an instance's
      as its own parameter value where it differs from the one it reads from its parent. A value is written only when the
      measure is more than COLOUR_MEAN_STEP from the one there, so a second run changes nothing. A masked material's mean
-     is over the points its cut-out leaves. A colour that hangs on what the measuring cannot know (an instance's random
-     number, the side it is looked at from) is measured at the ends of it: `colour_assumed` names what was taken and how
-     far the mean moves. One that moves too far, or that reads what cannot be shown to it at all (a landscape's layers,
-     the scene's other pictures), is written as -1, and the surface then has no absorption detail: `colour_unmeasured`
-     names each with why (an instance the project cannot save is named there too, and reads its parent's mean). When the
+     is over the points its cut-out leaves. A colour that hangs on an instance's random number or on the custom data of the
+     map's instances is averaged over them. What the measuring cannot know (the side it is looked at from, custom data
+     that only the running game gives) is tried at several values. `colour_assumed` names what was averaged over and what
+     was tried, each with how far the mean moves. One that moves too far over what was tried, or that reads what cannot be
+     shown to it at all (a landscape's layers, the scene's other pictures), is written as -1, and the surface then has no
+     absorption detail: `colour_unmeasured` names each with why (an instance the project cannot save is named there too, and reads its parent's mean). When the
      measuring itself fails (the engine's baking module does not load) the value there is kept, and `colour_failed` says
      why;
   5. sets the usage flags each edited material needs for the components that draw it;
@@ -149,6 +150,7 @@ OUT_DIR = build_mod.OUT_DIR
 COLUMN_PARAM = "ThermalColumn"   # Thermal/ThermalBranchTable.h, ColumnParameterName
 COLOUR_MEAN_PARAM = "ThermalColourMean"   # Thermal/ThermalBranchTable.h, ColourMeanParameterName
 COLOUR_MEAN_STEP = 0.005   # a stored mean this near the measured one stands
+MEASURES_A_COLLECTION = 50   # instances measured between two garbage collections
 # The report's lists of what became of each mean colour, in the order the log counts them.
 COLOUR_LISTS = ("colour_measured", "colour_assumed", "colour_unmeasured", "colour_failed")
 MARK = "RS sensor switch:"      # the Desc of every node this tool adds: how an edited material is recognised
@@ -170,6 +172,8 @@ PINS = (
 )
 
 LOG = []
+# What this run has decided for instances: (the base material's path, the parameter) -> the instance's path -> the value.
+DECIDED = {}
 
 
 def log(msg):
@@ -684,11 +688,10 @@ def add_missing_colour(mat):
 
 
 def measure_colour(mat_or_inst, places, report):
-    """Measure a material's or an instance's mean colour on the surfaces that draw it (places: (component, slot) pairs;
-    none for one no map places) and write it as its ThermalColourMean. One whose colour cannot
-    be measured gets -1 (an instance must not read its parent's: it is another colour); one whose measuring failed
-    keeps the value it has, since nothing was learnt about it. Each is reported (COLOUR_LISTS). True when the value
-    changed."""
+    """A material's or an instance's mean colour on the surfaces that draw it (places: (component, slot) pairs; none for
+    one no map places), to be written as its ThermalColourMean. One whose colour cannot be measured has -1 (an instance
+    must not read its parent's: it is another colour); None when the measuring failed, since nothing was learnt about it.
+    Each is reported (COLOUR_LISTS)."""
     path = path_of(mat_or_inst)
     # A terrain's component is no mesh: its material is asked about as one that is on nothing.
     places = [(c, i) for c, i in places if isinstance(c, unreal.MeshComponent)]
@@ -699,18 +702,17 @@ def measure_colour(mat_or_inst, places, report):
             report["colour_assumed"][path] = [round(mean, 4), assumed]
         else:
             report["colour_measured"][path] = round(mean, 4)
-    elif answer == unreal.RsColourMeasure.NOT_MEASURABLE:
+        return round(mean, 4)
+    if answer == unreal.RsColourMeasure.NOT_MEASURABLE:
         report["colour_unmeasured"][path] = why
-        mean = -1.0
-    else:
-        report["colour_failed"][path] = why
-        return False
-    inst = isinstance(mat_or_inst, unreal.MaterialInstanceConstant)
-    now = (MEL.get_material_instance_scalar_parameter_value(mat_or_inst, COLOUR_MEAN_PARAM) if inst
-           else parameter_node(mat_or_inst, COLOUR_MEAN_PARAM).get_editor_property("default_value"))
-    if (now < 0.0) == (mean < 0.0) and abs(now - mean) <= COLOUR_MEAN_STEP:
-        return False
-    return set_scalar(mat_or_inst, COLOUR_MEAN_PARAM, round(mean, 4))
+        return -1.0
+    report["colour_failed"][path] = why
+    return None
+
+
+def same_colour(now, mean):
+    """Whether a stored mean colour stands for a measured one."""
+    return (now < 0.0) == (mean < 0.0) and abs(now - mean) <= COLOUR_MEAN_STEP
 
 
 def colour_reported(path, report):
@@ -720,22 +722,51 @@ def colour_reported(path, report):
 
 def measure_instances(uses, report, changed):
     """measure_colour for each instance once, on all its places (uses: (material, component, slot), the component None for
-    one no map places); a changed one's package joins changed. An instance the project cannot save reads its parent's
-    value, and is reported as not measured."""
+    one no map places), then the values written (write_instances). One whose measuring failed keeps the value it has. An
+    instance the project cannot save reads its parent's value, and is reported as not measured."""
     instances = {}
     for mat, comp, slot in uses:
         if isinstance(mat, unreal.MaterialInstanceConstant):
             places = instances.setdefault(path_of(mat), (mat, []))[1]
             if comp is not None:
                 places.append((comp, slot))
+    values, measured = {}, 0
     for path, (inst, places) in sorted(instances.items()):
         if colour_reported(path, report):
             continue
         if not is_editable(path):
             report["colour_unmeasured"][path] = "not the project's own content: it reads its parent's value"
             continue
-        if measure_colour(inst, places, report):
-            changed.append(inst.get_package())
+        measured += 1
+        if measured % MEASURES_A_COLLECTION == 0:
+            unreal.RsThermalBranchPinLibrary.collect_garbage_now()   # each draw leaves an instance and its shader values
+        mean = measure_colour(inst, places, report)
+        values[path] = (inst, value_of(inst, COLOUR_MEAN_PARAM) if mean is None else mean)
+    write_instances(values, COLOUR_MEAN_PARAM, changed, same_colour)
+
+
+def write_instances(values, name, changed, same=lambda now, value: now == value):
+    """Write one of the tool's values on instances (values: path -> (instance, value)), where the one an instance has or
+    reads from its parent is another; a changed one's package joins changed.
+
+    NOTE: parents before children, each compared after those above it are written: a child that already reads the wanted
+    value from its parent carries none of its own, and would take the parent's new value unseen. For the same reason
+    the instances of the same base that this run decided before (an earlier map's) are looked at again."""
+    for path, (inst, value) in values.items():
+        DECIDED.setdefault((path_of(inst.get_base_material()), name), {})[path] = value
+    for base in sorted({path_of(inst.get_base_material()) for inst, _ in values.values()}):
+        decided = [(values[p][0] if p in values else EAL.load_asset(p), v) for p, v in DECIDED[(base, name)].items()]
+        for inst, value in sorted(decided, key=lambda d: (instances_above(d[0]), path_of(d[0]))):
+            if not same(value_of(inst, name), value) and set_scalar(inst, name, value):
+                changed.append(inst.get_package())
+
+
+def instances_above(inst):
+    """How many instances stand between an instance and its base material."""
+    above, parent = 0, inst.get_editor_property("parent")
+    while isinstance(parent, unreal.MaterialInstance):
+        above, parent = above + 1, parent.get_editor_property("parent")
+    return above
 
 
 def edit_base(target, column, entry, drawn, places, usage_flags, report):
@@ -745,7 +776,7 @@ def edit_base(target, column, entry, drawn, places, usage_flags, report):
     checked (check_edit), and its mean colour measured on places, the (component, slot) pairs that draw it itself. Fills
     entry; True when the material changed."""
     if is_edited(target):
-        target_changed = set_column(target, column)
+        target_changed = set_scalar(target, COLUMN_PARAM, column)
         entry.update(column=column)
         entry.setdefault("state", "edited before")   # edited by this run for an earlier map keeps "edited"
         wired = add_missing_pins(target)
@@ -792,9 +823,12 @@ def edit_base(target, column, entry, drawn, places, usage_flags, report):
     entry["textures"] = check_instances(target, drawn)
     # After the check: only a material that compiles has a colour to measure. The value is a parameter's default, which
     # a compiled material takes without its shaders compiling again; the recompile passes it on.
-    if not colour_reported(path_of(target), report) and measure_colour(target, places, report):
-        MEL.recompile_material(target)
-        target_changed = True
+    if not colour_reported(path_of(target), report):
+        mean = measure_colour(target, places, report)
+        if mean is not None and not same_colour(value_of(target, COLOUR_MEAN_PARAM), mean):
+            set_scalar(target, COLOUR_MEAN_PARAM, mean)
+            MEL.recompile_material(target)
+            target_changed = True
     st = MEL.get_statistics(target)
     entry["pixel_instructions"] = st.get_editor_property("num_pixel_shader_instructions")
     entry["samplers"] = st.get_editor_property("num_samplers")
@@ -937,27 +971,27 @@ def check_instances(target, drawn):
     return count(most)
 
 
-def set_scalar(mat_or_inst, name, value):
-    """Set one of the tool's scalar parameters; True when the value changed."""
+def value_of(mat_or_inst, name):
+    """What a material or an instance reads for one of the tool's scalar parameters, its own value or its parent's."""
     if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
-        if MEL.get_material_instance_scalar_parameter_value(mat_or_inst, name) == float(value):
-            return False
-        # NOTE: not MEL.set_material_instance_scalar_parameter_value: for each value it makes the whole level's render states
-        #       again, which on a city of 2,500 instances ended the editor after twelve minutes ("lock free links").
-        unreal.RsThermalBranchPinLibrary.set_instance_scalar(mat_or_inst, name, float(value))
-        return True
+        return MEL.get_material_instance_scalar_parameter_value(mat_or_inst, name)
     node = parameter_node(mat_or_inst, name)
     if node is None:
         raise RuntimeError("%s has no %s parameter" % (path_of(mat_or_inst), name))
-    if node.get_editor_property("default_value") == float(value):
+    return node.get_editor_property("default_value")
+
+
+def set_scalar(mat_or_inst, name, value):
+    """Set one of the tool's scalar parameters; True when the value changed."""
+    if value_of(mat_or_inst, name) == float(value):
         return False
-    node.set_editor_property("default_value", float(value))
+    if isinstance(mat_or_inst, unreal.MaterialInstanceConstant):
+        # NOTE: not MEL.set_material_instance_scalar_parameter_value: for each value it makes the whole level's render states
+        #       again, which on a city of 2,500 instances ended the editor after twelve minutes ("lock free links").
+        unreal.RsThermalBranchPinLibrary.set_instance_scalar(mat_or_inst, name, float(value))
+    else:
+        parameter_node(mat_or_inst, name).set_editor_property("default_value", float(value))
     return True
-
-
-def set_column(mat_or_inst, column):
-    """Set the column; True when the value changed."""
-    return set_scalar(mat_or_inst, COLUMN_PARAM, column)
 
 
 def slot_column_of(libs, comp, index):
@@ -1527,7 +1561,7 @@ def run_map(map_path, cfg, libs, report):
         # Instances bound to a type of their own carry their column as an override: by the mesh binding that covers
         # their slot, else by a material binding of the instance. One instance in two slots of different columns
         # cannot carry both: the first is kept, and the clash reported.
-        own_of = {}
+        own_of, own_columns = {}, {}
         for (actor, comp, i, _slot) in uses:
             slot = new_slot.get((actor, comp, i), _slot)
             sp = path_of(slot)
@@ -1556,8 +1590,8 @@ def run_map(map_path, cfg, libs, report):
                 entry.setdefault("instances_refused", []).append([sp, "not the project's own content"])
                 continue
             entry.setdefault("instance_columns", {})[sp] = own
-            if set_column(slot, own):
-                changed.append(slot.get_package())
+            own_columns[sp] = (slot, own)
+        write_instances(own_columns, COLUMN_PARAM, changed)
         measure_instances([(new_slot.get((a, c, i), sl), c, i) for a, c, i, sl in uses], report, changed)
         # A see-through instance: its opacity mask clip value at 1, so only the thermal view writes its custom depth.
         for (actor, comp, i, _slot) in uses:
@@ -1666,6 +1700,7 @@ def run_sweep(cfg, libs, report):
             put_back_failed_edit(base, entry, e)
             swept.update({n: "refused: " + entry["why"] for n in names})
             continue
+        own_columns = {}
         for m in mats:
             mp = path_of(m)
             if isinstance(m, unreal.MaterialInstanceConstant):
@@ -1681,12 +1716,12 @@ def run_sweep(cfg, libs, report):
                         continue
                 if own is not None:
                     entry.setdefault("instance_columns", {})[mp] = own
-                    if set_column(m, own):
-                        changed.append(m.get_package())
+                    own_columns[mp] = (m, own)
                 if is_see_through(m) and instance_nearest_surface(m):
                     entry.setdefault("nearest_surface_instances", []).append(mp)
                     changed.append(m.get_package())
             swept[mp] = "switched"
+        write_instances(own_columns, COLUMN_PARAM, changed)
         measure_instances([(m, None, 0) for m in mats], report, changed)
     if changed:
         backup_and_save(cfg["backup_dir"], changed, report)
@@ -1701,6 +1736,7 @@ def new_report():
 
 def run(cfg, report):
     """Run the tool on cfg, filling report (new_report) as it goes, so that a run that dies leaves what it did."""
+    DECIDED.clear()
     report["maps"] = cfg.get("maps") or []
     if cfg.get("build"):
         report["build"] = build_mod.build()
@@ -1719,7 +1755,7 @@ def run(cfg, report):
     for p, state in sorted(report["swept"].items()):
         log("swept %s: %s" % (p, state))
     if any(report[k] for k in COLOUR_LISTS):
-        log("mean colour: %d material(s) and instance(s) measured, %d more with something taken for granted, %d that cannot "
+        log("mean colour: %d material(s) and instance(s) measured, %d more with something averaged or tried, %d that cannot "
             "be measured, %d whose measuring failed (value kept); %s name them" %
             (*(len(report[k]) for k in COLOUR_LISTS), ", ".join(COLOUR_LISTS)))
     for m, us in sorted(report["unswitched"].items()):

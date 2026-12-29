@@ -32,7 +32,15 @@ class _Material:
 
 
 class _Instance(_Material):
-    pass
+    def __init__(self, path, parent=None):
+        super().__init__(path)
+        self.parent = parent if parent is not None else _Material("/Game/M_Base")
+
+    def get_base_material(self):
+        return self.parent.get_base_material()
+
+    def get_editor_property(self, name):
+        return {"parent": self.parent}[name]
 
 
 class _Mesh:
@@ -43,6 +51,7 @@ class _Mesh:
 def tool(tmp_path, monkeypatch):
     unreal = mock.MagicMock()
     unreal.Material, unreal.MaterialInstanceConstant = _Material, _Instance
+    unreal.MaterialInstance = _Instance
     unreal.MeshComponent = _Mesh
     unreal.EditorLoadingAndSavingUtils.reload_packages.return_value = (True, "")
     build = types.ModuleType("thermal_scene_build")
@@ -126,7 +135,7 @@ def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, m
     unreal.RsThermalBranchPinLibrary.set_instance_scalar.side_effect = \
         lambda i, n, v: stored.__setitem__(i.path, v)
     answer = unreal.RsColourMeasure
-    measured = {"/Game/Paint": (answer.MEASURED, 0.41237, "", ""), "/Game/Car": (answer.MEASURED, 0.2, "random: 0.02", ""),
+    measured = {"/Game/Paint": (answer.MEASURED, 0.41237, "", ""), "/Game/Car": (answer.MEASURED, 0.2, "tried: 0.02", ""),
                 "/Game/Moss": (answer.NOT_MEASURABLE, -1.0, "", "it reads the scene's depth")}
     asked = {}
 
@@ -146,14 +155,16 @@ def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, m
     assert [p.get_name() for p in changed] == ["/Game/Car", "/Game/Paint"]
     assert stored == {"/Game/Paint": 0.4124, "/Game/Car": 0.2}
     assert sorted(first["colour_measured"]) == ["/Game/Paint"]
-    assert first["colour_assumed"] == {"/Game/Car": [0.2, "random: 0.02"]}, "what was taken for granted is listed apart"
+    assert first["colour_assumed"] == {"/Game/Car": [0.2, "tried: 0.02"]}, "what was averaged or tried is listed apart"
     assert sorted(first["colour_unmeasured"]) == ["/Engine/Fixed", "/Game/Moss"]
 
+    scene.DECIDED.clear()   # as a new run does
     second, changed = scene.new_report(), []
     measured["/Game/Paint"] = (answer.MEASURED, 0.414, "", "")   # another run's bake: within the step
     scene.measure_instances(uses, second, changed)
     assert changed == [] and stored["/Game/Paint"] == 0.4124, "a second run changes nothing"
 
+    scene.DECIDED.clear()
     third, changed = scene.new_report(), []
     for path in measured:
         measured[path] = (answer.FAILED, -1.0, "", "this editor draws nothing")
@@ -161,9 +172,48 @@ def test_a_mean_colour_is_written_once_and_kept_when_the_measuring_fails(tool, m
     assert changed == [] and stored == {"/Game/Paint": 0.4124, "/Game/Car": 0.2}, "a failed measuring keeps the values"
     assert sorted(third["colour_failed"]) == ["/Game/Car", "/Game/Moss", "/Game/Paint"] and not third["colour_unmeasured"]
 
+    scene.DECIDED.clear()
     measured["/Game/Paint"] = (answer.NOT_MEASURABLE, -1.0, "", "it reads the scene's depth now")
     scene.measure_instances([(paint, wall, 0)], scene.new_report(), changed)
     assert stored["/Game/Paint"] == -1.0, "a colour that cannot be measured is said in the material"
+
+
+def test_a_child_that_reads_its_parents_old_value_keeps_it_when_the_parent_gets_a_new_one(tool):
+    scene, unreal = tool.scene, tool.unreal
+    parent = _Instance("/Game/Z_Parent")   # after its children in the order of the paths
+    same, child = _Instance("/Game/C_Same", parent), _Instance("/Game/B_Child", parent)
+    grandchild = _Instance("/Game/A_Grandchild", child)
+    named = {i.path: i for i in (parent, same, child, grandchild)}
+    unreal.EditorAssetLibrary.load_asset.side_effect = lambda p: named[p]
+    stored = {"/Game/M_Base": 0.5}
+
+    def read(inst, _name):
+        return stored[inst.path] if inst.path in stored else read(inst.parent, _name)
+
+    unreal.MaterialEditingLibrary.get_material_instance_scalar_parameter_value.side_effect = read
+    unreal.RsThermalBranchPinLibrary.set_instance_scalar.side_effect = \
+        lambda i, n, v: stored.__setitem__(i.path, v)
+    measured = {"/Game/Z_Parent": 0.2, "/Game/C_Same": 0.2, "/Game/B_Child": 0.5, "/Game/A_Grandchild": 0.5}
+    unreal.RsThermalBranchPinLibrary.mean_own_colour.side_effect = \
+        lambda inst, *_: (unreal.RsColourMeasure.MEASURED, measured[inst.path], "", "")
+
+    changed = []
+    scene.measure_instances([(i, None, 0) for i in named.values()], scene.new_report(), changed)
+    assert {p: read(i, "") for p, i in named.items()} == measured, "each reads its own mean"
+    assert sorted(stored) == ["/Game/B_Child", "/Game/M_Base", "/Game/Z_Parent"], "a value of its own only where it differs"
+    assert [p.get_name() for p in changed] == ["/Game/Z_Parent", "/Game/B_Child"]
+    scene.DECIDED.clear()
+    changed.clear()
+    scene.measure_instances([(i, None, 0) for i in named.values()], scene.new_report(), changed)
+    assert changed == [], "a second run changes nothing"
+
+    # The parent met first in a later map: the child decided before it is looked at again. The same for the columns.
+    scene.DECIDED.clear()
+    del stored["/Game/Z_Parent"], stored["/Game/B_Child"]
+    scene.write_instances({child.path: (child, 0.5)}, "ThermalColumn", changed)
+    assert changed == []
+    scene.write_instances({parent.path: (parent, 0.2)}, "ThermalColumn", changed)
+    assert (read(parent, ""), read(child, "")) == (0.2, 0.5)
 
 
 def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(tool, monkeypatch):
@@ -172,10 +222,10 @@ def test_a_material_edited_before_gets_its_roughness_wire_once_and_nothing_else(
     wired = []
     unreal.RsThermalBranchPinLibrary.wire_own_roughness_to_side.side_effect = \
         lambda m: (wired.append(m.path), ("", len(wired) == 1))[1]
-    for name, value in (("is_edited", True), ("set_column", False), ("add_missing_pins", []), ("add_missing_colour", []),
+    for name, value in (("is_edited", True), ("set_scalar", False), ("add_missing_pins", []), ("add_missing_colour", []),
                         ("switch_source", None), ("restore_typed_values", []),
                         ("clear_constant_pins", []), ("nearest_surface_settings", []), ("is_thin_glass", False),
-                        ("check_edit", None), ("check_instances", 9), ("measure_colour", False)):
+                        ("check_edit", None), ("check_instances", 9), ("measure_colour", None)):
         monkeypatch.setattr(scene, name, lambda *a, value=value: value)
 
     first, second = {}, {}
@@ -197,9 +247,7 @@ def test_a_material_past_the_texture_limit_is_refused_by_its_count(tool):
     assert "a shader takes 64" in scene.compile_failure(_Material("/Game/Wall"), [said])
 
     base = _Material("/Game/Wall")
-    plain, most = _Instance("/Game/Plain"), _Instance("/Game/Damaged")
-    for inst in (plain, most):
-        inst.get_base_material = lambda: base
+    plain, most = _Instance("/Game/Plain", base), _Instance("/Game/Damaged", base)
     library = unreal.RsThermalBranchPinLibrary
     library.num_textures_bound.side_effect = lambda m: {"/Game/Wall": 40, "/Game/Plain": 40, "/Game/Damaged": 66}[m.path]
     library.compile_errors_when_compiled.return_value = []
