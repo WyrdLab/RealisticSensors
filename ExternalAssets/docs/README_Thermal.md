@@ -727,7 +727,8 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   strength the sensor was set to (at most 1); an older recording lacks the key, which means 0.
 - **What stands around is mirrored as boxes** (RS ADR-0065), by default: a house front is one box, a car a handful, each side
   with one temperature, and on it the windows and doors that differ by more than 3 °C and the warm parts of an object in
-  use. A rough surface mirrors them with soft edges. `Config.bMirrorNeighbours` False mirrors sky and ground alone;
+  use. A rough surface mirrors them with soft edges. `Config.bMirrorNeighbours` False mirrors sky and ground alone, the picture
+  of a version without neighbours but for rounding;
   `mirror_neighbours` in `sensor_config.json` says which it was, and a recording without the key had sky and ground alone.
   At most the 64 boxes that show most from the camera are mirrored. The log says once how many things stand around and how
   many are listed. A packaged game takes a mesh's boxes from the baked sun tables (RS ADR-0038): bake them again after
@@ -746,7 +747,9 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   `debug_sky_view_factor` is NaN on a mirroring pixel. `bExportAllDebugChannels` writes the new channel while the
   strength is above 0; an output whose `DebugChannel` is `ReflectedTemperature` writes it always.
 - **A wet road** is a road whose material has a low roughness (0.05): there is no model of wetness.
-- **Limits:** a neighbour is a box, and an open door or gate shows as wall; normal maps are not used; the
+- **Limits:** a neighbour is a box, and an open door or gate shows as wall, and so does a window or a door set back behind the face
+  of a wall that is one mesh with openings; a hot neighbour is mirrored only up to a limit, 56.9 °C with air of 15 °C and a sky of
+  -60 °C (RS ADR-0065); normal maps are not used; the
   roughness is the one the eye sees, and a surface is smoother to a thermal camera; car paint with a clear coat mirrors by the roughness of the layer under it; the sky model is warm near the
   horizon, where a flat view mirrors; landscapes whose material calls the plugin's
   own function `MF_Thermalize` do not mirror.

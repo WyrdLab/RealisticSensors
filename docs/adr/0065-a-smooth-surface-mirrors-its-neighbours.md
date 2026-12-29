@@ -30,13 +30,15 @@ bonnet, is a patch on that side. On a wet road that is what one sees; in a polis
 5. **What stands out of a box's side stays, as a patch.** A piece at least 0.5 m long and 0.25 m² large that differs from its side
    by more than 3 °C (it fades in from 2 °C) keeps its own place and temperature. At most 32 patches a box, 8 of them for the warm
    parts of an object in use (ADR-0061), and 512 in all; the largest contrast times area goes first. Only sides that face the
-   camera's half of the world are asked.
+   camera's half of the world are asked. A window or a door set back behind the face of a wall that is one mesh with openings is
+   no patch: the wall's box covers it, and it goes into the side's mean.
 6. **A rough surface mirrors a soft picture.** The edge of a box is as wide as the surface spreads a ray by the time it
    gets there: three times the roughness squared, times the distance. Of the boxes on its way, a ray takes in the four that
    hold most of it.
 7. **The answer does not depend on the clock**: every capture asks every component before it uses the list, and work is limited by
    counts, never by time. Two runs give the same picture.
-8. **Off is the mirror of ADR-0060.** `mirror_neighbours` in `sensor_config.json` says which it was; a recording without the key
+8. **Off is the mirror of ADR-0060.** No list is built then, and the picture is that of ADR-0060 but for rounding: one mirroring
+   pixel of one reference recording moved by 0.08 °C. `mirror_neighbours` in `sensor_config.json` says which it was; a recording without the key
    had none.
 
 ## How close it is
@@ -55,7 +57,9 @@ apparent temperature on the mirroring surface, in °C, on two test scenes, one o
 
 On the card it takes 0.7 ms at 1920 × 1080 on one desktop computer. On the game thread, in a city block of 42,000 pieces:
 0.3 ms while nothing changes, 0.7 ms while the camera moves or 30 cars drive, 1.4 ms in a capture in which something appears
-or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to join a square again.
+or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to join a square again. Three captures cost more: a
+sensor's first in that block, about 36 ms for its list; one in which a landscape came, went or moved, about 7 ms; and one in which
+a single stone moved in a component of 19,000 instances, about 10.5 ms, for all of them are looked at and joined again.
 
 ## Limits
 
@@ -64,7 +68,13 @@ or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to jo
   scene a road of roughness 0.3 is 2.2 °C off with neighbours and 2.8 without; one of 0.5 is 1.6 off with them and 1.5
   without. The road is too warm there: the neighbours are right, and the cold sky such a road mirrors from higher up is
   still missing.
-- **A hole is not seen.** An open door or a gateway is part of the wall it is cut into.
+- **A hole is not seen.** An open door or a gateway is part of the wall it is cut into. Nor is what stands back in one: where the
+  wall is one mesh with openings, a window or a door behind its face is no patch and only shifts the side's mean.
+- **A hot thing is mirrored only up to a limit.** The reflected radiance is stored in 1024 steps from the coldest to the warmest
+  thing mirrored, and the warm end stops where a step's rounding would show (0.05 °C at the air's temperature). With air of
+  15 °C and a sky of -60 °C at the cold end, everything hotter than 56.9 °C is mirrored as 56.9 °C; with a cold end of 0 °C the
+  limit is 78.9 °C. A road pixel of 9 °C that mirrors with a share of 0.2 reads 21 °C before a thing of 150 °C, where 54 °C
+  would be right.
 - **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
   twenty misses what it should meet.
 - **A box enters and leaves the list at once.** While the camera drives through that block, a front or a car appears in a wet
