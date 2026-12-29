@@ -1,0 +1,83 @@
+# 0065 — A smooth surface mirrors what stands around it
+
+> **Status: Accepted 2026-12-29 (owner) — on by default.** Adds to ADR-0060, whose mirror held the sky and the ground alone.
+> The owner asked for the objects around a mirror and for the setting to be on; the choices and the figures below are the
+> building session's.
+
+## In plain terms
+
+A wet road in front of a warm house shows the house, upside down. With ADR-0060 it showed the cold sky there, up to
+the horizon, as if nothing stood beside the road. Now a smooth surface mirrors the walls, the cars and the people around
+it as well.
+
+They are mirrored as boxes, not as they are. A house front is one box, a car is a handful, a tree is a block for its
+trunk and one for its crown. Each side of a box has one temperature, and what stands out of it, a cold window or a hot
+bonnet, is a patch on that side. On a wet road that is what one sees; in a polished door one sees that it is a box.
+
+`Config.bMirrorNeighbours` is on. False gives back the mirror of sky and ground alone.
+
+## Decision
+
+1. **A list of at most 64 boxes per sensor and picture**, packed behind the other thermal tables, which the thermal shader
+   searches along the one direction a pixel mirrors. Nothing is rendered twice and no ray tracing hardware is needed.
+2. **What is in a box.** A mesh is cut once into a few boxes that say how much of them is solid; the sun-table bake keeps
+   them with the mesh, so a packaged game has them. Sides of a part with next to nothing behind them move in (6 % of the
+   part's surface), so that a trunk is not as wide as its lowest twig.
+3. **Pieces that look alike are joined**: a front made of hundreds of panels becomes one box. The ground is cut into
+   squares of 20 m, each joined on its own and kept until something in it changes. What moved once is never joined.
+4. **Which 64**: those that show most from the camera, counted along fixed lines of sight. A thing behind the camera that fills
+   much of the view counts too: a bonnet mirrors it.
+5. **What stands out of a box's side stays, as a patch.** A piece at least 0.5 m long and 0.25 m² large that differs from its side
+   by more than 3 °C (it fades in from 2 °C) keeps its own place and temperature. At most 32 patches a box, 8 of them for the warm
+   parts of an object in use (ADR-0061), and 512 in all; the largest contrast times area goes first. Only sides that face the
+   camera's half of the world are asked.
+6. **A rough surface mirrors a soft picture.** The edge of a box is as wide as the surface spreads a ray by the time it
+   gets there: three times the roughness squared, times the distance. Of the boxes on its way, a ray takes in the four that
+   hold most of it.
+7. **The answer does not depend on the clock**: every capture asks every component before it uses the list, and work is limited by
+   counts, never by time. Two runs give the same picture.
+8. **Off is the mirror of ADR-0060.** `mirror_neighbours` in `sensor_config.json` says which it was; a recording without the key
+   had none.
+
+## How close it is
+
+A mirrored picture worked out ray by ray from the scene's own triangles is the measure. Root mean square difference of the
+apparent temperature on the mirroring surface, in °C, on two test scenes, one of them seen from two places:
+
+| Surface (roughness 0.1, a clear night) | sky and ground alone | with neighbours |
+|---|---|---|
+| Wet road between cars and houses | 4.6 | 0.4 |
+| The parked cars' paint and glass | 0.6 | 0.5 |
+| Cars that come toward the camera | 1.0 | 0.7 |
+| Wet road, seen over a bonnet | 3.1 | 0.1 |
+| Parked cars, seen over a bonnet | 2.0 | 0.3 |
+| Wet road before a wall with windows | 3.1 | 0.9 |
+
+On the card it takes 0.7 ms at 1920 × 1080 on one desktop computer. On the game thread, in a city block of 42,000 pieces:
+0.3 ms while nothing changes, 0.7 ms while the camera moves or 30 cars drive, 1.4 ms in a capture in which something appears
+or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to join a square again.
+
+## Limits
+
+- **At a roughness of 0.3 and more the mirrored sky decides, not the boxes.** The sky's own softness near the horizon is the
+  fixed step of ADR-0060, narrower and simpler than what such a surface really does. On the first
+  scene a road of roughness 0.3 is 2.2 °C off with neighbours and 2.8 without; one of 0.5 is 1.6 off with them and 1.5
+  without. The road is too warm there: the neighbours are right, and the cold sky such a road mirrors from higher up is
+  still missing.
+- **A hole is not seen.** An open door or a gateway is part of the wall it is cut into.
+- **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
+  twenty misses what it should meet.
+- **Skinned bodies are one box**, and round things are boxes.
+- **A mirror in a mirror** is not followed: a mirrored box shows its temperature and the sky it reflects as a matt surface.
+- **A tree's crown is a block with a share of gaps**, so the sky shines through it evenly and not in spots.
+- **A mesh in no sun table** is mirrored by its collision shapes or its bounds in a packaged game; the log says so once. A
+  library baked before this needs one new bake.
+
+## Considered
+
+- **Ray tracing.** The complete answer. It needs the hardware, a second scene of the temperatures, and many rays a pixel
+  for a soft picture.
+- **Mirroring the picture itself.** What a wet road mirrors is often outside the picture, and the underside of things always is.
+- **A picture of the surroundings (a cube) at the camera.** Right for a far wall, wrong by metres for a car beside a puddle.
+- **Smaller squares for joining.** Half the time after a change, and a tenth of the rays wrong in place of a twentieth,
+  because fronts end at each border.

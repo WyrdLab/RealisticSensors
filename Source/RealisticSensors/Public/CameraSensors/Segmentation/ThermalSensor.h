@@ -288,13 +288,13 @@ struct REALISTICSENSORS_API FThermalConfig
                 EditCondition = "SourceMode == EThermalSourceMode::Material"))
     float ShineStrength = 1.0f;
 
-    /** Smooth surfaces mirror what stands around them too (material mode): a wall, a car or a person beside a wet road, as a box
-     *  with the temperature of each of its sides, and the warm parts of an object in use. At most the 64 boxes that fill most of
-     *  the view around the camera; pieces of a wall are joined into one. False = a mirror shows sky and ground alone. Needs
-     *  ShineStrength above 0. */
+    /** Smooth surfaces mirror what stands around them too (material mode, on by default): a wall, a car or a person beside a wet
+     *  road, as a box with the temperature of each of its sides, the doors and windows that differ from their wall, and the warm
+     *  parts of an object in use. At most the 64 boxes that show most from the camera; pieces of a wall are joined into one.
+     *  False = a mirror shows sky and ground alone. Needs ShineStrength above 0. (RS ADR-0065.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (DisplayName = "Mirror Neighbours", EditCondition = "SourceMode == EThermalSourceMode::Material"))
-    bool bMirrorNeighbours = false;
+    bool bMirrorNeighbours = true;
 
     // ========================================================================
     // Display / Normalization

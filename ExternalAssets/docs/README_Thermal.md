@@ -284,6 +284,7 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "absorption_detail_limit": 0.25,
     "shadow_memory": false,              // whether it is in force: "Shadows that fade"
     "shine_strength": 1.0,               // material mode only: "Smooth surfaces that mirror"
+    "mirror_neighbours": true,           // material mode only: whether they mirror what stands around them too
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
         "solar_absorptivity": 0.85, "fixed_temperature": false,
@@ -701,9 +702,9 @@ rs.attach_sensor(actor, "ThermalSensor", config={
 
 ### Smooth surfaces that mirror: shine
 
-In material mode a smooth surface mirrors: it reflects more the flatter it is seen, and what it reflects is the sky, or
-the ground, of one direction. A clear sky is cold, so a windscreen, a bonnet or a wet road looks colder than it is (RS
-ADR-0060). How smooth a surface is, is the roughness of its own material. It is on by default; `Config.ShineStrength` 0
+In material mode a smooth surface mirrors: it reflects more the flatter it is seen, and what it reflects is the sky, the
+ground, or the wall, car or person that stands in one direction. A clear sky is cold, so a windscreen, a bonnet or a wet
+road looks colder than it is (RS ADR-0060). How smooth a surface is, is the roughness of its own material. It is on by default; `Config.ShineStrength` 0
 turns it off, and every surface then reflects as a matt one.
 
 ```python
@@ -724,6 +725,13 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
 
 - **Off (strength 0) is the picture without the feature**, byte for byte. `shine_strength` in `sensor_config.json` is the
   strength the sensor was set to (at most 1); an older recording lacks the key, which means 0.
+- **What stands around is mirrored as boxes** (RS ADR-0065), by default: a house front is one box, a car a handful, each side
+  with one temperature, and on it the windows and doors that differ by more than 3 °C and the warm parts of an object in
+  use. A rough surface mirrors them with soft edges. `Config.bMirrorNeighbours` False mirrors sky and ground alone;
+  `mirror_neighbours` in `sensor_config.json` says which it was, and a recording without the key had sky and ground alone.
+  At most the 64 boxes that show most from the camera are mirrored. The log says once how many things stand around and how
+  many are listed. A packaged game takes a mesh's boxes from the baked sun tables (RS ADR-0038): bake them again after
+  updating from a version without this, or a mesh is mirrored as its collision shapes or its bounds.
 - **Surface temperatures do not change** (`debug_surface_temp`), nor the energy balance.
 - **Materials must be prepared by a scene tool of this version.** One prepared earlier does not mirror and is drawn as
   before; the sensor says once how many it met (editor runs; a packaged game cannot tell).
@@ -738,15 +746,15 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   `debug_sky_view_factor` is NaN on a mirroring pixel. `bExportAllDebugChannels` writes the new channel while the
   strength is above 0; an output whose `DebugChannel` is `ReflectedTemperature` writes it always.
 - **A wet road** is a road whose material has a low roughness (0.05): there is no model of wetness.
-- **Limits:** a mirror shows sky and ground, not the objects beside it (a car's side next to a warm wall mirrors the
-  horizon); normal maps are not used; the roughness is the one the eye sees, and a surface is smoother to a thermal
-  camera; car paint with a clear coat mirrors by the roughness of the layer under it; the sky model is warm near the
+- **Limits:** a neighbour is a box, and an open door or gate shows as wall; normal maps are not used; the
+  roughness is the one the eye sees, and a surface is smoother to a thermal camera; car paint with a clear coat mirrors by the roughness of the layer under it; the sky model is warm near the
   horizon, where a flat view mirrors; landscapes whose material calls the plugin's
   own function `MF_Thermalize` do not mirror.
 - **Cost**, on one desktop computer: no difference in GPU time beyond the spread between runs (7.1 ms with and without, the
   test street at 1920 × 1080, three runs each way). About 0.2 ms of the game thread per sensor in a capture before which the
   air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
-  work does not depend on the picture size); none under a still one.
+  work does not depend on the picture size); none under a still one. The neighbours cost 0.7 ms more on the card, at 1920 × 1080
+  over a wet road with 64 boxes listed, and 0.3 to 1.4 ms of the game thread in a city block (RS ADR-0065).
 
 ### An object in use: heat from use
 
