@@ -534,7 +534,7 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("a day that warms everything joins nothing again"), W.Next(), static_cast<int64>(0));
     TestEqual(TEXT("and is seen"), W.LookNorth(0.0), 26.0f, Near);
 
-    // A wall of 60 m, turned by a quarter of a degree: 13 cm at its end.
+    // A wall of 60 m, turned by a degree and a half: 77 cm at its end, and its middle stays.
     FSmallWorld Turning;
     UStaticMeshComponent* const Wall = Turning.Add<UStaticMeshComponent>(FVector(1000.0, 0.0, 200.0), FVector(20.0, 6000.0, 400.0), 20.0f);
     Turning.List.Gather(Turning.Sources);
@@ -543,7 +543,7 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("precondition: a ray past the wall's end"), Turning.Look(AtEnd + FVector(480.0, 60.0, 0.0), FVector::ForwardVector), Nothing);
     Wall->SetWorldRotation(FRotator(0.0, 1.5, 0.0));
     Turning.Next();
-    TestEqual(TEXT("a turned wall's end is where it turned to"), Turning.Look(FVector(923.0, 2950.0, 200.0) - FVector(15.0, 0.0, 0.0), FVector(0.0, 1.0, 0.0)), Nothing);
+    TestEqual(TEXT("a turned wall's end is no longer where it was"), Turning.Look(FVector(950.0, 2950.0, 200.0), FVector::ForwardVector), Nothing);   // between where it is and where it was
     TestEqual(TEXT("and met there"), Turning.Look(FVector(890.0, 2950.0, 200.0), FVector::ForwardVector), 20.0f, Near);
 
     // A crowd: each person is a thing, and between two there is nothing.
