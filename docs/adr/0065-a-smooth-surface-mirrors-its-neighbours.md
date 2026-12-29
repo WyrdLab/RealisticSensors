@@ -70,6 +70,8 @@ a single stone moved in a component of 19,000 instances, about 10.5 ms, for all 
   still missing.
 - **A hole is not seen.** An open door or a gateway is part of the wall it is cut into. Nor is what stands back in one: where the
   wall is one mesh with openings, a window or a door behind its face is no patch and only shifts the side's mean.
+- **Windows on several sides of one solid block** reach into each other: what a side sends between its own windows still counts those of
+  the other sides. In one calculated case, a block at 12 °C with colder windows on four sides, the wall between them reads 11.5 °C.
 - **A hot thing is mirrored only up to a limit.** The reflected radiance is stored in 1024 steps from the coldest to the warmest
   thing mirrored, and the warm end stops where a step's rounding would show (0.05 °C at the air's temperature). With air of
   15 °C and a sky of -60 °C at the cold end, everything hotter than 56.9 °C is mirrored as 56.9 °C; with a cold end of 0 °C the
