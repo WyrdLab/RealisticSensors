@@ -34,8 +34,8 @@ they drive, in the testbed (RealisticSensorsTestbed): `stages/render_api_configs
 ```json
 {
   "workflow": {
-    "ue_path_win": "C:/Program Files/Epic Games/UE_5.6",
-    "ue_path_linux": "/opt/unreal/UE_5.6",
+    "ue_path_win": "<drive>:/<folder>/UE_5.9",
+    "ue_path_linux": "/<folder>/UE_5.9",
     "render": true,
     "show_editor": true,
     "log_dir": "Saved/RealisticSensors"
@@ -338,7 +338,7 @@ The `workflow` block controls how Unreal Engine is launched. Every field is opti
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `ue_path` | derived from `.uproject` | Path to UE install (universal fallback). Omit to auto-track `EngineAssociation` |
+| `ue_path` | `UE_ROOT`, else derived from `.uproject` | Path to UE install (universal fallback). Omit to use the project's engine ("ue_path resolution" below) |
 | `ue_path_win` | — | Windows-specific UE path (overrides `ue_path`) |
 | `ue_path_linux` | — | Linux-specific UE path (overrides `ue_path`) |
 | `render` | `true` | Build sequence and render. `false` = build only |
@@ -355,11 +355,12 @@ so its run labels by its own can list and the project's settings stay as they ar
 1. `--ue-path` CLI flag (overrides everything)
 2. `ue_path_win` / `ue_path_linux` (platform-specific, auto-selected)
 3. `ue_path` (universal fallback)
-4. **Derived from the `.uproject`'s `EngineAssociation`** (robust default — tracks engine
-   upgrades). On Windows, resolves via the registry then `C:/Program Files/Epic Games/UE_<ver>`.
-   On Linux there is no standard location, so it finds none there.
-5. `UE_ROOT` environment variable, **Linux only**. On Windows it is not read: other tools set it
-   to their own engine.
+4. `UE_ROOT` environment variable: the engine's folder. An engine of another version than the
+   `.uproject`'s `EngineAssociation` is refused, since other tools set `UE_ROOT` to their own engine.
+5. **Derived from the `.uproject`'s `EngineAssociation`** (tracks engine upgrades): on Windows, the
+   folder the registry has for that version. Linux has no such list, so it finds none there.
+
+No install folder is guessed: with none of these the run ends and says so.
 
 > **Recommended:** leave `ue_path` out of the config entirely. The engine version then lives in
 > exactly one place — the `.uproject`'s `EngineAssociation` — so a 5.x→5.y upgrade never silently

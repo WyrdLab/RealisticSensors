@@ -741,11 +741,15 @@ def test_main_checks_the_config_before_reading_its_settings(tmp_path, monkeypatc
     assert "FAIL" in capfd.readouterr().out   # the validator runs as a subprocess
 
 
-def test_main_takes_the_engine_from_the_project_not_ue_root(tmp_path, monkeypatch):
-    """With no ue_path in the config or on the command line, the engine is the .uproject's
-    EngineAssociation. UE_ROOT is not read: it is a machine-wide name other tools set (on the
-    owner's machine it names a 5.7 source build another project needs), and it launched 5.7
-    against this 5.8 project on 2026-10-31."""
+def _pretend_engine(root, major, minor):
+    (root / "Engine" / "Build").mkdir(parents=True)
+    (root / "Engine" / "Build" / "Build.version").write_text(json.dumps({"MajorVersion": major, "MinorVersion": minor}))
+    return root
+
+
+@pytest.fixture
+def engine_main_takes(tmp_path, monkeypatch):
+    """Run main in a 5.9 project whose config names no engine; return the engine folder it takes."""
     import sys
 
     class Stop(Exception):
@@ -753,6 +757,7 @@ def test_main_takes_the_engine_from_the_project_not_ue_root(tmp_path, monkeypatc
 
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / "P.uproject").write_text(json.dumps({"EngineAssociation": "5.9"}))
     cfg = tmp_path / "c.json"
     cfg.write_text(json.dumps({"sequence_settings": {"level_path": "/Game/M", "sequence_path": "/Game/S"}}))
     seen = {}
@@ -761,50 +766,42 @@ def test_main_takes_the_engine_from_the_project_not_ue_root(tmp_path, monkeypatc
         seen["ue"] = ue
         raise Stop
 
-    monkeypatch.setenv("UE_ROOT", str(tmp_path / "UnrealEngine_5_7"))
     monkeypatch.setattr(sys, "argv", ["run_workflow.py", str(cfg), "--progress", "off"])
     monkeypatch.setattr(rw, "validate_config", lambda *a: None)
     monkeypatch.setattr(rw, "find_project", lambda: (proj, proj / "P.uproject"))
-    monkeypatch.setattr(rw, "engine_path_from_association", lambda pf: str(tmp_path / "UE_5.8"))
     monkeypatch.setattr(rw, "discover_paths", discover)
-    with pytest.raises(Stop):
-        rw.main()
-    assert seen["ue"] == pathlib.Path(tmp_path / "UE_5.8")
 
-
-@pytest.mark.parametrize("is_linux, want", [(True, "env"), (False, None)])
-def test_main_reads_ue_root_on_linux_only(tmp_path, monkeypatch, is_linux, want):
-    """On Linux, where an engine has no standard install location and EngineAssociation finds none,
-    UE_ROOT names it. On Windows UE_ROOT is not read, so with nothing else the run ends with the
-    "Could not determine" error rather than launching whatever engine UE_ROOT names."""
-    import sys
-
-    class Stop(Exception):
-        pass
-
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    cfg = tmp_path / "c.json"
-    cfg.write_text(json.dumps({"sequence_settings": {"level_path": "/Game/M", "sequence_path": "/Game/S"}}))
-    seen = {}
-
-    def discover(ue, pd, pf):
-        seen["ue"] = ue
-        raise Stop
-
-    monkeypatch.setenv("UE_ROOT", str(tmp_path / "env"))
-    monkeypatch.setattr(rw, "IS_LINUX", is_linux)
-    monkeypatch.setattr(rw, "IS_WINDOWS", not is_linux)
-    monkeypatch.setattr(sys, "argv", ["run_workflow.py", str(cfg), "--progress", "off"])
-    monkeypatch.setattr(rw, "validate_config", lambda *a: None)
-    monkeypatch.setattr(rw, "find_project", lambda: (proj, proj / "P.uproject"))
-    monkeypatch.setattr(rw, "engine_path_from_association", lambda pf: None)
-    monkeypatch.setattr(rw, "discover_paths", discover)
-    if want is None:
-        with pytest.raises(SystemExit, match="Could not determine"):
-            rw.main()
-        assert "ue" not in seen
-    else:
+    def run(ue_root, installed):
+        if ue_root is None:
+            monkeypatch.delenv("UE_ROOT", raising=False)
+        else:
+            monkeypatch.setenv("UE_ROOT", str(ue_root))
+        monkeypatch.setattr(rw, "IS_WINDOWS", True)
+        monkeypatch.setattr(rw, "_engine_path_from_registry", lambda version: installed if version == "5.9" else None)
         with pytest.raises(Stop):
             rw.main()
-        assert seen["ue"] == pathlib.Path(tmp_path / "env")
+        return seen["ue"]
+    return run
+
+
+def test_main_takes_the_engine_ue_root_names_when_it_is_the_projects(tmp_path, engine_main_takes):
+    """UE_ROOT is the one name for the engine's folder; it comes before the registry's."""
+    root = _pretend_engine(tmp_path / "root", 5, 9)
+    assert engine_main_takes(root, str(tmp_path / "installed")) == root
+
+
+def test_main_refuses_a_ue_root_of_another_version(tmp_path, engine_main_takes):
+    """Other tools set UE_ROOT to their own engine: a 5.7 one was launched against a 5.8 project on 2026-10-31. It is
+    refused even where the project's own engine is installed: the caller's environment is wrong, and says so."""
+    root = _pretend_engine(tmp_path / "root", 5, 7)
+    with pytest.raises(SystemExit, match=r"is Unreal 5\.7, and P\.uproject is for 5\.9"):
+        engine_main_takes(root, str(tmp_path / "installed"))
+    with pytest.raises(SystemExit, match="is no engine's folder"):
+        engine_main_takes(tmp_path / "nothing", str(tmp_path / "installed"))
+
+
+def test_without_ue_root_main_takes_the_installed_engine_or_ends(tmp_path, engine_main_takes):
+    """The registry's folder for the project's version; with none there no folder is guessed."""
+    assert engine_main_takes(None, str(tmp_path / "installed")) == tmp_path / "installed"
+    with pytest.raises(SystemExit, match="Could not determine"):
+        engine_main_takes(None, None)

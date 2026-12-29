@@ -14,9 +14,9 @@ Workflow settings live in the config's optional "workflow" block:
 
     {
         "workflow": {
-            "ue_path":       "C:/Program Files/Epic Games/UE_5.6",
-            "ue_path_win":   "C:/Program Files/Epic Games/UE_5.6",
-            "ue_path_linux": "/opt/unreal/UE_5.6",
+            "ue_path":       "<drive>:/<folder>/UE_5.9",
+            "ue_path_win":   "<drive>:/<folder>/UE_5.9",
+            "ue_path_linux": "/<folder>/UE_5.9",
             "render":        true,
             "show_editor":   true,
             "log_dir":       "Saved/RealisticSensors",
@@ -43,10 +43,11 @@ ue_path resolution (first match wins):
     1. --ue-path CLI flag                            (overrides everything)
     2. ue_path_win / ue_path_linux  (config)         (platform-specific)
     3. ue_path                      (config)          (universal fallback)
-    4. Derived from the .uproject EngineAssociation  (robust default; tracks engine upgrades)
-    5. UE_ROOT environment variable                  (Linux only: no standard install location)
-On Windows UE_ROOT is not read: it is a machine-wide name other tools set to their own
-engine, and it once launched a 5.7 build against a 5.8 project.
+    4. UE_ROOT environment variable                  (the engine's folder)
+    5. The .uproject's EngineAssociation             (Windows only: where the launcher installed that version)
+An engine that UE_ROOT names must be of the EngineAssociation's version, or the run is refused:
+other tools set UE_ROOT to their own engine, and it once launched a 5.7 build against a 5.8
+project. No install folder is guessed.
 
 CLI flags override config values for one-off runs.
 
@@ -209,15 +210,21 @@ def _engine_path_from_registry(version: str) -> str | None:
     return None
 
 
-def engine_path_from_association(uproject_file: Path) -> str | None:
-    r"""Derive the UE install path from the project's EngineAssociation.
+def _project_engine_version(uproject_file: Path) -> str | None:
+    """Return the engine version the project's EngineAssociation names; None for a source build's GUID or an unreadable file."""
+    try:
+        assoc = json.loads(uproject_file.read_text()).get("EngineAssociation", "").strip()
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None if not assoc or assoc.startswith("{") else assoc
 
-    Keeps the engine version in ONE source of truth (the .uproject). Upgrading the project
-    then automatically points the workflow at the matching engine — no per-config edits, so
-    a 5.x→5.y bump never silently launches the wrong editor against a newer project.
 
-    Returns None when the association is a source-build GUID we can't resolve by version, or
-    on Linux (no standard install location — set UE_ROOT, ue_path_linux or --ue-path instead).
+def engine_path_from_ue_root(uproject_file: Path) -> str | None:
+    """Return the engine folder UE_ROOT names, checked against the project's EngineAssociation.
+
+    Exits (sys.exit, with an ERROR message) when UE_ROOT is no engine's folder, or an engine of another
+    version than the project's. A project whose association is a source build's GUID names no version, so
+    there UE_ROOT is taken as it is.
 
     Parameters
     ----------
@@ -227,23 +234,46 @@ def engine_path_from_association(uproject_file: Path) -> str | None:
     Returns
     -------
     str | None
-        On Windows, the registry's install folder for that version, else
-        C:\Program Files\Epic Games\UE_<version> when it exists; None when the file cannot be
-        read, the association is empty or a GUID, nothing is installed there, or not on Windows.
+        The folder; None when UE_ROOT is not set.
     """
+    root = os.getenv("UE_ROOT")
+    if not root:
+        return None
+    want = _project_engine_version(uproject_file)
+    remedy = ("       Set UE_ROOT to the folder of the project's engine (the one that holds Engine/), or name that folder\n"
+              "       with --ue-path or workflow.ue_path in your config.")
     try:
-        assoc = json.loads(uproject_file.read_text()).get("EngineAssociation", "").strip()
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not assoc or assoc.startswith("{"):          # empty, or a source-build GUID
-        return None
-    if IS_WINDOWS:
-        from_reg = _engine_path_from_registry(assoc)
-        if from_reg:
-            return from_reg
-        candidate = Path(rf"C:\Program Files\Epic Games\UE_{assoc}")
-        return str(candidate) if candidate.exists() else None
-    return None                                      # Linux: no standard location
+        with open(Path(root) / "Engine" / "Build" / "Build.version", encoding="utf-8-sig") as f:
+            version = json.load(f)
+        got = f"{version['MajorVersion']}.{version['MinorVersion']}"
+    except (OSError, ValueError, KeyError) as e:
+        sys.exit(f"ERROR: UE_ROOT={root} is no engine's folder ({e}).\n{remedy}")
+    if want is not None and got != want:
+        sys.exit(f"ERROR: UE_ROOT={root} is Unreal {got}, and {uproject_file.name} is for {want}.\n{remedy}")
+    return root
+
+
+def engine_path_from_association(uproject_file: Path) -> str | None:
+    """Derive the UE install path from the project's EngineAssociation.
+
+    Keeps the engine version in ONE source of truth (the .uproject). Upgrading the project
+    then automatically points the workflow at the matching engine — no per-config edits, so
+    a 5.x→5.y bump never silently launches the wrong editor against a newer project.
+
+    Parameters
+    ----------
+    uproject_file : Path
+        The project's .uproject.
+
+    Returns
+    -------
+    str | None
+        On Windows, the folder the registry has for that version; None when the .uproject cannot be
+        read, the association is empty or a GUID, that version is not installed, or not on Windows
+        (no registry: set UE_ROOT, ue_path_linux or --ue-path instead).
+    """
+    version = _project_engine_version(uproject_file)
+    return _engine_path_from_registry(version) if version and IS_WINDOWS else None
 
 
 def discover_paths(ue_path: Path, project_dir: Path, project_file: Path):
@@ -305,8 +335,8 @@ def load_workflow_settings(config_path: Path) -> dict:
     ue_path resolution order (first match wins):
         1. ue_path_win / ue_path_linux  (platform-specific)
         2. ue_path                      (universal fallback)
-    There is no built-in default: with neither, main derives it from the .uproject's
-    EngineAssociation, and on Linux then reads UE_ROOT.
+    There is no built-in default: with neither, main reads UE_ROOT, and without it derives the
+    folder from the .uproject's EngineAssociation.
 
     Parameters
     ----------
@@ -1957,23 +1987,22 @@ def main() -> None:
     settings = load_workflow_settings(config)
     settings = apply_cli_overrides(settings, args)
 
-    # Locate the project first — its EngineAssociation is the robust ue_path fallback.
+    # Locate the project first — its EngineAssociation says which engine version is right.
     project_dir, project_file = find_project()
 
     # ue_path resolution (first match wins). CLI and config values are already in `settings`
-    # at this point; else derive it from the .uproject EngineAssociation; else, on Linux only,
-    # UE_ROOT. On Windows UE_ROOT is not read: other tools set it to their own engine (module docstring).
+    # at this point; else UE_ROOT, refused when it is another version's engine; else what the
+    # .uproject's EngineAssociation finds.
     if not settings.get("ue_path"):
-        settings["ue_path"] = (engine_path_from_association(project_file)
-                               or (os.getenv("UE_ROOT") if IS_LINUX else None))
+        settings["ue_path"] = engine_path_from_ue_root(project_file) or engine_path_from_association(project_file)
 
     if not settings.get("ue_path"):
         sys.exit(
             "ERROR: Could not determine the Unreal Engine path.\n"
-            f"       Tried: config ue_path, EngineAssociation in {project_file.name}, and (Linux) UE_ROOT.\n"
+            f"       Tried: config ue_path, UE_ROOT, and EngineAssociation in {project_file.name}.\n"
             "       Set one of the following:\n"
             "       - workflow.ue_path (or workflow.ue_path_linux / workflow.ue_path_win) in your config\n"
-            "       - UE_ROOT environment variable (Linux)\n"
+            "       - UE_ROOT environment variable\n"
             "       - --ue-path on the command line"
         )
 
