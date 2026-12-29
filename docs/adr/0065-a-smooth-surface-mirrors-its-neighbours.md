@@ -67,6 +67,9 @@ or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to jo
 - **A hole is not seen.** An open door or a gateway is part of the wall it is cut into.
 - **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
   twenty misses what it should meet.
+- **A box enters and leaves the list at once.** While the camera drives through that block, a front or a car appears in a wet
+  road from one picture to the next: about three times in two metres, on 1 to 3 % of the picture's lower half, by 1 to 4 °C. It does
+  not flicker: what appeared stays. A fade by how nearly a box missed its place is not built.
 - **Skinned bodies are one box**, and round things are boxes.
 - **A mirror in a mirror** is not followed: a mirrored box shows its temperature and the sky it reflects as a matt surface.
 - **A tree's crown is a block with a share of gaps**, so the sky shines through it evenly and not in spots.
