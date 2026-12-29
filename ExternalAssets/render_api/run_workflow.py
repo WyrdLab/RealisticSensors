@@ -44,10 +44,13 @@ ue_path resolution (first match wins):
     2. ue_path_win / ue_path_linux  (config)         (platform-specific)
     3. ue_path                      (config)          (universal fallback)
     4. UE_ROOT environment variable                  (the engine's folder)
-    5. The .uproject's EngineAssociation             (Windows only: where the launcher installed that version)
-An engine that UE_ROOT names must be of the EngineAssociation's version, or the run is refused:
-other tools set UE_ROOT to their own engine, and it once launched a 5.7 build against a 5.8
-project. No install folder is guessed.
+    5. The registry and the launcher's list          (Windows)
+    6. The launcher's default folder                 (Windows: %ProgramW6432% or %ProgramFiles%)
+Of 4 to 6 only an engine whose Build.version is the version the .uproject's EngineAssociation names
+is taken: other tools set UE_ROOT to their own engine, and it once launched a 5.7 build against a 5.8
+project. A UE_ROOT that is passed over is named in one line; when nothing matches the run is refused.
+An EngineAssociation that is no version (a GUID, MyStudioEngine) is a custom build: the registry's
+entry for that name, else UE_ROOT as it is.
 
 CLI flags override config values for one-off runs.
 
@@ -87,7 +90,7 @@ IS_LINUX   = platform.system() == "Linux"
 
 # ── Defaults ─────────────────────────────────────────────────────────────────
 # Note: ue_path is intentionally NOT defaulted here. It is resolved in main() so the
-# .uproject's EngineAssociation can serve as the robust fallback (see resolution order
+# .uproject's EngineAssociation can say which engine is right (see resolution order
 # in the module docstring). Hardcoding an engine version here is what broke 5.6→5.7.
 DEFAULTS: dict[str, object] = {
     "render":      True,
@@ -189,76 +192,79 @@ def find_project() -> tuple[Path, Path]:
     return project_dir, uproject_files[0]
 
 
-def _engine_path_from_registry(version: str) -> str | None:
-    r"""Windows only: look up an installed engine by version in the registry.
-
-    Launcher installs register under HKLM/HKCU\SOFTWARE\EpicGames\Unreal Engine\<ver>.
-    Returns None if winreg is unavailable (non-Windows) or no matching key exists.
-    """
+def _registry_value(hive: str, key: str, name: str) -> str | None:
+    """Return a string value of the Windows registry; None when there is none, or not on Windows."""
     try:
         import winreg
     except ImportError:
         return None
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        try:
-            with winreg.OpenKey(hive, rf"SOFTWARE\EpicGames\Unreal Engine\{version}") as key:
-                path, _ = winreg.QueryValueEx(key, "InstalledDirectory")
-                if path and Path(path).exists():
-                    return path
-        except OSError:
-            continue
-    return None
-
-
-def _project_engine_version(uproject_file: Path) -> str | None:
-    """Return the engine version the project's EngineAssociation names; None for a source build's GUID or an unreadable file."""
     try:
-        assoc = json.loads(uproject_file.read_text()).get("EngineAssociation", "").strip()
-    except (OSError, json.JSONDecodeError):
+        with winreg.OpenKey(getattr(winreg, hive), key) as opened:
+            return str(winreg.QueryValueEx(opened, name)[0])
+    except OSError:
         return None
-    return None if not assoc or assoc.startswith("{") else assoc
 
 
-def engine_path_from_ue_root(uproject_file: Path) -> str | None:
-    """Return the engine folder UE_ROOT names, checked against the project's EngineAssociation.
-
-    Exits (sys.exit, with an ERROR message) when UE_ROOT is no engine's folder, or an engine of another
-    version than the project's. A project whose association is a source build's GUID names no version, so
-    there UE_ROOT is taken as it is.
-
-    Parameters
-    ----------
-    uproject_file : Path
-        The project's .uproject.
-
-    Returns
-    -------
-    str | None
-        The folder; None when UE_ROOT is not set.
-    """
-    root = os.getenv("UE_ROOT")
-    if not root:
-        return None
-    want = _project_engine_version(uproject_file)
-    remedy = ("       Set UE_ROOT to the folder of the project's engine (the one that holds Engine/), or name that folder\n"
-              "       with --ue-path or workflow.ue_path in your config.")
+def _launcher_list_folder(version: str) -> str | None:
+    """Return the folder the Epic Games Launcher's list of installs has for an engine version."""
     try:
-        with open(Path(root) / "Engine" / "Build" / "Build.version", encoding="utf-8-sig") as f:
+        with open(Path(os.environ["ProgramData"]) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat",
+                  encoding="utf-8-sig") as f:
+            installs = json.load(f)["InstallationList"]
+        return next((i["InstallLocation"] for i in installs if i["AppName"] == f"UE_{version}"), None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+_BUILDS_KEY = r"SOFTWARE\Epic Games\Unreal Engine\Builds"
+
+
+def _installed_engines(version: str) -> list[tuple[str, str | None]]:
+    """Return where this computer may have an engine version, in the order to try: (the place, its folder or None)."""
+    if not IS_WINDOWS:
+        return []
+    launcher_key = rf"SOFTWARE\EpicGames\Unreal Engine\{version}"
+    places = [("the registry (HKLM)", _registry_value("HKEY_LOCAL_MACHINE", launcher_key, "InstalledDirectory")),
+              ("the registry (HKCU)", _registry_value("HKEY_CURRENT_USER", launcher_key, "InstalledDirectory")),
+              ("the registry (HKCU, Builds)", _registry_value("HKEY_CURRENT_USER", _BUILDS_KEY, version)),
+              ("the launcher's list", _launcher_list_folder(version))]
+    for variable in ("ProgramW6432", "ProgramFiles"):
+        base = os.getenv(variable)
+        places.append((f"the launcher's default folder (%{variable}%)",
+                       str(Path(base) / "Epic Games" / f"UE_{version}") if base else None))
+    return places
+
+
+def _engine_version(folder: str) -> str | None:
+    """Return the version ("5.9") an engine folder's Build.version states; None when the folder is no engine's."""
+    try:
+        with open(Path(folder) / "Engine" / "Build" / "Build.version", encoding="utf-8-sig") as f:
             version = json.load(f)
-        got = f"{version['MajorVersion']}.{version['MinorVersion']}"
-    except (OSError, ValueError, KeyError) as e:
-        sys.exit(f"ERROR: UE_ROOT={root} is no engine's folder ({e}).\n{remedy}")
-    if want is not None and got != want:
-        sys.exit(f"ERROR: UE_ROOT={root} is Unreal {got}, and {uproject_file.name} is for {want}.\n{remedy}")
-    return root
+        return f"{version['MajorVersion']}.{version['MinorVersion']}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
-def engine_path_from_association(uproject_file: Path) -> str | None:
-    """Derive the UE install path from the project's EngineAssociation.
+def _engine_association(uproject_file: Path) -> str:
+    """Return the .uproject's EngineAssociation, "" when it has none; exits when the file cannot be read."""
+    try:
+        # Bytes, not text: json.loads then finds the encoding itself, UTF-8 or UTF-16, with a byte order mark or without.
+        return str(json.loads(uproject_file.read_bytes()).get("EngineAssociation") or "").strip()
+    except (OSError, ValueError, AttributeError) as e:
+        sys.exit(f"ERROR: cannot read {uproject_file}, which says which engine the project is for: {e}")
 
-    Keeps the engine version in ONE source of truth (the .uproject). Upgrading the project
-    then automatically points the workflow at the matching engine — no per-config edits, so
-    a 5.x→5.y bump never silently launches the wrong editor against a newer project.
+
+def find_engine(uproject_file: Path) -> str:
+    """Find the engine of a project whose config names none.
+
+    The .uproject's EngineAssociation is the one place that says which engine is right, so an engine
+    upgrade needs no change to any config. A version ("5.9") is looked for in UE_ROOT, the registry, the
+    launcher's list and the launcher's default folder, and only an engine whose own Build.version says that
+    version is taken. Any other name is a custom build: the registry's entry for it, else UE_ROOT as it is.
+    Prints one line when UE_ROOT is passed over, or taken without its version being checked.
+
+    Exits (sys.exit, with an ERROR message that names every place) when no engine matches, or when the
+    .uproject cannot be read.
 
     Parameters
     ----------
@@ -267,13 +273,43 @@ def engine_path_from_association(uproject_file: Path) -> str | None:
 
     Returns
     -------
-    str | None
-        On Windows, the folder the registry has for that version; None when the .uproject cannot be
-        read, the association is empty or a GUID, that version is not installed, or not on Windows
-        (no registry: set UE_ROOT, ue_path_linux or --ue-path instead).
+    str
+        The engine's folder, the one that holds Engine/.
     """
-    version = _project_engine_version(uproject_file)
-    return _engine_path_from_registry(version) if version and IS_WINDOWS else None
+    association = _engine_association(uproject_file)
+    want = association if re.fullmatch(r"[0-9]+\.[0-9]+", association) else None
+    root = os.getenv("UE_ROOT")
+
+    def describe(folder: str | None) -> str:
+        if not folder:
+            return "none"
+        got = _engine_version(folder)
+        return f"{folder} (Unreal {got})" if got else f"{folder} (not an engine folder)"
+
+    if want:
+        needs = f"{uproject_file.name} is for Unreal {want}"
+        if root and _engine_version(root) == want:
+            return root
+        places = _installed_engines(want)
+    else:
+        needs = f"{uproject_file.name} is for the custom build '{association}'" if association \
+            else f"{uproject_file.name} names no engine"
+        places = [("the registry (HKCU, Builds)", _registry_value("HKEY_CURRENT_USER", _BUILDS_KEY, association))] \
+            if association else []
+    for place, folder in places:
+        got = _engine_version(folder) if folder else None
+        if folder and got and (want is None or got == want):
+            if root:
+                print(f"[engine] UE_ROOT={describe(root)} is passed over: {needs}. Taking {folder}, from {place}")
+            return folder
+    if want is None and root and _engine_version(root):
+        print(f"[engine] taking UE_ROOT={describe(root)}: {needs}, so its version could not be checked")
+        return root
+
+    looked_at = "\n".join(f"       - {place}: {describe(folder)}" for place, folder in [("UE_ROOT", root), *places])
+    sys.exit(f"ERROR: Could not determine the Unreal Engine path: {needs}. Looked at:\n{looked_at}\n"
+             "       Install that engine, or name its folder (the one that holds Engine/) with UE_ROOT, --ue-path or\n"
+             "       workflow.ue_path (or ue_path_win / ue_path_linux) in your config.")
 
 
 def discover_paths(ue_path: Path, project_dir: Path, project_file: Path):
@@ -335,8 +371,8 @@ def load_workflow_settings(config_path: Path) -> dict:
     ue_path resolution order (first match wins):
         1. ue_path_win / ue_path_linux  (platform-specific)
         2. ue_path                      (universal fallback)
-    There is no built-in default: with neither, main reads UE_ROOT, and without it derives the
-    folder from the .uproject's EngineAssociation.
+    There is no built-in default: with neither, main looks for the engine that the .uproject's
+    EngineAssociation names (find_engine).
 
     Parameters
     ----------
@@ -1991,20 +2027,9 @@ def main() -> None:
     project_dir, project_file = find_project()
 
     # ue_path resolution (first match wins). CLI and config values are already in `settings`
-    # at this point; else UE_ROOT, refused when it is another version's engine; else what the
-    # .uproject's EngineAssociation finds.
+    # at this point, and are taken as named; else the project's own engine, wherever it is found.
     if not settings.get("ue_path"):
-        settings["ue_path"] = engine_path_from_ue_root(project_file) or engine_path_from_association(project_file)
-
-    if not settings.get("ue_path"):
-        sys.exit(
-            "ERROR: Could not determine the Unreal Engine path.\n"
-            f"       Tried: config ue_path, UE_ROOT, and EngineAssociation in {project_file.name}.\n"
-            "       Set one of the following:\n"
-            "       - workflow.ue_path (or workflow.ue_path_linux / workflow.ue_path_win) in your config\n"
-            "       - UE_ROOT environment variable\n"
-            "       - --ue-path on the command line"
-        )
+        settings["ue_path"] = find_engine(project_file)
 
     # Discover paths using the final ue_path
     paths   = discover_paths(Path(settings["ue_path"]), project_dir, project_file)

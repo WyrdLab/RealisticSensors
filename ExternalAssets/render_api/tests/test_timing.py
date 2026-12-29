@@ -741,15 +741,21 @@ def test_main_checks_the_config_before_reading_its_settings(tmp_path, monkeypatc
     assert "FAIL" in capfd.readouterr().out   # the validator runs as a subprocess
 
 
-def _pretend_engine(root, major, minor):
+def _pretend_engine(root, version):
+    major, minor = version.split(".")
     (root / "Engine" / "Build").mkdir(parents=True)
-    (root / "Engine" / "Build" / "Build.version").write_text(json.dumps({"MajorVersion": major, "MinorVersion": minor}))
+    (root / "Engine" / "Build" / "Build.version").write_text(
+        json.dumps({"MajorVersion": int(major), "MinorVersion": int(minor)}))
     return root
 
 
 @pytest.fixture
 def engine_main_takes(tmp_path, monkeypatch):
-    """Run main in a 5.9 project whose config names no engine; return the engine folder it takes."""
+    """Run main on "Windows" in a project whose config names no engine; return the engine folder it takes.
+
+    registry maps a value's name (a Builds entry's, or the version for the launcher's key) to a folder;
+    program_files is the folder of the environment's ProgramW6432.
+    """
     import sys
 
     class Stop(Exception):
@@ -757,7 +763,6 @@ def engine_main_takes(tmp_path, monkeypatch):
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "P.uproject").write_text(json.dumps({"EngineAssociation": "5.9"}))
     cfg = tmp_path / "c.json"
     cfg.write_text(json.dumps({"sequence_settings": {"level_path": "/Game/M", "sequence_path": "/Game/S"}}))
     seen = {}
@@ -767,41 +772,96 @@ def engine_main_takes(tmp_path, monkeypatch):
         raise Stop
 
     monkeypatch.setattr(sys, "argv", ["run_workflow.py", str(cfg), "--progress", "off"])
+    monkeypatch.setattr(rw, "IS_WINDOWS", True)
     monkeypatch.setattr(rw, "validate_config", lambda *a: None)
     monkeypatch.setattr(rw, "find_project", lambda: (proj, proj / "P.uproject"))
     monkeypatch.setattr(rw, "discover_paths", discover)
 
-    def run(ue_root, installed):
-        if ue_root is None:
-            monkeypatch.delenv("UE_ROOT", raising=False)
-        else:
-            monkeypatch.setenv("UE_ROOT", str(ue_root))
-        monkeypatch.setattr(rw, "IS_WINDOWS", True)
-        monkeypatch.setattr(rw, "_engine_path_from_registry", lambda version: installed if version == "5.9" else None)
+    def run(association="5.9", ue_root=None, registry=None, program_files=None, program_data=None,
+            uproject_bytes=None):
+        (proj / "P.uproject").write_bytes(uproject_bytes or json.dumps({"EngineAssociation": association}).encode())
+        for name, value in (("UE_ROOT", ue_root), ("ProgramW6432", program_files), ("ProgramData", program_data)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, str(value))
+        monkeypatch.delenv("ProgramFiles", raising=False)
+
+        def registry_value(hive, key, name):
+            folder = (registry or {}).get(key.rsplit("\\", 1)[-1] if name == "InstalledDirectory" else name)
+            return str(folder) if folder else None
+
+        monkeypatch.setattr(rw, "_registry_value", registry_value)
         with pytest.raises(Stop):
             rw.main()
         return seen["ue"]
     return run
 
 
-def test_main_takes_the_engine_ue_root_names_when_it_is_the_projects(tmp_path, engine_main_takes):
-    """UE_ROOT is the one name for the engine's folder; it comes before the registry's."""
-    root = _pretend_engine(tmp_path / "root", 5, 9)
-    assert engine_main_takes(root, str(tmp_path / "installed")) == root
+def test_main_takes_the_engine_ue_root_names_when_it_is_the_projects(tmp_path, engine_main_takes, capsys):
+    """UE_ROOT is the one name for the engine's folder; it comes before the registry's, and says nothing."""
+    root = _pretend_engine(tmp_path / "root", "5.9")
+    assert engine_main_takes(ue_root=root, registry={"5.9": _pretend_engine(tmp_path / "other", "5.9")}) == root
+    assert "UE_ROOT" not in capsys.readouterr().out
 
 
-def test_main_refuses_a_ue_root_of_another_version(tmp_path, engine_main_takes):
-    """Other tools set UE_ROOT to their own engine: a 5.7 one was launched against a 5.8 project on 2026-10-31. It is
-    refused even where the project's own engine is installed: the caller's environment is wrong, and says so."""
-    root = _pretend_engine(tmp_path / "root", 5, 7)
-    with pytest.raises(SystemExit, match=r"is Unreal 5\.7, and P\.uproject is for 5\.9"):
-        engine_main_takes(root, str(tmp_path / "installed"))
-    with pytest.raises(SystemExit, match="is no engine's folder"):
-        engine_main_takes(tmp_path / "nothing", str(tmp_path / "installed"))
+def test_a_ue_root_of_another_version_is_passed_over_with_a_line(tmp_path, engine_main_takes, capsys):
+    """Other tools set UE_ROOT to their own engine: a 5.7 one was launched against a 5.8 project on 2026-10-31."""
+    root, good = _pretend_engine(tmp_path / "root", "5.7"), _pretend_engine(tmp_path / "good", "5.9")
+    assert engine_main_takes(ue_root=root, registry={"5.9": good}) == good
+    lines = [x for x in capsys.readouterr().out.splitlines() if "UE_ROOT" in x]
+    assert len(lines) == 1 and f"{root} (Unreal 5.7) is passed over" in lines[0] and str(good) in lines[0]
 
 
-def test_without_ue_root_main_takes_the_installed_engine_or_ends(tmp_path, engine_main_takes):
-    """The registry's folder for the project's version; with none there no folder is guessed."""
-    assert engine_main_takes(None, str(tmp_path / "installed")) == tmp_path / "installed"
-    with pytest.raises(SystemExit, match="Could not determine"):
-        engine_main_takes(None, None)
+def test_every_place_is_looked_at_and_only_the_projects_version_is_taken(tmp_path, engine_main_takes):
+    """The registry's folder holds another version (an engine moved or replaced), so the launcher's list is
+    asked, then the launcher's default folder, made from the environment and the project's version."""
+    wrong = _pretend_engine(tmp_path / "wrong", "5.8")
+    listed = _pretend_engine(tmp_path / "listed", "5.9")
+    default = _pretend_engine(tmp_path / "Programs" / "Epic Games" / "UE_5.9", "5.9")
+    launcher = tmp_path / "Data" / "Epic" / "UnrealEngineLauncher"
+    launcher.mkdir(parents=True)
+    (launcher / "LauncherInstalled.dat").write_text(json.dumps(
+        {"InstallationList": [{"AppName": "UE_5.8", "InstallLocation": str(wrong)},
+                              {"AppName": "UE_5.9", "InstallLocation": str(listed)}]}))
+    places = {"registry": {"5.9": wrong}, "program_files": tmp_path / "Programs"}
+    assert engine_main_takes(**places, program_data=tmp_path / "Data") == listed
+    assert engine_main_takes(**places) == default
+
+
+def test_main_ends_when_nothing_matches_and_names_all_it_looked_at(tmp_path, engine_main_takes):
+    root, wrong = _pretend_engine(tmp_path / "root", "5.7"), _pretend_engine(tmp_path / "wrong", "5.8")
+    with pytest.raises(SystemExit) as end:
+        engine_main_takes(ue_root=root, registry={"5.9": wrong}, program_files=tmp_path / "Programs")
+    said = str(end.value)
+    assert "P.uproject is for Unreal 5.9" in said
+    for looked_at in (f"UE_ROOT: {root} (Unreal 5.7)", f"{wrong} (Unreal 5.8)", "the launcher's list: none",
+                      f"{tmp_path / 'Programs' / 'Epic Games' / 'UE_5.9'} (not an engine folder)"):
+        assert looked_at in said
+
+
+@pytest.mark.parametrize("name", ["{8A2B}", "MyStudioEngine", "5.9-Studio"])
+def test_a_custom_build_is_the_registrys_entry_else_ue_root(tmp_path, engine_main_takes, capsys, name):
+    """Only N.N is a version: no version is known for any other name, so none is compared."""
+    root, custom = _pretend_engine(tmp_path / "root", "5.7"), _pretend_engine(tmp_path / "custom", "5.8")
+    assert engine_main_takes(name, ue_root=root, registry={name: custom}) == custom
+    assert "is passed over" in capsys.readouterr().out
+    assert engine_main_takes(name, ue_root=root) == root
+    assert "its version could not be checked" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="UE_ROOT: none"):
+        engine_main_takes(name)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-16-le"])
+def test_the_uproject_is_read_in_the_encodings_the_editor_writes(tmp_path, engine_main_takes, encoding):
+    text = json.dumps({"EngineAssociation": "5.9", "Description": "caf\u00e9"}, ensure_ascii=False)
+    good = _pretend_engine(tmp_path / "good", "5.9")
+    assert engine_main_takes(uproject_bytes=text.encode(encoding), ue_root=_pretend_engine(tmp_path / "root", "5.7"),
+                             registry={"5.9": good}) == good
+
+
+@pytest.mark.parametrize("content", [b'{"EngineAssociation": "5.9"', b"\xff\xff\xff", b"[]"])
+def test_a_uproject_that_cannot_be_read_ends_the_run(tmp_path, engine_main_takes, content):
+    """Never "no version": UE_ROOT would then be taken unchecked."""
+    with pytest.raises(SystemExit, match="cannot read .*P.uproject"):
+        engine_main_takes(uproject_bytes=content, ue_root=_pretend_engine(tmp_path / "root", "5.7"))

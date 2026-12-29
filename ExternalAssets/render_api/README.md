@@ -338,7 +338,7 @@ The `workflow` block controls how Unreal Engine is launched. Every field is opti
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `ue_path` | `UE_ROOT`, else derived from `.uproject` | Path to UE install (universal fallback). Omit to use the project's engine ("ue_path resolution" below) |
+| `ue_path` | the engine the `.uproject` names | Path to UE install (universal fallback). Omit to use the project's engine ("ue_path resolution" below) |
 | `ue_path_win` | — | Windows-specific UE path (overrides `ue_path`) |
 | `ue_path_linux` | — | Linux-specific UE path (overrides `ue_path`) |
 | `render` | `true` | Build sequence and render. `false` = build only |
@@ -355,12 +355,17 @@ so its run labels by its own can list and the project's settings stay as they ar
 1. `--ue-path` CLI flag (overrides everything)
 2. `ue_path_win` / `ue_path_linux` (platform-specific, auto-selected)
 3. `ue_path` (universal fallback)
-4. `UE_ROOT` environment variable: the engine's folder. An engine of another version than the
-   `.uproject`'s `EngineAssociation` is refused, since other tools set `UE_ROOT` to their own engine.
-5. **Derived from the `.uproject`'s `EngineAssociation`** (tracks engine upgrades): on Windows, the
-   folder the registry has for that version. Linux has no such list, so it finds none there.
+4. `UE_ROOT` environment variable: the engine's folder
+5. The registry's folder for the engine, then the Epic Games Launcher's list of installs (Windows)
+6. The launcher's default folder, `%ProgramW6432%` or `%ProgramFiles%` + `Epic Games\UE_<version>` (Windows)
 
-No install folder is guessed: with none of these the run ends and says so.
+The `.uproject`'s `EngineAssociation` says which engine 4 to 6 must be: only one whose own `Build.version` states that
+version is taken. A `UE_ROOT` of another version is passed over with a line that says so, since other tools set
+`UE_ROOT` to their own engine. When nothing matches, the run ends and names every place it looked at. On Linux only
+`UE_ROOT` is looked at.
+
+An `EngineAssociation` that is not a version like `5.9` (a GUID, `MyStudioEngine`) is a custom build: the registry's
+entry for that name is taken (Windows), else `UE_ROOT` as it is, with a line that its version could not be checked.
 
 > **Recommended:** leave `ue_path` out of the config entirely. The engine version then lives in
 > exactly one place — the `.uproject`'s `EngineAssociation` — so a 5.x→5.y upgrade never silently
