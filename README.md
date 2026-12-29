@@ -22,7 +22,7 @@ In a host project it sits at `Plugins/RealisticSensors/`, usually as a submodule
 
 ## Requirements
 
-- Unreal Engine 5.8. The `5.8` branch is built and tested on 5.8 only; there is no branch for an older engine.
+- Unreal Engine 5.9, and no other: nothing here is kept for an older engine. The `5.8` branch is for Unreal 5.8.
 
 ## Known limits
 

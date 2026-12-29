@@ -4,7 +4,7 @@ This file gives guidance to coding agents (and people) working with code in this
 
 ## Repository Layout
 
-This is an Unreal Engine 5.8 plugin (`RealisticSensors.uplugin`) that generates synchronized, timestamped multi-modal sensor data for ML/robotics workloads. Its home is the RealisticSensorsTestbed UE project, which holds it at `Plugins/RealisticSensors/`; other projects consume it by pinning a commit.
+This is an Unreal Engine 5.9 plugin (`RealisticSensors.uplugin`) that generates synchronized, timestamped multi-modal sensor data for ML/robotics workloads. Its home is the RealisticSensorsTestbed UE project, which holds it at `Plugins/RealisticSensors/`; other projects consume it by pinning a commit.
 
 **Consumers:** RS does not update the projects that consume it. A commit on a working branch that changes something a consumer sees (API, RPC, output layout, fields, numbers) adds a line to the RS merge notes (a working record, left out of the public repository); an agent in each consuming project works from them when the branch merges to `5.8`.
 

@@ -19,7 +19,7 @@
 //
 // HOW TO RUN — the table under -nullrhi with the suite; the render with a real RHI, as the full lane's
 // cpp-gpu step runs it. From WSL, against the testbed:
-//   "/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
+//   "$UE_ROOT/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
 //     '<testbed>\RealisticSensorsTestbed.uproject' \
 //     -unattended -RenderOffScreen -NoLiveCoding -NoTextureStreaming \
 //     '-ExecCmds=Automation RunTests RealisticSensors.CubeSensor.Faces;Quit' '-ReportExportPath=<scratch>\cube_faces'

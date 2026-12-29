@@ -2,7 +2,7 @@
 
 Small synchronous Python client for the **RealisticSensors HTTP+JSON-RPC API**. Drives RS sensors on actors hosted by any UE project (ProjectAirSim, standalone, future Gazebo bridges) — all that's needed is the RS plugin running with `bEnableHttpServer=true` (the default).
 
-Stdlib-only: `import rs_client` needs no third-party package. Python ≥ 3.11 (UE 5.8's embedded Python).
+Stdlib-only: `import rs_client` needs no third-party package. Python ≥ 3.11 (Unreal 5.9 embeds 3.13).
 
 ## Install
 

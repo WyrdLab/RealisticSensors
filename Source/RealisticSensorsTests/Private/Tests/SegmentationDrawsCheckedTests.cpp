@@ -55,7 +55,7 @@
 // full lane's cpp-gpu step, which runs the suite with -RenderOffScreen, fails a NOT RUN).
 //
 // HOW TO RUN — with a real RHI, as the full lane's cpp-gpu step runs the suite. From WSL, against the testbed:
-//   "/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
+//   "$UE_ROOT/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
 //     '<testbed>\RealisticSensorsTestbed.uproject' \
 //     -unattended -RenderOffScreen -NoLiveCoding -NoTextureStreaming \
 //     '-ExecCmds=Automation RunTests RealisticSensors.Segmentation.DrawsChecked;Quit' '-ReportExportPath=<scratch>\drawschecked'

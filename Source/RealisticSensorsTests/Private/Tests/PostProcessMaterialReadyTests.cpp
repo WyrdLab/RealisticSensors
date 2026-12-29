@@ -11,9 +11,9 @@
 // shaders before the first capture; this test asserts the material it was handed is complete after.
 //
 // HOW TO RUN — needs a REAL RHI; under -nullrhi no material has a resource and the test warns "NOT RUN".
-// Seen red (incomplete) against the build without the fix. From WSL (the exact command used; <thermal-host> is
+// Seen red (incomplete) against the build without the fix. From WSL (<thermal-host> is
 // the thermal host project's checkout, <Project> its Unreal project):
-//   "/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
+//   "$UE_ROOT/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
 //     '<thermal-host>\<Project>\<Project>.uproject' \
 //     -unattended -RenderOffScreen -NoSplash -NoLiveCoding \
 //     '-ExecCmds=Automation RunTests RealisticSensors.CameraSensor.PostProcessMaterialCompleteBeforeFirstDraw;Quit' \

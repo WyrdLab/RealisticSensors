@@ -12,8 +12,8 @@
 #   PYTHONPATH     appended after this checkout's rs_client, which stays FIRST (a stage's harness package, say).
 #
 # Sequence:
-#   0. Resolve the engine (default: binary UE 5.8), print its Build.version, and REFUSE any
-#      version other than 5.8 unless RS_UE_VERSION_OVERRIDE=<Major.Minor> names it, and any engine
+#   0. Resolve the engine (default: the one under UE_ROOT), print its Build.version, and REFUSE any
+#      version other than 5.9 unless RS_UE_VERSION_OVERRIDE=<Major.Minor> names it, and any engine
 #      whose BuildId differs from the project's and plugins' binaries (ue_engine_pin.sh).
 #   1. REFUSE (exit 3) if another run of this script holds its lock (RS_RUN_LOCK, default
 #      /tmp/rs_run_stage.lock), or if an editor — or, in packaged mode, the packaged image — is

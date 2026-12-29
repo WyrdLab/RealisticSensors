@@ -69,7 +69,7 @@
 // HOW TO RUN the rendered tests — a REAL RHI only, a fresh process each (they were only ever run that way: a shader
 // built by an earlier test of the same process may already be there). From WSL, against the testbed (<testbed> its
 // checkout):
-//   "/mnt/c/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
+//   "$UE_ROOT/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" \
 //     '<testbed>\RealisticSensorsTestbed.uproject' \
 //     -unattended -RenderOffScreen -NoSplash -NoLiveCoding -NoTextureStreaming \
 //     '-ExecCmds=Automation RunTests RealisticSensors.CameraSensor.FirstFrameShaders.CutOutPlateShowsTheLabelBehindIt;Quit' \
