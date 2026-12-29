@@ -34,8 +34,9 @@ namespace RS::Thermal::Use
                                             TFunctionRef<FVector(int32 Point)> PointAt, TFunctionRef<double(int32 Point, const TBitArray<>& Bones)> ShareOn);
 
     /**
-     * The same for a bone of a mesh, from the finest level of detail whose vertices can be read (a packaged game keeps them only
-     * where the mesh asks for it). Worked out once for a mesh and a bone, and kept.
+     * The same for a bone of a mesh, from the finest level of detail whose vertices can be read. A packaged game keeps them unless
+     * it frees them (r.FreeSkeletalMeshBuffers 1), and then only where the mesh asks for it; without them it is as if no point
+     * followed the bone. Worked out once for a mesh and a bone, and kept.
      * @param Mesh  The mesh.
      * @param Bone  Its bone.
      * @return The box.

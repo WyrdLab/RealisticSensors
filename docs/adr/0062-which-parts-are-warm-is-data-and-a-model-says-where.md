@@ -29,7 +29,7 @@ now be **wrapped** round a pipe or an arm, or laid on by the model's **own textu
      turn, times its own scale (not that of the bones above it: a root bone scaled by 100 is common). One that is not turned looks along the vehicle's front.
    - A **bone** *(amended 2026-12-28)*: the box of what it moves, which is every vertex of the finest level of detail that follows it, or a bone below it, with at
      least half its weight, in the pose the mesh was made in; worked out once for a mesh and kept. Where the vertices cannot be read (a
-     packaged game keeps them only where the mesh asks for it) or none follows it, the box the bones below it span. Where that is no surface
+     packaged game keeps them, unless it frees them with `r.FreeSkeletalMeshBuffers 1`: then only where the mesh asks for it) or none follows it, the box the bones below it span. Where that is no surface
      either, the guess, riding on the bone. **Never the bone's own place as the middle of the part**: that is where the part turns. Until
      then it was, and the hoods of a city's cars were warm at the windscreen, half a metre behind their middle. Where several meshes
      share a skeleton, the one whose skin follows the bone says it. A wheel's bone is its hub, which is the wheel's middle.

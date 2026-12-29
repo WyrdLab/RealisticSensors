@@ -48,7 +48,9 @@ namespace RS::Thermal::Use
             Places.Add(InMesh.Add_GetRef(Parent == INDEX_NONE ? Pose[i] : Pose[i] * InMesh[Parent]).GetLocation());
         }
 
-        // Read where they stand: a copy of a car's vertices is megabytes, and one pass is all that is needed.
+        // Read where they stand: a copy of a car's vertices is megabytes, and one pass is all that is needed. NOTE: the buffers' own
+        // flag says whether they still stand there. A packaged game that frees them (r.FreeSkeletalMeshBuffers 1) leaves the
+        // pointers as they were.
         const FSkeletalMeshLODRenderData* Lod = nullptr;
         if (const FSkeletalMeshRenderData* const Data = Mesh.GetResourceForRendering())
         {
@@ -56,7 +58,7 @@ namespace RS::Thermal::Use
             {
                 const FPositionVertexBuffer& At = One.StaticVertexBuffers.PositionVertexBuffer;
                 const FSkinWeightVertexBuffer& Skin = One.SkinWeightVertexBuffer;
-                if (At.GetNumVertices() > 0 && At.GetVertexData() && Skin.GetNumVertices() == At.GetNumVertices() && Skin.GetDataVertexBuffer()->GetWeightData())
+                if (At.GetNumVertices() > 0 && At.GetAllowCPUAccess() && Skin.GetNumVertices() == At.GetNumVertices() && Skin.GetNeedsCPUAccess())
                 {
                     Lod = &One;
                     break;
