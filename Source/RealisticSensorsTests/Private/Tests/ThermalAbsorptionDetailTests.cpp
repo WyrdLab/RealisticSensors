@@ -19,6 +19,10 @@
 //     static switches, vertex interpolators, derivatives and material attributes, of which only the colour's own counts. One that reads the surface has no mean without a surface, and an
 //     editor that cannot measure says so of itself, not of the material.
 //   .SpreadByArea — points are spread over pieces of surface by their area, the same way each time.
+//   .MeanOnAMesh — the measured mean of a mesh of a black and a white square is the white one's share of the area, its scale
+//     in the world included. On a real GPU only: under -nullrhi nothing is drawn, and the test says so.
+//   .RandomNumberMoves — a colour that is an instance's random number, squared: the drawn mean moves with the number, and the
+//     mean is the average over the numbers, not the colour at one of them. On a real GPU only.
 //   .InlineMultiplier — two inline slot overrides that differ only in AbsorptionDetail share one level and draw each with
 //     its own multiplier, through the mint, the per-capture push and an actor's own (member) sets.
 // The shift itself (its sign, its limit, its night fade in a picture) is the shader's: it needs a GPU, and is read off
@@ -33,6 +37,7 @@
 #include "../TestSwitchedMaterial.h"
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"   // GetThermalPresetProperties
 #include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Control/RsSunDriverComponent.h"
 #include "Control/ThermalEnvironment.h"
@@ -40,11 +45,14 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Core/SensorMetadata.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionGetMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionPerInstanceRandom.h"
 #include "Materials/MaterialExpressionSetMaterialAttributes.h"
 #include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
@@ -52,6 +60,9 @@
 #include "Materials/MaterialExpressionVertexColor.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialFunctionMaterialLayer.h"
+#include "Misc/App.h"
+#include "StaticMeshAttributes.h"
+#include "StaticMeshDescription.h"
 #include "Thermal/ThermalBranchPins.h"
 #include "Thermal/ThermalBranchTable.h"
 #include "Thermal/ThermalColourMeasure.h"
@@ -449,6 +460,136 @@ bool FRSThermalAbsorptionDetailOwnColourWireTest::RunTest(const FString& Paramet
 #endif
 
 #if WITH_EDITOR
+namespace RsAbsorptionDetailTest
+{
+    /** Wire an expression into the switch's OwnBaseColor: the material's own colour. */
+    void WireOwnColour(UMaterial& Mat, UMaterialExpression* Colour)
+    {
+        for (UMaterialExpression* E : Mat.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
+            for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
+            {
+                if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Colour); }
+            }
+        }
+    }
+
+    /** A material whose own colour is Colour, compiled, so that it can be measured: every other input of the switch is 0, its
+     *  flag too (no thermal view). */
+    void CompileWithColour(UMaterial& Mat, UMaterialExpression* Colour)
+    {
+        WireOwnColour(Mat, Colour);
+        UMaterialExpressionConstant* const Zero = NewObject<UMaterialExpressionConstant>(&Mat);
+        Mat.GetExpressionCollection().AddExpression(Zero);
+        for (UMaterialExpression* E : Mat.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            for (int32 i = 0; FExpressionInput* In = E->GetInput(i); ++i) { if (!In->Expression) { In->Connect(0, Zero); } }
+        }
+        Mat.UpdateCachedExpressionData();
+        Mat.CacheShaders(EMaterialShaderPrecompileMode::None);
+    }
+
+    /** A black square that lies flat and a white one that stands, both 1 m wide, one slot. */
+    UStaticMesh* MakeTwoSquares()
+    {
+        UStaticMesh* const Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+        Mesh->GetStaticMaterials().Add(FStaticMaterial(nullptr, TEXT("Slot"), TEXT("Slot")));
+        Mesh->SetNumSourceModels(1);
+        Mesh->GetSourceModel(0).BuildSettings.bRecomputeNormals = false;
+        Mesh->GetSourceModel(0).BuildSettings.bRecomputeTangents = false;
+        UStaticMeshDescription* const Desc = UStaticMesh::CreateStaticMeshDescription(Mesh);
+        const FPolygonGroupID Group = Desc->CreatePolygonGroup();
+        Desc->SetPolygonGroupMaterialSlotName(Group, TEXT("Slot"));
+        FStaticMeshAttributes Attributes(Desc->GetMeshDescription());
+        for (const bool bWhite : { false, true })
+        {
+            TArray<FVertexInstanceID> Corners;
+            for (const FVector2f At : { FVector2f(0, 0), FVector2f(0, 100), FVector2f(100, 100), FVector2f(100, 0) })
+            {
+                const FVertexID Vertex = Desc->CreateVertex();
+                Attributes.GetVertexPositions()[Vertex] = bWhite ? FVector3f(0, At.X, At.Y) : FVector3f(At.X, At.Y, 0);
+                const FVertexInstanceID Corner = Corners.Add_GetRef(Desc->CreateVertexInstance(Vertex));
+                Attributes.GetVertexInstanceNormals()[Corner] = bWhite ? FVector3f::XAxisVector : FVector3f::ZAxisVector;
+                Attributes.GetVertexInstanceTangents()[Corner] = FVector3f::YAxisVector;
+                Attributes.GetVertexInstanceBinormalSigns()[Corner] = 1.0f;
+                Attributes.GetVertexInstanceColors()[Corner] = bWhite ? FVector4f(1, 1, 1, 1) : FVector4f(0, 0, 0, 1);
+            }
+            TArray<FEdgeID> Edges;
+            Desc->CreatePolygon(Group, Corners, Edges);
+        }
+        Mesh->BuildFromStaticMeshDescriptions({ Desc }, /*bBuildSimpleCollision*/ false, /*bFastBuild*/ false);
+        return Mesh;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailMeanOnAMeshTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.MeanOnAMesh",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailMeanOnAMeshTest::RunTest(const FString& Parameters)
+{
+    if (!FApp::CanEverRender())
+    {
+        AddInfo(TEXT("nothing is drawn here (-nullrhi): run it on a real GPU"));
+        return true;
+    }
+    UMaterial* const Mat = RealisticSensorsTests::MakeSwitchedMaterial(TEXT("RsDetailTestOnAMesh"));
+    UMaterialExpressionVertexColor* const Colour = NewObject<UMaterialExpressionVertexColor>(Mat);
+    Mat->GetExpressionCollection().AddExpression(Colour);
+    RsAbsorptionDetailTest::CompileWithColour(*Mat, Colour);
+
+    UStaticMeshComponent* const Mesh = NewObject<UStaticMeshComponent>(GetTransientPackage());
+    Mesh->SetStaticMesh(RsAbsorptionDetailTest::MakeTwoSquares());
+    for (const auto& [Tall, Want] : { TPair<double, float>{ 1.0, 0.5f }, TPair<double, float>{ 3.0, 0.75f } })
+    {
+        Mesh->SetWorldScale3D(FVector(1.0, 1.0, Tall));   // the white square stands, so it alone grows
+        float Mean = 0.0f;
+        FString Assumed, Why;
+        const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, { Mesh }, { 0 }, Mean, Assumed, Why);
+        TestTrue(FString::Printf(TEXT("measured (%s)"), *Why), Answer == ERsColourMeasure::Measured);
+        TestEqual(FString::Printf(TEXT("%.0f m tall: the white one's share of the area"), Tall), Mean, Want, 0.005f);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailRandomNumberMovesTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.RandomNumberMoves",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailRandomNumberMovesTest::RunTest(const FString& Parameters)
+{
+    if (!FApp::CanEverRender())
+    {
+        AddInfo(TEXT("nothing is drawn here (-nullrhi): run it on a real GPU"));
+        return true;
+    }
+    UMaterial* const Mat = RealisticSensorsTests::MakeSwitchedMaterial(TEXT("RsDetailTestRandom"));
+    UMaterialExpressionPerInstanceRandom* const Number = NewObject<UMaterialExpressionPerInstanceRandom>(Mat);
+    UMaterialExpressionMultiply* const Squared = NewObject<UMaterialExpressionMultiply>(Mat);
+    Mat->GetExpressionCollection().AddExpression(Number);
+    Mat->GetExpressionCollection().AddExpression(Squared);
+    Squared->A.Connect(0, Number);
+    Squared->B.Connect(0, Number);
+    RsAbsorptionDetailTest::CompileWithColour(*Mat, Squared);
+
+    UInstancedStaticMeshComponent* const Many = NewObject<UInstancedStaticMeshComponent>(GetTransientPackage());
+    Many->SetStaticMesh(RsAbsorptionDetailTest::MakeTwoSquares());
+    Many->AddInstance(FTransform::Identity);
+    Many->AddInstance(FTransform(FVector(300, 0, 0)));
+    float Mean = 0.0f;
+    FString Assumed, Why;
+    const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, { Many }, { 0 }, Mean, Assumed, Why);
+    TestTrue(FString::Printf(TEXT("measured: that the number moves the mean is no reason to refuse it (%s)"), *Why), Answer == ERsColourMeasure::Measured);
+    int32 Colon = INDEX_NONE;
+    const float Moved = Assumed.FindLastChar(TEXT(':'), Colon) ? FCString::Atof(*Assumed.Mid(Colon + 1)) : -1.0f;
+    TestEqual(FString::Printf(TEXT("the mean moved, from 0.125 squared to 0.875 squared (%s)"), *Assumed), Moved, 0.75f, 0.01f);
+    TestEqual(TEXT("the average over the numbers"), Mean, (0.125f * 0.125f + 0.375f * 0.375f + 0.625f * 0.625f + 0.875f * 0.875f) / 4.0f, 0.005f);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalAbsorptionDetailMeanOfTheVisibleTest,
     "RealisticSensors.Thermal.AbsorptionDetail.MeanOfTheVisible",
@@ -485,18 +626,7 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         if (E) { Mat->GetExpressionCollection().AddExpression(E); }
         return E;
     };
-    auto Wire = [](UMaterial* Mat, UMaterialExpression* Colour)
-    {
-        for (UMaterialExpression* E : Mat->GetExpressions())
-        {
-            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
-            UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
-            for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
-            {
-                if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Colour); }
-            }
-        }
-    };
+    auto Wire = [](UMaterial* Mat, UMaterialExpression* Colour) { RsAbsorptionDetailTest::WireOwnColour(*Mat, Colour); };
     auto New = [&Made](const EBlendMode Blend = BLEND_Opaque)
     {
         return RealisticSensorsTests::MakeSwitchedMaterial(*FString::Printf(TEXT("RsDetailTestDepends%d"), Made++), Blend);

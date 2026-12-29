@@ -4,9 +4,10 @@
 // The thermal camera turns a pixel's colour into its share of the sun against the material's MEAN colour, so the mean has to
 // be that of the surfaces the pixels lie on. Many colours read the surface: which way it faces (dirt on top, moss below),
 // where it stands, what object it is. So the mean is drawn on points spread over those surfaces, each with its own texture
-// coordinates, normal, vertex colour and place in the world. Some things no such drawing knows: how far and from which side
-// a camera looks, the random number an instance has. Those are drawn at both ends (EColourRead::Assumed): a mean that hangs
-// on one of them is no mean.
+// coordinates, normal, vertex colour and place in the world. What such a drawing does not have is a number of its own in the
+// material (EColourRead::Assumed). Where the spread of that number is known, the mean is the average over it: an instance's
+// random number, the custom data of the map's instances. Where it is not (how far and from which side a camera looks, data that
+// only a running game gives), it is tried at several places, and a mean that hangs on it is no mean.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -22,9 +23,9 @@ namespace RS::Thermal::Colour
     {
         /** The made points carry it: place, normal, tangent, vertex colour; and that no decal lies on them. */
         Point,
-        /** One value for a whole object: where it is, its bounds, its own space; its custom data, drawn at both ends as well. */
+        /** One value for a whole object: where it is, its bounds, its own space, its custom data. */
         Object,
-        /** Not known here, but it has two ends to draw at: a view's side and distance, an instance's number and data. */
+        /** Not in a drawing, but it can be set for one: a view's side and distance, an instance's number and data. */
         Assumed,
         /** Where on the screen: the made picture's own places stand for every place of it. */
         Screen,
@@ -37,6 +38,8 @@ namespace RS::Thermal::Colour
     {
         /** The first read of each kind of expression ("WorldPosition"), with what it is. */
         TMap<FString, EColourRead> Kinds;
+        /** Which numbers of an instance's custom data, and of an object's. */
+        TSet<int32> InstanceData, ObjectData;
         /** The mesh's vertex colour, which a flat square has as white. */
         bool bVertexColour = false;
         /** True when the Refused one is in the cut-out alone. */

@@ -2,7 +2,8 @@
 
 > **Status: Accepted 2026-12-25 — on by default (the owner's decision).** Proposed 2026-12-24, and off by default until
 > then. The physics was given to the building session by the session that planned it; where a choice below is the
-> building session's it says so. Amended 2026-12-28: the mean colour is measured on the surfaces that draw the material (decision 4).
+> building session's it says so. Amended 2026-12-28: the mean colour is measured on the surfaces that draw the material (decision 4). Amended
+> 2026-12-29: what is known by its spread is averaged over, and what is tried is really drawn (decision 4).
 
 ## In plain terms
 
@@ -47,17 +48,23 @@ At noon it is much, an hour after sunset little, and over heavy ground some of i
    texture coordinates, normal, tangent, vertex colour and place in the world, with a real step of 2 mm from pixel to pixel (a colour that works
    out its normal from screen derivatives needs one). Of more than 1,024 instances (256 where the
    colour reads what the object is) as many are chosen, each as often as its area says. The seed is fixed: the same scene gives
-   the same number. Of a masked material the points its cut-out leaves count, at its own clip value.
-   - **What no such drawing knows is taken for granted, and measured at the ends:** an instance's random number (0; also
-     0.37 and 1), its custom data (the instances' mean; also 0 and 1, or their least and most where those go further), the object's custom
-     primitive data (as each object has it; also 0 and 1), the side it is looked at from (face on; also 40
+   the same number. Of a masked material the points its cut-out leaves count, at its own clip value. The points of each square
+   kilometre are drawn from its own middle, since the baking holds a place as a float.
+   - **What is known by its spread is averaged over:** an instance's random number, at 0.125, 0.375, 0.625 and 0.875 of its even spread from 0 to 1,
+     and the custom data that the map's instances and objects have, by their area (of more than 16 different ones, 16 spread evenly over them). How far the mean
+     moves between them is no reason to refuse it: it is the average colour of the surfaces, as over any texture.
+   - **What is not known is tried:** custom data that nothing in the map has, which only a running game can give (0, 0.5 and 1, all numbers together and one by
+     one: a car's paint is there, and the copy of the car that stands in the map has none), the side it is looked at from (face on; also 40
      and 60 degrees), the camera's distance (10 m; also 1 and 100 m), the place on the screen (the picture's halves
-     against each other). The data are drawn from 0 to 1 whatever the map has, because a game gives them while it runs: a car's paint
-     is there, and the copy of the car that stands in the map has none. No decal lies on the points: it is no part of the material. The tool makes a copy of the material in memory in which these are parameters. How far the mean moves is added up
-     over them: more than 0.05, and the colour counts as not measured. The tool lists what was taken (`colour_assumed`).
+     against each other). How far the mean moves is added up over these: more than 0.05, and the colour counts as not measured.
+   - No decal lies on the points: it is no part of the material. The tool makes a copy of the material in memory in which all these are parameters, and draws
+     a new instance of it for each set of values: the engine's baking keeps the values it first drew an instance with. *(Until 2026-12-29 one
+     instance was set anew, so every draw gave the first picture again, every move read 0.000 and nothing was refused for one.)*
+     The tool lists what was averaged and what was tried, with the moves (`colour_assumed`).
    - **Not measured (−1, and the surface has no detail):** a colour or a cut-out that reads a landscape's layers, a runtime virtual texture, the
-     scene's other pictures, a mesh's painted texture, a particle, or the place in the vertex shader; one that hangs on an unknown by more than 0.05; one that reads such an unknown where the copy cannot replace it
-     (inside a function instance or a layer, or with a computed default). Only what the colour itself takes counts: of material attributes
+     scene's other pictures, a mesh's painted texture, a particle, or the place in the vertex shader; one that hangs on what is tried by more than 0.05; one that reads such a number where the copy cannot replace it
+     (inside a function instance or a layer); written shader code that names the pixel's parameters or the view; a surface more than 20 km from the world's origin
+     (where the colour reads what the object is, also one that reaches more than 5 km from its own). Only what the colour itself takes counts: of material attributes
      the BaseColor, of a static switch the side in use, and not how sharp a texture is read.
    - **On nothing** (no mesh of the map draws the material, or it is a terrain's): over one tile of its texture coordinates on a flat
      square, as before, vertex colour taken as white; one that reads the surface in any way is not measured.

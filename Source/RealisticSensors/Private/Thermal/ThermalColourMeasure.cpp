@@ -131,8 +131,8 @@ namespace RS::Thermal::Colour
 
         /** What stands behind the name of a parameter that takes its value from the object's custom primitive data. */
         const TCHAR* const FromObjectData = TEXT(" from custom primitive data");
-        /** The note on such a parameter in the measure's own copy of a material, where it is drawn at both ends (FCopy). */
-        const TCHAR* const AtBothEnds = TEXT("RS measure: at both ends");
+        /** The note on such a parameter in the measure's own copy of a material, where another number can be put in its place (FCopy). */
+        const TCHAR* const CanBeGiven = TEXT("RS measure: can be given");
 
         /** Whether a node turns a direction between the world and the camera, and nothing else. */
         bool TurnsToCamera(const UMaterialExpression& Expression)
@@ -143,6 +143,22 @@ namespace RS::Thermal::Colour
             static_assert(int32(TRANSFORM_View) == TRANSFORMSOURCE_View && int32(TRANSFORM_Camera) == TRANSFORMSOURCE_Camera);
             auto Camera = [](const int32 Space) { return Space == TRANSFORMSOURCE_View || Space == TRANSFORMSOURCE_Camera; };
             return (Camera(From) && To == TRANSFORMSOURCE_World) || (From == TRANSFORMSOURCE_World && Camera(To));
+        }
+
+        /** Whether written shader code names the pixel's own parameters or the view, as a whole word: it can hand them on to a
+         *  function too ("F(Parameters)"), and which part of them it reads is not looked into. */
+        bool ReadsPixelOrView(const FString& Code)
+        {
+            for (const TCHAR* Word : { TEXT("Parameters"), TEXT("View"), TEXT("ResolvedView") })
+            {
+                const int32 Length = FCString::Strlen(Word);
+                auto InWord = [&Code](const int32 i) { return Code.IsValidIndex(i) && (FChar::IsAlnum(Code[i]) || Code[i] == TEXT('_')); };
+                for (int32 At = 0; (At = Code.Find(Word, ESearchCase::CaseSensitive, ESearchDir::FromStart, At)) != INDEX_NONE; At += Length)
+                {
+                    if (!InWord(At - 1) && !InWord(At + Length)) { return true; }
+                }
+            }
+            return false;
         }
 
         /** What one expression reads of the surface, itself, not through its inputs. Unset for nothing. */
@@ -158,10 +174,9 @@ namespace RS::Thermal::Colour
             {
                 return Vector->bUseCustomPrimitiveData ? EColourRead::Object : TOptional<EColourRead>();
             }
-            // Written shader code reads the surface through the pixel's own parameters: which of them is not looked into.
             if (const UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(&Expression))
             {
-                return Custom->Code.Contains(TEXT("Parameters.")) ? EColourRead::Refused : TOptional<EColourRead>();
+                return ReadsPixelOrView(Custom->Code) ? EColourRead::Refused : TOptional<EColourRead>();
             }
             if (const UMaterialExpressionWorldPosition* Position = Cast<UMaterialExpressionWorldPosition>(&Expression))
             {
@@ -266,7 +281,7 @@ namespace RS::Thermal::Colour
                     bool bSeen = false;
                     Seen.Add(At, &bSeen);
                     if (!E || bSeen) { continue; }
-                    if (const TOptional<EColourRead> Read = ReadOf(*E, Via); Read && E->Desc != AtBothEnds)
+                    if (const TOptional<EColourRead> Read = ReadOf(*E, Via); Read && E->Desc != CanBeGiven)
                     {
                         FString Name = TurnsToCamera(*E) ? CameraTurn : ShortName(*E);
                         const UMaterialExpressionLocalPosition* const Local = Cast<UMaterialExpressionLocalPosition>(E);
@@ -277,6 +292,7 @@ namespace RS::Thermal::Colour
                         }
                         if (*Read == EColourRead::Refused && Via == EVia::Vertex) { Name += TEXT(" in the vertex shader"); }
                         Reads.Kinds.Add(Name, *Read);
+                        NoteData(*E);
                     }
                     Reads.bVertexColour |= E->IsA<UMaterialExpressionVertexColor>();
                     if (E->IsA<UMaterialExpressionVertexInterpolator>()) { Via = EVia::Vertex; }
@@ -395,6 +411,16 @@ namespace RS::Thermal::Colour
             }
 
         private:
+            /** Note which numbers of the instance's or the object's custom data an expression reads. */
+            void NoteData(const UMaterialExpression& E)
+            {
+                auto Note = [](TSet<int32>& Into, const int32 First, const int32 Num) { for (int32 i = 0; i < Num; ++i) { Into.Add(First + i); } };
+                if (const UMaterialExpressionPerInstanceCustomData* One = Cast<UMaterialExpressionPerInstanceCustomData>(&E)) { Note(Reads.InstanceData, One->DataIndex, 1); }
+                else if (const UMaterialExpressionPerInstanceCustomData3Vector* Three = Cast<UMaterialExpressionPerInstanceCustomData3Vector>(&E)) { Note(Reads.InstanceData, Three->DataIndex, 3); }
+                else if (const UMaterialExpressionScalarParameter* Scalar = Cast<UMaterialExpressionScalarParameter>(&E)) { Note(Reads.ObjectData, Scalar->PrimitiveDataIndex, 1); }
+                else if (const UMaterialExpressionVectorParameter* Vector = Cast<UMaterialExpressionVectorParameter>(&E)) { Note(Reads.ObjectData, Vector->PrimitiveDataIndex, 4); }
+            }
+
             /** The attribute a pin of that name carries ("BaseColor"); not valid for none. */
             static FGuid AttributeNamed(FString Name)
             {
@@ -512,6 +538,14 @@ namespace RS::Thermal::Colour
         constexpr float MostMoved = 0.05f;                  // a mean that hangs on something not known by more is none
         constexpr double StepCm = 0.2;                      // from pixel to pixel on a point: well above what a float holds of a place
         constexpr int32 Channels = 6;                       // texture coordinates the baking hands on
+        constexpr int32 MostKinds = 16;                     // different custom data of the map's instances a mean is drawn over
+        constexpr float Randoms[] = { 0.125f, 0.375f, 0.625f, 0.875f };   // an instance's random number, which is even from 0 to 1
+        // The baking holds a place as a float of a frame's own: 1/256 cm at the edge of a cell of 1 km, a fiftieth of a step.
+        constexpr double CellCm = 1.0e5;
+        constexpr double MostFromPivotCm = 5.0e5;           // where the frame is the object's own: 1/32 cm there
+        constexpr double MostFromOriginCm = 2.0e6;          // the picture's own places are floats in that frame too: an eighth of a pixel here
+        /** What a number of custom data is set to in a draw that leaves it as the graph has it. */
+        constexpr float NotGiven = -1.0e9f;
 
         /** One slot's triangles in one mesh, at the finest level of detail that is loaded. */
         struct FSurface
@@ -548,6 +582,22 @@ namespace RS::Thermal::Colour
             const UMeshComponent* Component = nullptr;
             FSurface* Surface = nullptr;
             FTransform ToWorld;
+            int32 Instance = INDEX_NONE;   // which one of the component's many; none for a mesh by itself
+
+            /** Its area estimated from what the mesh shows along its axes: exact for a box. */
+            double AreaGuess() const
+            {
+                const FVector S = ToWorld.GetScale3D().GetAbs();
+                return FVector::DotProduct(Surface->FacingArea, FVector(S.Y * S.Z, S.X * S.Z, S.X * S.Y));
+            }
+
+            /** Its instance's own custom number, or NotGiven where the map gives it none. */
+            float InstanceNumber(const int32 Index) const
+            {
+                const UInstancedStaticMeshComponent* const Many = Instance != INDEX_NONE ? Cast<UInstancedStaticMeshComponent>(Component) : nullptr;
+                const int32 Floats = Many ? Many->NumCustomDataFloats : 0, At = Instance * Floats + Index;
+                return Index < Floats && Many->PerInstanceSMCustomData.IsValidIndex(At) ? Many->PerInstanceSMCustomData[At] : NotGiven;
+            }
         };
 
         /** Everything the material is on. */
@@ -555,9 +605,6 @@ namespace RS::Thermal::Colour
         {
             TArray<FPlace> All;
             TArray<TUniquePtr<FSurface>> Surfaces;
-            bool bInstances = false;
-            /** Of each custom number of the instances: the least, the mean and the most. */
-            TArray<FVector3f> InstanceData;
         };
 
         TUniquePtr<FSurface> SurfaceOf(const UMeshComponent& Component, const int32 Slot)
@@ -604,8 +651,9 @@ namespace RS::Thermal::Colour
                 }
             }
             const FPositionVertexBuffer* const Positions = Out->Buffers ? &Out->Buffers->PositionVertexBuffer : nullptr;
-            if (!Positions || !Positions->GetVertexData() || !Out->Buffers->StaticMeshVertexBuffer.GetTangentData() || Out->Corners.Num() < 3) { return nullptr; }
-            if (Out->Colours && (Out->Colours->GetNumVertices() < Positions->GetNumVertices() || !Out->Colours->GetVertexData())) { Out->Colours = nullptr; }
+            // NOTE: the flag, not the pointer: the engine frees the copy of a buffer without it and leaves the pointer standing.
+            if (!Positions || !Positions->GetAllowCPUAccess() || !Out->Buffers->StaticMeshVertexBuffer.GetAllowCPUAccess() || Out->Corners.Num() < 3) { return nullptr; }
+            if (Out->Colours && (Out->Colours->GetNumVertices() < Positions->GetNumVertices() || !Out->Colours->GetAllowCPUAccess())) { Out->Colours = nullptr; }
             for (int32 i = 0; i < Out->Corners.Num() / 3; ++i)
             {
                 const FVector A = Out->Corner(i, 0);
@@ -625,8 +673,6 @@ namespace RS::Thermal::Colour
             }
             Order.Sort();
             TMap<TTuple<const UObject*, int32, const void*>, FSurface*> Known;
-            TArray<double> Sums;
-            int64 Counted = 0;
             for (const TPair<FString, int32>& Next : Order)
             {
                 const UMeshComponent* const Component = Components[Next.Value];
@@ -653,34 +699,11 @@ namespace RS::Thermal::Colour
                     Out.All.Add({ Component, Surface, Component->GetComponentTransform() });
                     continue;
                 }
-                Out.bInstances = true;
                 for (int32 i = 0; i < Many->GetInstanceCount(); ++i)
                 {
                     FTransform ToWorld;
-                    if (Many->GetInstanceTransform(i, ToWorld, /*bWorldSpace*/ true)) { Out.All.Add({ Component, Surface, ToWorld }); }
+                    if (Many->GetInstanceTransform(i, ToWorld, /*bWorldSpace*/ true)) { Out.All.Add({ Component, Surface, ToWorld, i }); }
                 }
-                const int32 Floats = Many->NumCustomDataFloats;
-                if (Floats < 1 || Many->PerInstanceSMCustomData.Num() < Floats * Many->GetInstanceCount()) { continue; }
-                while (Out.InstanceData.Num() < Floats)
-                {
-                    Out.InstanceData.Emplace(MAX_flt, 0.0f, -MAX_flt);
-                    Sums.Add(0.0);
-                }
-                for (int32 i = 0; i < Floats * Many->GetInstanceCount(); ++i)
-                {
-                    const float Value = Many->PerInstanceSMCustomData[i];
-                    FVector3f& Range = Out.InstanceData[i % Floats];
-                    Range.X = FMath::Min(Range.X, Value);
-                    Range.Z = FMath::Max(Range.Z, Value);
-                    Sums[i % Floats] += Value;
-                }
-                Counted += Many->GetInstanceCount();
-            }
-            // Its own sum would do for each; one count serves all where every component has as many numbers, which is the rule.
-            for (int32 i = 0; i < Sums.Num(); ++i)
-            {
-                FVector3f& Range = Out.InstanceData[i];
-                Range.Y = Counted > 0 ? FMath::Clamp(static_cast<float>(Sums[i] / Counted), Range.X, Range.Z) : Range.X;
             }
             return Out;
         }
@@ -691,7 +714,7 @@ namespace RS::Thermal::Colour
             const FPlace* On = nullptr;
             FVector Place = FVector::ZeroVector;
             FVector Normal = FVector::UpVector, Tangent = FVector::ForwardVector;
-            float BinormalSign = 1.0f;
+            float BinormalSign = 1.0f;   // of the binormal against normal x tangent, all three in the world
             FVector2f UV[Channels];
             /** From a pixel to the next, across and down the picture: a small real step on the surface, so that what a graph
              *  works out from screen derivatives (a normal from the place and the coordinates) comes out as on the mesh. */
@@ -703,8 +726,8 @@ namespace RS::Thermal::Colour
         TArray<FPoint> PointsOn(FPlaces& Places, const int32 Most)
         {
             FRandomStream Random(20260619);   // the same scene gives the same number
-            // Of more places than are drawn, a choice by each one's area. NOTE: that area is estimated from what the mesh shows
-            // along its axes, exact for a box; the points below go by the real one, so the estimate moves no mean.
+            // Of more places than are drawn, a choice by each one's area. NOTE: that area is an estimate; the points below go by the
+            // real one, so the estimate moves no mean.
             struct FChosen { int32 Place; double Weight; };
             TArray<FChosen> Chosen;
             if (Places.All.Num() <= Most)
@@ -718,9 +741,7 @@ namespace RS::Thermal::Colour
                 double Sum = 0.0;
                 for (const FPlace& Place : Places.All)
                 {
-                    const FVector S = Place.ToWorld.GetScale3D().GetAbs();
-                    Guess.Add(FVector::DotProduct(Place.Surface->FacingArea, FVector(S.Y * S.Z, S.X * S.Z, S.X * S.Y)));
-                    Sum += Guess.Last();
+                    Sum += Guess.Add_GetRef(Place.AreaGuess());
                 }
                 for (const int32 i : SpreadByArea(Guess, Most, Random)) { Chosen.Add({ i, Sum / (Most * Guess[i]) }); }
             }
@@ -773,7 +794,8 @@ namespace RS::Thermal::Colour
                         At += Surface.Corner(Triangle, c) * Share[c];
                         Normal += FVector(FVector3f(Z)) * Share[c];
                         Tangent += FVector(FVector3f(Vertices.VertexTangentX(V))) * Share[c];
-                        if (c == 0) { P.BinormalSign = Z.W < 0.0f ? -1.0f : 1.0f; }
+                        // A mirrored placing turns a binormal round, as the engine's vertex shader does (TangentToWorldSign).
+                        if (c == 0) { P.BinormalSign = (Z.W < 0.0f) != (Place.ToWorld.GetDeterminant() < 0.0) ? -1.0f : 1.0f; }
                         for (int32 k = 0; k < UVs; ++k) { UV[k] += Vertices.GetVertexUV(V, k) * Share[c]; }
                         if (Surface.Colours)
                         {
@@ -840,23 +862,40 @@ namespace RS::Thermal::Colour
             TArray<TUniquePtr<FMeshData>> Settings;
         };
 
+        /** Whether a point lies too far out for the baking's floats to tell it from the next pixel's. */
+        bool IsTooFar(const FPoint& P, const EObjects By)
+        {
+            const FVector Pivot = By == EObjects::None ? P.Place : By == EObjects::Components ? P.On->Component->GetComponentLocation() : P.On->ToWorld.GetLocation();
+            return P.Place.GetAbsMax() > MostFromOriginCm || (P.Place - Pivot).GetAbsMax() > MostFromPivotCm;
+        }
+
         FMadeMeshes MadeMeshesOf(const TArray<FPoint>& Points, const EObjects By)
         {
             FMadeMeshes Out;
-            TMap<const void*, TArray<int32>> Groups;
+            // Where no object is asked for, one mesh for each cell of the world, with the cell's middle as its place: a float in a far
+            // corner of a large world is coarser than the step from pixel to pixel.
+            TMap<TTuple<const void*, FIntVector>, TArray<int32>> Groups;
             for (int32 i = 0; i < Points.Num(); ++i)
             {
                 const FPlace* const On = Points[i].On;
-                Groups.FindOrAdd(By == EObjects::None ? nullptr : By == EObjects::Components ? static_cast<const void*>(On->Component) : On).Add(i);
+                const FVector Cell = Points[i].Place / CellCm;
+                Groups.FindOrAdd(By == EObjects::None ? MakeTuple(static_cast<const void*>(nullptr), FIntVector(FMath::RoundToInt32(Cell.X), FMath::RoundToInt32(Cell.Y), FMath::RoundToInt32(Cell.Z)))
+                    : MakeTuple(By == EObjects::Components ? static_cast<const void*>(On->Component) : On, FIntVector::ZeroValue)).Add(i);
             }
-            for (const TPair<const void*, TArray<int32>>& Group : Groups)
+            for (const TPair<TTuple<const void*, FIntVector>, TArray<int32>>& Group : Groups)
             {
                 const FPlace& On = *Points[Group.Value[0]].On;
                 FMeshDescription& Mesh = *Out.Meshes.Add_GetRef(MakeUnique<FMeshDescription>());
                 FMeshData& Data = *Out.Settings.Add_GetRef(MakeUnique<FMeshData>());
                 if (By != EObjects::None) { Data.PrimitiveData.Emplace(On.Component); }
+                else
+                {
+                    Data.PrimitiveData.Emplace();
+                    Data.PrimitiveData->LocalToWorld = FTranslationMatrix(CellCm * FVector(Group.Key.Get<1>()));
+                }
                 if (By == EObjects::Instances) { Data.PrimitiveData->LocalToWorld = On.ToWorld.ToMatrixWithScale(); }
-                const FMatrix ToWorld = By != EObjects::None ? Data.PrimitiveData->LocalToWorld : FMatrix::Identity;
+                const FMatrix ToWorld = Data.PrimitiveData->LocalToWorld;
+                const float Mirrored = ToWorld.Determinant() < 0.0 ? -1.0f : 1.0f;   // the shader turns the binormal round by it again
                 const FMatrix ToLocal = ToWorld.Inverse(), TurnBack = ToWorld.GetMatrixWithoutScale().GetTransposed();
                 FStaticMeshAttributes Attributes(Mesh);
                 Attributes.Register();
@@ -897,7 +936,7 @@ namespace RS::Thermal::Colour
                         const FVertexInstanceID V = Mesh.CreateVertexInstance(Corner[q]);
                         Normals[V] = Normal;
                         Tangents[V] = Tangent;
-                        Signs[V] = P.BinormalSign;
+                        Signs[V] = Mirrored * P.BinormalSign;
                         Colours[V] = FVector4f(P.Colour);
                         for (int32 k = 0; k < Channels; ++k) { UVs.Set(V, k, P.UV[k] + Side(q, 0) * P.StepUV[k][0] + Side(q, 1) * P.StepUV[k][1]); }
                         Data.CustomTextureCoordinates.Add((At + FVector2D(q & 1, q >> 1)) / GridSide);
@@ -920,6 +959,14 @@ namespace RS::Thermal::Colour
             bool bLinear = false;
 
             float Mean(const float ClipValue) const { return Branch::MeanVisibleLuminance(Colours, bLinear, CutOut, ClipValue); }
+
+            /** How many of its pixels the cut-out leaves. */
+            int32 Visible(const float ClipValue) const
+            {
+                int32 Out = CutOut.Num() > 0 ? 0 : Colours.Num();
+                for (const FColor& Cut : CutOut) { Out += Cut.R / 255.0f < ClipValue ? 0 : 1; }
+                return Out;
+            }
 
             /** How far the means of its halves are apart, left and right or top and bottom, whichever is more. */
             float HalvesApart(const float ClipValue) const
@@ -989,18 +1036,20 @@ namespace RS::Thermal::Colour
             return true;
         }
 
-        const FName AngleParameter(TEXT("RsMeasureAngle")), DistanceParameter(TEXT("RsMeasureDistance")), RandomParameter(TEXT("RsMeasureRandom")),
-            ObjectDataParameter(TEXT("RsMeasureObjectData")), ObjectDataUseParameter(TEXT("RsMeasureObjectDataUse"));
-        FName DataParameter(const int32 Index, const bool bVector) { return FName(*FString::Printf(TEXT("RsMeasureData%d%s"), Index, bVector ? TEXT("V") : TEXT(""))); }
+        const FName AngleParameter(TEXT("RsMeasureAngle")), DistanceParameter(TEXT("RsMeasureDistance")), RandomParameter(TEXT("RsMeasureRandom"));
+        /** One number of an instance's custom data, or of an object's; NotGiven: as the graph has it without. */
+        FName InstanceDataParameter(const int32 Index) { return FName(*FString::Printf(TEXT("RsMeasureInstanceData%d"), Index)); }
+        FName ObjectDataParameter(const int32 Index) { return FName(*FString::Printf(TEXT("RsMeasureObjectData%d"), Index)); }
 
-        /** A copy of a material in which what no drawing knows (EColourRead::Assumed) is a parameter, so that it can be drawn at
-         *  both ends, and the place in the mesh is worked out from the place in the world: the baking gives its picture's for it. Only its own graph and the plain functions it calls are rewritten, not a function instance or a layer. */
+        /** The parameters of a copy that a draw sets. */
+        using FValues = TMap<FName, float>;
+
+        /** A copy of a material in which what no drawing knows (EColourRead::Assumed) is a parameter, so that a draw can set it,
+         *  and the place in the mesh is worked out from the place in the world: the baking gives its picture's for it. Only its own graph and the plain functions it calls are rewritten, not a function instance or a layer. */
         class FCopy
         {
         public:
             TStrongObjectPtr<UMaterial> Material;
-            /** The parameters that stand for an instance's custom data: which number, and what it is where an instance has none. */
-            TMap<FName, TPair<int32, FLinearColor>> InstanceData;
 
             explicit FCopy(const UMaterial& Original)
             {
@@ -1017,9 +1066,9 @@ namespace RS::Thermal::Colour
                 Copy->CacheShaders(EMaterialShaderPrecompileMode::None);   // the baking compiles what it draws with, no other pass is
             }
 
-            /** The copy with an instance's own switches, blend mode and values, its parameters to be set.
+            /** The copy with an instance's own switches and blend mode; the copy itself for a base material.
              *  @return Null for a kind of instance that cannot be copied. */
-            UMaterialInstanceDynamic* InstanceOf(UMaterialInterface& Drawn) const
+            UMaterialInterface* ParentFor(UMaterialInterface& Drawn) const
             {
                 UMaterialInterface* Parent = Material.Get();
                 if (Drawn.IsA<UMaterialInstance>())
@@ -1038,8 +1087,18 @@ namespace RS::Thermal::Colour
                     Own->UpdateStaticPermutation(Switches, Overrides, /*bForceStaticPermutationUpdate*/ false, &Nothing);
                     Parent = Own;
                 }
-                UMaterialInstanceDynamic* const Out = UMaterialInstanceDynamic::Create(Parent, GetTransientPackage());
-                if (Out && Drawn.IsA<UMaterialInstance>()) { Out->K2_CopyMaterialInstanceParameters(&Drawn, /*bQuickParametersOnly*/ false); }
+                return Parent;
+            }
+
+            /** What one draw draws: a new instance of ParentFor's answer with the material's own values and the draw's.
+             *  NOTE: a new one for every set of values. The baking keeps what it drew a material with, its values worked out, for as
+             *  long as the material lives (MaterialProxyPool), so one instance set anew draws its first values again. */
+            static UMaterialInstanceDynamic* InstanceWith(UMaterialInterface& Parent, UMaterialInterface& Drawn, const FValues& Values)
+            {
+                UMaterialInstanceDynamic* const Out = UMaterialInstanceDynamic::Create(&Parent, GetTransientPackage());
+                if (!Out) { return nullptr; }
+                if (Drawn.IsA<UMaterialInstance>()) { Out->K2_CopyMaterialInstanceParameters(&Drawn, /*bQuickParametersOnly*/ false); }
+                for (const TPair<FName, float>& Value : Values) { Out->SetScalarParameterValue(Value.Key, Value.Value); }
                 return Out;
             }
 
@@ -1110,6 +1169,22 @@ namespace RS::Thermal::Colour
                 };
                 auto From = [](UMaterialExpression* E) { FExpressionInput In; In.Connect(0, E); return In; };
                 auto Or = [&From](const FExpressionInput& Own, UMaterialExpression* Else) { return Own.Expression ? Own : From(Else); };
+                auto Constant = [&](const FExpressionInput& Own, const float Value)
+                {
+                    return Own.Expression ? Own : From(Code(*FString::Printf(TEXT("return %f;"), Value), CMOT_Float1, {}));
+                };
+                // A number of custom data, or several beside each other: the one a draw gives, else what it is without.
+                auto Given = [&](const FExpressionInput& Else, const TArray<FName>& Parameters)
+                {
+                    static const TCHAR* const Names[] = { TEXT("A"), TEXT("B"), TEXT("C"), TEXT("D") };
+                    TArray<TPair<const TCHAR*, FExpressionInput>> Inputs = { { TEXT("Else"), Else } };
+                    for (int32 i = 0; i < Parameters.Num(); ++i) { Inputs.Emplace(Names[i], From(Number(Parameters[i], NotGiven))); }
+                    const TCHAR* const Text[] = { TEXT("return A > -1.0e8 ? A : Else;"), nullptr,
+                        TEXT("return float3(A > -1.0e8 ? A : Else.x, B > -1.0e8 ? B : Else.y, C > -1.0e8 ? C : Else.z);"),
+                        TEXT("return float4(A > -1.0e8 ? A : Else.x, B > -1.0e8 ? B : Else.y, C > -1.0e8 ? C : Else.z, D > -1.0e8 ? D : Else.w);") };
+                    const ECustomMaterialOutputType Gives[] = { CMOT_Float1, CMOT_Float2, CMOT_Float3, CMOT_Float4 };
+                    return Code(Text[Parameters.Num() - 1], Gives[Parameters.Num() - 1], Inputs);
+                };
                 UMaterialExpression* Normal = nullptr;
                 UMaterialExpression* ToCamera = nullptr;
                 // Toward the camera: the normal leant toward the tangent by the angle.
@@ -1142,35 +1217,28 @@ namespace RS::Thermal::Colour
                     }
                     else if (E->IsA<UMaterialExpressionScalarParameter>() || E->IsA<UMaterialExpressionVectorParameter>())
                     {
-                        // The object's own number as the map has it, or an end in its place.
-                        E->Desc = AtBothEnds;
+                        // The object's own number as the map has it, or a draw's in its place.
+                        E->Desc = CanBeGiven;
                         FExpressionInput Own;
                         Own.Expression = E;   // no mask: all four numbers of a vector
-                        Instead = Code(TEXT("return Use > 0.5 ? End : Own;"), E->IsA<UMaterialExpressionVectorParameter>() ? CMOT_Float4 : CMOT_Float1,
-                            { { TEXT("Own"), Own }, { TEXT("End"), From(Number(ObjectDataParameter, 0.0f)) }, { TEXT("Use"), From(Number(ObjectDataUseParameter, 0.0f)) } });
+                        const UMaterialExpressionVectorParameter* const Vector = Cast<UMaterialExpressionVectorParameter>(E);
+                        const int32 First = Vector ? Vector->PrimitiveDataIndex : CastChecked<UMaterialExpressionScalarParameter>(E)->PrimitiveDataIndex;
+                        TArray<FName> Parameters;
+                        for (int32 i = 0; i < (Vector ? 4 : 1); ++i) { Parameters.Add(ObjectDataParameter(First + i)); }
+                        Instead = Given(Own, Parameters);
                     }
                     else if (E->IsA<UMaterialExpressionPerInstanceRandom>()) { Instead = Number(RandomParameter, 0.0f); }
                     else if (E->IsA<UMaterialExpressionPixelDepth>()) { Instead = Number(DistanceParameter, 1000.0f); }
                     else if (const UMaterialExpressionPerInstanceCustomData* One = Cast<UMaterialExpressionPerInstanceCustomData>(E))
                     {
-                        if (!One->DefaultValue.Expression)
-                        {
-                            const FName Name = DataParameter(One->DataIndex, false);
-                            Instead = Number(Name, One->ConstDefaultValue);
-                            InstanceData.Add(Name, { One->DataIndex, FLinearColor(One->ConstDefaultValue, 0.0f, 0.0f) });
-                        }
+                        Instead = Given(Constant(One->DefaultValue, One->ConstDefaultValue), { InstanceDataParameter(One->DataIndex) });
                     }
                     else if (const UMaterialExpressionPerInstanceCustomData3Vector* Three = Cast<UMaterialExpressionPerInstanceCustomData3Vector>(E))
                     {
-                        if (!Three->DefaultValue.Expression)
-                        {
-                            UMaterialExpressionVectorParameter* const V = Add((UMaterialExpressionVectorParameter*)nullptr);
-                            V->ParameterName = DataParameter(Three->DataIndex, true);
-                            V->DefaultValue = Three->ConstDefaultValue;
-                            V->UpdateParameterGuid(true, false);
-                            InstanceData.Add(V->ParameterName, { static_cast<int32>(Three->DataIndex), Three->ConstDefaultValue });
-                            Instead = V;
-                        }
+                        const FLinearColor& D = Three->ConstDefaultValue;
+                        Instead = Given(Three->DefaultValue.Expression ? Three->DefaultValue
+                            : From(Code(*FString::Printf(TEXT("return float3(%f, %f, %f);"), D.R, D.G, D.B), CMOT_Float3, {})),
+                            { InstanceDataParameter(Three->DataIndex), InstanceDataParameter(Three->DataIndex + 1), InstanceDataParameter(Three->DataIndex + 2) });
                     }
                     else if (E->IsA<UMaterialExpressionCameraVectorWS>())
                     {
@@ -1197,10 +1265,6 @@ namespace RS::Thermal::Colour
                     else if (const UMaterialExpressionFresnel* Fresnel = Cast<UMaterialExpressionFresnel>(E))
                     {
                         NeedView();
-                        auto Constant = [&](const FExpressionInput& Own, const float Value)
-                        {
-                            return Own.Expression ? Own : From(Code(*FString::Printf(TEXT("return %f;"), Value), CMOT_Float1, {}));
-                        };
                         Instead = Code(TEXT("return lerp(pow(max(abs(1.0 - max(0.0, dot(N, V))), 0.0001), Exponent), 1.0, Base);"), CMOT_Float1,
                             { { TEXT("N"), Or(Fresnel->Normal, Normal) }, { TEXT("V"), From(ToCamera) },
                               { TEXT("Exponent"), Constant(Fresnel->ExponentIn, Fresnel->Exponent) },
@@ -1248,71 +1312,108 @@ namespace RS::Thermal::Colour
             return *Last;
         }
 
-        /** One thing that is not known: how it is called, which reads hang on it, and how to set it to its place 0, 1 or 2: the
-         *  one it is taken at, and the ends (or an end and a place between). */
-        struct FUnknown
+        /** The numbers one draw of the mean is made with, and its share of the area. */
+        struct FShare
         {
-            FString Called;
-            TArray<FString> Reads;
-            TFunction<void(UMaterialInstanceDynamic&, int32)> Set;
+            FValues Values;
+            double Weight = 1.0;
         };
 
-        TArray<FUnknown> UnknownsOf(const FColourReads& Reads, const FPlaces& Places, const FCopy& Copy)
+        /** What the instances of the map are, by area: their random number at four places of its even spread, a mesh by itself at
+         *  the 0 it has, and their custom data as they have them, at most MostKinds different ones.
+         *  @param Numbers  The custom numbers to draw.
+         *  @param OutKinds  How many different custom data the map has. */
+        TArray<FShare> SharesOf(const FPlaces& Places, const bool bRandom, const TArray<int32>& Numbers, int32& OutKinds)
+        {
+            struct FKind { TArray<float> Data; bool bInstance; double Area; };
+            TArray<FKind> Kinds;
+            Kinds.Reserve(Places.All.Num());
+            for (const FPlace& Place : Places.All)
+            {
+                FKind& Kind = Kinds.Add_GetRef({ {}, bRandom && Place.Instance != INDEX_NONE, Place.AreaGuess() });
+                for (const int32 Number : Numbers) { Kind.Data.Add(Place.InstanceNumber(Number)); }
+            }
+            // In order, equal ones together: the choice below goes evenly through them.
+            Kinds.StableSort([](const FKind& A, const FKind& B)
+            {
+                for (int32 i = 0; i < A.Data.Num(); ++i) { if (A.Data[i] != B.Data[i]) { return A.Data[i] < B.Data[i]; } }
+                return A.bInstance < B.bInstance;
+            });
+            TArray<double> Areas;
+            int32 Num = 0;
+            OutKinds = 0;
+            for (int32 i = 0; i < Kinds.Num(); ++i)
+            {
+                const bool bNewData = i == 0 || Kinds[i].Data != Kinds[Num - 1].Data;
+                OutKinds += bNewData ? 1 : 0;
+                if (!bNewData && Kinds[i].bInstance == Kinds[Num - 1].bInstance)
+                {
+                    Areas.Last() += Kinds[i].Area;
+                    continue;
+                }
+                if (Num != i) { Kinds[Num] = MoveTemp(Kinds[i]); }
+                Areas.Add(Kinds[Num++].Area);
+            }
+            Kinds.SetNum(Num);
+            if (Num > MostKinds)
+            {
+                FRandomStream Random(20260619);
+                const TArray<int32> Chosen = SpreadByArea(Areas, MostKinds, Random);
+                for (double& Area : Areas) { Area = 0.0; }
+                for (const int32 i : Chosen) { Areas[i] += 1.0; }
+            }
+            TArray<FShare> Out;
+            for (int32 i = 0; i < Kinds.Num(); ++i)
+            {
+                if (Areas[i] <= 0.0) { continue; }
+                FShare One;
+                for (int32 n = 0; n < Numbers.Num(); ++n) { One.Values.Add(InstanceDataParameter(Numbers[n]), Kinds[i].Data[n]); }
+                const int32 Draws = Kinds[i].bInstance ? UE_ARRAY_COUNT(Randoms) : 1;
+                One.Weight = Areas[i] / Draws;
+                for (int32 r = 0; r < Draws; ++r) { Out.Add_GetRef(One).Values.Add(RandomParameter, Kinds[i].bInstance ? Randoms[r] : 0.0f); }
+            }
+            return Out;
+        }
+
+        /** One thing that is not known: how it is called, and the values it is tried at. */
+        struct FUnknown
+        {
+            const TCHAR* Called;
+            TArray<FValues> Tries;
+        };
+
+        /** @param OnlyInGame  The numbers of custom data that nothing in the map has. */
+        TArray<FUnknown> UnknownsOf(const FColourReads& Reads, const TArray<FName>& OnlyInGame)
         {
             TArray<FUnknown> Out;
-            auto One = [&Out](const TCHAR* Called, TArray<FString>&& Of, const FName Parameter, const float Taken, const float A, const float B)
+            // NOTE: a crowd's or a traffic's numbers are given while the game runs (a car's paint), and the map's own copies of it
+            // have none: a mean that hangs on them is no colour of the material.
+            if (OnlyInGame.Num() > 0)
             {
-                Out.Add({ Called, MoveTemp(Of), [=](UMaterialInstanceDynamic& M, const int32 Place)
-                    { M.SetScalarParameterValue(Parameter, Place == 0 ? Taken : Place == 1 ? A : B); } });
-            };
-            auto Reads1 = [&Reads](TArray<FString> Names)
-            {
-                Names.RemoveAll([&Reads](const FString& Name) { return !Reads.Kinds.Contains(Name); });
-                return Names;
-            };
-            // One that is no instance of many has the number 0 and no data, and the baking gives it both.
-            if (TArray<FString> R = Reads1({ TEXT("PerInstanceRandom") }); R.Num() > 0 && Places.bInstances)
-            {
-                One(TEXT("an instance's random number, 0 to 1"), MoveTemp(R), RandomParameter, 0.0f, 0.37f, 1.0f);
-            }
-            // NOTE: from 0 to 1 whatever the map's instances have, and further where they do: a crowd's or a traffic's numbers are
-            // given while the game runs (a car's paint), and the map's own copies of it have none.
-            if (TArray<FString> R = Reads1({ TEXT("PerInstanceCustomData"), TEXT("PerInstanceCustomData3Vector") }); R.Num() > 0 && Places.bInstances)
-            {
-                Out.Add({ TEXT("the instances' custom data, 0 to 1 at least"), MoveTemp(R), [Data = Places.InstanceData, Of = Copy.InstanceData](UMaterialInstanceDynamic& M, const int32 Place)
+                FUnknown& Data = Out.Add_GetRef({ TEXT("custom data that only the running game gives, 0 to 1, all together and one by one"), {} });
+                TArray<TArray<FName>> Sets = { OnlyInGame };
+                if (OnlyInGame.Num() > 1) { for (const FName& One : OnlyInGame) { Sets.Add({ One }); } }
+                for (const TArray<FName>& Set : Sets)
                 {
-                    for (const TPair<FName, TPair<int32, FLinearColor>>& Parameter : Of)
+                    for (const float Value : { 0.0f, 0.5f, 1.0f })
                     {
-                        FLinearColor Value;
-                        for (int32 c = 0; c < 4; ++c)
-                        {
-                            const int32 i = Parameter.Value.Key + c;
-                            const bool bHas = Data.IsValidIndex(i);
-                            Value.Component(c) = Place == 0 ? (bHas ? Data[i].Y : Parameter.Value.Value.Component(c))
-                                : Place == 1 ? FMath::Min(bHas ? Data[i].X : 0.0f, 0.0f) : FMath::Max(bHas ? Data[i].Z : 1.0f, 1.0f);
-                        }
-                        if (Parameter.Key.ToString().EndsWith(TEXT("V"))) { M.SetVectorParameterValue(Parameter.Key, Value); }
-                        else { M.SetScalarParameterValue(Parameter.Key, Value.R); }
+                        FValues& Try = Data.Tries.AddDefaulted_GetRef();
+                        for (const FName& Name : Set) { Try.Add(Name, Value); }
                     }
-                } });
+                }
             }
-            if (Reads1({ FString(TEXT("ScalarParameter")) + FromObjectData, FString(TEXT("VectorParameter")) + FromObjectData }).Num() > 0)
+            auto ReadsOne = [&Reads](const TConstArrayView<const TCHAR*> Names)
             {
-                // Taken as each object has it. The parameter stays in the copy's graph; the note on it says that it is dealt with (FWalk).
-                Out.Add({ TEXT("the object's custom data, 0 to 1"), { FString(TEXT("ScalarParameter")) + FromObjectData, FString(TEXT("VectorParameter")) + FromObjectData },
-                    [](UMaterialInstanceDynamic& M, const int32 Place)
-                    {
-                        M.SetScalarParameterValue(ObjectDataUseParameter, Place == 0 ? 0.0f : 1.0f);
-                        M.SetScalarParameterValue(ObjectDataParameter, Place == 2 ? 1.0f : 0.0f);
-                    } });
+                for (const TCHAR* Name : Names) { if (Reads.Kinds.Contains(Name)) { return true; } }
+                return false;
+            };
+            if (ReadsOne({ TEXT("Fresnel"), TEXT("CameraVectorWS"), TEXT("ReflectionVectorWS"), TEXT("CameraPositionWS"), CameraTurn }))
+            {
+                Out.Add({ TEXT("the side it is looked at from, face on to 60 degrees"), { { { AngleParameter, 40.0f } }, { { AngleParameter, 60.0f } } } });
             }
-            if (TArray<FString> R = Reads1({ TEXT("Fresnel"), TEXT("CameraVectorWS"), TEXT("ReflectionVectorWS"), TEXT("CameraPositionWS"), CameraTurn }); R.Num() > 0)
+            if (ReadsOne({ TEXT("PixelDepth"), TEXT("CameraPositionWS") }))
             {
-                One(TEXT("the side it is looked at from, face on to 60 degrees"), MoveTemp(R), AngleParameter, 0.0f, 40.0f, 60.0f);
-            }
-            if (TArray<FString> R = Reads1({ TEXT("PixelDepth"), TEXT("CameraPositionWS") }); R.Num() > 0)
-            {
-                One(TEXT("the camera's distance, 1 to 100 m"), MoveTemp(R), DistanceParameter, 1000.0f, 100.0f, 10000.0f);
+                Out.Add({ TEXT("the camera's distance, 1 to 100 m"), { { { DistanceParameter, 100.0f } }, { { DistanceParameter, 10000.0f } } } });
             }
             return Out;
         }
@@ -1389,7 +1490,8 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     const bool bInMesh = Reads.Kinds.Contains(PlaceInMesh), bPlaceInside = bInMesh || Reads.Kinds.Contains(PlaceInComponent);
     int32 OfObjects = 0;
     for (const TPair<FString, EColourRead>& Read : Reads.Kinds) { OfObjects += Read.Value == EColourRead::Object ? 1 : 0; }
-    if (bInMesh && OfObjects > 1 && Places.bInstances)
+    const bool bInstances = Places.All.ContainsByPredicate([](const FPlace& Place) { return Place.Instance != INDEX_NONE; });
+    if (bInMesh && OfObjects > 1 && bInstances)
     {
         return Say(ERsColourMeasure::NotMeasurable, FString::Printf(TEXT("its colour reads an instance's own space and its component's (%s)"),
             *Reads.Names(EColourRead::Object)));
@@ -1397,6 +1499,11 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
     const EObjects By = bInMesh ? EObjects::Instances : OfObjects > 0 ? EObjects::Components : EObjects::None;
     const TArray<FPoint> Points = PointsOn(Places, By != EObjects::None ? MostPlacesOfObjects : MostPlaces);
     if (Points.Num() != NumPoints) { return Say(ERsColourMeasure::NotMeasurable, TEXT("the surfaces it is on have no area")); }
+    if (Points.ContainsByPredicate([By](const FPoint& P) { return IsTooFar(P, By); }))
+    {
+        return Say(ERsColourMeasure::NotMeasurable, By == EObjects::None ? TEXT("a mesh that draws it stands more than 20 km from the world's origin")
+            : TEXT("a mesh that draws it stands more than 20 km from the world's origin, or reaches more than 5 km from its own"));
+    }
     const FMadeMeshes Canvas = MadeMeshesOf(Points, By);
     const bool bCopy = bPlaceInside || Reads.Has(EColourRead::Assumed) || Reads.Names(EColourRead::Object).Contains(FromObjectData);
     if (!bCopy)
@@ -1405,59 +1512,102 @@ ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* M
         OutMean = Picture.Mean(ClipValue);
         if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of its surfaces")); }
     }
-    // What is not known, at the place it is taken at and then each by itself at two more: how far the mean moves.
+    // What is known by its spread is averaged over it, and moves no mean out of reach. What is not known is tried, each thing by
+    // itself: how far the mean moves.
     float Moved = 0.0f;
     TArray<FString> Said;
     if (Reads.Kinds.Contains(NoDecal)) { Said.Add(TEXT("no decal lies on it")); }
     if (bCopy)
     {
-        const FCopy& Rewritten = CopyOf(*Base);
-        const TArray<FUnknown> Unknowns = UnknownsOf(Reads, Places, Rewritten);
-        UMaterialInstanceDynamic* const Copy = Rewritten.InstanceOf(*Material);
-        const TStrongObjectPtr<UMaterialInstanceDynamic> Held(Copy);
-        if (!Copy || !Copy->GetMaterialResource(GMaxRHIShaderPlatform)) { return Say(ERsColourMeasure::Failed, TEXT("no copy of it could be made")); }
-        const FColourReads Left = ReadsOf(*Copy);
-        TArray<FString> Gone;
-        if (bPlaceInside) { Gone = { PlaceInMesh, PlaceInComponent }; }
-        for (const FUnknown& Unknown : Unknowns)
+        // Which custom numbers the map has for something that draws it, and which only a running game can give.
+        TArray<int32> InMap;
+        TArray<FName> OnlyInGame;
+        for (const int32 Number : Reads.InstanceData)
         {
-            Gone.Append(Unknown.Reads);
-            Unknown.Set(*Copy, 0);
+            if (Places.All.ContainsByPredicate([Number](const FPlace& Place) { return Place.InstanceNumber(Number) != NotGiven; })) { InMap.Add(Number); }
+            else { OnlyInGame.Add(InstanceDataParameter(Number)); }
         }
-        for (const FString& Name : Gone)
+        for (const int32 Number : Reads.ObjectData)
         {
-            if (Left.Kinds.Contains(Name))
+            if (Places.All.ContainsByPredicate([Number](const FPlace& Place) { return Place.Component->GetCustomPrimitiveData().Data.IsValidIndex(Number); }))
+            {
+                Said.AddUnique(TEXT("the objects' custom data, each object's own"));   // the baking has them
+            }
+            else { OnlyInGame.Add(ObjectDataParameter(Number)); }
+        }
+        InMap.Sort();
+        const bool bRandom = bInstances && Reads.Kinds.Contains(TEXT("PerInstanceRandom"));
+        int32 Kinds = 0;
+        const TArray<FShare> Shares = SharesOf(Places, bRandom, InMap, Kinds);
+
+        const FCopy& Rewritten = CopyOf(*Base);
+        const TStrongObjectPtr<UMaterialInterface> Parent(Rewritten.ParentFor(*Material));
+        const TStrongObjectPtr<UMaterialInstanceDynamic> Copy(Parent ? FCopy::InstanceWith(*Parent, *Material, {}) : nullptr);
+        if (!Copy || !Copy->GetMaterialResource(GMaxRHIShaderPlatform)) { return Say(ERsColourMeasure::Failed, TEXT("no copy of it could be made")); }
+        for (const TPair<FString, EColourRead>& Left : ReadsOf(*Copy).Kinds)
+        {
+            if (Left.Value == EColourRead::Assumed || Left.Key == PlaceInMesh || Left.Key == PlaceInComponent || Left.Key.EndsWith(FromObjectData))
             {
                 return Say(ERsColourMeasure::NotMeasurable, FString::Printf(
-                    TEXT("its colour reads %s where it cannot be replaced (a function instance, a layer, a computed default)"), *Name));
+                    TEXT("its colour reads %s where it cannot be replaced (a function instance, a layer)"), *Left.Key));
             }
         }
-        if (!DrawSettled(*Copy, bMasked, &Canvas, ClipValue, Picture)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
-        const float Taken = Picture.Mean(ClipValue);
-        for (const FUnknown& Unknown : Unknowns)
+        auto DrawWith = [&](const FValues& Values, FPicture& Out)
         {
-            float Least = Taken, Most = Taken;
-            for (const int32 Place : { 1, 2 })
+            UMaterialInstanceDynamic* const One = FCopy::InstanceWith(*Parent, *Material, Values);
+            const TStrongObjectPtr<UMaterialInstanceDynamic> Held(One);
+            return One && DrawSettled(*One, bMasked, &Canvas, ClipValue, Out);
+        };
+
+        TArray<FPicture> Pictures;
+        TArray<float> Means;
+        double Sum = 0.0, Weight = 0.0;
+        float Least = MAX_flt, Most = -MAX_flt;
+        for (const FShare& Share : Shares)
+        {
+            FPicture& Drawn = Pictures.AddDefaulted_GetRef();
+            if (!DrawWith(Share.Values, Drawn)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+            const float Mean = Means.Add_GetRef(Drawn.Mean(ClipValue));
+            const double Seen = Share.Weight * Drawn.Visible(ClipValue);
+            if (Mean < 0.0f) { continue; }   // its cut-out leaves nothing of these
+            Sum += Seen * Mean;
+            Weight += Seen;
+            Least = FMath::Min(Least, Mean);
+            Most = FMath::Max(Most, Mean);
+        }
+        if (Weight <= 0.0) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of its surfaces")); }
+        OutMean = static_cast<float>(Sum / Weight);
+        TArray<FString> Over;
+        if (bRandom) { Over.Add(TEXT("an instance's random number, 0 to 1")); }
+        if (InMap.Num() > 0) { Over.Add(FString::Printf(TEXT("the custom data of the map's instances, %d of %d different"), FMath::Min(Kinds, MostKinds), Kinds)); }
+        if (Over.Num() > 0) { Said.Add(FString::Printf(TEXT("averaged over %s: %.3f"), *FString::Join(Over, TEXT(" and ")), Most - Least)); }
+
+        // The unknowns are tried on the one of these that is nearest to the mean.
+        int32 Usual = 0;
+        for (int32 i = 1; i < Means.Num(); ++i) { if (FMath::Abs(Means[i] - OutMean) < FMath::Abs(Means[Usual] - OutMean)) { Usual = i; } }
+        for (const FUnknown& Unknown : UnknownsOf(Reads, OnlyInGame))
+        {
+            Least = Most = Means[Usual];
+            for (const FValues& Try : Unknown.Tries)
             {
                 FPicture Other;
-                Unknown.Set(*Copy, Place);
-                if (!DrawSettled(*Copy, bMasked, &Canvas, ClipValue, Other)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
+                FValues Values = Shares[Usual].Values;
+                Values.Append(Try);
+                if (!DrawWith(Values, Other)) { return Say(ERsColourMeasure::Failed, TEXT("the engine baked no colour")); }
                 const float Mean = Other.Mean(ClipValue);
                 Least = FMath::Min(Least, Mean);
                 Most = FMath::Max(Most, Mean);
             }
-            Unknown.Set(*Copy, 0);
             Moved += Least < 0.0f ? 1.0f : Most - Least;
-            Said.Add(FString::Printf(TEXT("%s: %.3f"), *Unknown.Called, Most - Least));
+            Said.Add(FString::Printf(TEXT("tried %s: %.3f"), Unknown.Called, Most - Least));
         }
-        OutMean = Taken;
-        if (OutMean < 0.0f) { return Say(ERsColourMeasure::NotMeasurable, TEXT("its cut-out leaves nothing of its surfaces")); }
+        Picture = MoveTemp(Pictures[Usual]);
     }
     if (Reads.Has(EColourRead::Screen))
     {
         const float Apart = Picture.HalvesApart(ClipValue);
         Moved += Apart;
-        Said.Add(FString::Printf(TEXT("the place on the screen, one half and the other: %.3f"), Apart));
+        Said.Add(FString::Printf(TEXT("tried the place on the screen, one half and the other: %.3f"), Apart));
     }
     if (Moved > MostMoved)
     {

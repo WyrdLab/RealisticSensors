@@ -393,7 +393,7 @@ happens: read the result file. In short, the tool:
 - wires the material's own colour into the thermal side and measures its mean (`ThermalColourMean`), for "Detail from
   the surface's own colour" below; an instance with a mean of its own carries it as its own parameter value.
   The result names each material and instance under what became of its mean: `colour_measured`,
-  `colour_assumed` (measured, with something taken for granted: its mean and what), `colour_unmeasured` (it cannot be
+  `colour_assumed` (measured, with something averaged over or tried: its mean, what, and how far each moved it), `colour_unmeasured` (it cannot be
   measured, with why) and `colour_failed` (the measuring itself failed, for instance the engine's baking module did not
   load: the value already there is kept). A material prepared by an earlier version gets that parameter and the two wires, and nothing else, at the next run;
 - wires the material's own roughness into the thermal side, for "Smooth surfaces that mirror" below, also into a material
@@ -608,12 +608,15 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   scene tool measures on the meshes of the map, by their area, with their own texture coordinates, normals, vertex colours and places; of a masked
   material over what its cut-out leaves. One mesh, or a view, can be darker or paler than that mean, and then runs warmer or
   colder as a whole, by the limit at most. Run the tool again after a large change of a scene.
-- **What the tool takes for granted.** An instance's random number and custom data, an object's custom primitive data (0 to 1), the side a surface is
-  looked at from, the camera's distance and the place on the screen are not known when it measures. It measures the mean at their ends too: where it moves by no more than 0.05
-  it is used, and `colour_assumed` says what was taken and how far the mean moves. A paint that the game gives each car as such a number is no colour of
-  the material: it is not measured. Decals are left out.
-- **A colour that cannot be measured** (the mean moves by more than that; or it reads a landscape's layers, a runtime virtual
-  texture, the scene's depth) gives
+- **What the tool averages over.** Many copies of one mesh often take their tint from a number of their own. The mean is then the average over them: over an
+  instance's random number at four values between 0 and 1, and over the custom data the map's own instances and objects have, by their area (of more than
+  16 different ones, 16 spread evenly over them). One copy can then be darker or paler than the mean, and runs warmer or colder by the limit at most.
+- **What the tool tries.** The side a surface is looked at from, the camera's distance, the place on the screen, and custom data that nothing in the map has
+  because only the running game gives it (tried at 0, 0.5 and 1, all numbers together and one by one) are not known when it measures. Where the mean moves
+  by no more than 0.05 over all of these it is used; else it is not. A paint that the game gives each car as such a number is no colour of the material: it is
+  not measured. `colour_assumed` says what was averaged over and what was tried, and how far each moves the mean. Decals are left out.
+- **A colour that cannot be measured** (the mean moves by more than that over what was tried; or it reads a landscape's layers, a runtime virtual
+  texture, the scene's depth; or a mesh that draws it stands more than 20 km from the world's origin) gives
   no detail: the surface reads its one temperature. The scene tool names each such material with the reason
   (`colour_unmeasured`). If you know the mean luminance (linear) of its colour, set it as the material's scalar
   parameter `ThermalColourMean`: the detail is then on. The next run of the scene tool sets it back to -1.
