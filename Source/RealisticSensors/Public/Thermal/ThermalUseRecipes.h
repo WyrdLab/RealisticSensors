@@ -64,7 +64,7 @@ struct REALISTICSENSORS_API FThermalUsePart
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     TArray<FString> NotWords;
 
-    /** Where the model names no such part, guess it. Off: it is then left out. */
+    /** Where the model names no such part, or names it by a bone that does not show its size, guess it. Off: it is then left out. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use")
     bool bGuess = true;
 
@@ -73,8 +73,8 @@ struct REALISTICSENSORS_API FThermalUsePart
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Kind == EThermalUsePartKind::Part && bGuess"))
     FVector GuessPlace = FVector(0.5);
 
-    /** Half the size of the part's box, as shares of the vehicle's length, width and height. Where an empty marker, a bone or
-     *  a socket names the part it is that box too, times the marker's own scale (not that of the bones above it). */
+    /** Half the size of the part's box, as shares of the vehicle's length, width and height. Where an empty marker or a socket
+     *  names the part it is that box too, times the marker's own scale (not that of the bones above it). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Realistic Sensors|Thermal|Use", meta = (EditCondition = "Kind == EThermalUsePartKind::Part"))
     FVector GuessHalfSize = FVector(0.5);
 
@@ -166,14 +166,18 @@ namespace RS::Thermal::Use
         /** What it is, for the log: component, bone, socket. */
         const TCHAR* Kind = TEXT("component");
         FVector Center = FVector::ZeroVector;
-        /** Half its box, for a mesh; 0 for a marker, a bone or a socket, which has no size. */
+        /** Half its box along the actor's axes, turned by Turn: of a mesh, and of what a bone moves (BoxOfBone). 0 for a marker or a
+         *  socket, which has no size. */
         FVector HalfExtent = FVector::ZeroVector;
-        /** A marker's own turn and scale. */
+        /** A marker's own turn, or how far a bone has turned its part from where it was made; and a marker's own scale. */
         FQuat Turn = FQuat::Identity;
         FVector Scale = FVector::OneVector;
         /** It is neither a mesh nor an empty marker: a camera, a lamp, a sound. Such a one can be a wheel's place, as it always
          *  could, and names no other part: a camera called HoodCam is no hood. */
         bool bOther = false;
+        /** A bone nothing tells the size of: Center is the hinge its part turns on, never the part's middle. The part lies where
+         *  the recipe guesses it, and rides on the bone. */
+        bool bHinge = false;
     };
 
     /**

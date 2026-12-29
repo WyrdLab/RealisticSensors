@@ -106,7 +106,7 @@ Degrees above the same surface of an unused car. A star is a **placeholder**: no
   glass. The exhaust's is at the rear on the left.
 - **At most 240 spots an object and 256 heat lines a sensor** (amended 2026-12-26; 24 and 64 before), one line for every 24 spots of an object: the
   objects nearest to the camera are drawn warm, each whole, the others unused, with one Warning. A car that is drawn warm stays so until another is a tenth nearer.
-- **A shape's edge can show** where a part of the model does not follow it, such as a grille's box on a smooth bumper.
+- **A shape's edge can show** where a part of the model does not follow it.
 - **One component per actor** is read, the first, and of several good tags the first.
 - **A tag on a component made by hand overrides its settings** when the tags are read: at the start of play, by `set_actor_tags` and by
   a rescan. On an actor that is spawned later the component stands (decision 10).

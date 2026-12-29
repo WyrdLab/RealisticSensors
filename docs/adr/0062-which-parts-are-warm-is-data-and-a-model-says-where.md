@@ -2,6 +2,7 @@
 
 > **Status: Accepted 2026-12-26.** Amends ADR-0061: its decision 6 (the two presets) and its limits. The rises, the time law and
 > the way to the pixel stand as they are there. **ADR-0064** (2026-12-26): a recipe also names the labels it stands for.
+> Amended 2026-12-28: a bone's part has a size of its own (decision 2), and the guessed grille moved (decision 8).
 
 ## In plain terms
 
@@ -24,8 +25,14 @@ now be **wrapped** round a pipe or an arm, or laid on by the model's **own textu
    its part's box, so one recipe fits a small car and a large one.
 2. **Where a part is: its name first, then the guess.**
    - A **mesh** component whose name says so: the part's box is that mesh's.
-   - An **empty** scene component, a **bone** or a **socket**: it has no size, so the box is the guessed size, at its place, in its own
+   - An **empty** scene component or a **socket**: it has no size, so the box is the guessed size, at its place, in its own
      turn, times its own scale (not that of the bones above it: a root bone scaled by 100 is common). One that is not turned looks along the vehicle's front.
+   - A **bone** *(amended 2026-12-28)*: the box of what it moves, which is every vertex of the finest level of detail that follows it, or a bone below it, with at
+     least half its weight, in the pose the mesh was made in; worked out once for a mesh and kept. Where the vertices cannot be read (a
+     packaged game keeps them, unless it frees them with `r.FreeSkeletalMeshBuffers 1`: then only where the mesh asks for it) or none follows it, the box the bones below it span. Where that is no surface
+     either, the guess, riding on the bone. **Never the bone's own place as the middle of the part**: that is where the part turns. Until
+     then it was, and the hoods of a city's cars were warm at the windscreen, half a metre behind their middle. Where several meshes
+     share a skeleton, the one whose skin follows the bone says it. A wheel's bone is its hub, which is the wheel's middle.
    - **Every match counts**: two exhausts are two. A name that comes twice counts once.
    - A **hidden** mesh names nothing, nor do its bones and sockets, as it does not count for the vehicle's box.
    - **No match: the guess**, or nothing where the recipe says that the part is not to be guessed.
@@ -56,6 +63,10 @@ now be **wrapped** round a pipe or an arm, or laid on by the model's **own textu
 7. **More than 24 spots of one object are counted, not listed, in a frame's metadata**: `spots` and `largest_rise_c` instead of
    `spots_rise_c`. Writing 240 of them took 0.6 ms of every capture. Spot names are written in lower case, there and by `set_thermal_use`: a packaged
    game keeps no letter case of a name, so the same recipe gave other names there than in the editor.
+8. **The guessed grille lies between the headlights and fades** *(amended 2026-12-28)*. It lay on the bumper, 0.6 of the car's width wide, with an
+   edge that drew a line across it. Its middle is now at 0.43 of the height (two saloons and an off-roader measured 0.38, 0.42 and
+   0.48), its half size 0.18 of the width and 0.06 of the height (0.17 to 0.19, and 0.05 to 0.07), and the spot reaches beyond that and is half as
+   warm at about the grille's edge. A car that has no grille shows a soft patch there.
 
 The number of spots an object can have, the groups of 24, and the picture sheet are in ADR-0061 (decision 7, amended 2026-12-26).
 
@@ -70,8 +81,8 @@ an open pipe cold.
 - **A guess is a guess.** It is the shape of an ordinary car. Where it matters, name the part.
 - **A named mesh is taken whole.** A mesh `exhaust` that is the whole pipe from the engine to the tail is warm all along, and its
   spot reaches past it: name the tail piece, or put an empty component there.
-- **A bone lies where the part turns.** A bonnet's bone is at its hinge, not in its middle, and may be turned any way: a socket or an
-  empty component says it better.
+- **A bone's part is as large as what follows it.** A bone that moves half the car gives a bonnet as large as half the car: name
+  that part by an empty component.
 - **A wrapped picture lies round one straight axis.** A bent pipe needs a spot for each straight piece, or the texture layout.
 - **By the texture layout, a picture comes as often as the layout repeats** inside the spot's box, and as large as the layout makes it.
   It was tried on ordinary meshes, not on a Nanite one.

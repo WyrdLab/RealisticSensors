@@ -225,21 +225,29 @@ namespace RS::Thermal::Use
             //       what rides on it is found by its name (UThermalUseComponent::FindRide).
             const FVector Guess = Part.GuessHalfSize * Size;
             TArray<FName> Named;
+            const FModelPart* Hinge = nullptr;
             for (const FModelPart& Model : Parts)
             {
                 if (Model.bOther || Named.Contains(Model.Name) || !GoesBy(Part, Model.Name.ToString())) { continue; }
+                if (Model.bHinge)
+                {
+                    if (!Hinge) { Hinge = &Model; }
+                    continue;
+                }
                 Named.Add(Model.Name);
-                const bool bMesh = Model.HalfExtent.GetMax() > 0.0;
-                const FVector Half = bMesh ? ToActor.UnrotateVector(Model.HalfExtent).GetAbs() : Guess * ToActor.UnrotateVector(Model.Scale).GetAbs();
-                Add(Part, Model.Name, Model.Center, Half.ComponentMax(FVector(bMesh ? MinPartHalf_cm : 0.0)), bMesh ? ToActor : Model.Turn * ToActor,
+                const bool bSized = Model.HalfExtent.GetMax() > 0.0;
+                const FVector Half = bSized ? ToActor.UnrotateVector(Model.HalfExtent).GetAbs() : Guess * ToActor.UnrotateVector(Model.Scale).GetAbs();
+                Add(Part, Model.Name, Model.Center, Half.ComponentMax(FVector(bSized ? MinPartHalf_cm : 0.0)), Model.Turn * ToActor,
                     Named.Num() > 1 ? FString::Printf(TEXT("_%d"), Named.Num()) : FString());
                 OutPlaces.Add(FString::Printf(TEXT("%s by its name '%s' (%s)"), *Part.Name.ToString(), *Model.Name.ToString(), Model.Kind));
             }
             if (Named.Num() > 0) { continue; }
-            OutPlaces.Add(FString::Printf(TEXT("%s %s"), *Part.Name.ToString(), Part.bGuess ? TEXT("guessed") : TEXT("not named, left out")));
+            // NOTE: never at the hinge: a hood's lies at the windscreen, half a metre behind the hood's middle.
+            OutPlaces.Add(FString::Printf(TEXT("%s %s"), *Part.Name.ToString(), !Part.bGuess ? Hinge ? TEXT("of no known size, left out") : TEXT("not named, left out")
+                : Hinge ? *FString::Printf(TEXT("guessed, riding on '%s' (%s)"), *Hinge->Name.ToString(), Hinge->Kind) : TEXT("guessed")));
             if (!Part.bGuess) { continue; }
             const FVector At(Body.Max.X - Part.GuessPlace.X * Size.X, Body.Min.Y + Part.GuessPlace.Y * Size.Y, Body.Min.Z + Part.GuessPlace.Z * Size.Z);
-            Add(Part, NAME_None, ToActor.RotateVector(At), Guess, ToActor, FString());
+            Add(Part, Hinge ? Hinge->Name : FName(), ToActor.RotateVector(At), Guess, ToActor, FString());
         }
         return Spots;
     }

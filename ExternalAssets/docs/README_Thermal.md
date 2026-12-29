@@ -393,7 +393,7 @@ happens: read the result file. In short, the tool:
 - wires the material's own colour into the thermal side and measures its mean (`ThermalColourMean`), for "Detail from
   the surface's own colour" below; an instance with a mean of its own carries it as its own parameter value.
   The result names each material and instance under what became of its mean: `colour_measured`,
-  `colour_vertex_white` (measured, with the mesh's vertex colour taken as white), `colour_unmeasured` (it cannot be
+  `colour_assumed` (measured, with something averaged over or tried: its mean, what, and how far each moved it), `colour_unmeasured` (it cannot be
   measured, with why) and `colour_failed` (the measuring itself failed, for instance the engine's baking module did not
   load: the value already there is kept). A material prepared by an earlier version gets that parameter and the two wires, and nothing else, at the next run;
 - wires the material's own roughness into the thermal side, for "Smooth surfaces that mirror" below, also into a material
@@ -604,19 +604,26 @@ rs.attach_sensor(actor, "ThermalSensor", config={
   recording may lack them: a missing key means off.
 - **Materials must be prepared by a scene tool of this version.** One prepared earlier is drawn as before, and the
   sensor says once how many it met (editor runs; a packaged game cannot tell).
-- **The surface keeps its average over one tile of its texture:** the shift is counted from the material's measured
-  mean colour, of a masked material over what its cut-out leaves. A view, or a mesh that shows only a part of the
-  texture, can be darker or paler than that mean, and then runs warmer or colder as a whole, by the limit at most.
-- **A colour that cannot be measured** (it depends on world position, on each object's own data, on the screen) gives
+- **A material keeps its average over all the surfaces that draw it:** the shift is counted from its mean colour, which the
+  scene tool measures on the meshes of the map, by their area, with their own texture coordinates, normals, vertex colours and places; of a masked
+  material over what its cut-out leaves. One mesh, or a view, can be darker or paler than that mean, and then runs warmer or
+  colder as a whole, by the limit at most. Run the tool again after a large change of a scene.
+- **What the tool averages over.** Many copies of one mesh often take their tint from a number of their own. The mean is then the average over them: over an
+  instance's random number at four values between 0 and 1, and over the custom data the map's own instances and objects have, by their area (of more than
+  16 different ones, 16 spread evenly over them). One copy can then be darker or paler than the mean, and runs warmer or colder by the limit at most.
+- **What the tool tries.** The side a surface is looked at from, the camera's distance, the place on the screen, and custom data that nothing in the map has
+  because only the running game gives it (tried at 0, 0.5 and 1, all numbers together and one by one) are not known when it measures. Where the mean moves
+  by no more than 0.05 over all of these it is used; else it is not. A paint that the game gives each car as such a number is no colour of the material: it is
+  not measured. `colour_assumed` says what was averaged over and what was tried, and how far each moves the mean. Decals are left out.
+- **A colour that cannot be measured** (the mean moves by more than that over what was tried; or it reads a landscape's layers, a runtime virtual
+  texture, the scene's depth; or a mesh that draws it stands more than 20 km from the world's origin) gives
   no detail: the surface reads its one temperature. The scene tool names each such material with the reason
   (`colour_unmeasured`). If you know the mean luminance (linear) of its colour, set it as the material's scalar
   parameter `ThermalColourMean`: the detail is then on. The next run of the scene tool sets it back to -1.
   An instance outside the project's own content cannot be written: it is named there too and reads its parent's mean, so
   one of another colour than its parent can shift as a whole, by the limit at most.
-- **Vertex colour is taken as white** when the mean is measured. That is right for a mesh that has none (every
-  material imported from glTF multiplies its colour by it, whether or not the mesh has any). Where vertex colour paints a mesh or blends
-  its layers the mean is wrong, and the surface can shift as a whole: look at `colour_vertex_white` for the materials
-  this can touch, and set the type's `AbsorptionDetail` to 0 where it does.
+- **A material that no map of the run places** (`materials` and `folders` of the config) is measured on a flat square, one tile of its
+  texture, with a mesh's vertex colour taken as white (`colour_assumed` names it). One whose colour reads the surface has no detail.
 - **A colour changed while the game runs** on a dynamic material instance keeps the mean of the material or instance
   it was made from: painted darker, the surface runs warmer as a whole. Set the instance's scalar parameter
   `ThermalColourMean` to the new mean luminance (linear) with it.
@@ -814,19 +821,19 @@ a star is a placeholder, for which no measurement was found (the sources: the re
   | Part of `Car` | Words | Guessed at |
   |---|---|---|
   | hood | hood, bonnet | the front quarter of the length |
-  | grille | grille, grill, radiator | the middle of the front |
+  | grille | grille, grill, radiator | the middle of the front, between the headlights |
   | exhaust | exhaust, tailpipe | the rear, low on the left |
   | underbody | underbody, undercarriage | the middle of the bottom |
   | wheels | wheel, tire, tyre (not steer, arch, well, house, base) | the four corners |
 
-  A name that holds camera or sensor is no part. **A mesh** gives the part its own box. **An empty component, a bone or a socket** has no size: the part is
+  A name that holds camera or sensor is no part. **A mesh** gives the part its own box, and **a bone** the box of what it moves: of the vertices that follow
+  it, else (a packaged game often cannot read them) of the bones below it; where neither tells a size the part is guessed, and rides on the bone. **An empty component or a socket** has no size: the part is
   then as large as the guess, times its own scale (not that of the bones above it), and turned as it is turned; one that is not turned looks along the vehicle's
   front. **Every match counts**: `exhaust_left` and `exhaust_right` are two exhausts; two parts of the same name count once, the first.
   A mesh that is hidden when the spots are placed names no part, nor do its bones and sockets. What is not named is guessed from the box of all the
   actor's meshes by the proportions of an ordinary car, which on a car with large wheels or a short tail misses the tyres a little.
   The log says once for each object how each part was found: `hood by its name 'hood' (component); exhaust guessed; ...`.
   Parts are looked for once; a recipe that found none at all is tried again when the actor gets another component.
-  A bone lies where the part turns, a bonnet's at its hinge: an empty component in the middle of the bonnet says it better.
 - **At run time:** the RPC `set_thermal_use` (`rs.thermal.set_use(actor, engine=False, speed_kmh=0)`) changes the state and answers with
   each spot's rise; with only the actor it just reads. In Blueprint and C++: `UThermalUseComponent`.
 - **Spots of your own on one object:** put a `UThermalUseComponent` on the actor by hand, `Recipe` = None, and list them: a place, a size, a shape, three
@@ -1046,9 +1053,9 @@ brakes, exhaust) comes with its label once it drives, or with the tag `RS_Therma
 - **`MF_SensorSwitch`**, **`MF_ThermalSide`**, **`MF_ThermalScene`** at `/RealisticSensors/Materials/MaterialFunctions/`:
   the switch, the thermal side and the scene values a landscape's thermal look reads. Built by
   `Content/Python/thermal_scene_build.py`; do not edit by hand.
-- **`RT_ThermalBranchIndex`** and **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the two tables (the
-  layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load them, or finds them the wrong size, logs an Error
-  and draws no thermal picture.
+- **`RT_ThermalBranchValues`** at `/RealisticSensors/Rendering/`: the table: the values, their index and, while a sensor has
+  shadow memory on, the past sun shadow maps (the layout: `Thermal/ThermalBranchTable.h`). A sensor that cannot load it, or
+  finds it the wrong size, logs an Error and draws no thermal picture.
 - **`RT_ThermalPictures`** at `/RealisticSensors/Rendering/`: the pictures of warm spots, 64 tiles of 256 x 256 (`Thermal/ThermalPictures.h`).
   Filled by the sensors; the same Error without it.
 - **`M_ThermalPass`** at `/RealisticSensors/Materials/M_ThermalPass`: the parent of the instances that hold the value

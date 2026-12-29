@@ -14,9 +14,15 @@
 //     strength is above 0 the walk counts the materials without that wire in one Warning, once, and still draws them;
 //     at strength 0 it says nothing. The strength is 1 by default, and sensor_config.json carries the two settings always.
 //   .MeanOfTheVisible — a masked material's mean colour counts only the texels its cut-out leaves, at its own clip value.
-//   .ColourThatDepends — a colour or a cut-out that depends on where or on what the surface is (a node of that kind, a
-//     parameter of custom primitive data, a node inside a material layer) is not measurable; vertex colour is taken as
-//     white and said; an editor that cannot measure says so of itself, not of the material.
+//   .ColourThatDepends — what a colour or a cut-out reads of the surface it is on, by how the measuring can show it: a made
+//     point carries it, or a whole component does, or it is drawn at both ends, or it is refused; through functions, layers,
+//     static switches, vertex interpolators, derivatives and material attributes, of which only the colour's own counts. One that reads the surface has no mean without a surface, and an
+//     editor that cannot measure says so of itself, not of the material.
+//   .SpreadByArea — points are spread over pieces of surface by their area, the same way each time.
+//   .MeanOnAMesh — the measured mean of a mesh of a black and a white square is the white one's share of the area, its scale
+//     in the world included. On a real GPU only: under -nullrhi nothing is drawn, and the test says so.
+//   .RandomNumberMoves — a colour that is an instance's random number, squared: the drawn mean moves with the number, and the
+//     mean is the average over the numbers, not the colour at one of them. On a real GPU only.
 //   .InlineMultiplier — two inline slot overrides that differ only in AbsorptionDetail share one level and draw each with
 //     its own multiplier, through the mint, the per-capture push and an actor's own (member) sets.
 // The shift itself (its sign, its limit, its night fade in a picture) is the shader's: it needs a GPU, and is read off
@@ -31,6 +37,7 @@
 #include "../TestSwitchedMaterial.h"
 #include "CameraSensors/Segmentation/SemanticPaletteAsset.h"   // GetThermalPresetProperties
 #include "CameraSensors/Segmentation/ThermalSensor.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Control/RsSunDriverComponent.h"
 #include "Control/ThermalEnvironment.h"
@@ -38,17 +45,27 @@
 #include "Control/ThermalWorldSubsystem.h"
 #include "Core/SensorMetadata.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionGetMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionPerInstanceRandom.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionVertexColor.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialFunctionMaterialLayer.h"
+#include "Misc/App.h"
+#include "StaticMeshAttributes.h"
+#include "StaticMeshDescription.h"
 #include "Thermal/ThermalBranchPins.h"
 #include "Thermal/ThermalBranchTable.h"
+#include "Thermal/ThermalColourMeasure.h"
 #include "Thermal/ThermalEquilibrium.h"
 #include "Thermal/ThermalLevelKeys.h"
 #include "Thermal/ThermalLevelRegistry.h"
@@ -443,6 +460,136 @@ bool FRSThermalAbsorptionDetailOwnColourWireTest::RunTest(const FString& Paramet
 #endif
 
 #if WITH_EDITOR
+namespace RsAbsorptionDetailTest
+{
+    /** Wire an expression into the switch's OwnBaseColor: the material's own colour. */
+    void WireOwnColour(UMaterial& Mat, UMaterialExpression* Colour)
+    {
+        for (UMaterialExpression* E : Mat.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
+            for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
+            {
+                if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Colour); }
+            }
+        }
+    }
+
+    /** A material whose own colour is Colour, compiled, so that it can be measured: every other input of the switch is 0, its
+     *  flag too (no thermal view). */
+    void CompileWithColour(UMaterial& Mat, UMaterialExpression* Colour)
+    {
+        WireOwnColour(Mat, Colour);
+        UMaterialExpressionConstant* const Zero = NewObject<UMaterialExpressionConstant>(&Mat);
+        Mat.GetExpressionCollection().AddExpression(Zero);
+        for (UMaterialExpression* E : Mat.GetExpressions())
+        {
+            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
+            for (int32 i = 0; FExpressionInput* In = E->GetInput(i); ++i) { if (!In->Expression) { In->Connect(0, Zero); } }
+        }
+        Mat.UpdateCachedExpressionData();
+        Mat.CacheShaders(EMaterialShaderPrecompileMode::None);
+    }
+
+    /** A black square that lies flat and a white one that stands, both 1 m wide, one slot. */
+    UStaticMesh* MakeTwoSquares()
+    {
+        UStaticMesh* const Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+        Mesh->GetStaticMaterials().Add(FStaticMaterial(nullptr, TEXT("Slot"), TEXT("Slot")));
+        Mesh->SetNumSourceModels(1);
+        Mesh->GetSourceModel(0).BuildSettings.bRecomputeNormals = false;
+        Mesh->GetSourceModel(0).BuildSettings.bRecomputeTangents = false;
+        UStaticMeshDescription* const Desc = UStaticMesh::CreateStaticMeshDescription(Mesh);
+        const FPolygonGroupID Group = Desc->CreatePolygonGroup();
+        Desc->SetPolygonGroupMaterialSlotName(Group, TEXT("Slot"));
+        FStaticMeshAttributes Attributes(Desc->GetMeshDescription());
+        for (const bool bWhite : { false, true })
+        {
+            TArray<FVertexInstanceID> Corners;
+            for (const FVector2f At : { FVector2f(0, 0), FVector2f(0, 100), FVector2f(100, 100), FVector2f(100, 0) })
+            {
+                const FVertexID Vertex = Desc->CreateVertex();
+                Attributes.GetVertexPositions()[Vertex] = bWhite ? FVector3f(0, At.X, At.Y) : FVector3f(At.X, At.Y, 0);
+                const FVertexInstanceID Corner = Corners.Add_GetRef(Desc->CreateVertexInstance(Vertex));
+                Attributes.GetVertexInstanceNormals()[Corner] = bWhite ? FVector3f::XAxisVector : FVector3f::ZAxisVector;
+                Attributes.GetVertexInstanceTangents()[Corner] = FVector3f::YAxisVector;
+                Attributes.GetVertexInstanceBinormalSigns()[Corner] = 1.0f;
+                Attributes.GetVertexInstanceColors()[Corner] = bWhite ? FVector4f(1, 1, 1, 1) : FVector4f(0, 0, 0, 1);
+            }
+            TArray<FEdgeID> Edges;
+            Desc->CreatePolygon(Group, Corners, Edges);
+        }
+        Mesh->BuildFromStaticMeshDescriptions({ Desc }, /*bBuildSimpleCollision*/ false, /*bFastBuild*/ false);
+        return Mesh;
+    }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailMeanOnAMeshTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.MeanOnAMesh",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailMeanOnAMeshTest::RunTest(const FString& Parameters)
+{
+    if (!FApp::CanEverRender())
+    {
+        AddInfo(TEXT("nothing is drawn here (-nullrhi): run it on a real GPU"));
+        return true;
+    }
+    UMaterial* const Mat = RealisticSensorsTests::MakeSwitchedMaterial(TEXT("RsDetailTestOnAMesh"));
+    UMaterialExpressionVertexColor* const Colour = NewObject<UMaterialExpressionVertexColor>(Mat);
+    Mat->GetExpressionCollection().AddExpression(Colour);
+    RsAbsorptionDetailTest::CompileWithColour(*Mat, Colour);
+
+    UStaticMeshComponent* const Mesh = NewObject<UStaticMeshComponent>(GetTransientPackage());
+    Mesh->SetStaticMesh(RsAbsorptionDetailTest::MakeTwoSquares());
+    for (const auto& [Tall, Want] : { TPair<double, float>{ 1.0, 0.5f }, TPair<double, float>{ 3.0, 0.75f } })
+    {
+        Mesh->SetWorldScale3D(FVector(1.0, 1.0, Tall));   // the white square stands, so it alone grows
+        float Mean = 0.0f;
+        FString Assumed, Why;
+        const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, { Mesh }, { 0 }, Mean, Assumed, Why);
+        TestTrue(FString::Printf(TEXT("measured (%s)"), *Why), Answer == ERsColourMeasure::Measured);
+        TestEqual(FString::Printf(TEXT("%.0f m tall: the white one's share of the area"), Tall), Mean, Want, 0.005f);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailRandomNumberMovesTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.RandomNumberMoves",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailRandomNumberMovesTest::RunTest(const FString& Parameters)
+{
+    if (!FApp::CanEverRender())
+    {
+        AddInfo(TEXT("nothing is drawn here (-nullrhi): run it on a real GPU"));
+        return true;
+    }
+    UMaterial* const Mat = RealisticSensorsTests::MakeSwitchedMaterial(TEXT("RsDetailTestRandom"));
+    UMaterialExpressionPerInstanceRandom* const Number = NewObject<UMaterialExpressionPerInstanceRandom>(Mat);
+    UMaterialExpressionMultiply* const Squared = NewObject<UMaterialExpressionMultiply>(Mat);
+    Mat->GetExpressionCollection().AddExpression(Number);
+    Mat->GetExpressionCollection().AddExpression(Squared);
+    Squared->A.Connect(0, Number);
+    Squared->B.Connect(0, Number);
+    RsAbsorptionDetailTest::CompileWithColour(*Mat, Squared);
+
+    UInstancedStaticMeshComponent* const Many = NewObject<UInstancedStaticMeshComponent>(GetTransientPackage());
+    Many->SetStaticMesh(RsAbsorptionDetailTest::MakeTwoSquares());
+    Many->AddInstance(FTransform::Identity);
+    Many->AddInstance(FTransform(FVector(300, 0, 0)));
+    float Mean = 0.0f;
+    FString Assumed, Why;
+    const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, { Many }, { 0 }, Mean, Assumed, Why);
+    TestTrue(FString::Printf(TEXT("measured: that the number moves the mean is no reason to refuse it (%s)"), *Why), Answer == ERsColourMeasure::Measured);
+    int32 Colon = INDEX_NONE;
+    const float Moved = Assumed.FindLastChar(TEXT(':'), Colon) ? FCString::Atof(*Assumed.Mid(Colon + 1)) : -1.0f;
+    TestEqual(FString::Printf(TEXT("the mean moved, from 0.125 squared to 0.875 squared (%s)"), *Assumed), Moved, 0.75f, 0.01f);
+    TestEqual(TEXT("the average over the numbers"), Mean, (0.125f * 0.125f + 0.375f * 0.375f + 0.625f * 0.625f + 0.875f * 0.875f) / 4.0f, 0.005f);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRSThermalAbsorptionDetailMeanOfTheVisibleTest,
     "RealisticSensors.Thermal.AbsorptionDetail.MeanOfTheVisible",
@@ -469,9 +616,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     RsAbsorptionDetailTest::TestFlags)
 bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Parameters)
 {
-    // Each case: a switched material whose colour (or cut-out) is one expression, given by its class. A colour the graph
-    // says can be measured answers Failed: under -nullrhi because the editor draws nothing, on a GPU because none of these
-    // materials was ever compiled.
+    using namespace RS::Thermal::Colour;
+    // Each case: a switched material whose colour (or cut-out) is one expression, given by its class.
     int32 Made = 0;
     auto Add = [](UMaterial* Mat, const TCHAR* ClassName) -> UMaterialExpression*
     {
@@ -480,80 +626,77 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         if (E) { Mat->GetExpressionCollection().AddExpression(E); }
         return E;
     };
-    auto Wire = [](UMaterial* Mat, UMaterialExpression* Colour)
-    {
-        for (UMaterialExpression* E : Mat->GetExpressions())
-        {
-            if (!RS::Thermal::Branch::IsSwitchCall(E)) { continue; }
-            UMaterialExpressionMaterialFunctionCall* Switch = CastChecked<UMaterialExpressionMaterialFunctionCall>(E);
-            for (int32 i = 0; i < Switch->FunctionInputs.Num(); ++i)
-            {
-                if (Switch->GetInputNameWithType(i, false) == FName(TEXT("OwnBaseColor"))) { Switch->GetInput(i)->Connect(0, Colour); }
-            }
-        }
-    };
+    auto Wire = [](UMaterial* Mat, UMaterialExpression* Colour) { RsAbsorptionDetailTest::WireOwnColour(*Mat, Colour); };
     auto New = [&Made](const EBlendMode Blend = BLEND_Opaque)
     {
         return RealisticSensorsTests::MakeSwitchedMaterial(*FString::Printf(TEXT("RsDetailTestDepends%d"), Made++), Blend);
     };
-    bool bWhite = false;
-    FString Why;
-    auto Ask = [&](UMaterialInterface* Mat)
-    {
-        float Mean = 0.0f;
-        const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, Mean, bWhite, Why);
-        if (Answer != ERsColourMeasure::Measured) { TestEqual(TEXT("no mean unless measured"), Mean, -1.0f); }
-        return Answer;
-    };
+    auto Reads = [](const UMaterialInterface* Mat, const EColourRead Kind) { return ReadsOf(*Mat).Has(Kind); };
+    auto ReadsNothing = [](const UMaterialInterface* Mat) { return ReadsOf(*Mat).Kinds.Num() == 0; };
 
-    for (const TCHAR* Name : { TEXT("RuntimeVirtualTextureSample"), TEXT("RuntimeVirtualTextureSampleParameter"),
-        TEXT("ObjectLocalBounds"), TEXT("ObjectOrientation"), TEXT("VertexTangentWS"), TEXT("Fresnel"), TEXT("ScreenPosition"),
-        TEXT("SceneTexture"), TEXT("MeshPaintTextureObject"), TEXT("MeshPaintTextureCoordinateIndex"), TEXT("WorldPosition"),
-        TEXT("PerInstanceRandom") })
+    for (const auto& [Name, Kind] : { TPair<const TCHAR*, EColourRead>
+        { TEXT("VertexTangentWS"), EColourRead::Point }, { TEXT("VertexNormalWS"), EColourRead::Point }, { TEXT("WorldPosition"), EColourRead::Point },
+        { TEXT("ObjectLocalBounds"), EColourRead::Object }, { TEXT("ObjectOrientation"), EColourRead::Object },
+        { TEXT("Fresnel"), EColourRead::Assumed }, { TEXT("PerInstanceRandom"), EColourRead::Assumed }, { TEXT("PixelDepth"), EColourRead::Assumed },
+        { TEXT("ScreenPosition"), EColourRead::Screen },
+        { TEXT("RuntimeVirtualTextureSample"), EColourRead::Refused }, { TEXT("RuntimeVirtualTextureSampleParameter"), EColourRead::Refused },
+        { TEXT("SceneTexture"), EColourRead::Refused }, { TEXT("MeshPaintTextureObject"), EColourRead::Refused },
+        { TEXT("MeshPaintTextureCoordinateIndex"), EColourRead::Refused }, { TEXT("LocalPosition"), EColourRead::Object },
+        { TEXT("DBufferTexture"), EColourRead::Point } })
     {
         UMaterial* Mat = New();
         UMaterialExpression* E = Add(Mat, Name);
         if (!TestNotNull(FString::Printf(TEXT("precondition: the engine has %s"), Name), E)) { continue; }
         Wire(Mat, E);
-        TestTrue(FString::Printf(TEXT("%s: not measurable (%s)"), Name, *Why), Ask(Mat) == ERsColourMeasure::NotMeasurable && Why.Contains(Name));
+        const FColourReads Got = ReadsOf(*Mat);
+        TestTrue(FString::Printf(TEXT("%s: of its kind, and nothing else"), Name), Got.Kinds.Num() == 1 && Got.Names(Kind) == Name);
+    }
+    // The place in the world is a point's own in a pixel shader only: the baking has another in its vertex shader. A made
+    // point has a slope, so a derivative of the place is its own as well.
+    for (const TCHAR* Through : { TEXT("VertexInterpolator"), TEXT("DDX") })
+    {
+        const bool bRefused = FCString::Strcmp(Through, TEXT("DDX")) != 0;
+        UMaterial* Mat = New();
+        UMaterialExpression* E = Add(Mat, Through);
+        E->GetInput(0)->Connect(0, Add(Mat, TEXT("WorldPosition")));
+        Wire(Mat, E);
+        TestEqual(FString::Printf(TEXT("the world position through %s: refused"), Through), Reads(Mat, EColourRead::Refused), bRefused);
+        E->GetInput(0)->Connect(0, Add(Mat, TEXT("VertexNormalWS")));
+        TestTrue(FString::Printf(TEXT("the normal through %s: not"), Through), Reads(Mat, EColourRead::Point) && !Reads(Mat, EColourRead::Refused));
     }
 
-    // A parameter is measurable; the same one taken from each object's own data is not.
+    // A parameter reads nothing; the same one taken from each object's own data does.
     {
         UMaterial* Mat = New();
         UMaterialExpressionVectorParameter* Tint = CastChecked<UMaterialExpressionVectorParameter>(Add(Mat, TEXT("VectorParameter")));
         Wire(Mat, Tint);
-        TestTrue(TEXT("a colour parameter: nothing against it"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("a colour parameter"), ReadsNothing(Mat));
         Tint->bUseCustomPrimitiveData = true;
-        TestTrue(TEXT("of custom primitive data: not measurable"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
-        AddInfo(Why);
+        TestTrue(TEXT("of custom primitive data"), Reads(Mat, EColourRead::Object));
         Mat = New();
         UMaterialExpressionScalarParameter* Shade = CastChecked<UMaterialExpressionScalarParameter>(Add(Mat, TEXT("ScalarParameter")));
         Shade->bUseCustomPrimitiveData = true;
         Wire(Mat, Shade);
-        TestTrue(TEXT("a scalar of custom primitive data: not measurable"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("a scalar of custom primitive data"), Reads(Mat, EColourRead::Object));
     }
-    // Vertex colour is taken as white, and said.
+    // Vertex colour is said by itself: a flat square has it as white.
     {
         UMaterial* Mat = New();
         UMaterialExpressionVertexColor* Vertex = CastChecked<UMaterialExpressionVertexColor>(Add(Mat, TEXT("VertexColor")));
         Wire(Mat, Vertex);
-        TestTrue(TEXT("vertex colour: nothing against it"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
-        TestTrue(TEXT("but said"), bWhite);
+        TestTrue(TEXT("vertex colour"), ReadsNothing(Mat) && ReadsOf(*Mat).bVertexColour);
         Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
-        Ask(Mat);
-        TestFalse(TEXT("only where it is part of the colour"), bWhite);
+        TestFalse(TEXT("only where it is part of the colour"), ReadsOf(*Mat).bVertexColour);
     }
-    // A cut-out that depends on the surface, of a masked material only.
+    // A cut-out counts of a masked material only.
+    for (const EBlendMode Blend : { BLEND_Masked, BLEND_Opaque })
     {
-        for (const EBlendMode Blend : { BLEND_Masked, BLEND_Opaque })
-        {
-            UMaterial* Mat = New(Blend);
-            Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
-            Mat->GetEditorOnlyData()->OpacityMask.Connect(0, Add(Mat, TEXT("PixelDepth")));
-            TestTrue(TEXT("a cut-out by depth counts where it cuts"),
-                (Ask(Mat) == ERsColourMeasure::NotMeasurable) == (Blend == BLEND_Masked));
-        }
+        UMaterial* Mat = New(Blend);
+        Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
+        Mat->GetEditorOnlyData()->OpacityMask.Connect(0, Add(Mat, TEXT("PixelDepth")));
+        TestTrue(TEXT("a cut-out by depth counts where it cuts"), Reads(Mat, EColourRead::Assumed) == (Blend == BLEND_Masked));
+        Mat->GetEditorOnlyData()->OpacityMask.Connect(0, Add(Mat, TEXT("SceneTexture")));
+        TestTrue(TEXT("and is named as the cut-out"), ReadsOf(*Mat).bOfCutOut == (Blend == BLEND_Masked));
     }
     // The side of a static switch that is drawn, of the material asked about.
     {
@@ -565,10 +708,38 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         Switch->B.Connect(0, Add(Mat, TEXT("Constant3Vector")));
         Wire(Mat, Switch);
         Mat->UpdateCachedExpressionData();
-        TestTrue(TEXT("a switch that is off: its other side does not count"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("a switch that is off: its other side does not count"), ReadsNothing(Mat));
         Switch->DefaultValue = true;
         Mat->UpdateCachedExpressionData();
-        TestTrue(TEXT("on: it does"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("on: it does"), Reads(Mat, EColourRead::Point));
+    }
+    // The same of a switch with a fixed tick.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionStaticSwitch* Switch = CastChecked<UMaterialExpressionStaticSwitch>(Add(Mat, TEXT("StaticSwitch")));
+        Switch->A.Connect(0, Add(Mat, TEXT("WorldPosition")));
+        Switch->B.Connect(0, Add(Mat, TEXT("Constant3Vector")));
+        Wire(Mat, Switch);
+        Switch->DefaultValue = false;
+        TestTrue(TEXT("a fixed switch that is off"), ReadsNothing(Mat));
+        Switch->DefaultValue = true;
+        TestTrue(TEXT("on"), Reads(Mat, EColourRead::Point));
+    }
+    // Of material attributes the colour's own, not what lies beside it.
+    {
+        UMaterial* Mat = New();
+        UMaterialExpressionSetMaterialAttributes* Set = CastChecked<UMaterialExpressionSetMaterialAttributes>(Add(Mat, TEXT("SetMaterialAttributes")));
+        UMaterialExpression* Get = Add(Mat, TEXT("GetMaterialAttributes"));
+        CastChecked<UMaterialExpressionGetMaterialAttributes>(Get)->MaterialAttributes.Connect(0, Set);
+        const int32 Output = CastChecked<UMaterialExpressionGetMaterialAttributes>(Get)->CreateOrGetOutputAttribute(MP_BaseColor);
+        UMaterialExpression* Pass = Add(Mat, TEXT("Reroute"));
+        Pass->GetInput(0)->Connect(Output, Get);
+        Wire(Mat, Pass);
+        Set->ConnectInputAttribute(MP_BaseColor, Add(Mat, TEXT("Constant3Vector")));
+        Set->ConnectInputAttribute(MP_Normal, Add(Mat, TEXT("WorldPosition")));
+        TestTrue(TEXT("a normal by the place beside a plain colour"), ReadsNothing(Mat));
+        Set->ConnectInputAttribute(MP_BaseColor, Add(Mat, TEXT("WorldPosition")));
+        TestTrue(TEXT("a colour by the place"), Reads(Mat, EColourRead::Point));
     }
     // Of a called function, what feeds the output in use, and the inputs that reads.
     {
@@ -598,10 +769,10 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
         Wire(Mat, Call);   // its first output
         Call->GetInput(0)->Connect(0, Plain);
         Call->GetInput(1)->Connect(0, Place);
-        TestTrue(TEXT("an input the output in use does not read"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("an input the output in use does not read"), ReadsNothing(Mat));
         Call->GetInput(0)->Connect(0, Place);
         Call->GetInput(1)->Connect(0, Plain);
-        TestTrue(TEXT("the input it reads"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("the input it reads"), Reads(Mat, EColourRead::Point));
     }
     // A material layer's own graph.
     {
@@ -615,14 +786,56 @@ bool FRSThermalAbsorptionDetailColourThatDependsTest::RunTest(const FString& Par
             CastChecked<UMaterialExpressionMaterialAttributeLayers>(Add(Mat, TEXT("MaterialAttributeLayers")));
         Stack->DefaultLayers.Layers = { Layer };
         Wire(Mat, Stack);
-        TestTrue(TEXT("a layer that reads nothing of the surface"), Ask(Mat) != ERsColourMeasure::NotMeasurable);
+        TestTrue(TEXT("a layer that reads nothing of the surface"), ReadsNothing(Mat));
         Out->A.Connect(0, Position);
-        TestTrue(TEXT("a layer that reads the world position"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
-        AddInfo(Why);
+        TestTrue(TEXT("a layer that reads the world position"), Reads(Mat, EColourRead::Point));
     }
-    float Mean = 0.0f;
-    TestTrue(TEXT("no material: the asking failed, not the material"),
-        URsThermalBranchPinLibrary::MeanOwnColour(nullptr, Mean, bWhite, Why) == ERsColourMeasure::Failed);
+    // Without a surface to draw it on, a colour that reads one has no mean; one that reads none is asked of the engine, which
+    // answers Failed here: under -nullrhi the editor draws nothing, and on a GPU none of these materials was ever compiled.
+    auto Ask = [this](UMaterialInterface* Mat)
+    {
+        float Mean = 0.0f;
+        FString Assumed, Why;
+        const ERsColourMeasure Answer = URsThermalBranchPinLibrary::MeanOwnColour(Mat, {}, {}, Mean, Assumed, Why);
+        TestEqual(TEXT("no mean unless measured"), Mean, -1.0f);
+        TestFalse(TEXT("and why"), Why.IsEmpty());
+        return Answer;
+    };
+    UMaterial* Mat = New();
+    Wire(Mat, Add(Mat, TEXT("Constant3Vector")));
+    TestTrue(TEXT("a colour of its own: the asking failed, not the material"), Ask(Mat) == ERsColourMeasure::Failed);
+    Wire(Mat, Add(Mat, TEXT("VertexNormalWS")));
+    TestTrue(TEXT("by its normal, on nothing: not measurable"), Ask(Mat) == ERsColourMeasure::NotMeasurable);
+    TestTrue(TEXT("no material: the asking failed"), Ask(nullptr) == ERsColourMeasure::Failed);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalAbsorptionDetailSpreadByAreaTest,
+    "RealisticSensors.Thermal.AbsorptionDetail.SpreadByArea",
+    RsAbsorptionDetailTest::TestFlags)
+bool FRSThermalAbsorptionDetailSpreadByAreaTest::RunTest(const FString& Parameters)
+{
+    using RS::Thermal::Colour::SpreadByArea;
+    const TArray<double> Areas = { 1.0, 0.0, 6.0, -2.0, 3.0 };
+    TArray<int32> First;
+    for (const int32 Seed : { 1, 2, 3 })
+    {
+        FRandomStream Random(Seed), Again(Seed);
+        const TArray<int32> Got = SpreadByArea(Areas, 1000, Random);
+        int32 Count[5] = {};
+        for (const int32 Piece : Got) { ++Count[Piece]; }
+        TestEqual(TEXT("as many as asked"), Got.Num(), 1000);
+        TestTrue(TEXT("each its share, to a point"), FMath::Abs(Count[0] - 100) <= 1 && FMath::Abs(Count[2] - 600) <= 1 && FMath::Abs(Count[4] - 300) <= 1);
+        TestTrue(TEXT("none without an area"), Count[1] == 0 && Count[3] == 0);
+        TestTrue(TEXT("the same again"), Got == SpreadByArea(Areas, 1000, Again));
+    }
+    // Fewer points than pieces: a piece gets one as often as its area says.
+    int32 Taken = 0;
+    FRandomStream Random(7);
+    for (int32 i = 0; i < 1000; ++i) { Taken += SpreadByArea({ 1.0, 9.0 }, 1, Random)[0] == 0 ? 1 : 0; }
+    TestTrue(FString::Printf(TEXT("a tenth of the area: chosen about a tenth of the time (%d of 1000)"), Taken), Taken > 70 && Taken < 130);
+    TestEqual(TEXT("nothing to spread over"), SpreadByArea({ 0.0 }, 10, Random).Num(), 0);
     return true;
 }
 #endif

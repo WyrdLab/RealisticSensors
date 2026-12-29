@@ -1,17 +1,17 @@
 r"""thermal_scene_build.py — builds the plugin assets of the thermal camera's material mode (EThermalSourceMode::Material).
 
 Material mode swaps no material. A scene material carries a switch and a thermal side, and the thermal camera turns the
-switch on for its own view with one bit of the view's post-process user flags. This script makes the seven plugin assets
+switch on for its own view with one bit of the view's post-process user flags. This script makes the five plugin assets
 that needs (the scene tool, thermal_scene_prepare.py, puts them into a project's materials):
 
-  /RealisticSensors/Rendering/RT_ThermalBranchIndex   R32F, 64 x 4096: cell (column, row) = a line of the values
-  /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 136 x 4096: line 0 = the scene line, then value sets
-      (8 texels of scalars, then 2 x 64 of heat sources)
-      Layout: Source/RealisticSensors/Public/Thermal/ThermalBranchTable.h. The sensor writes both whole before its
-      captures; the size here must be that header's (the sensor refuses any other, and logs why).
-  /RealisticSensors/Rendering/RT_SunShadowHistory     R32F: the past sun shadow maps of shadow memory (RS ADR-0059), in
-      squares of 1024 texels, 4 x 3. Saved at one texel a square; it takes its full size (48 MB) while a sensor has shadow
-      memory on (Control/ThermalShadowHistory.h).
+  /RealisticSensors/Rendering/RT_ThermalBranchValues  RGBA32F, 200 x 4096: columns 0 to 135 the values, line 0 = the scene
+      line, then value sets (8 texels of scalars, then 2 x 64 of heat sources); columns 136 to 199 the index: cell
+      (column, row) = a line of the values
+      Layout: Source/RealisticSensors/Public/Thermal/ThermalBranchTable.h. The sensor writes both before its
+      captures; the size here must be that header's (the sensor refuses any other, and logs why). It is made wider, for
+      the past sun shadow maps, while a sensor has shadow memory on (RS ADR-0059, Control/ThermalShadowHistory.h).
+      NOTE: one sheet for all three: a shader takes 64 textures, and each one the thermal side binds counts in every
+      material a project prepares.
   /RealisticSensors/Rendering/RT_ThermalPictures      R8, 2048 x 2048 with mips: the pictures of an object's warm spots, 64
       tiles of 256 texels (Thermal/ThermalPictures.h). The sensor draws a picture into it when a spot first needs it.
   /RealisticSensors/Materials/MaterialFunctions/MF_ThermalSide
@@ -67,10 +67,8 @@ OUT_DIR = os.environ.get("RS_THERMAL_SCENE_OUT") or os.path.join(unreal.Paths.pr
 
 P_RENDER = "/RealisticSensors/Rendering"
 P_FUNCS = "/RealisticSensors/Materials/MaterialFunctions"
-P_INDEX = P_RENDER + "/RT_ThermalBranchIndex"
 P_VALUES = P_RENDER + "/RT_ThermalBranchValues"
 P_SHADOW = P_RENDER + "/RT_SunShadowDepth"
-P_HISTORY = P_RENDER + "/RT_SunShadowHistory"
 P_PICTURES = P_RENDER + "/RT_ThermalPictures"
 DEFAULT_TEXTURE = "/Engine/EngineResources/DefaultTexture"   # M_ThermalPass's ThermalDataTex default
 P_SIDE = P_FUNCS + "/MF_ThermalSide"
@@ -116,10 +114,8 @@ MATERIAL_PINS = ("MP_BASE_COLOR", "MP_METALLIC", "MP_SPECULAR", "MP_ROUGHNESS", 
                  "MP_SUBSURFACE_COLOR", "MP_AMBIENT_OCCLUSION", "MP_REFRACTION", "MP_PIXEL_DEPTH_OFFSET",
                  "MP_SHADING_MODEL", "MP_MATERIAL_ATTRIBUTES", "MP_CUSTOM_DATA0", "MP_CUSTOM_DATA1")
 
-# NOTE: Thermal/ThermalBranchTable.h's IndexColumns, LineTexels and TableRows. The sensor checks the sizes it loads.
-INDEX_SIZE = (64, 4096)
-VALUES_SIZE = (136, 4096)
-HISTORY_SIZE = (4, 3)   # URsThermalShadowHistory's TilesX, TilesY
+# NOTE: Thermal/ThermalBranchTable.h's TableColumns and TableRows. The sensor checks the sizes it loads.
+VALUES_SIZE = (200, 4096)
 PICTURES_SIZE = (2048, 2048)   # Thermal/ThermalPictures.h's SheetTexels
 
 INCLUDE = "/RealisticSensors/Private/ThermalSide.ush"
@@ -156,7 +152,7 @@ SIDE_CODE = ("[branch] if (Flag > 0.5)\n"
              "#endif\n"
              "    float RsAlong = ResolvedView.ViewToClip[3][3] < 1.0 ? GetScreenPosition(Parameters).w : 1.0;\n"
              "    float RsPixelCm = 2.0 * RsAlong / (abs(ResolvedView.ViewToClip[0][0]) * ResolvedView.ViewSizeAndInvSize.x);\n"
-             "    float3 RsPixel = RsThermalSide(IndexTex, ValuesTex, ShadowTex, ShadowTexSampler, HistoryTex, Column, Row,\n"
+             "    float3 RsPixel = RsThermalSide(ValuesTex, ShadowTex, ShadowTexSampler, Column, Row,\n"
              "                                   WorldPos, ShadowPos, ShadowNormal, Parameters.TwoSidedSign, TexR, OwnColour,\n"
              "                                   ColourMean, OwnRoughness, Parameters.CameraVector, PictureTex, RsPixelCm,\n"
              "                                   MeshUV, UVBeside, UVBelow);\n"
@@ -348,7 +344,7 @@ def dump_nodes(fn, label):
     return len(lines)
 
 
-def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, bit):
+def build_thermal_side(values_rt, pictures_rt, row_slot, bit):
     fn = fresh_function(P_SIDE, "Material mode: the thermal side of a scene material. Built by "
                                 "Content/Python/thermal_scene_build.py; do not edit by hand.")
     shadow = EAL.load_asset(P_SHADOW)
@@ -380,10 +376,8 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     wp_rgb.set_editor_property("a", False)
     wire(wp, wp_rgb, "")
     vn = fn_expr(fn, unreal.MaterialExpressionVertexNormalWS, -1200, 600)
-    t_index = texture_object(fn, index_rt, -1200, 700)
     t_values = texture_object(fn, values_rt, -1200, 800)
     t_shadow = texture_object(fn, shadow, -1200, 900)
-    t_history = texture_object(fn, history_rt, -1200, 1400)
     t_pictures = texture_object(fn, pictures_rt, -1200, 1600)
     # The heat-pattern texture, as M_ThermalPass samples it (ThermalDataTex at UV 0, colour sampler); its R is the
     # texture's term. The sample sits outside the branch, so the engine takes its UV derivatives as for any sample.
@@ -392,7 +386,7 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     # limit then fails to compile and draws the engine's default material. The shared one takes no slot in a material
     # that already samples through it, one in a material that does not (measured 2026-12-15 on a copy of the engine's
     # BasicShapeMaterial with one texture: 2 slots before the edit, 4 after it with the texture's own sampler, 3 with
-    # the shared one). The index and values tables and the picture sheet are read by Load and take none; the shadow table's own sampler is
+    # the shared one). The table and the picture sheet are read by Load and take none; the shadow table's own sampler is
     # the one slot the thermal side always adds.
     t_heat = fn_expr(fn, unreal.MaterialExpressionTextureObjectParameter, -1600, 1000)
     t_heat.set_editor_property("parameter_name", "ThermalDataTex")
@@ -414,12 +408,12 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     wire(uv0, below, "")
     # NOTE: no pixel normal: the sun and sky terms use the mesh's own normal (ShadowNormal), as material mode's pass
     # material sees it; the scene material's normal map would bend them (ThermalSide.ush).
-    pins = ("Flag", "IndexTex", "ValuesTex", "ShadowTex", "HistoryTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
+    pins = ("Flag", "ValuesTex", "ShadowTex", "Column", "Row", "WorldPos", "ShadowPos", "ShadowNormal",
             "TexR", "OwnColour", "ColourMean", "OwnRoughness", "PictureTex", "MeshUV", "UVBeside", "UVBelow")
     side = custom(fn, -400, 300, "RsThermalSide (thermal side)", SIDE_CODE,
                   unreal.CustomMaterialOutputType.CMOT_FLOAT3, pins, (INCLUDE,))
-    for src, pin in ((flag, "Flag"), (t_index, "IndexTex"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
-                     (t_history, "HistoryTex"), (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
+    for src, pin in ((flag, "Flag"), (t_values, "ValuesTex"), (t_shadow, "ShadowTex"),
+                     (column, "Column"), (row, "Row"), (wp_rgb, "WorldPos"), (wp, "ShadowPos"),
                      (vn, "ShadowNormal"), (colour, "OwnColour"), (mean, "ColourMean"),
                      (roughness, "OwnRoughness"), (t_pictures, "PictureTex"), (uv0, "MeshUV"), (beside, "UVBeside"),
                      (below, "UVBelow")):
@@ -432,8 +426,8 @@ def build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, b
     if not EAL.save_asset(P_SIDE, only_if_is_dirty=False):
         raise RuntimeError("could not save " + P_SIDE)
     nodes = dump_nodes(fn, "MF_ThermalSide")
-    if nodes != 22:
-        raise RuntimeError("MF_ThermalSide has %d nodes, built 22" % nodes)
+    if nodes != 20:
+        raise RuntimeError("MF_ThermalSide has %d nodes, built 20" % nodes)
     log("MF_ThermalSide: %d nodes, row slot %d, bit %d" % (nodes, row_slot, bit))
 
 
@@ -601,19 +595,17 @@ def route_landscape_functions():
 
 
 def build():
-    """Make or rebuild the seven assets, and route the landscape functions. Returns a dict for the result file; raises
+    """Make or rebuild the five assets, and route the landscape functions. Returns a dict for the result file; raises
     on any failure."""
     os.makedirs(OUT_DIR, exist_ok=True)
     row_slot, bit = settings()
-    index_rt = make_table(P_INDEX, unreal.TextureRenderTargetFormat.RTF_R32F, INDEX_SIZE)
     values_rt = make_table(P_VALUES, unreal.TextureRenderTargetFormat.RTF_RGBA32F, VALUES_SIZE)
-    history_rt = make_table(P_HISTORY, unreal.TextureRenderTargetFormat.RTF_R32F, HISTORY_SIZE)
     pictures_rt = make_table(P_PICTURES, unreal.TextureRenderTargetFormat.RTF_R8, PICTURES_SIZE, mips=True)
-    build_thermal_side(index_rt, values_rt, history_rt, pictures_rt, row_slot, bit)
+    build_thermal_side(values_rt, pictures_rt, row_slot, bit)
     build_sensor_switch()
     build_thermal_scene(values_rt, bit)
     routed = route_landscape_functions()
-    return {"row_slot": row_slot, "view_user_flag_bit": bit, "index": P_INDEX, "values": P_VALUES, "history": P_HISTORY, "pictures": P_PICTURES,
+    return {"row_slot": row_slot, "view_user_flag_bit": bit, "values": P_VALUES, "pictures": P_PICTURES,
             "functions": [P_SIDE, P_SWITCH, P_SCENE], "routed": routed}
 
 

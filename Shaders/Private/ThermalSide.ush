@@ -2,7 +2,8 @@
 //
 // M_ThermalPass's thermal pixel, with every per-surface value read from the plugin's table instead of a material
 // instance, and every scene-wide value from the table's scene line instead of MPC_ThermalScene (a material may hold
-// at most two parameter collections, and the scene's own materials may use both). The table's layout is stated in
+// at most two parameter collections, and the scene's own materials may use both). One texture holds the table, its index and
+// the past suns' shadow maps: each one more would count against the 64 a scene material may bind. The table's layout is stated in
 // Public/Thermal/ThermalBranchTable.h; the positions below are its positions.
 //
 // Called from MF_ThermalSide's one Custom node, inside a [branch] on the view's user flag, so a view without the flag
@@ -17,8 +18,9 @@
 // Where the value set carries a memory (texel 6's second channel, written only while FThermalConfig::bShadowMemory is on;
 // RS ADR-0059), SunPattern is the remembered one, RsThermalSunMemory.
 // Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
-// material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060).
-// Where the object's row names a heat line (the index picture's last column; an object in use, RS ADR-0061), T is raised
+// material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060). It
+// mirrors what stands around it too where the scene line names the list of that (FThermalConfig::bMirrorNeighbours).
+// Where the object's row names a heat line (the index's last column; an object in use, RS ADR-0061), T is raised
 // by the warmest of its spots at the pixel, RsThermalHeatFromUse; a spot's shape can be a picture, a tile of the picture
 // sheet (ThermalPictures.h). Then the object's prints pull T toward what touched it, the oldest first (RS ADR-0063).
 // The heat-pattern texture is the object's own (its private copy of the scene material carries it, read by
@@ -109,6 +111,14 @@ float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMea
     return DAlpha * (Detail.x + SunPatternPerAlphaC);
 }
 
+// One texel of the past suns' shadow maps, depth from the sun, cm: they lie behind the index, four texels side by side in the
+// four channels of one (ThermalShadowHistory.usf writes them).
+float RsThermalPastDepth(Texture2D ValuesTex, int2 At)
+{
+    const int PastColumn = 200;   // ThermalBranchTable.h, TableColumns
+    return ValuesTex.Load(int3(PastColumn + (At.x >> 2), At.y, 0))[At.x & 3];
+}
+
 // The sun pattern a surface remembers, °C per unit of absorptivity (RS ADR-0059): the pattern of now and of up to 11 kept
 // times, each with its own sun and shadow map, weighted by how much of the surface's answer to that time is still there.
 //   sum over k of Gain_k * saturate(N.Sun_k) * Shadow_k + TailGain * saturate(N.Sun_oldest) * TailLit - MeanSum
@@ -124,15 +134,14 @@ float RsThermalAbsorptionDetail(float4 Detail, float3 OwnColour, float ColourMea
 // Without that a shadow of minutes, late in the day, took the noon sun away.
 //   Sun, ShadowVis   the live sun and shadow, kept time 0
 //   SolarNow         this instant's whole gain, solar gain x the sun's visibility
-//   HistoryTex       the past maps' atlas, depth from the sun, cm
-float RsThermalSunMemory(Texture2D ValuesTex, Texture2D HistoryTex, int Line, float MeanSum, float TailGain, float3 N,
+float RsThermalSunMemory(Texture2D ValuesTex, int Line, float MeanSum, float TailGain, float3 N,
                          float3 Sun, float ShadowVis, float SolarNow, float3 WorldPos)
 {
-    // The test RealisticSensors.Thermal.ShadowMemory.ShaderNumbers holds these four to the C++ constants, as text.
+    // The test RealisticSensors.Thermal.ShadowMemory.ShaderNumbers holds these to the C++ constants, as text.
     const int GainTexel = 72;    // ThermalBranchTable.h, SunGainTexel
     const int PastTexel = 11;    // ThermalBranchTable.h, PastSunTexel
     const int Tile = 1024;       // ThermalShadowHistory.h, TileTexels
-    const int TilesX = 4;        // ThermalShadowHistory.h, TilesX
+    const int TilesX = 3;        // ThermalShadowHistory.h, TilesX
     float3 G = ValuesTex.Load(int3(GainTexel, Line, 0)).yzw;
     const float Left = max((SolarNow - G.x) * saturate(dot(N, Sun)) * (1.0 - ShadowVis), 0.0);
     float Sum = G.x * (saturate(dot(N, Sun)) * ShadowVis);
@@ -167,10 +176,10 @@ float RsThermalSunMemory(Texture2D ValuesTex, Texture2D HistoryTex, int Line, fl
             int2 Corner = int2(Slot % TilesX, Slot / TilesX) * Tile;
             int2 A = clamp((int2)floor(At - 0.5), 0, Tile - 1), B = min(A + 1, Tile - 1);
             float2 F = saturate(At - 0.5 - (float2)A);
-            float4 Stored = float4(HistoryTex.Load(int3(Corner + A, 0)).r,
-                                   HistoryTex.Load(int3(Corner + int2(B.x, A.y), 0)).r,
-                                   HistoryTex.Load(int3(Corner + int2(A.x, B.y), 0)).r,
-                                   HistoryTex.Load(int3(Corner + B, 0)).r);
+            float4 Stored = float4(RsThermalPastDepth(ValuesTex, Corner + A),
+                                   RsThermalPastDepth(ValuesTex, Corner + int2(B.x, A.y)),
+                                   RsThermalPastDepth(ValuesTex, Corner + int2(A.x, B.y)),
+                                   RsThermalPastDepth(ValuesTex, Corner + B));
             // The depth of the surface's own plane at each of the four texels, not at the pixel: a sunlit slope then never
             // shades itself, and no shadow has to be pushed toward its object for it (the live map's normal bias). Never
             // deeper than the pixel's own: past the foot of a wall the texel holds the pavement, not the wall's plane.
@@ -203,6 +212,125 @@ float RsThermalSceneTable(Texture2D ValuesTex, int First, float Pos, int Entries
     return lerp(A[Lo & 3], B[Hi & 3], saturate(Pos - (float)Lo));
 }
 
+// What a mirrored ray meets of the things around: at most 64 boxes, each with a turn of its own and a place for each side (the
+// same scale as every other surrounding). Layout and arithmetic: RS::Thermal::Mirror::PackBoxes and Neighbours
+// (ThermalMirror.cpp); change them together.
+// Test: RealisticSensors.Thermal.Mirror.ShaderNumbers holds these numbers to the C++ ones.
+static const int MirrorBoxTexels = 6;        // RS::Thermal::Mirror::BoxTexels
+static const int MirrorSpotTexels = 2;       // RS::Thermal::Mirror::SpotTexels
+static const int MirrorBoxesPerLine = 22;    // RS::Thermal::Mirror::BoxesPerLine
+static const int MirrorSpotsPerLine = 68;    // RS::Thermal::Mirror::SpotsPerLine
+static const int MirrorGroupTexel = 2;       // RS::Thermal::Mirror::GroupTexel
+static const int MirrorMaxGroups = 8;        // RS::Thermal::Mirror::MaxBoxes / GroupSize
+static const int MirrorGroupSize = 8;        // RS::Thermal::Mirror::GroupSize
+static const int MirrorMaxSpots = 8;         // RS::Thermal::Mirror::MaxSpots
+static const int MirrorFirstBoxLine = 1;     // RS::Thermal::Mirror::FirstBoxLine
+static const int MirrorFirstSpotLine = 4;    // RS::Thermal::Mirror::FirstSpotLine
+static const float MirrorSpreadPerCm = 1.04719758;   // RS::Thermal::Mirror::SpreadPerCm
+static const float MirrorSpotReachCm = 30.0;         // RS::Thermal::Mirror::SpotReach_cm
+static const float MirrorStandingCm = 1.0;           // RS::Thermal::Mirror::StandingMargin_cm
+
+// Where a ray enters and leaves a box, both in the box's own measure (-1 to 1 inside): (in, out, the side it enters by), in cm.
+float3 RsThermalMeets(float3 From, float3 Along)
+{
+    float3 D = Along + step(abs(Along), 0.000000001) * 0.000000002;   // a ray along a side: far away, never 0 / 0
+    float3 A = (-1.0 - From) / D, B = (1.0 - From) / D;
+    float3 Lo = min(A, B), Hi = max(A, B);
+    int Axis = (Lo.x >= Lo.y && Lo.x >= Lo.z) ? 0 : (Lo.y >= Lo.z ? 1 : 2);
+    return float3(max(Lo.x, max(Lo.y, Lo.z)), min(Hi.x, min(Hi.y, Hi.z)), 2.0 * (float)Axis + (Along[Axis] < 0.0 ? 1.0 : 0.0));
+}
+
+// How much of a ray that is Width wide a box takes: by how far inside the box's outline it passes, all of it from Width on. The
+// outline is made of edges of the box, each along one of its axes; an edge's distance to the ray lies in the plane of the other
+// two axes, so each axis gives two of them.
+//   From, Along, HalfSize   in cm along the box's axes
+float RsThermalInsideEdge(float3 From, float3 Along, float3 HalfSize, float Width)
+{
+    if (!(Width > 0.001)) { return 1.0; }
+    float3 S = From * (step(0.0, Along) * 2.0 - 1.0), D = abs(Along);
+    float3 Across = sqrt(D.yzx * D.yzx + D.zxy * D.zxy);
+    float3 One = ((HalfSize.yzx - S.yzx) * D.zxy + (HalfSize.zxy + S.zxy) * D.yzx) / max(Across, 0.0001);
+    float3 Two = ((HalfSize.yzx + S.yzx) * D.zxy + (HalfSize.zxy - S.zxy) * D.yzx) / max(Across, 0.0001);
+    float3 Least = min(One, Two) + step(Across, 0.0001) * 1000000.0;   // the ray runs along these edges: the others hold the outline
+    return saturate(min(Least.x, min(Least.y, Least.z)) / Width);
+}
+
+// The place seen past a box's side: the side's own, or a warm spot's on it, softened at the edge toward what lies behind.
+float RsThermalMirroredBox(Texture2D ValuesTex, int Head, int Box, float4 P, float3 M, float Spread, float Behind)
+{
+    const int Line = Head + MirrorFirstBoxLine + Box / MirrorBoxesPerLine, First = Box % MirrorBoxesPerLine * MirrorBoxTexels;
+    const float4 X = ValuesTex.Load(int3(First, Line, 0)), Y = ValuesTex.Load(int3(First + 1, Line, 0)), Z = ValuesTex.Load(int3(First + 2, Line, 0));
+    const float3 From = float3(dot(X, P), dot(Y, P), dot(Z, P)), Along = float3(dot(X.xyz, M), dot(Y.xyz, M), dot(Z.xyz, M));
+    const float3 HalfSize = 1.0 / float3(length(X.xyz), length(Y.xyz), length(Z.xyz));
+    const float3 Met = RsThermalMeets(From, Along);
+    const int Side = (int)Met.z;
+    const float Own = ValuesTex.Load(int3(First + 4 + Side / 4, Line, 0))[Side % 4];
+    const float Width = Spread * max(Met.x, 0.0);
+    float Place = Own;
+    const float4 Law = ValuesTex.Load(int3(First + 3, Line, 0));   // its object's row, its first spot, its number of spots
+    const int Num = min((int)Law.z, MirrorMaxSpots);
+    [loop] for (int i = 0; i < Num; ++i)
+    {
+        const int Spot = (int)Law.y + i, SpotLine = Head + MirrorFirstSpotLine + Spot / MirrorSpotsPerLine;
+        const int SpotTexel = Spot % MirrorSpotsPerLine * MirrorSpotTexels;
+        const float4 Middle = ValuesTex.Load(int3(SpotTexel, SpotLine, 0));
+        const float3 Room = ValuesTex.Load(int3(SpotTexel + 1, SpotLine, 0)).xyz, Off = From - Middle.xyz;
+        const float3 In = RsThermalMeets(Off / Room, Along / Room);
+        // Only on the side that is met, and a little way behind it: a bonnet lies lower than the roof its box ends at.
+        if (In.x >= In.y || In.y <= 0.0 || In.x > Met.x + MirrorSpotReachCm) { continue; }
+        Place = max(Place, lerp(Own, Middle.w, RsThermalInsideEdge(Off * HalfSize, Along * HalfSize, Room * HalfSize, Width)));
+    }
+    return lerp(Behind, Place, RsThermalInsideEdge(From * HalfSize, Along * HalfSize, HalfSize, Width));
+}
+
+//   Head       the list's first line
+//   M          the mirrored direction, a unit vector
+//   Row        the pixel's object row, 0 without
+//   Spread     how much a mirrored ray widens per cm on its way
+//   Beyond     the place of the sky or ground that way
+float RsThermalNeighbours(Texture2D ValuesTex, int Head, float3 WorldPos, float3 M, int Row, float Spread, float Beyond)
+{
+    const float4 Start = ValuesTex.Load(int3(0, Head, 0));   // the number of groups, the point all positions count from
+    const float4 P = float4(WorldPos - Start.yzw, 1.0);
+    const int NumGroups = min((int)Start.x, MirrorMaxGroups);
+    float2 Cm = 1000000000.0;   // the way to the nearest two
+    int NearBox = -1, NextBox = -1;
+    [loop] for (int g = 0; g < NumGroups; ++g)
+    {
+        const float4 Ball = ValuesTex.Load(int3(MirrorGroupTexel + 2 * g, Head, 0));
+        const float3 Off = Ball.xyz - P.xyz;
+        const float Way = dot(Off, M);
+        if (dot(Off, Off) - Way * Way > Ball.w * Ball.w || Way < -Ball.w || Way - Ball.w > Cm.y) { continue; }
+        const float2 Which = ValuesTex.Load(int3(MirrorGroupTexel + 2 * g + 1, Head, 0)).xy;   // its first box, its number of boxes
+        const int Num = min((int)Which.y, MirrorGroupSize);
+        [loop] for (int i = 0; i < Num; ++i)
+        {
+            const int Box = (int)Which.x + i;
+            const int Line = Head + MirrorFirstBoxLine + Box / MirrorBoxesPerLine, First = Box % MirrorBoxesPerLine * MirrorBoxTexels;
+            const float4 X = ValuesTex.Load(int3(First, Line, 0)), Y = ValuesTex.Load(int3(First + 1, Line, 0)), Z = ValuesTex.Load(int3(First + 2, Line, 0));
+            const float3 From = float3(dot(X, P), dot(Y, P), dot(Z, P));
+            const float3 Met = RsThermalMeets(From, float3(dot(X.xyz, M), dot(Y.xyz, M), dot(Z.xyz, M)));
+            if (Met.x >= Met.y || Met.y <= 0.0) { continue; }
+            const int BoxRow = (int)ValuesTex.Load(int3(First + 3, Line, 0)).x;
+            // The pixel's own object is never met. A box without a row holds many objects, the pixel's own among them for all one
+            // knows: a pixel that stands in it passes it by. A box of another row is met at once by a pixel that stands in it: the
+            // road under a car whose box dips into the road.
+            if (BoxRow > 0)
+            {
+                if (BoxRow == Row) { continue; }
+            }
+            else if (all(abs(From) <= 1.0 + MirrorStandingCm * float3(length(X.xyz), length(Y.xyz), length(Z.xyz)))) { continue; }
+            const float In = max(Met.x, 0.0);
+            if (In < Cm.x) { Cm = float2(In, Cm.x); NextBox = NearBox; NearBox = Box; }
+            else if (In < Cm.y) { Cm.y = In; NextBox = Box; }
+        }
+    }
+    float Place = Beyond;
+    [branch] if (NextBox >= 0) { Place = RsThermalMirroredBox(ValuesTex, Head, NextBox, P, M, Spread, Place); }
+    [branch] if (NearBox >= 0) { Place = RsThermalMirroredBox(ValuesTex, Head, NearBox, P, M, Spread, Place); }
+    return Place;
+}
+
 // How a smooth surface mirrors its surroundings (RS ADR-0060).
 //   Strength      the sensor's shine strength
 //   Roughness     the material's own, 0..1. NOTE: it is the VISIBLE roughness; how it maps to one at 10 um is a choice
@@ -210,12 +338,13 @@ float RsThermalSceneTable(Texture2D ValuesTex, int First, float Pos, int Entries
 //   Eps, FSky     the emissivity and the sky view of the pixel as without shine
 //   Openness      the surface's sky openness: below 1 it is sheltered, and that share of its mirrored sky is ground
 //   N, V          the mesh's normal and the unit vector toward the camera
+//   WorldPos, Row the pixel's place, and the row of its object: for what stands around it
 // Returns (the emissivity in force, the reflected radiance's place between the picture's coldest and warmest surroundings,
 // 1 = it mirrors). Every surrounding is a place on that same scale, so mixing places mixes radiances: mixing sky shares
 // instead was up to 4.5 C wrong.
 // Test: RealisticSensors.Thermal.Shine.ShaderNumbers holds the numbers here to the C++ copy its formula is tested with.
 float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, float Eps, float FSky, float Openness, float3 N,
-                      float3 V)
+                      float3 V, float3 WorldPos, int Row)
 {
     const int ShineTexel = 56;            // ThermalBranchTable.h
     const int ShineTiltTexel = 57;        // ThermalBranchTable.h
@@ -237,7 +366,8 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;
     float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
 
-    float Ground = ValuesTex.Load(int3(ShineTexel, 0, 0)).x;
+    float3 Around = ValuesTex.Load(int3(ShineTexel, 0, 0)).xyz;   // the ground; the neighbours' first line, 0 without; Least
+    float Ground = Around.x;
     float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
     float Diffuse = lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
 
@@ -247,6 +377,17 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);
     float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);
     float Mirror = lerp(Ground, Sky, Above * saturate(Openness));
+    [branch] if (Around.y > 0.5)
+    {
+        // The most that anything in the list could change this pixel, against what is worth a search: a matt wall seen from
+        // the front mirrors nothing one could read, and most pixels are such.
+        const int Head = (int)(Around.y + 0.5);
+        const float2 Ends = ValuesTex.Load(int3(1, Head, 0)).xy;   // the least and the greatest place in the list
+        [branch] if (Rho * Mirrored * max(Mirror - Ends.x, Ends.y - Mirror) > Around.z)
+        {
+            Mirror = RsThermalNeighbours(ValuesTex, Head, WorldPos, M, Row, MirrorSpreadPerCm * R * R, Mirror);
+        }
+    }
 
     return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);
 }
@@ -486,9 +627,14 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
     return T_C + (bGiven ? 0.0 : RiseC);
 }
 
-//   IndexTex      the index picture: cell (Column, Row).r = the line number, 0 = none
-//   ValuesTex     the values picture: line 0 = the scene line, lines 1.. = value sets
-//   HistoryTex    the past sun shadow maps' atlas, read only where the value set carries a memory
+// The line number a cell of the index names, 0 = none: the index lies behind the values, its number in the red channel.
+int RsThermalIndex(Texture2D ValuesTex, int2 Cell)
+{
+    const int IndexTexel = 136;   // ThermalBranchTable.h, FirstIndexTexel
+    return (int)floor(ValuesTex.Load(int3(IndexTexel + Cell.x, Cell.y, 0)).r + 0.5);
+}
+
+//   ValuesTex     the values (line 0 = the scene line, lines 1.. = value sets), the index and the past suns' shadow maps
 //   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none). A quarter on top
 //                 of the row marks an object that moved within the kept times: it takes the sun of this instant alone
 //   WorldPos      world position, as M_ThermalPass hands it to MF_ThermalCore (masked to xyz)
@@ -507,8 +653,8 @@ float RsThermalHeatFromUse(Texture2D ValuesTex, Texture2D PictureTex, int Line, 
 //   MeshUV        the mesh's UV 0; UVBeside, UVBelow: how far it moves to the next pixel to the right and down (the material's
 //                 own DDX and DDY nodes, outside every branch, and in Nanite's compute pass the engine's own derivatives)
 // Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
-float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
-                     Texture2D HistoryTex, float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
+float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
+                     float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
                      float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera,
                      Texture2D PictureTex, float PixelCm, float2 MeshUV, float2 UVBeside, float2 UVBelow)
 {
@@ -521,7 +667,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     // The shadow lookup and the heat sources keep the vertex normal as it is, as material mode reads them.
     const float3 N = normalize(ShadowNormal) * FacingSign;
     int2 Cell = int2(floor(Column + 0.5), floor(Row + 0.5));
-    int Line = (int)floor(IndexTex.Load(int3(Cell, 0)).r + 0.5);
+    int Line = RsThermalIndex(ValuesTex, Cell);
     if (Cell.x < 0 || Cell.x >= HeatColumn || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
 
     float4 S0 = ValuesTex.Load(int3(0, 0, 0));   // Sun_Direction_Toward.xyz, Sun_Visibility
@@ -546,7 +692,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     float MemoryPerAlphaC = 0.0;
     [branch] if (bMemory)
     {
-        MemoryPerAlphaC = RsThermalSunMemory(ValuesTex, HistoryTex, Line, V6.z, V6.w, N, S0.xyz, ShadowVis, V1.y * S0.w, ShadowPos);
+        MemoryPerAlphaC = RsThermalSunMemory(ValuesTex, Line, V6.z, V6.w, N, S0.xyz, ShadowVis, V1.y * S0.w, ShadowPos);
         SunPatternC = V0.y * MemoryPerAlphaC;
     }
     float MicroVarC = RsThermalMicroVariation(N, WorldPos, V2.x, V2.y, V2.z);
@@ -566,7 +712,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     // is what it reads in use too. A print is: what touches it pulls it from there.
     [branch] if (Cell.y > 0)
     {
-        int HeatLine = (int)floor(IndexTex.Load(int3(HeatColumn, Cell.y, 0)).r + 0.5);
+        int HeatLine = RsThermalIndex(ValuesTex, int2(HeatColumn, Cell.y));
         [branch] if (HeatLine > 0)
         {
             // A pixel covers more of a surface that leans away from the camera, as a texture's own mips take it; held at four
@@ -584,7 +730,7 @@ float3 RsThermalSide(Texture2D IndexTex, Texture2D ValuesTex, Texture2D ShadowTe
     // OwnRoughness below 0: how smooth the surface is was never said. It mirrors nothing.
     [branch] if (S1.z > 0.0 && OwnRoughness >= 0.0)
     {
-        float3 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera);
+        float3 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
         if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y); }
     }
     return lerp(Encoded, V5.x, S1.y);

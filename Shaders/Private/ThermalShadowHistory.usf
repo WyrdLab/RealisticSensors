@@ -1,0 +1,15 @@
+// ThermalShadowHistory.usf — lays a past sun's shadow map into the thermal table (Private/Control/ThermalShadowHistory.cpp).
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float> Map;
+int2 Corner;
+
+// Four texels of the map side by side into the four channels of one of the table, bit for bit: RsThermalPastDepth
+// (ThermalSide.ush) reads them back.
+float4 PackPS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    int2 At = int2(SvPosition.xy) - Corner;
+    At.x *= 4;
+    return float4(Map.Load(int3(At, 0)), Map.Load(int3(At + int2(1, 0), 0)), Map.Load(int3(At + int2(2, 0), 0)), Map.Load(int3(At + int2(3, 0), 0)));
+}

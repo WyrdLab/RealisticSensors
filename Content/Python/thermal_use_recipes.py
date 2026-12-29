@@ -43,7 +43,7 @@ rise, the standing one too; every rise at motorway speed but the tyre's; the ele
 brakes alone). That the rest of the bonnet rises half as far as the patch at its rear is by eye.
 
 The guessed places are the proportions of an ordinary car of today (4.5 m long, 1.8 m wide, 1.5 m high, wheels 0.65 m across), read \
-off a few side views, not a standard."""
+off a few side views and, for the grille, three front views, not a standard."""
 
 # A thin box for each part, and spots that reach well above and below it: how high a bonnet lies differs from car to car, and a
 # part a model names by a mesh is a sheet of metal.
@@ -62,8 +62,12 @@ RECIPES = [
             # tall, so that a high bonnet is as warm as a low one.
             dict(name="bonnet_rear", law="bonnet_rear", place=(-0.06 / 0.14, -0.10 / 0.42, -0.02 / 0.08),
                  size=(0.11 / 0.14, 0.29 / 0.42, 6.25), shape="CYLINDER", soft=0.9)]),
-        dict(name="grille", words=("grille", "grill", "radiator"), not_words=NOT_A_PART, at=(0.02, 0.5, 0.36), half=(0.0125, 0.30, 0.13),
-             spots=[dict(name="grille", law="grille", size=(4.0, 1.0, 1.0), shape="BOX", soft=0.5)]),
+        # Between the headlights, not on the bumper. Read off front views of two saloons and an off-roader: the grille's middle at
+        # 0.38, 0.42 and 0.48 of the height, half as high as 0.05 to 0.07 of it, half as wide as 0.17 to 0.19 of the width. The
+        # spot reaches beyond it and is half as warm at about the grille's edge: on a car whose grille lies elsewhere, or that has
+        # none, no straight line is drawn across the bumper.
+        dict(name="grille", words=("grille", "grill", "radiator"), not_words=NOT_A_PART, at=(0.02, 0.5, 0.43), half=(0.0125, 0.18, 0.06),
+             spots=[dict(name="grille", law="grille", size=(8.0, 1.7, 2.2), shape="BOX", soft=0.8)]),
         # On the left at the rear: where a pipe sits differs from car to car, and most models do not say.
         dict(name="exhaust", words=("exhaust", "tailpipe"), not_words=NOT_A_PART, at=(0.995, 0.22, 0.19), half=(0.015, 0.025, 0.025),
              spots=[dict(name="exhaust_tip", law="exhaust_tip", size=(3.0, 2.8, 2.8), shape="ELLIPSOID", soft=0.7)]),

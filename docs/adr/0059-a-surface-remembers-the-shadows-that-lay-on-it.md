@@ -39,7 +39,7 @@ that time is still there. Heavy ground remembers for hours, a thin sheet for min
    hours after the car had left (0.6 °C in one step), when the oldest map came to be one that held the car.
 4. **Kept maps** (`URsThermalShadowHistory`, one per world, shared by its sensors that have the switch on). While the
    simulated clock runs a new map is taken when the newest is 5 minutes old, and the older ones are thinned toward the ages
-   5, 12, 22, 35, 55, 80, 115, 165, 235, 330 and 460 minutes. They lie in one atlas, 1024 × 1024 texels each over the live
+   5, 12, 22, 35, 55, 80, 115, 165, 235, 330 and 460 minutes. They lie in the thermal table's own texture, 1024 × 1024 texels each over the live
    map's 210 m. **Where a past map says nothing, the live map's shadow stands for it, no deeper than the instant shadow**:
    outside its footprint, and where it could not be rendered though its sun was up. Taken as lit, a camera that jumped
    showed shadows at a third of their depth. Taken with each past sun's own strength, a shadow of minutes took the noon sun
@@ -113,7 +113,7 @@ that time is still there. Heavy ground remembers for hours, a thin sheet for min
 - A time constant of a few minutes (a thin sheet) is not resolved by maps 5 minutes apart.
 - The past maps' texel is 20 cm, the live one's 10 cm: a past shadow narrower than that is lost, and one's edge is
   a texel wide.
-- One 48 MB atlas in the process while a sensor has the switch on: a second world of the same process draws the shadows
+- One set of them, 48 MB, in the process while a sensor has the switch on: a second world of the same process draws the shadows
   of the instant, with a Warning. The footprint follows the first sensor that switched it on.
 - A map whose footprint the view has left by more than a quarter is rendered again from the present geometry: what was
   parked there and has gone is forgotten. That is one map a capture, 11 in all after a jump. **Until then, and for good for
