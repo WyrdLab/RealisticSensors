@@ -244,9 +244,9 @@ public:
     static TArray<FString> CompileErrorsWhenCompiled(UMaterialInterface* Material);
 
     /**
-     * How many textures the graph of a material or an instance binds, as last translated; a virtual one counts as two. The engine's own (scene textures,
-     * reflections, the shadows of a see-through surface) come on top in some passes, so it ranks materials; what is past
-     * the 64 a shader takes, the compiler says (CompileErrorsWhenCompiled).
+     * How many textures the graph of a material or an instance binds, as last translated; a virtual one counts as two. The
+     * engine's own (scene textures, reflections, the shadows of a see-through surface) come on top in some passes, so it
+     * ranks materials; what is past the 64 a shader takes, the compiler says (CompileErrorsWhenCompiled).
      * @param Material  The material or the instance.
      * @return The count; 0 when it has not been translated.
      */
