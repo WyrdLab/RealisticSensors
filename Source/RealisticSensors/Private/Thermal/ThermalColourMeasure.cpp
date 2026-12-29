@@ -1454,6 +1454,7 @@ namespace RS::Thermal::Colour
 }
 #endif
 
+#if WITH_EDITORONLY_DATA
 float RS::Thermal::Branch::MeanVisibleLuminance(TConstArrayView<FColor> Colours, const bool bLinear,
                                                 TConstArrayView<FColor> CutOut, const float ClipValue)
 {
@@ -1468,6 +1469,7 @@ float RS::Thermal::Branch::MeanVisibleLuminance(TConstArrayView<FColor> Colours,
     }
     return Visible > 0 ? static_cast<float>(Sum / Visible) : -1.0f;
 }
+#endif
 
 #if WITH_EDITOR
 ERsColourMeasure URsThermalBranchPinLibrary::MeanOwnColour(UMaterialInterface* Material, const TArray<UMeshComponent*>& Components,
