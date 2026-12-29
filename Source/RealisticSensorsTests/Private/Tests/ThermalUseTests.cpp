@@ -1251,7 +1251,7 @@ bool FRSThermalUseTableRoomTest::RunTest(const FString& Parameters)
     const TArray<bool> Read = B.LinesRead();
     TestTrue(TEXT("its value set's line is read"), Read[1] && Read[5]);
     TestFalse(TEXT("its heat line is no value set's"), Read[HeatLine(0)]);
-    TestTrue(TEXT("and no heat line is"), !Read.Contains(true) || Read.FindLast(true) < FirstHeatLine);
+    TestTrue(TEXT("and no heat line is, nor one of the neighbours'"), !Read.Contains(true) || Read.FindLast(true) < FirstMirrorLine);
     const FString Other(TEXT("0:5;"));
     const TArray<float> T = B.BuildTexels([&](int32 Row) { return Row == 1 ? &Key : Row == 2 ? &Other : nullptr; });
     TestEqual(TEXT("its row names the heat line"), T[1 * IndexColumns + HeatColumn], static_cast<float>(HeatLine(0)));
