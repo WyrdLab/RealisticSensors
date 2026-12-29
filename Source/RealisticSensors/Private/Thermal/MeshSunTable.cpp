@@ -364,10 +364,21 @@ namespace RS::Thermal::MeshSun
             ParallelFor(TEXT("RsMeshBoxes"), Work.Num(), 1, [&Work](const int32 i) { BuildBoxes(Work[i].Mesh, Work[i].Boxes); });
         }
 #endif
+        int32 NumWithout = 0;
+        FString First;
         for (FWork& One : Work)
         {
-            if (One.Boxes.Num() == 0) { One.Boxes = BoxesOfCollision(*One.Mesh); }
+            if (One.Boxes.Num() == 0)
+            {
+                if (NumWithout++ == 0) { First = One.Mesh->GetPathName(); }
+                One.Boxes = BoxesOfCollision(*One.Mesh);
+            }
             S.Boxes.Add(One.Mesh, FBoxesEntry{ MakeShared<const TArray<FRsMeshBox>>(MoveTemp(One.Boxes)), One.Key });
+        }
+        if (NumWithout > 0)   // each mesh is said once: from now on it is known
+        {
+            UE_LOG(LogRsMeshSun, Warning, TEXT("[MeshSunTable] %d mesh(es) have no baked boxes for the mirrors, the first %s: each stands in them as its collision shapes ")
+                TEXT("or its bounds. Bake again before cooking: rs.Thermal.BakeMeshSunTables."), NumWithout, *First);
         }
         for (auto It = S.Boxes.CreateIterator(); It; ++It) { if (!It.Key().IsValid()) { It.RemoveCurrent(); } }
     }

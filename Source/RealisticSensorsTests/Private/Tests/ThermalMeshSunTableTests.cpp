@@ -535,11 +535,20 @@ bool FRSThermalMeshSunTableResolveTest::RunTest(const FString& Parameters)
         MeshSun::BuildFromTriangles(Plane, FTransform::Identity, PlaneT);
         MeshSun::BuildFromTriangles(Cone, FTransform::Identity, ConeT);
         ConeT.GeometryKey ^= 0x5A5A5A5Aull;
+        MeshSun::BuildBoxes(Plane, PlaneT.Boxes);
+        PlaneT.Boxes.Last().Solid = FVector3f(0.123f);   // to know them by
         Packaged->Tables.Add(PlaneT);
         Packaged->Tables.Add(ConeT);
     }
     MeshSun::SetLibraryOverrideForTest(Packaged.Get());
     MeshSun::SetInMemoryBakeEnabledForTest(false);
+    {
+        // What a mirror shows of a mesh: the table's boxes; without them its collision shapes or bounds, and one Warning a mesh.
+        AddExpectedMessagePlain(TEXT("1 mesh(es) have no baked boxes for the mirrors, the first /Engine/BasicShapes/Cube.Cube"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+        const TSharedPtr<const TArray<FRsMeshBox>> Stored = MeshSun::ResolveBoxes(Plane);
+        TestTrue(TEXT("(c) the plane's boxes are the library's"), Stored && Stored->Last().Solid.X == 0.123f);
+        TestTrue(TEXT("(c) the cube, in no library, still has boxes"), MeshSun::ResolveBoxes(Cube) && MeshSun::ResolveBoxes(Cube)->Num() == 2);
+    }
     {
         const int32 Unmeasured0 = Subsys->GetPatternMeanUnmeasuredMeshCount();
         TestEqual(TEXT("(c) nothing unmeasured before"), Unmeasured0, 0);
