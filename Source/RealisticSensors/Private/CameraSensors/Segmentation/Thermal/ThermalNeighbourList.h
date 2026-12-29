@@ -153,11 +153,22 @@ namespace RS::Thermal::Mirror
             uint64 Check = 0;
         };
 
+        /** One kind of piece in a joined box: a front's plates, its doors, its windows. */
+        struct FMadeOf
+        {
+            int32 Kind = 0;        // as a place in Kinds
+            float Share = 0.0f;    // of the box's surface
+            bool bLarge = false;   // it has a piece of a size to be seen
+            /** Those of its pieces that show on each side of the box, once somebody asked. */
+            TOptional<TArray<FInset>> On[NumSides];
+        };
+
         struct FCell
         {
             TArray<FRef> Members;       // after a joining in the order of FGround's pieces
             TSharedPtr<const FGround> Ground;
             TArray<FLines> Lines;       // one a box
+            TArray<TArray<FMadeOf>> MadeOf;   // one a box
             TArray<int32> Order;        // its boxes, the one with the largest sides first
             TArray<double> Sides;       // of each box, the most its shadow can be, cm2
             struct FOpen { bool bFlat = false, bKnown = false, bOpen = false; };
@@ -170,7 +181,7 @@ namespace RS::Thermal::Mirror
         /** What the list may hold: a box of a cell, or a thing that stands alone, or one box of that thing's mesh. */
         struct FOffered
         {
-            const FCell* Cell = nullptr;   // null: Ref is the thing
+            FCell* Cell = nullptr;   // null: Ref is the thing
             int32 Box = INDEX_NONE;
             FRef Ref;
             int32 Part = INDEX_NONE;
@@ -216,8 +227,14 @@ namespace RS::Thermal::Mirror
         bool IsGround(const FCapture& In, const FBoxShape& Shape, FCell::FOpen& Known) const;
         void Choose(const FCapture& In);
         void OfferThing(const FCapture& In, FChooser& Chooser, TArray<FOffered>& Offered, FRef Ref);
-        bool FindShade(TConstArrayView<FListed> List, const FSun& Sun);
+        void FindShade(TConstArrayView<FListed> List, const FSun& Sun);
         void AddSpots(const FCapture& In, const FSurroundings& Around, const AActor& Actor, TConstArrayView<int32> Boxes, TArray<FListed>& List) const;
+        /** The doors and windows of the listed walls.
+         *  @param Was      The boxes as they were joined, before their seams were closed.
+         *  @param Reaches  What CloseSeams gave. */
+        void AddInsets(const FCapture& In, const FSurroundings& Around, TConstArrayView<FBoxShape> Was, TConstArrayView<TPair<int32, int32>> Reaches, TArray<FListed>& List);
+        /** What a side sends whose pixels are drawn with these lines. */
+        static float RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, float Lit);
         const FLines& LinesOf(const FOffered& One) const;
 
         FThermalRadianceModel Radiance;
@@ -248,7 +265,7 @@ namespace RS::Thermal::Mirror
         TArray<TPair<FBox, FCell*>> Rooms;
         TArray<FBoxShape> FloorsAlone;
 
-        /** How much of the sun reaches each side of the listed boxes, and what it was found from. */
+        /** How much of the sun reaches each side of the listed boxes, empty without one, and what it was found from. */
         TArray<float> SunOnSide;
         TArray<TPair<FBoxShape, FVector3f>> ShadeBoxes;
         FVector ShadeSun = FVector::ZeroVector;

@@ -38,7 +38,7 @@ namespace RS::Thermal::Mirror
         constexpr float PastLimit_C = 1.0f;
         /** So many pieces are joined again in one capture because temperatures drifted, and at least one cell: at dawn every cell's
          *  do. A number of pieces, not a time: a time would differ from run to run. */
-        constexpr int32 DriftPieces = 600;
+        constexpr int32 DriftPieces = 300;
         /** From where a thing fills this much of the view, steradians, it is seen as the boxes of its mesh, not as one. */
         constexpr double InParts_sr = 0.02;
         /** What a piece reflects matters little for what may be joined, and every sensor should find the same: the air, rounded to this, °C. */
@@ -130,6 +130,11 @@ namespace RS::Thermal::Mirror
 
         uint64 HashOf(const void* const Data, const int64 Bytes) { return CityHash64(static_cast<const char*>(Data), static_cast<uint32>(Bytes)); }
         uint64 HashWith(const uint64 A, const uint64 B) { return CityHash128to64(Uint128_64(A, B)); }
+        uint64 HashOf(const FBoxShape& Shape)
+        {
+            const double All[] = { Shape.Centre.X, Shape.Centre.Y, Shape.Centre.Z, Shape.Turn.X, Shape.Turn.Y, Shape.Turn.Z, Shape.Turn.W, Shape.Half.X, Shape.Half.Y, Shape.Half.Z };
+            return HashOf(All, sizeof(All));
+        }
 
         /** The grounds joined so far that a sensor still holds, by a hash of their pieces: the sensors of a world find each other's. */
         template <typename TGround> TMap<uint64, TWeakPtr<const TGround>>& Grounds()
@@ -675,7 +680,9 @@ namespace RS::Thermal::Mirror
             TArray<FPiece> Pieces;
             uint64 Hash = 0, Check = 0;
             TSharedPtr<FGround> New;
-            FBox Lay = FBox(ForceInit);   // where its ground lay before and lies now
+            TSharedPtr<const FGround> Was;   // its ground and what was known of it before
+            TArray<FCell::FOpen> WasOpen;
+            FBox Changed = FBox(ForceInit);   // round the boxes that are gone and the new ones
         };
         TArray<FWork> Work;
         for (TPair<FIntPoint, TUniquePtr<FCell>>& Pair : Cells)
@@ -745,7 +752,8 @@ namespace RS::Thermal::Mirror
         for (int32 w = 0; w < Work.Num(); ++w)
         {
             FWork& One = Work[w];
-            if (One.Cell->Ground) { One.Lay = One.Cell->Ground->Bounds; }
+            One.Was = MoveTemp(One.Cell->Ground);
+            One.WasOpen = MoveTemp(One.Cell->Open);
             One.Cell->Ground.Reset();
             if (One.Cell->Members.Num() == 0) { continue; }
             const TWeakPtr<const FGround>* const Found = Known.Find(One.Hash);
@@ -769,15 +777,30 @@ namespace RS::Thermal::Mirror
         }
         for (auto It = Known.CreateIterator(); It; ++It) { if (!It.Value().IsValid()) { It.RemoveCurrent(); } }
 
-        ParallelFor(TEXT("RsMirrorLines"), Work.Num(), 1, [this, &Work](const int32 w) { if (Work[w].Cell->Ground) { AddUpLines(*Work[w].Cell); } });
+        ParallelFor(TEXT("RsMirrorLines"), Work.Num(), 1, [this, &Work](const int32 w)
+        {
+            // Most boxes of a piece of ground are the same after one of its pieces moved: they stay what they were found to be, ground or
+            // not, and only the others may lie under something that asks again.
+            FWork& One = Work[w];
+            if (One.Cell->Ground) { AddUpLines(*One.Cell); }
+            TMap<uint64, int32> Before;
+            if (One.Was) { for (int32 b = 0; b < One.Was->Boxes.Num(); ++b) { Before.Add(HashOf(One.Was->Boxes[b].Shape), b); } }
+            for (int32 b = 0; One.Cell->Ground && b < One.Cell->Ground->Boxes.Num(); ++b)
+            {
+                const FBoxShape& Shape = One.Cell->Ground->Boxes[b].Shape;
+                int32 Same = INDEX_NONE;
+                if (Before.RemoveAndCopyValue(HashOf(Shape), Same)) { One.Cell->Open[b] = One.WasOpen[Same]; }
+                else { One.Changed += BoundsOf(Shape); }
+            }
+            for (const TPair<uint64, int32>& Gone : Before) { One.Changed += BoundsOf(One.Was->Boxes[Gone.Value].Shape); }
+        });
         for (FWork& One : Work)
         {
-            if (One.Cell->Ground) { One.Lay += One.Cell->Ground->Bounds; }
             if (!One.Cell->Ground) { Cells.Remove(One.Key); continue; }
             One.Cell->bJoin = One.Cell->bDrifted = false;
         }
         TArray<FBox> Changed;
-        for (const FWork& One : Work) { if (One.Lay.IsValid) { Changed.Add(One.Lay); } }
+        for (const FWork& One : Work) { if (One.Changed.IsValid) { Changed.Add(One.Changed); } }
         AskAgainOver(Changed);
     }
 
@@ -823,6 +846,8 @@ namespace RS::Thermal::Mirror
     {
         const TArray<FJoined>& Boxes = Cell.Ground->Boxes;
         Cell.Lines.SetNum(Boxes.Num());
+        Cell.MadeOf.Reset();
+        Cell.MadeOf.SetNum(Boxes.Num());
         Cell.Sides.SetNum(Boxes.Num());
         Cell.Order.SetNum(Boxes.Num());
         Cell.Open.Init(FCell::FOpen(), Boxes.Num());
@@ -835,12 +860,25 @@ namespace RS::Thermal::Mirror
             // A thousand stones are one component's. Added up in the pieces' order, which is the same whatever order the world lists its
             // objects in, and so to the last bit.
             TMap<int32, double> OfComponent;
+            struct FOfKind { double Area = 0.0; bool bLarge = false; };
+            TMap<int32, FOfKind> OfKind;
             for (const int32 i : Boxes[b].Pieces)
             {
                 const FRef& Ref = Cell.Members[i];
-                const double Area = Surface(Components[Ref.Component].Things[Ref.Thing].Shape.Half);
+                const FVector& Half = Components[Ref.Component].Things[Ref.Thing].Shape.Half;
+                const double Area = Surface(Half);
                 All += Area;
                 OfComponent.FindOrAdd(Ref.Component) += Area;
+                FOfKind& Kind = OfKind.FindOrAdd(Components[Ref.Component].Looks);
+                Kind.Area += Area;
+                Kind.bLarge |= 2.0 * Half.GetMax() >= InsetSize_cm;
+            }
+            for (const TPair<int32, FOfKind>& Kind : OfKind)
+            {
+                FMadeOf& One = Cell.MadeOf[b].AddDefaulted_GetRef();
+                One.Kind = Kind.Key;
+                One.Share = static_cast<float>(Kind.Value.Area / All);
+                One.bLarge = Kind.Value.bLarge;
             }
             for (const TPair<int32, double>& Pair : OfComponent)
             {
@@ -978,10 +1016,10 @@ namespace RS::Thermal::Mirror
         return One.Part == INDEX_NONE ? Component.Lines : Component.PartLines[One.Part - 1];
     }
 
-    bool FNeighbourList::FindShade(TConstArrayView<FListed> List, const FSun& Sun)
+    void FNeighbourList::FindShade(TConstArrayView<FListed> List, const FSun& Sun)
     {
         const bool bUp = Sun.Visibility > 0.0f && Sun.Toward.Z > 0.0;
-        if (!bUp) { SunOnSide.Reset(); return false; }
+        if (!bUp) { SunOnSide.Reset(); return; }
         bool bSame = SunOnSide.Num() == NumSides * List.Num() && FVector::DotProduct(ShadeSun, Sun.Toward) >= FMath::Cos(FMath::DegreesToRadians(SameSun_deg));
         for (int32 i = 0; bSame && i < List.Num(); ++i)
         {
@@ -989,7 +1027,7 @@ namespace RS::Thermal::Mirror
             const FBoxShape& Is = List[i].Shape;
             bSame = Was.Centre == Is.Centre && Was.Half == Is.Half && Was.Turn == Is.Turn && ShadeBoxes[i].Value == List[i].Solid;
         }
-        if (bSame) { return true; }
+        if (bSame) { return; }
         SunOnSide.Init(0.0f, NumSides * List.Num());   // a side turned away from it gets none
         ShadeBoxes.Reset();
         ShadeSun = Sun.Toward;
@@ -1003,7 +1041,6 @@ namespace RS::Thermal::Mirror
                 if (FVector::DotProduct(Out, Sun.Toward) > 0.0) { SunOnSide[NumSides * i + k] = SunPast(List, i, Shape.Centre + Out * Shape.Half[k / 2], Sun.Toward); }
             }
         }
-        return true;
     }
 
     void FNeighbourList::AddSpots(const FCapture& In, const FSurroundings& Around, const AActor& Actor, TConstArrayView<int32> Boxes, TArray<FListed>& List) const
@@ -1038,14 +1075,7 @@ namespace RS::Thermal::Mirror
             constexpr double Round = 0.8862;
             if (Spot.Shape == EThermalUseShape::Ellipsoid) { Half *= Round; }
             else if (Spot.Shape == EThermalUseShape::Cylinder) { Half.X *= Round; Half.Y *= Round; }
-            FVector Reach = FVector::ZeroVector;
-            for (int32 k = 0; k < 3; ++k)
-            {
-                FVector Axis = FVector::ZeroVector;
-                Axis[k] = Half[k];
-                Reach += Shape.Turn.UnrotateVector(Spot.World.GetRotation().RotateVector(Axis)).GetAbs();
-            }
-            One.Half = Reach.ComponentMax(FVector(1.0)) / Shape.Half;
+            One.Half = HalfIn(Shape.Turn, Spot.World.GetRotation(), Half).ComponentMax(FVector(1.0)) / Shape.Half;
             // On the side it lies nearest to.
             const FVector At = One.Middle.GetAbs();
             const int32 Axis = At.X >= At.Y && At.X >= At.Z ? 0 : At.Y >= At.Z ? 1 : 2;
@@ -1058,7 +1088,148 @@ namespace RS::Thermal::Mirror
         for (const auto& One : Found)
         {
             auto& On = List[One.Value.Key].Spots;
-            if (On.Num() < MaxSpots) { On.Add(One.Value.Value); }
+            if (On.Num() < MaxWarmSpots) { On.Add(One.Value.Value); }
+        }
+    }
+
+    float FNeighbourList::RadianceOf(const FCapture& In, const FSurroundings& Around, const FLines& Lines, const FVector& Normal, const float Lit)
+    {
+        float Sum = 0.0f, All = 0.0f;
+        for (const TPair<int32, float>& Part : Lines)
+        {
+            const Branch::FLine* const Line = LineAt(In.Values, Part.Key);
+            if (!Line) { continue; }
+            Sum += Part.Value * SideRadiance(*Line, SideTemperature_C(*Line, Normal, In.Sun, Lit), Normal, Around);
+            All += Part.Value;
+        }
+        return All > 0.0f ? Sum / All : Around.Shine.ReflectedCold;
+    }
+
+    void FNeighbourList::AddInsets(const FCapture& In, const FSurroundings& Around, TConstArrayView<FBoxShape> Was, TConstArrayView<TPair<int32, int32>> Reaches, TArray<FListed>& List)
+    {
+        // Every kind of piece that looks unlike the rest of its wall, on each side it shows on.
+        struct FOnSide
+        {
+            int32 Box = 0, Side = 0;
+            float Share = 0.0f, Radiance = 0.0f, In = 0.0f;   // of the box's surface; what it sends; 0 to 1 as it comes in
+            double All = 0.0, Shown = 0.0;                    // the areas of its pieces, and of those that found a place
+        };
+        struct FFound
+        {
+            double Counts = 0.0;
+            int32 OnSide = 0;
+            const FInset* Inset = nullptr;
+        };
+        struct FLook { float Sends = 0.0f, T_C = 0.0f, Share = 0.0f; };
+        TArray<FOnSide> OnSides;
+        TArray<FFound> Found;
+        TArray<FLook> Looks, Sorted;
+        for (int32 i = 0; i < List.Num(); ++i)
+        {
+            if (!Taken[i].Cell || Taken[i].Cell->MadeOf[Taken[i].Box].Num() < 2) { continue; }
+            FCell& Cell = *Taken[i].Cell;
+            TArray<FMadeOf>& MadeOf = Cell.MadeOf[Taken[i].Box];
+            for (int32 k = 0; k < NumSides; ++k)
+            {
+                // A road the camera sees mirrors only sides that face the camera.
+                const FVector Normal = SideNormal(Was[i], k);
+                if (FVector::DotProduct(In.Camera - Was[i].Centre, Normal) <= Was[i].Half[k / 2]) { continue; }
+                const float Lit = SunOnSide.IsValidIndex(NumSides * i + k) ? SunOnSide[NumSides * i + k] : 0.0f;
+                // How warm the wall itself is: half of its surface is no warmer. Not the kind most of it is made of: where each plate has
+                // a value set of its own, the largest is a door.
+                Looks.Reset();
+                for (const FMadeOf& One : MadeOf)
+                {
+                    const float Sends = RadianceOf(In, Around, Kinds[One.Kind].Lines, Normal, Lit);
+                    Looks.Add(FLook{ Sends, Radiance.ApparentTempC(Sends), One.Share });
+                }
+                Sorted = Looks;
+                Sorted.Sort([](const FLook& A, const FLook& B) { return A.T_C < B.T_C; });
+                float Wall_C = Sorted.Last().T_C, Half = 0.0f;
+                for (const FLook& One : Sorted) { Half += One.Share; if (Half >= 0.5f) { Wall_C = One.T_C; break; } }
+                for (int32 m = 0; m < MadeOf.Num(); ++m)
+                {
+                    FMadeOf& Odd = MadeOf[m];
+                    if (!Odd.bLarge) { continue; }
+                    const float Sends = Looks[m].Sends, Apart = FMath::Abs(Looks[m].T_C - Wall_C);
+                    const float ComesIn = FMath::Clamp((Apart - InsetSpread_C) / InsetFade_C + 1.0f, 0.0f, 1.0f);
+                    if (ComesIn <= 0.0f) { continue; }
+                    TOptional<TArray<FInset>>& Insets = Odd.On[k];
+                    if (!Insets)
+                    {
+                        const TArray<int32>& Pieces = Cell.Ground->Boxes[Taken[i].Box].Pieces;
+                        TArray<FBoxShape> Shapes;
+                        Shapes.Reserve(Pieces.Num());
+                        for (const int32 p : Pieces) { Shapes.Add(Components[Cell.Members[p].Component].Things[Cell.Members[p].Thing].Shape); }
+                        Insets = InsetsOn(Was[i], k, Shapes, [&](const int32 p) { return Components[Cell.Members[Pieces[p]].Component].Looks == Odd.Kind; });
+                    }
+                    const int32 On = OnSides.Add(FOnSide{ i, k, Odd.Share, Sends, ComesIn });
+                    for (const FInset& Inset : *Insets)
+                    {
+                        OnSides[On].All += Inset.Area;
+                        Found.Add(FFound{ Apart * Inset.Area, On, &Inset });
+                    }
+                }
+            }
+        }
+        if (Found.Num() == 0) { return; }
+
+        // Of too many those that show most: unlike and large.
+        Found.StableSort([](const FFound& A, const FFound& B) { return A.Counts > B.Counts; });
+        int32 Room = MaxListSpots;
+        TArray<int32, TInlineAllocator<MaxBoxes>> Num;
+        for (const FListed& Listed : List) { Room -= Listed.Spots.Num(); Num.Add(Listed.Spots.Num()); }
+        int32 Kept = 0;
+        for (const FFound& One : Found)
+        {
+            FOnSide& On = OnSides[One.OnSide];
+            if (Kept >= Room || Num[On.Box] >= MaxSpots) { continue; }
+            ++Num[On.Box];
+            On.Shown += One.Inset->Area;
+            Found[Kept++] = One;
+        }
+        Found.SetNum(Kept);
+
+        // What is shown for itself is taken out of what its side sends.
+        for (int32 a = 0; a < OnSides.Num();)
+        {
+            const int32 Box = OnSides[a].Box, Side = OnSides[a].Side;
+            float Out = 0.0f, Gone = 0.0f;
+            for (; a < OnSides.Num() && OnSides[a].Box == Box && OnSides[a].Side == Side; ++a)
+            {
+                const FOnSide& On = OnSides[a];
+                const float Share = On.All > 0.0 ? On.Share * On.In * static_cast<float>(On.Shown / On.All) : 0.0f;
+                Out += Share * On.Radiance;
+                Gone += Share;
+            }
+            float& Sends = List[Box].Radiance[Side];
+            Sends = (Sends - Out) / (1.0f - Gone);
+        }
+        for (const FFound& One : Found)
+        {
+            const FOnSide& On = OnSides[One.OnSide];
+            FListed& Listed = List[On.Box];
+            FListedSpot& Spot = Listed.Spots.AddDefaulted_GetRef();
+            Spot.Middle = (One.Inset->Middle + Listed.Shape.Turn.UnrotateVector(Was[On.Box].Centre - Listed.Shape.Centre)) / Listed.Shape.Half;
+            Spot.Half = One.Inset->Half / Listed.Shape.Half;
+            Spot.Radiance = FMath::Lerp(Listed.Radiance[On.Side], On.Radiance, On.In);
+        }
+
+        // Where a wall was lengthened into the next one, it shows that one's windows there.
+        Room -= Kept;
+        for (const TPair<int32, int32>& Reach : Reaches)
+        {
+            FListed& To = List[Reach.Key];
+            const FListed& Next = List[Reach.Value];
+            for (int32 s = 0; s < Num[Reach.Value] && Room > 0 && To.Spots.Num() < MaxSpots; ++s)
+            {
+                const FListedSpot& Spot = Next.Spots[s];
+                const FVector Middle = To.Shape.Turn.UnrotateVector(Next.Shape.Centre + Next.Shape.Turn.RotateVector(Spot.Middle * Next.Shape.Half) - To.Shape.Centre);
+                const FVector Half = HalfIn(To.Shape.Turn, Next.Shape.Turn, Spot.Half * Next.Shape.Half);
+                if ((Middle.GetAbs() - Half - To.Shape.Half).GetMax() >= 0.0) { continue; }
+                To.Spots.Add(FListedSpot{ Middle / To.Shape.Half, Half / To.Shape.Half, Spot.Radiance });
+                --Room;
+            }
         }
     }
 
@@ -1073,9 +1244,9 @@ namespace RS::Thermal::Mirror
 
     TArray<Branch::FLine> FNeighbourList::Build(const FCapture& In, Branch::FShineValues& Shine)
     {
-        auto RadianceOf = [this](const float T_C) { return Radiance.EnvEndpoint(T_C); };
+        auto BlackAt = [this](const float T_C) { return Radiance.EnvEndpoint(T_C); };
         const Branch::FShineValues Own = Shine;   // as the surroundings were before the list: what the sides reflect themselves
-        const FSurroundings Around{ Own, RadianceOf };
+        const FSurroundings Around{ Own, BlackAt };
 
         const double Start = FPlatformTime::Seconds();
         LookAround(In);
@@ -1119,27 +1290,14 @@ namespace RS::Thermal::Mirror
                 Listed.Shape = ShapeOf(FVector(Box.Centre), FVector(Box.Half), World);
             }
         }
-        const bool bSun = FindShade(List, In.Sun);
-        float Cold = Own.ReflectedCold, Hottest = Own.ReflectedWarm;
+        FindShade(List, In.Sun);
         TArray<TPair<const AActor*, TArray<int32>>> InUse;   // each actor in use and its boxes
         for (int32 i = 0; i < List.Num(); ++i)
         {
             const FLines& Lines = LinesOf(Taken[i]);
             for (int32 k = 0; k < NumSides; ++k)
             {
-                const FVector Normal = SideNormal(List[i].Shape, k);
-                const float Lit = bSun ? SunOnSide[NumSides * i + k] : 0.0f;
-                float Sum = 0.0f, All = 0.0f;
-                for (const TPair<int32, float>& Part : Lines)
-                {
-                    const Branch::FLine* const Line = LineAt(In.Values, Part.Key);
-                    if (!Line) { continue; }
-                    Sum += Part.Value * SideRadiance(*Line, SideTemperature_C(*Line, Normal, In.Sun, Lit), Normal, Around);
-                    All += Part.Value;
-                }
-                List[i].Radiance[k] = All > 0.0f ? Sum / All : Own.ReflectedCold;
-                Cold = FMath::Min(Cold, List[i].Radiance[k]);
-                Hottest = FMath::Max(Hottest, List[i].Radiance[k]);
+                List[i].Radiance[k] = RadianceOf(In, Around, Lines, SideNormal(List[i].Shape, k), SunOnSide.Num() > 0 ? SunOnSide[NumSides * i + k] : 0.0f);
             }
             const AActor* const Owner = Taken[i].Cell ? nullptr : Components[Taken[i].Ref.Component].Owner;
             if (!Owner || !In.Spots.Contains(Owner)) { continue; }
@@ -1149,11 +1307,16 @@ namespace RS::Thermal::Mirror
         }
         TArray<FLooks, TInlineAllocator<MaxBoxes>> Looks;
         for (const FOffered& One : Taken) { Looks.Add(LooksOf(LinesOf(One))); }
-        CloseSeams(List, [&Looks](const int32 A, const int32 B) { return Apart_C(Looks[A], Looks[B]) <= JoinSpread_C; });
-        for (const TPair<const AActor*, TArray<int32>>& Pair : InUse)
+        TArray<FBoxShape, TInlineAllocator<MaxBoxes>> Was;
+        for (const FListed& Listed : List) { Was.Add(Listed.Shape); }
+        const TArray<TPair<int32, int32>> Reaches = CloseSeams(List, [&Looks](const int32 A, const int32 B) { return Apart_C(Looks[A], Looks[B]) <= JoinSpread_C; });
+        for (const TPair<const AActor*, TArray<int32>>& Pair : InUse) { AddSpots(In, Around, *Pair.Key, Pair.Value, List); }
+        AddInsets(In, Around, Was, Reaches, List);
+        float Cold = Own.ReflectedCold, Hottest = Own.ReflectedWarm;
+        for (const FListed& Listed : List)
         {
-            AddSpots(In, Around, *Pair.Key, Pair.Value, List);
-            for (const int32 i : Pair.Value) { for (const FListedSpot& Spot : List[i].Spots) { Hottest = FMath::Max(Hottest, Spot.Radiance); } }
+            for (const float Side : Listed.Radiance) { Cold = FMath::Min(Cold, Side); Hottest = FMath::Max(Hottest, Side); }
+            for (const FListedSpot& Spot : Listed.Spots) { Cold = FMath::Min(Cold, Spot.Radiance); Hottest = FMath::Max(Hottest, Spot.Radiance); }
         }
         SortBySize(List);
 

@@ -223,11 +223,12 @@ static const int MirrorSpotsPerLine = 68;    // RS::Thermal::Mirror::SpotsPerLin
 static const int MirrorGroupTexel = 2;       // RS::Thermal::Mirror::GroupTexel
 static const int MirrorMaxGroups = 8;        // RS::Thermal::Mirror::MaxBoxes / GroupSize
 static const int MirrorGroupSize = 8;        // RS::Thermal::Mirror::GroupSize
-static const int MirrorMaxSpots = 8;         // RS::Thermal::Mirror::MaxSpots
-static const int MirrorSpotBase = 16;        // RS::Thermal::Mirror::SpotBase
+static const int MirrorMaxSpots = 32;        // RS::Thermal::Mirror::MaxSpots
+static const int MirrorSpotBase = 64;        // RS::Thermal::Mirror::SpotBase
 static const int MirrorFirstBoxLine = 1;     // RS::Thermal::Mirror::FirstBoxLine
 static const int MirrorFirstSpotLine = 4;    // RS::Thermal::Mirror::FirstSpotLine
-static const float MirrorSpreadPerCm = 1.04719758;   // RS::Thermal::Mirror::SpreadPerCm
+static const float MirrorLobeReach = 3.0;            // RS::Thermal::Mirror::LobeReach
+static const float MirrorWholeShare = 0.99;          // RS::Thermal::Mirror::WholeShare
 static const float MirrorSpotReachCm = 30.0;         // RS::Thermal::Mirror::SpotReach_cm
 static const float MirrorStandingCm = 1.0;           // RS::Thermal::Mirror::StandingMargin_cm
 static const float MirrorRankStepCm = 0.001;         // RS::Thermal::Mirror::RankStep_cm
@@ -242,98 +243,173 @@ float3 RsThermalMeets(float3 From, float3 Along)
     return float3(max(Lo.x, max(Lo.y, Lo.z)), min(Hi.x, min(Hi.y, Hi.z)), 2.0 * (float)Axis + (Along[Axis] < 0.0 ? 1.0 : 0.0));
 }
 
-// How much of a ray that is Width wide a box takes: by how far inside the box's outline it passes, all of it from Width on. The
-// outline is made of edges of the box, each along one of its axes; an edge's distance to the ray lies in the plane of the other
-// two axes, so each axis gives two of them.
-//   From, Along, HalfSize   in cm along the box's axes
-float RsThermalInsideEdge(float3 From, float3 Along, float3 HalfSize, float Width)
+// A box as the ray and its lobe see it, in cm along the box's axes.
+struct FRsMirrorBox
 {
-    if (!(Width > 0.001)) { return 1.0; }
-    float3 S = From * (step(0.0, Along) * 2.0 - 1.0), D = abs(Along);
-    float3 Across = sqrt(D.yzx * D.yzx + D.zxy * D.zxy);
-    float3 One = ((HalfSize.yzx - S.yzx) * D.zxy + (HalfSize.zxy + S.zxy) * D.yzx) / max(Across, 0.0001);
-    float3 Two = ((HalfSize.yzx + S.yzx) * D.zxy + (HalfSize.zxy - S.zxy) * D.yzx) / max(Across, 0.0001);
-    float3 Least = min(One, Two) + step(Across, 0.0001) * 1000000.0;   // the ray runs along these edges: the others hold the outline
-    return saturate(min(Least.x, min(Least.y, Least.z)) / Width);
+    float3 From, Along, HalfSize;   // the pixel from the box's middle; the mirrored direction
+    float3 Up, Side;                // the lobe's own directions across the ray
+};
+
+FRsMirrorBox RsThermalMirrorBox(Texture2D ValuesTex, int Line, int First, float4 P, float3 M, float3 Up, float3 Side)
+{
+    const float4 X = ValuesTex.Load(int3(First, Line, 0)), Y = ValuesTex.Load(int3(First + 1, Line, 0)), Z = ValuesTex.Load(int3(First + 2, Line, 0));
+    FRsMirrorBox Out;
+    Out.HalfSize = 1.0 / float3(length(X.xyz), length(Y.xyz), length(Z.xyz));
+    Out.From = float3(dot(X, P), dot(Y, P), dot(Z, P)) * Out.HalfSize;
+    Out.Along = float3(dot(X.xyz, M), dot(Y.xyz, M), dot(Z.xyz, M)) * Out.HalfSize;
+    Out.Up = float3(dot(X.xyz, Up), dot(Y.xyz, Up), dot(Z.xyz, Up)) * Out.HalfSize;
+    Out.Side = float3(dot(X.xyz, Side), dot(Y.xyz, Side), dot(Z.xyz, Side)) * Out.HalfSize;
+    return Out;
 }
 
-// The place seen past a box's side: the side's own, or a warm spot's on it, softened at the edge toward what lies behind and mixed
-// with it where the box is not solid (a tree, a railing).
-float RsThermalMirroredBox(Texture2D ValuesTex, int Head, int Box, float4 P, float3 M, float Spread, float Behind)
+// How much of the lobe falls into the outline of a box. The outline is where three strips meet, one between the two edges along
+// each of the box's axes; of the lobe each strip takes what the two edges leave, each edge as far off as it is where the ray passes
+// it. The two narrowest strips give the share.
+//   From, HalfSize   of the box, or of a spot on it
+//   Lobe             how far it reaches per cm of the way: up, down, to either side
+float RsThermalShareOf(FRsMirrorBox Box, float3 From, float3 HalfSize, float3 Lobe)
 {
-    const int Line = Head + MirrorFirstBoxLine + Box / MirrorBoxesPerLine, First = Box % MirrorBoxesPerLine * MirrorBoxTexels;
-    const float4 X = ValuesTex.Load(int3(First, Line, 0)), Y = ValuesTex.Load(int3(First + 1, Line, 0)), Z = ValuesTex.Load(int3(First + 2, Line, 0));
-    const float3 From = float3(dot(X, P), dot(Y, P), dot(Z, P)), Along = float3(dot(X.xyz, M), dot(Y.xyz, M), dot(Z.xyz, M));
-    const float3 HalfSize = 1.0 / float3(length(X.xyz), length(Y.xyz), length(Z.xyz));
-    const float3 Met = RsThermalMeets(From, Along);
-    const int Side = (int)Met.z;
-    const float4 Law = ValuesTex.Load(int3(First + 3, Line, 0));   // its row, its spots, its rank, how solid it is along X
-    const float2 LawYZ = ValuesTex.Load(int3(First + 5, Line, 0)).zw;   // and along Y and Z
-    const float Solid = Side < 2 ? Law.w : (Side < 4 ? LawYZ.x : LawYZ.y);
+    const float Far = max(dot(abs(Box.Along), HalfSize) - dot(From, Box.Along), 0.0);   // the way to its far end
+    const float3 Way = step(0.0, Box.Along) * 2.0 - 1.0, S = From * Way, D = abs(Box.Along);
+    const float3 Across = max(sqrt(D.yzx * D.yzx + D.zxy * D.zxy), 0.0001);
+    // How far inside each edge the ray passes, and where along it.
+    const float3 One = ((HalfSize.yzx - S.yzx) * D.zxy + (HalfSize.zxy + S.zxy) * D.yzx) / Across;
+    const float3 Two = ((HalfSize.yzx + S.yzx) * D.zxy + (HalfSize.zxy - S.zxy) * D.yzx) / Across;
+    const float3 AtOne = clamp(((HalfSize.yzx - S.yzx) * D.yzx - (HalfSize.zxy + S.zxy) * D.zxy) / (Across * Across), 0.0, Far);
+    const float3 AtTwo = clamp(((HalfSize.zxy - S.zxy) * D.zxy - (HalfSize.yzx + S.yzx) * D.yzx) / (Across * Across), 0.0, Far);
+    // How far the lobe reaches in from the first edge and out over it; for the second the other way round.
+    const float3 U = (Box.Up.zxy * Way.zxy * D.yzx - Box.Up.yzx * Way.yzx * D.zxy) / Across;
+    const float3 W = (Box.Side.zxy * Way.zxy * D.yzx - Box.Side.yzx * Way.yzx * D.zxy) / Across * Lobe.z;
+    const float3 High = sqrt(U * U * Lobe.x * Lobe.x + W * W), Low = sqrt(U * U * Lobe.y * Lobe.y + W * W), IsUp = step(0.0, U);
+    const float3 In = lerp(Low, High, IsUp), Out = lerp(High, Low, IsUp);
+    const float Sharp = 0.001;   // an edge without a lobe, cm
+    const float3 LeftByOne = saturate((One + In * AtOne + Sharp) / ((In + Out) * AtOne + 2.0 * Sharp));
+    const float3 LeftByTwo = saturate((Two + Out * AtTwo + Sharp) / ((In + Out) * AtTwo + 2.0 * Sharp));
+    const float3 Strip = max(max(LeftByOne + LeftByTwo - 1.0, 0.0), step(Across, 0.0001));   // the ray runs along these edges: the others hold the outline
+    return min(Strip.x * Strip.y, min(Strip.y * Strip.z, Strip.z * Strip.x));
+}
+
+// Where the ray meets a box, or else the box as large as the lobe can still touch. By the way to its middle: by the way to its far
+// end a long street would be met from inside, on a side the ray never passes.
+// NOTE: the larger one is asked first, because most boxes miss that too, and then one question is enough.
+float3 RsThermalMeetsWidened(FRsMirrorBox Box, float3 From, float3 HalfSize, float3 Lobe)
+{
+    const float3 Room = HalfSize + Lobe.x * max(-dot(From, Box.Along), 0.0);
+    float3 Met = RsThermalMeets(From / Room, Box.Along / Room);
+    [branch] if (Met.x < Met.y && Met.y > 0.0)
+    {
+        const float3 Itself = RsThermalMeets(From / HalfSize, Box.Along / HalfSize);
+        if (Itself.x < Itself.y && Itself.y > 0.0) { Met = Itself; }
+    }
+    return Met;
+}
+
+// What a box shows: its side, and the spots on it (warm spots, doors, windows), each as much as the lobe takes of it.
+//   Way   the way to the box, cm
+float RsThermalSeenOn(Texture2D ValuesTex, int Head, int Which, int Side, float Way, float4 P, float3 M, float3 Up, float3 SideWay, float3 Lobe)
+{
+    const int Line = Head + MirrorFirstBoxLine + Which / MirrorBoxesPerLine, First = Which % MirrorBoxesPerLine * MirrorBoxTexels;
+    const FRsMirrorBox Box = RsThermalMirrorBox(ValuesTex, Line, First, P, M, Up, SideWay);
     const float Own = ValuesTex.Load(int3(First + 4 + Side / 4, Line, 0))[Side % 4];
-    const float Width = Spread * max(Met.x, 0.0);
-    float Place = Own;
-    const int FirstSpot = (int)Law.y / MirrorSpotBase, Num = min((int)Law.y % MirrorSpotBase, MirrorMaxSpots);
+    const int Spots = (int)ValuesTex.Load(int3(First + 3, Line, 0)).y;
+    const int FirstSpot = Spots / MirrorSpotBase, Num = min(Spots % MirrorSpotBase, MirrorMaxSpots);
+    float Place = Own, Least = Own, Most = Own;
     [loop] for (int i = 0; i < Num; ++i)
     {
         const int Spot = FirstSpot + i, SpotLine = Head + MirrorFirstSpotLine + Spot / MirrorSpotsPerLine;
         const int SpotTexel = Spot % MirrorSpotsPerLine * MirrorSpotTexels;
         const float4 Middle = ValuesTex.Load(int3(SpotTexel, SpotLine, 0));
-        const float3 Room = ValuesTex.Load(int3(SpotTexel + 1, SpotLine, 0)).xyz, Off = From - Middle.xyz;
-        const float3 In = RsThermalMeets(Off / Room, Along / Room);
+        const float3 Room = ValuesTex.Load(int3(SpotTexel + 1, SpotLine, 0)).xyz * Box.HalfSize, Off = Box.From - Middle.xyz * Box.HalfSize;
+        const float3 In = RsThermalMeetsWidened(Box, Off, Room, Lobe);
+        if (In.x >= In.y || In.y <= 0.0) { continue; }
         // Only on the side that is met, and a little way behind it: a bonnet lies lower than the roof its box ends at.
-        if (In.x >= In.y || In.y <= 0.0 || In.x > Met.x + MirrorSpotReachCm) { continue; }
-        Place = max(Place, lerp(Own, Middle.w, RsThermalInsideEdge(Off * HalfSize, Along * HalfSize, Room * HalfSize, Width)));
+        if (In.x > Way + MirrorSpotReachCm) { continue; }
+        Place += (Middle.w - Own) * RsThermalShareOf(Box, Off, Room, Lobe);
+        Least = min(Least, Middle.w);
+        Most = max(Most, Middle.w);
     }
-    return lerp(Behind, Place, Solid * RsThermalInsideEdge(From * HalfSize, Along * HalfSize, HalfSize, Width));
+    return clamp(Place, Least, Most);   // two spots one over the other are no hotter than the hotter one
 }
 
 //   Head       the list's first line
-//   M          the mirrored direction, a unit vector
+//   M, N       the mirrored direction and where the surface faces, unit vectors
 //   Row        the pixel's object row, 0 without
-//   Spread     how much a mirrored ray widens per cm on its way
+//   Reach      how far the lobe of the pixel's surface reaches per cm of the way
 //   Beyond     the place of the sky or ground that way
-float RsThermalNeighbours(Texture2D ValuesTex, int Head, float3 WorldPos, float3 M, int Row, float Spread, float Beyond)
+float RsThermalNeighbours(Texture2D ValuesTex, int Head, float3 WorldPos, float3 M, float3 N, int Row, float Reach, float Beyond)
 {
     const float4 Start = ValuesTex.Load(int3(0, Head, 0));   // the number of groups, the point all positions count from
     const float4 P = float4(WorldPos - Start.yzw, 1.0);
     const int NumGroups = min((int)Start.x, MirrorMaxGroups);
-    float3 Cm = 1000000000.0;   // the way to the nearest three
-    int3 Boxes = -1;
+    const float Rise = max(dot(N, M), 0.01);
+    float3 SideWay = cross(N, M);
+    const float SideLength = length(SideWay);
+    SideWay = SideLength > 0.0001 ? SideWay / SideLength : normalize(cross(abs(M.z) < 0.7 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0), M));   // straight out the lobe is round
+    const float3 Up = cross(M, SideWay);
+    const float3 Lobe = float3(Reach, min(Reach, Rise), Reach * Rise);   // up; down, to the surface; to either side
+
+    float4 Ways = 0.0, Shares = 0.0;   // of the four boxes that take most; no share: no box
+    int4 Boxes = 0, Sides = 0;
+    const int4 Slots = int4(0, 1, 2, 3);
+    float Wall = 1000000000.0;   // the way to the nearest box that takes the ray whole
     [loop] for (int g = 0; g < NumGroups; ++g)
     {
         const float4 Ball = ValuesTex.Load(int3(MirrorGroupTexel + 2 * g, Head, 0));
         const float3 Off = Ball.xyz - P.xyz;
-        const float Way = dot(Off, M);
-        if (dot(Off, Off) - Way * Way > Ball.w * Ball.w || Way < -Ball.w || Way - Ball.w > Cm.z) { continue; }
+        const float Way = dot(Off, M), Radius = Ball.w + Reach * max(Way + Ball.w, 0.0);
+        if (dot(Off, Off) - Way * Way > Radius * Radius || Way < -Ball.w || Way - Radius > Wall) { continue; }
         const float2 Which = ValuesTex.Load(int3(MirrorGroupTexel + 2 * g + 1, Head, 0)).xy;   // its first box, its number of boxes
         const int Num = min((int)Which.y, MirrorGroupSize);
         [loop] for (int i = 0; i < Num; ++i)
         {
-            const int Box = (int)Which.x + i;
-            const int Line = Head + MirrorFirstBoxLine + Box / MirrorBoxesPerLine, First = Box % MirrorBoxesPerLine * MirrorBoxTexels;
-            const float4 X = ValuesTex.Load(int3(First, Line, 0)), Y = ValuesTex.Load(int3(First + 1, Line, 0)), Z = ValuesTex.Load(int3(First + 2, Line, 0));
-            const float3 From = float3(dot(X, P), dot(Y, P), dot(Z, P));
-            const float3 Met = RsThermalMeets(From, float3(dot(X.xyz, M), dot(Y.xyz, M), dot(Z.xyz, M)));
+            const int One = (int)Which.x + i;
+            const int Line = Head + MirrorFirstBoxLine + One / MirrorBoxesPerLine, First = One % MirrorBoxesPerLine * MirrorBoxTexels;
+            const FRsMirrorBox Box = RsThermalMirrorBox(ValuesTex, Line, First, P, M, Up, SideWay);
+            const float3 Met = RsThermalMeetsWidened(Box, Box.From, Box.HalfSize, Lobe);
             if (Met.x >= Met.y || Met.y <= 0.0) { continue; }
-            const float3 Law = ValuesTex.Load(int3(First + 3, Line, 0)).xyz;   // its object's row, its spots, its rank
+            const float4 Law = ValuesTex.Load(int3(First + 3, Line, 0));       // its object's row, its spots, its rank, how solid it is along X
+            const float2 LawYZ = ValuesTex.Load(int3(First + 5, Line, 0)).zw;   // and along Y and Z
             // A pixel does not meet the box it stands in when that may be its own: one of its own object, or one without a row,
             // which holds many objects. The other boxes of its own object it does meet: a bonnet mirrors its windscreen. A box of
             // another row is met at once by a pixel that stands in it: the road under a car whose box dips into the road.
-            const bool bIn = all(abs(From) <= 1.0 + MirrorStandingCm * float3(length(X.xyz), length(Y.xyz), length(Z.xyz)));
+            const bool bIn = all(abs(Box.From) <= Box.HalfSize + MirrorStandingCm);
             if (bIn && ((int)Law.x == 0 || (int)Law.x == Row)) { continue; }
             // Two at one distance: the smaller box first, always the same one.
             const float In = max(Met.x, 0.0) + MirrorRankStepCm * Law.z;
-            if (In < Cm.x) { Cm = float3(In, Cm.xy); Boxes = int3(Box, Boxes.xy); }
-            else if (In < Cm.y) { Cm.yz = float2(In, Cm.y); Boxes.yz = int2(Box, Boxes.y); }
-            else if (In < Cm.z) { Cm.z = In; Boxes.z = Box; }
+            if (In > Wall) { continue; }
+            const float Solid = Met.z < 2.0 ? Law.w : (Met.z < 4.0 ? LawYZ.x : LawYZ.y);
+            const float Share = Solid * RsThermalShareOf(Box, Box.From, Box.HalfSize, Lobe);
+            if (Share >= MirrorWholeShare)
+            {
+                Wall = In;
+                Shares *= step(Ways, Wall);
+            }
+            const float Smallest = min(min(Shares.x, Shares.y), min(Shares.z, Shares.w));
+            if (Share > Smallest)
+            {
+                const int Slot = Shares.x == Smallest ? 0 : (Shares.y == Smallest ? 1 : (Shares.z == Smallest ? 2 : 3));
+                const float4 Here = (float4)(Slots == Slot);
+                Ways = lerp(Ways, In, Here);
+                Shares = lerp(Shares, Share, Here);
+                Boxes = Boxes * (1 - (int4)Here) + One * (int4)Here;
+                Sides = Sides * (1 - (int4)Here) + (int)Met.z * (int4)Here;
+            }
         }
     }
-    float Place = Beyond;
-    [branch] if (Boxes.z >= 0) { Place = RsThermalMirroredBox(ValuesTex, Head, Boxes.z, P, M, Spread, Place); }
-    [branch] if (Boxes.y >= 0) { Place = RsThermalMirroredBox(ValuesTex, Head, Boxes.y, P, M, Spread, Place); }
-    [branch] if (Boxes.x >= 0) { Place = RsThermalMirroredBox(ValuesTex, Head, Boxes.x, P, M, Spread, Place); }
-    return Place;
+
+    // The nearest first: each takes its share of what those before it left.
+    float Place = 0.0, Left = 1.0;
+    [loop] for (int n = 0; n < 4 && Left > 1.0 - MirrorWholeShare; ++n)
+    {
+        const float4 Far = Ways + (1.0 - (float4)(Shares > 0.0)) * 1000000000.0;
+        const float Nearest = min(min(Far.x, Far.y), min(Far.z, Far.w));
+        if (Nearest >= 1000000000.0) { break; }
+        const int Slot = Far.x == Nearest ? 0 : (Far.y == Nearest ? 1 : (Far.z == Nearest ? 2 : 3));
+        Place += Left * Shares[Slot] * RsThermalSeenOn(ValuesTex, Head, Boxes[Slot], Sides[Slot], Nearest, P, M, Up, SideWay, Lobe);
+        Left *= 1.0 - Shares[Slot];
+        Shares *= 1.0 - (float4)(Slots == Slot);
+    }
+    return Place + Left * Beyond;
 }
 
 // How a smooth surface mirrors its surroundings (RS ADR-0060).
@@ -390,7 +466,7 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
         const float2 Ends = ValuesTex.Load(int3(1, Head, 0)).xy;   // the least and the greatest place in the list
         [branch] if (Rho * Mirrored * max(Mirror - Ends.x, Ends.y - Mirror) > Around.z)
         {
-            Mirror = RsThermalNeighbours(ValuesTex, Head, WorldPos, M, Row, MirrorSpreadPerCm * R * R, Mirror);
+            Mirror = RsThermalNeighbours(ValuesTex, Head, WorldPos, M, N, Row, MirrorLobeReach * R * R, Mirror);
         }
     }
 

@@ -11,6 +11,7 @@
 //   IsFlat, IsOpenUnder   a road is the ground, which a mirror shows already; a canopy is not.
 //   FChooser     of all boxes, those that fill most of the surroundings as seen from the camera.
 //   SideRadiance what one side sends, from the values its pixels are drawn with.
+//   InsetsOn     the doors and windows of a joined wall that look unlike it: spots on its side.
 //   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing.
 //   PackBoxes    the list, as lines of the values picture; Neighbours is the shader's search over them, for the tests.
 //
@@ -25,8 +26,13 @@ namespace RS::Thermal::Mirror
 {
     /** The most boxes a sensor's list holds. */
     inline constexpr int32 MaxBoxes = 64;
-    /** The most warm spots of one object in use that its mirror picture shows. */
-    inline constexpr int32 MaxSpots = 8;
+    /** The most spots of one box: the warm spots of an object in use, the doors and windows of a wall. A front of 20 m and five
+     *  floors has some 30 windows. */
+    inline constexpr int32 MaxSpots = 32;
+    /** Of these, the most warm spots of an object in use. */
+    inline constexpr int32 MaxWarmSpots = 8;
+    /** The most spots of the whole list. */
+    inline constexpr int32 MaxListSpots = 512;
     /** The boxes of one group, whose ball a ray must meet before any of them is looked at. */
     inline constexpr int32 GroupSize = 8;
     /** The sides of a box: -X, +X, -Y, +Y, -Z, +Z of its own axes. */
@@ -37,7 +43,7 @@ namespace RS::Thermal::Mirror
      *  places of its six sides, then how solid it is along Y and Z. */
     inline constexpr int32 BoxTexels = 6;
     /** What a box's first spot is multiplied by, so that its number of spots fits into the same number. */
-    inline constexpr int32 SpotBase = 16;
+    inline constexpr int32 SpotBase = 64;
     /** The texels of one spot: (its middle, its place), (its half sizes, 0), in its box's measure. */
     inline constexpr int32 SpotTexels = 2;
     inline constexpr int32 BoxesPerLine = Branch::LineTexels / BoxTexels;
@@ -48,7 +54,7 @@ namespace RS::Thermal::Mirror
     /** The boxes' first line and the spots', counted from the list's first. */
     inline constexpr int32 FirstBoxLine = 1;
     inline constexpr int32 FirstSpotLine = FirstBoxLine + (MaxBoxes + BoxesPerLine - 1) / BoxesPerLine;
-    static_assert(FirstSpotLine + (MaxBoxes * MaxSpots + SpotsPerLine - 1) / SpotsPerLine == Branch::MirrorLines,
+    static_assert(MaxSpots < SpotBase && FirstSpotLine + (MaxListSpots + SpotsPerLine - 1) / SpotsPerLine == Branch::MirrorLines,
                   "the list has the lines the table keeps for it");
 
     /** A box with a turn of its own, cm. */
@@ -59,6 +65,15 @@ namespace RS::Thermal::Mirror
         /** Half its size along each of its axes. */
         FVector Half = FVector(1.0);
     };
+
+    /**
+     * How far a turned box reaches along the axes of another frame.
+     * @param Frame  The frame.
+     * @param Turn   The box's turn.
+     * @param Half   Its half sizes along its own axes.
+     * @return Half its reach along each of the frame's axes.
+     */
+    REALISTICSENSORS_API FVector HalfIn(const FQuat& Frame, const FQuat& Turn, const FVector& Half);
 
     /** How warm a thing looks from the side, °C, in shade and in full sun: what two pieces are compared by. */
     struct FLooks
@@ -272,7 +287,7 @@ namespace RS::Thermal::Mirror
      */
     REALISTICSENSORS_API float SideRadiance(const Branch::FLine& Values, float T_C, const FVector& Normal, const FSurroundings& Around);
 
-    /** One warm spot of a listed box. */
+    /** One spot of a listed box, on one of its sides. */
     struct FListedSpot
     {
         /** Its middle and half sizes in the box's own measure (-1 to 1 inside). */
@@ -346,8 +361,39 @@ namespace RS::Thermal::Mirror
      * one takes the added piece in whole: nothing stands anywhere that nothing stood before.
      * @param Boxes  The list; its shapes are lengthened.
      * @param Alike  Whether two of them, by their places in the list, look so alike that it does not matter which of them is seen.
+     * @return Each box that was lengthened, with the box it reaches into now.
      */
-    REALISTICSENSORS_API void CloseSeams(TArrayView<FListed> Boxes, TFunctionRef<bool(int32 A, int32 B)> Alike);
+    REALISTICSENSORS_API TArray<TPair<int32, int32>> CloseSeams(TArrayView<FListed> Boxes, TFunctionRef<bool(int32 A, int32 B)> Alike);
+
+    /** A piece of a joined box is a spot of its own when it differs by InsetSpread_C or more from the wall, the middle temperature of
+     *  the box's surface, as both look from the side. It comes in over the InsetFade_C before that, so that nothing blinks as the day warms. */
+    inline constexpr float InsetSpread_C = 3.0f;
+    inline constexpr float InsetFade_C = 1.0f;
+    /** And when it is at least this long, cm, and as large as a square of that. */
+    inline constexpr double InsetSize_cm = 50.0;
+
+    /** A piece of a joined box as it shows on one of the box's sides: a door, a window. */
+    struct FInset
+    {
+        /** Its place in the list it was found in. */
+        int32 Piece = 0;
+        /** Its middle on that side and its half sizes, cm, from the box's middle and along the box's axes: a plate in the side's plane. */
+        FVector Middle = FVector::ZeroVector;
+        FVector Half = FVector(1.0);
+        /** Half its length times half its height, cm2: the measure they are ordered by. */
+        double Area = 0.0;
+    };
+
+    /**
+     * The pieces of a joined box that show on one of its sides and are of a size to be seen (InsetSize_cm): no deeper in it than
+     * SpotReach_cm, and with no other piece before their middle. (A hole, an open door, is no piece, and shows as wall.)
+     * @param Box     The joined box.
+     * @param Side    0 to 5, as SideNormal has them.
+     * @param Pieces  The boxes of everything it holds.
+     * @param Wanted  Whether a piece, by its place in Pieces, is asked for.
+     * @return The largest first, of equals the lowest: a wet road shows a front's foot first.
+     */
+    REALISTICSENSORS_API TArray<FInset> InsetsOn(const FBoxShape& Box, int32 Side, TConstArrayView<FBoxShape> Pieces, TFunctionRef<bool(int32 Piece)> Wanted);
 
     /** The order a list is packed in, so that where a pixel stands in two boxes, or two sides lie in one plane, the smaller box is
      *  met: by size, then place, whatever order they were chosen in.
@@ -364,33 +410,39 @@ namespace RS::Thermal::Mirror
      */
     REALISTICSENSORS_API TArray<Branch::FLine> PackBoxes(TConstArrayView<FListed> Boxes, const FVector& Origin, float Cold, float Warm);
 
-    /** How much further a mirrored ray spreads per cm it travels, times the roughness squared: the horizon's own softness (60
-     *  degrees at roughness 1; ThermalSide.ush, HorizonRoughWidthDeg). */
-    inline constexpr float SpreadPerCm = 1.04719755f;
+    /** A rough surface mirrors into a lobe: how far it reaches up and down from the mirrored direction, per cm of the way, times the
+     *  roughness squared. Down it ends at the surface itself, and to the sides it reaches less by the sine of the angle the ray
+     *  leaves at: a low sun's streak on wet asphalt is long and narrow, and so is a wall's.
+     *  NOTE: 3 is a fit: it gave the least error against 256 rays over the lobe of a GGX surface (alpha = roughness squared), on a
+     *  wet street of boxes at roughness 0.1, 0.3 and 0.5. An even lobe stands in for that one, whose tails are longer. */
+    inline constexpr float LobeReach = 3.0f;
     /** How far behind the side of its box a warm spot is still seen, cm: a bonnet lies lower than the roof its box ends at. */
     inline constexpr float SpotReach_cm = 30.0f;
     /** A pixel this near outside a box stands in it: it is on that box's own surface. */
     inline constexpr float StandingMargin_cm = 1.0f;
     /** Every step of a box's rank puts it this much farther away, cm: enough to settle a tie, too little to see. */
     inline constexpr float RankStep_cm = 0.001f;
-    /** The nearest boxes on a ray that are looked at: each takes its share, the last one leaves the rest to sky and ground. */
-    inline constexpr int32 MaxMet = 3;
+    /** The boxes on a ray that are looked at: those that take the largest shares of it, up to the first that takes it whole. */
+    inline constexpr int32 MaxMet = 4;
+    /** From this share on a box takes a ray whole: what lies behind it is not looked at. */
+    inline constexpr float WholeShare = 0.99f;
 
     /**
      * The shader's search (ThermalSide.ush, RsThermalNeighbours, line for line): what a mirrored ray meets.
      *   A pixel does not meet the box it stands in when that box may be its own: it carries the pixel's row, or none (joined
      *   things). It does meet the other boxes of its own object: that gives a bonnet its windscreen. A box of another row is met
      *   at once by a pixel that stands in it: the road under a car whose box dips into it.
-     *   Of the nearest boxes each takes its share, by how solid it is and how far inside its edge the ray passes (a rougher
-     *   surface softens the edges), and leaves the rest to what lies behind.
+     *   Each box takes its share, by how solid it is and how much of the lobe falls into its outline (LobeReach), and leaves the
+     *   rest to what lies behind.
      * @param Lines      The list, as PackBoxes wrote it.
      * @param At         The pixel's place.
      * @param Toward     The mirrored direction, a unit vector.
+     * @param Normal     Where the surface faces, a unit vector.
      * @param Row        The pixel's row, 0 without.
      * @param Roughness  The surface's roughness, 0 to 1.
      * @param Beyond     The place of the sky or ground that way: what is seen where no box is.
      * @return The place of what is mirrored.
      */
-    REALISTICSENSORS_API float Neighbours(TConstArrayView<Branch::FLine> Lines, const FVector& At, const FVector& Toward, int32 Row,
-                                          float Roughness, float Beyond);
+    REALISTICSENSORS_API float Neighbours(TConstArrayView<Branch::FLine> Lines, const FVector& At, const FVector& Toward, const FVector& Normal,
+                                          int32 Row, float Roughness, float Beyond);
 }
