@@ -9,7 +9,7 @@
 //   Join         the many pieces of one piece of ground (a wall of 300) become few boxes. Run again only for ground whose pieces
 //                came, went or moved, or grew apart in temperature.
 //   IsFlat, IsOpenUnder   a road is the ground, which a mirror shows already; a canopy is not.
-//   FChooser     of all boxes, those that fill most of the surroundings as seen from the camera.
+//   FChooser     of all boxes, those that show most from the camera, and how far each has faded in.
 //   SideRadiance what one side sends, from the values its pixels are drawn with.
 //   InsetsOn     the doors and windows of a joined wall that look unlike it: spots on its side.
 //   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing, and where its steps turn coarse.
@@ -192,17 +192,21 @@ namespace RS::Thermal::Mirror
      */
     REALISTICSENSORS_API double Fills_sr(const FBoxShape& Shape, const FVector& From);
 
-    /** One that holds a place in the list gives it only to one that fills this many times as much, or two of nearly one size
-     *  would take turns and blink. */
+    /** A thing that was seen as the boxes of its mesh stays so until it fills this many times less than one box needs to be cut
+     *  into them, or one at that size would change between the two and blink. */
     inline constexpr double Holding = 1.25;
 
-    /** So many of the boxes that fill most are looked at more closely when there are too many, and along so many lines of sight. */
+    /** So many of the boxes that fill most are looked at more closely when there are too many. */
     inline constexpr int32 MaxCandidates = 256;
-    inline constexpr int32 SightLines = 512;
+    /** A box is there in full once it shows this many times as much as the first one that found no place; as much as that one, not
+     *  yet at all. So with the last of MaxCandidates, by what they fill, when there are more. */
+    inline constexpr double FadeOver = 2.0;
 
     /** Chooses what the list holds: of the boxes it is offered at most MaxBoxes, those that fill most of the surroundings seen from
      *  the camera, each counted by how solid it is and, when there are too many, by how much of it shows past the others: a wall
-     *  behind a wall wants no place. The order they are offered in changes nothing. */
+     *  behind a wall wants no place. What shows is measured on the box's own sides, so it does not jump as the camera moves, and
+     *  what a box has over the first one without a place fades it in. The choice comes from the boxes and the camera alone: not
+     *  from the last list, nor from the order they are offered in. */
     class REALISTICSENSORS_API FChooser
     {
     public:
@@ -213,10 +217,9 @@ namespace RS::Thermal::Mirror
          * @param Shape  It.
          * @param Solid  How solid it is.
          * @param Id     Its number: settles which of two that fill the same goes first.
-         * @param bHeld  It was in the last list.
          * @param Tag    The caller's name for it.
          */
-        void Offer(const FBoxShape& Shape, const FVector3f& Solid, uint64 Id, bool bHeld, int64 Tag);
+        void Offer(const FBoxShape& Shape, const FVector3f& Solid, uint64 Id, int64 Tag);
 
         /** @return What a box must fill to be taken as things stand, steradians: less is not worth an offer. */
         double Least_sr() const { return Best.Num() < MaxCandidates ? 0.0 : Best[0].Fills; }
@@ -224,8 +227,17 @@ namespace RS::Thermal::Mirror
         /** Count boxes that were not offered because they fill less than Least_sr. @param Num  How many. */
         void Skip(const int32 Num) { NumTooMany += Num; }
 
-        /** @return The tags of the boxes taken, the one that counts most first. */
-        TArray<int64> Take();
+        /** A box that has a place. */
+        struct FTaken
+        {
+            /** The caller's name for it. */
+            int64 Tag = 0;
+            /** How far it has faded in, 0 to 1 (FadeOver): it counts as solid as it is times this. 1 for all while none is left out. */
+            float Share = 1.0f;
+        };
+
+        /** @return The boxes taken, the one that counts most first. */
+        TArray<FTaken> Take();
 
         /** Left out because the camera stands in them: a room, a hollow mesh, a street in one mesh. */
         int32 NumAround = 0;
@@ -241,7 +253,9 @@ namespace RS::Thermal::Mirror
             int32 Shape = 0;       // its place in Shapes
             bool bHides = false;   // solid enough that what is behind it does not show
         };
-        void CountWhatShows();
+        /** Counts each of Best by how much of it shows, and drops those that can come to nothing any more. @param Cut  What the largest that
+         *  is not in Best may fill, 0 for none: what fills little more counts little, or it would take a place at once. */
+        void MeasureWhatShows(double Cut);
         FVector Camera;
         TArray<FOffer> Best;   // a heap, the least first
         TArray<FBoxShape> Shapes;   // of every offer that had a place, for a time or for good
@@ -301,7 +315,8 @@ namespace RS::Thermal::Mirror
     {
         FBoxShape Shape;
         int32 Row = 0;
-        /** How much of its outline is solid, seen along each of its axes; what lies behind it takes the rest. */
+        /** How much of its outline is solid, seen along each of its axes, times how far it has faded in (FChooser::FTaken); what lies
+         *  behind it takes the rest. */
         FVector3f Solid = FVector3f::OneVector;
         /** What each side sends, in the radiance model's units. */
         float Radiance[NumSides] = {};

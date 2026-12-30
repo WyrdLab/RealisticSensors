@@ -3,7 +3,10 @@
 //   .Joining — a wall of 324 pieces with doors and windows becomes a few boxes that cover it and nothing else; two houses
 //     with an alley between them stay two; a piece 12 C warmer in a cold wall stays a box of its own, and the mirror still meets
 //     it, one 8 C warmer vanishes; the order the pieces come in changes nothing. Of too many boxes those that show most from the
-//     camera are listed, one in the list keeps its place against one of nearly its size, a room round the camera is left out.
+//     camera are listed, whatever order they are offered in; a room round the camera is left out.
+//   .Fading — on four drives past 240 cars and walls no box of the list comes or goes at once, though many do come and go; the
+//     order they are offered in changes no bit; while there is room for all of them each is there in full. What stands in a yard is
+//     in the list before the houses its walls hide; with more houses than are looked at nothing comes at once either.
 //   .Sides — what a side sends: warmer in the sun than turned away from it or in shade, and the more of the surroundings the
 //     less it is a black body.
 //   .Neighbours — the C++ copy of the shader's search: the nearest box is met, the second behind it where the first is not
@@ -208,29 +211,126 @@ bool FRSThermalMirrorJoiningTest::RunTest(const FString& Parameters)
         // Posts all round the camera, each farther than the last, none before another; and a room round the camera.
         const FVector Camera(0.0, 0.0, 150.0);
         auto Post = [](const int32 i) { const double Turn = UE_DOUBLE_TWO_PI * i / 80.0; return Box(FVector((2000.0 + 20.0 * i) * FMath::Cos(Turn), (2000.0 + 20.0 * i) * FMath::Sin(Turn), 100.0), FVector(50.0, 50.0, 200.0)); };
-        auto Chosen = [&](const TSet<int32>& Held, const bool bBackward, int32& OutAround, int32& OutTooMany)
+        auto Chosen = [&](const bool bBackward, int32& OutAround, int32& OutTooMany)
         {
             FChooser Chooser(Camera);
             for (int32 k = 0; k < 80; ++k)
             {
                 const int32 i = bBackward ? 79 - k : k;
-                Chooser.Offer(Post(i), FVector3f::OneVector, 100 + i, Held.Contains(i), i);
+                Chooser.Offer(Post(i), FVector3f::OneVector, 100 + i, i);
             }
-            Chooser.Offer(Box(FVector(0.0, 0.0, 200.0), FVector(800.0, 800.0, 400.0)), FVector3f::OneVector, 99, false, 80);
-            const TArray<int64> Out = Chooser.Take();
+            Chooser.Offer(Box(FVector(0.0, 0.0, 200.0), FVector(800.0, 800.0, 400.0)), FVector3f::OneVector, 99, 80);
+            TArray<int64> Out;
+            for (const FChooser::FTaken& One : Chooser.Take()) { Out.Add(One.Tag); }
             OutAround = Chooser.NumAround;
             OutTooMany = Chooser.NumTooMany;
             return Out;
         };
         int32 Around = 0, TooMany = 0;
-        const TArray<int64> First = Chosen({}, false, Around, TooMany);
+        const TArray<int64> First = Chosen(false, Around, TooMany);
         TestEqual(TEXT("the list is full"), First.Num(), MaxBoxes);
         TestEqual(TEXT("the others are counted"), TooMany, 80 - MaxBoxes);
         TestEqual(TEXT("the room is left out and counted"), Around, 1);
         TestTrue(TEXT("the farthest go first"), First.Contains(0) && !First.Contains(79));
-        TestTrue(TEXT("offered backward, the same are taken"), Chosen({}, true, Around, TooMany) == First);
-        TestTrue(TEXT("one that holds a place keeps it"), Chosen({ MaxBoxes }, false, Around, TooMany).Contains(MaxBoxes));
+        TestTrue(TEXT("offered backward, the same are taken"), Chosen(true, Around, TooMany) == First);
     }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorFadingTest, "RealisticSensors.Thermal.Mirror.Fading", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorFadingTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorTest;
+    // A street along X: on either side a row of cars, people behind them, and walls behind those.
+    FRandomStream Random(7);
+    TArray<FBoxShape> Street;
+    for (int32 i = 0; i < 40; ++i)
+    {
+        const double X = 350.0 * i - 3000.0;
+        for (const double Side : { -1.0, 1.0 })
+        {
+            Street.Add(Box(FVector(X + Random.FRandRange(-60.0, 60.0), Side * 520.0, 60.0), FVector(Random.FRandRange(200.0, 440.0), 180.0, Random.FRandRange(70.0, 150.0)), Random.FRandRange(-3.0, 3.0)));
+            Street.Add(Box(FVector(X + Random.FRandRange(-150.0, 150.0), Side * Random.FRandRange(750.0, 1000.0), 80.0), FVector(50.0, 50.0, Random.FRandRange(100.0, 180.0)), Random.FRandRange(0.0, 90.0)));
+            Street.Add(Box(FVector(X, Side * 1200.0, 300.0), FVector(300.0, Random.FRandRange(60.0, 200.0), Random.FRandRange(400.0, 1200.0))));
+        }
+    }
+    using FBoxes = TConstArrayView<FBoxShape>;
+    auto Taken = [](const FBoxes Boxes, const FVector& Camera, const bool bBackward)
+    {
+        FChooser Chooser(Camera);
+        for (int32 k = 0; k < Boxes.Num(); ++k)
+        {
+            const int32 i = bBackward ? Boxes.Num() - 1 - k : k;
+            Chooser.Offer(Boxes[i], FVector3f::OneVector, 1 + i, i);
+        }
+        return Chooser.Take();
+    };
+    struct FDrive
+    {
+        float Largest = 0.0f;   // the most a box's share changes from one pose to the next
+        int32 NumEntered = 0, NumLeft = 0;
+        bool bSameBackward = true;
+    };
+    auto Drive = [&Taken](const FBoxes Boxes, const FVector& From, const FVector& Step, const int32 Poses)
+    {
+        FDrive Out;
+        TArray<float> Was, Is;
+        for (int32 n = 0; n < Poses; ++n)
+        {
+            const TArray<FChooser::FTaken> List = Taken(Boxes, From + Step * n, false);
+            Is.Init(0.0f, Boxes.Num());
+            for (const FChooser::FTaken& One : List) { Is[One.Tag] = One.Share; }
+            const TArray<FChooser::FTaken> Backward = n % 10 == 0 ? Taken(Boxes, From + Step * n, true) : List;
+            Out.bSameBackward &= List.Num() == Backward.Num();
+            for (int32 i = 0; Out.bSameBackward && i < List.Num(); ++i) { Out.bSameBackward = List[i].Tag == Backward[i].Tag && List[i].Share == Backward[i].Share; }
+            for (int32 i = 0; n > 0 && i < Boxes.Num(); ++i)
+            {
+                Out.Largest = FMath::Max(Out.Largest, FMath::Abs(Is[i] - Was[i]));
+                Out.NumEntered += Was[i] == 0.0f && Is[i] > 0.0f;
+                Out.NumLeft += Was[i] > 0.0f && Is[i] == 0.0f;
+            }
+            Was = Is;
+        }
+        return Out;
+    };
+
+    // Along the middle, low, beside the cars, and rising past their roofs; 4 m each. In steps of a few millimetres what only changes fast
+    // changes little, and what jumps still jumps.
+    const TPair<FVector, FVector> Drives[] = { { FVector(0.0, 30.0, 160.0), FVector(0.25, 0.0, 0.0) }, { FVector(0.0, 30.0, 90.0), FVector(0.25, 0.0, 0.0) },
+                                               { FVector(0.0, 300.0, 120.0), FVector(0.25, 0.0, 0.0) }, { FVector(0.0, 30.0, 40.0), FVector(0.0, 0.0, 0.25) } };
+    for (const TPair<FVector, FVector>& One : Drives)
+    {
+        const FDrive Is = Drive(Street, One.Key, One.Value, 1600);
+        const FString Where = One.Key.ToCompactString();
+        TestTrue(*FString::Printf(TEXT("precondition: from %s boxes come into the list and leave it (%d and %d)"), *Where, Is.NumEntered, Is.NumLeft), Is.NumEntered >= 3 && Is.NumLeft >= 3);
+        TestTrue(*FString::Printf(TEXT("none of them at once: from one pose to the next the most is %.3f"), Is.Largest), Is.Largest <= 0.1f);
+        TestTrue(TEXT("the order they are offered in changes nothing"), Is.bSameBackward);
+    }
+
+    const TArray<FChooser::FTaken> Few = Taken(FBoxes(Street).Left(MaxBoxes), FVector(0.0, 30.0, 160.0), false);
+    bool bFull = Few.Num() == MaxBoxes;
+    for (const FChooser::FTaken& One : Few) { bFull &= One.Share == 1.0f; }
+    TestTrue(TEXT("while none is left out each is there in full"), bFull);
+
+    // A yard of 24 m with walls of 4 m and 24 bins in it, and more houses round it than are looked at closely: the houses fill more, but the
+    // walls hide them.
+    TArray<FBoxShape> Yard;
+    for (int32 i = 0; i < 24; ++i) { Yard.Add(Box(FVector(350.0 * (i % 6) - 950.0 + 5.0 * i, 500.0 * (i / 6) - 750.0, 30.0), FVector(50.0, 50.0, 60.0))); }
+    for (const double Side : { -1.0, 1.0 })
+    {
+        Yard.Add(Box(FVector(Side * 1200.0, 0.0, 200.0), FVector(30.0, 2430.0, 400.0)));
+        Yard.Add(Box(FVector(0.0, Side * 1200.0, 200.0), FVector(2430.0, 30.0, 400.0)));
+    }
+    auto House = [&Yard](const int32 X, const int32 Y) { Yard.Add(Box(FVector(1800.0 * X, 1800.0 * Y, 180.0), FVector(1100.0, 1100.0, 360.0))); };
+    for (int32 X = -5; X <= 5; ++X) { for (int32 Y = -5; Y <= 5; ++Y) { if (FMath::Abs(X) > 1 || FMath::Abs(Y) > 1) { House(X, Y); } } }
+    int32 NumBins = 0;
+    for (const FChooser::FTaken& One : Taken(Yard, FVector(0.0, 60.0, 160.0), false)) { NumBins += One.Tag < 24 && One.Share > 0.0f; }
+    TestTrue(TEXT("precondition: all of them are looked at"), Yard.Num() <= MaxCandidates);
+    TestEqual(TEXT("every bin in the yard is there, though the hidden houses fill more"), NumBins, 24);
+    for (int32 X = -9; X <= 9; ++X) { for (int32 Y = -9; Y <= 9; ++Y) { if (FMath::Abs(X) > 5 || FMath::Abs(Y) > 5) { House(X, Y); } } }
+    TestTrue(TEXT("precondition: more than are looked at"), Yard.Num() > MaxCandidates);
+    const FDrive InYard = Drive(Yard, FVector(-500.0, 60.0, 160.0), FVector(0.25, 0.0, 0.0), 1600);
+    TestTrue(*FString::Printf(TEXT("nor does one come at once when it comes to be looked at: the most is %.3f"), InYard.Largest), InYard.Largest <= 0.1f);
     return true;
 }
 
@@ -645,6 +745,27 @@ bool FRSThermalMirrorWorldTest::RunTest(const FString& Parameters)
     Border.List.Gather(Border.Sources);
     Border.Next();
     TestTrue(TEXT("a window beside the border is seen on both halves"), FMath::IsNearlyEqual(Border.LookNorth(1960.0, 150.0), 7.0f, Near) && FMath::IsNearlyEqual(Border.LookNorth(2040.0, 150.0), 7.0f, Near));
+
+    // 80 posts round the camera, each farther than the last: more than the list holds. What it holds last is not there in full.
+    FSmallWorld Posts;
+    Posts.Camera = FVector(0.0, 0.0, 150.0);
+    for (int32 i = 0; i < 80; ++i)
+    {
+        const double Turn = UE_DOUBLE_TWO_PI * i / 80.0, Away = 1500.0 + 40.0 * i;
+        Posts.Add<UStaticMeshComponent>(FVector(Away * FMath::Cos(Turn), Away * FMath::Sin(Turn), 100.0), FVector(50.0, 50.0, 200.0), 20.0f);
+    }
+    Posts.List.Gather(Posts.Sources);
+    Posts.Next();
+    auto MirroredOf = [&Posts](const int32 i)
+    {
+        const double Turn = UE_DOUBLE_TWO_PI * i / 80.0;
+        const FVector Toward(FMath::Cos(Turn), FMath::Sin(Turn), 0.0);
+        return Neighbours(Posts.Lines, FVector(0.0, 0.0, 100.0), Toward, Toward, 0, 0.0f, 0.0f);   // before nothing: a place of 0
+    };
+    const float Whole = MirroredOf(0), Partly = MirroredOf(40), Less = MirroredOf(55);
+    TestTrue(TEXT("precondition: of 80 posts the nearest is mirrored"), Whole > 0.5f);
+    TestEqual(TEXT("one past the list is not"), MirroredOf(79), 0.0f);
+    TestTrue(*FString::Printf(TEXT("and of those between them the farther the less: %.2f and %.2f of it"), Partly / Whole, Less / Whole), Partly < 0.95f * Whole && Less < 0.7f * Partly && Less > 0.0f);
 
     // A car in use, half bare metal and half paint, the metal first: its grille is warmer in a mirror than the side it lies on, by
     // night and in the sun, and by as much of its rise as the paint sends.

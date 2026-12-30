@@ -25,8 +25,12 @@ bonnet, is a patch on that side. On a wet road that is what one sees; in a polis
    part's surface), so that a trunk is not as wide as its lowest twig.
 3. **Pieces that look alike are joined**: a front made of hundreds of panels becomes one box. The ground is cut into
    squares of 20 m, each joined on its own and kept until something in it changes. What moved once is never joined.
-4. **Which 64**: those that show most from the camera, counted along fixed lines of sight. A thing behind the camera that fills
-   much of the view counts too: a bonnet mirrors it.
+4. **Which 64**: those that show most from the camera. What shows of a box is measured on the box itself: at four points of each
+   side that faces the camera, each with a soft edge that is wider the more of the view its piece of the side fills, less what nearer
+   solid boxes cover of it. So it does not jump while the camera moves, for a small box either. While more than 64 are there, a box
+   fades in: it is there in full once it shows twice as much as the first one without a place, and until then what stands behind it
+   shines through. Only the 256 that fill most are looked at so closely; with more, a box fades in by what the last of those fills too.
+   A thing behind the camera that fills much of the view counts too: a bonnet mirrors it.
 5. **What stands out of a box's side stays, as a patch.** A piece at least 0.5 m long and 0.25 m² large that differs from its side
    by more than 3 °C (it fades in from 2 °C) keeps its own place and temperature. At most 32 patches a box, 8 of them for the warm
    parts of an object in use (ADR-0061), and 512 in all; the largest contrast times area goes first. Only sides that face the
@@ -60,6 +64,8 @@ On the card it takes 0.7 ms at 1920 × 1080 on one desktop computer. On the game
 or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to join a square again. Three captures cost more: a
 sensor's first in that block, about 36 ms for its list; one in which a landscape came, went or moved, about 7 ms; and one in which
 a single stone moved in a component of 19,000 instances, about 10.5 ms, for all of them are looked at and joined again.
+These times are from before boxes faded in. The choice among more than 64 boxes now takes 0.3 ms by itself, measured on another
+computer.
 
 ## Limits
 
@@ -82,9 +88,13 @@ a single stone moved in a component of 19,000 instances, about 10.5 ms, for all 
   54.2 °C is right. Before one of 300 °C it reads 71 °C, where 131 °C would be right.
 - **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
   twenty misses what it should meet.
-- **A box enters and leaves the list at once.** While the camera drives through that block, a front or a car appears in a wet
-  road from one picture to the next: about three times in two metres, on 1 to 3 % of the picture's lower half, by 1 to 4 °C. It does
-  not flicker: what appeared stays. A fade by how nearly a box missed its place is not built.
+- **A mirror image can still come quickly.** On a model of four city streets with some 400 boxes each and six ways through them,
+  2.7 cm a picture, 769 of 7176 pictures stood out from their neighbours before boxes faded in, and 132 do now, at the same average
+  error. 94 of these are on the one way that leads through people and bins: what the camera is about to walk into hides half the street,
+  and then nothing. Down the middle of the street it is 1 of 1196 (before: 135), and 30 cm beside parked cars 31 (before: 103).
+- **These still come at once**: a box that is created, streamed in or cut into its parts, one the camera walks out of, a wall that
+  ends at a box which comes into the list (it grows into it by up to a metre), and a warm spot of an object in use, when the part it
+  lies on has half faded in.
 - **Skinned bodies are one box**, and round things are boxes.
 - **A mirror in a mirror** is not followed: a mirrored box shows its temperature and the sky it reflects as a matt surface.
 - **A tree's crown is a block with a share of gaps**, so the sky shines through it evenly and not in spots.

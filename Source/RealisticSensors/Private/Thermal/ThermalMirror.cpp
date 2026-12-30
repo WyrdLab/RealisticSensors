@@ -705,14 +705,154 @@ namespace RS::Thermal::Mirror
     {
         /** Which of two offers a full list lets go first; as a heap's order, the one it lets go first on top. */
         template <typename TOffer> bool GoesFirst(const TOffer& A, const TOffer& B) { return A.Fills != B.Fills ? A.Fills < B.Fills : A.Id > B.Id; }
+
+        /** How far a box has faded in that counts for so much, when one that counts for Out is left out: 0 to 1. With Out at 0 it is there
+         *  in full if it counts at all. */
+        double FadeIn(const double Counts, const double Out)
+        {
+            return FMath::Clamp((Counts - Out) / FMath::Max((FadeOver - 1.0) * Out, 1.0e-12), 0.0, 1.0);
+        }
+
+        /** A box as the camera sees it: cm, counted from the camera. */
+        struct FSeen
+        {
+            FVector3f To, Toward;             // to its middle, and the way there
+            FVector3f Axes[3], From, Half;    // its axes; the camera from its middle, along them; its half sizes
+            float Dist = 0.0f, Near = 0.0f;   // to its middle, to its nearest point
+            float Radius = 0.0f, Sine = 0.0f;   // of the ball round it, and of half the angle that fills; 1 inside it
+
+            FSeen(const FBoxShape& Shape, const FVector& Camera) : To(Shape.Centre - Camera), Half(Shape.Half)
+            {
+                Dist = To.Size();
+                Toward = To / FMath::Max(Dist, 1.0e-3f);
+                for (int32 k = 0; k < 3; ++k)
+                {
+                    Axes[k] = FVector3f(SideNormal(Shape, 2 * k + 1));
+                    From[k] = -FVector3f::DotProduct(To, Axes[k]);
+                }
+                Near = (From.GetAbs() - Half).ComponentMax(FVector3f::ZeroVector).Size();
+                Radius = Half.Size();
+                Sine = Dist > Radius ? Radius / Dist : 1.0f;
+            }
+        };
+
+        /**
+         * How much of a round soft spot a box's outline covers, seen along a line. The outline is where three strips meet, as in ShareOf,
+         * but the soft edge is as wide everywhere: with one that grows along the way, what is covered jumps where the line turns
+         * from one side of an edge to the other.
+         * @param From   Where the line begins, from the box's middle along its axes, cm.
+         * @param Along  Its direction along them, a unit vector.
+         * @param Half   The box's half sizes, cm.
+         * @param Wide   The spot's radius, cm, more than 0.
+         */
+        float Covers(const FVector3f& From, const FVector3f& Along, const FVector3f& Half, const float Wide)
+        {
+            FVector3f Strip;
+            for (int32 c = 0; c < 3; ++c)
+            {
+                const int32 a = (c + 1) % 3, b = (c + 2) % 3;
+                const float Across = FMath::Sqrt(Along[a] * Along[a] + Along[b] * Along[b]);
+                if (Across <= 1.0e-4f) { Strip[c] = 1.0f; continue; }   // the line runs along these edges: the other two hold the outline
+                const float Off = (From[a] * Along[b] - From[b] * Along[a]) / Across, Reach = (Half[a] * FMath::Abs(Along[b]) + Half[b] * FMath::Abs(Along[a])) / Across;
+                const float LeftByOne = FMath::Clamp(0.5f + 0.5f * (Reach - Off) / Wide, 0.0f, 1.0f), LeftByTwo = FMath::Clamp(0.5f + 0.5f * (Reach + Off) / Wide, 0.0f, 1.0f);
+                Strip[c] = FMath::Max(LeftByOne + LeftByTwo - 1.0f, 0.0f);
+            }
+            return FMath::Min3(Strip.X * Strip.Y, Strip.Y * Strip.Z, Strip.Z * Strip.X);
+        }
+
+        /**
+         * How much of a box shows past the others, seen from the camera. Measured at points of its own sides, each with a soft edge
+         * somewhat wider than the piece of the side it stands for: so it does not jump as the camera moves, for a small box as for a large one.
+         * @param Box     Its place in Seen.
+         * @param Hiders  The places of those that hide what is behind them.
+         * @return Of what its sides fill of the view, the share that nothing nearer covers.
+         */
+        float ShareThatShows(const int32 Box, TConstArrayView<FSeen> Seen, TConstArrayView<int32> Hiders)
+        {
+            constexpr int32 PerEdge = 2;   // points along either edge of a side
+            constexpr float EdgeReach = 2.5f, LeastReach = 0.002f, MostReach = 0.5f;   // the soft edge, in radii of a disc that fills as much as the piece
+            constexpr float InOver = 0.03f, InOver_cm = 5.0f;   // a box that comes nearer than a point covers it bit by bit over this share of the way, and this
+            struct FPoint
+            {
+                FVector3f Toward;
+                float Dist = 0.0f, Sr = 0.0f, Reach = 0.0f;
+            };
+            TArray<FPoint, TInlineAllocator<3 * PerEdge * PerEdge>> Points;
+            const FSeen& Own = Seen[Box];
+            float Farthest = 0.0f, Widest = 0.0f;
+            for (int32 k = 0; k < 3; ++k)
+            {
+                const float Before = FMath::Abs(Own.From[k]) - Own.Half[k];   // the camera from the side's plane
+                if (Before <= 0.0f) { continue; }
+                const int32 a = (k + 1) % 3, b = (k + 2) % 3;
+                const FVector3f Middle = Own.To + Own.Axes[k] * (Own.From[k] >= 0.0f ? Own.Half[k] : -Own.Half[k]);
+                const float Piece = 4.0f * Own.Half[a] * Own.Half[b] / (PerEdge * PerEdge);
+                for (int32 i = 0; i < PerEdge * PerEdge; ++i)
+                {
+                    const float A = (2 * (i % PerEdge) + 1.0f) / PerEdge - 1.0f, B = (2 * (i / PerEdge) + 1.0f) / PerEdge - 1.0f;
+                    const FVector3f At = Middle + Own.Axes[a] * (A * Own.Half[a]) + Own.Axes[b] * (B * Own.Half[b]);
+                    FPoint& Point = Points.AddDefaulted_GetRef();
+                    Point.Dist = At.Size();
+                    Point.Toward = At / Point.Dist;
+                    Point.Sr = Piece * Before / (Point.Dist * Point.Dist * Point.Dist);   // 0 for a side seen edge on
+                    Point.Reach = FMath::Clamp(EdgeReach * FMath::Sqrt(Point.Sr / UE_PI), LeastReach, MostReach);
+                    Farthest = FMath::Max(Farthest, Point.Dist);
+                    Widest = FMath::Max(Widest, Point.Reach);
+                }
+            }
+
+            // The hiders that may cover some of it: not those that begin behind it, nor those whose ball, wider by the widest soft edge,
+            // lies beside its own. That is an angle between the two middles of more than both balls' together; compared by cosines, squared.
+            constexpr float Corner = 1.7321f;   // a soft edge brings a box's corner this much nearer than its sides
+            TArray<const FSeen*, TInlineAllocator<MaxCandidates>> Near;
+            for (const int32 h : Hiders)
+            {
+                const FSeen& Hider = Seen[h];
+                if (h == Box || Hider.Near - Corner * Widest * Hider.Dist >= Farthest) { continue; }
+                const float Sine = Hider.Sine * (1.0f + Widest) + Widest, Over = FVector3f::DotProduct(Hider.Toward, Own.Toward) + Own.Sine * Sine;
+                if (Own.Sine < 1.0f && Sine < 1.0f && Over * FMath::Abs(Over) < (1.0f - Own.Sine * Own.Sine) * (1.0f - Sine * Sine)) { continue; }
+                Near.Add(&Hider);
+            }
+
+            float All = 0.0f, Free = 0.0f;
+            for (const FPoint& Point : Points)
+            {
+                float Covered = 0.0f;
+                for (const FSeen* const One : Near)
+                {
+                    const FSeen& Hider = *One;
+                    const float Along = FVector3f::DotProduct(Hider.To, Point.Toward);
+                    constexpr float LeastWide_cm = 0.001f;
+                    const float Wide = Point.Reach * FMath::Clamp(Along, Hider.Near, FMath::Max(Point.Dist, Hider.Near)) + LeastWide_cm;   // of the soft edge, at its middle
+                    if (Along < -Hider.Radius || Hider.Dist * Hider.Dist - Along * Along > FMath::Square(Hider.Radius + Point.Reach * FMath::Max(Along + Hider.Radius, 0.0f))) { continue; }
+                    const FVector3f Way(FVector3f::DotProduct(Point.Toward, Hider.Axes[0]), FVector3f::DotProduct(Point.Toward, Hider.Axes[1]), FVector3f::DotProduct(Point.Toward, Hider.Axes[2]));
+                    // Where it enters and leaves the box, made as much larger as its soft edge is wide there.
+                    float In = 0.0f, Out = MAX_flt;
+                    for (int32 k = 0; k < 3; ++k)
+                    {
+                        const float PerCm = 1.0f / FMath::Max(FMath::Abs(Way[k]), 1.0e-9f), Middle = (Way[k] < 0.0f ? Hider.From[k] : -Hider.From[k]) * PerCm, Reach = (Hider.Half[k] + Wide) * PerCm;
+                        In = FMath::Max(In, Middle - Reach);
+                        Out = FMath::Min(Out, Middle + Reach);
+                    }
+                    if (In >= Out) { continue; }
+                    const float Nearer = FMath::Min((Point.Dist - In) / (InOver * Point.Dist + InOver_cm), 1.0f);
+                    if (Nearer <= 0.0f) { continue; }
+                    Covered += Nearer * Covers(Hider.From, Way, Hider.Half, Wide);
+                    if (Covered >= 1.0f) { break; }
+                }
+                All += Point.Sr;
+                Free += Point.Sr * FMath::Max(1.0f - Covered, 0.0f);
+            }
+            return All > 0.0f ? Free / All : 1.0f;   // none: the camera is on the box, to a rounding
+        }
     }
 
-    void FChooser::Offer(const FBoxShape& Shape, const FVector3f& Solid, const uint64 Id, const bool bHeld, const int64 Tag)
+    void FChooser::Offer(const FBoxShape& Shape, const FVector3f& Solid, const uint64 Id, const int64 Tag)
     {
         const FVector To = Shape.Turn.UnrotateVector(Camera - Shape.Centre).GetAbs();
         if (To.X <= Shape.Half.X && To.Y <= Shape.Half.Y && To.Z <= Shape.Half.Z) { ++NumAround; return; }
         const float Mean = MeanSolid(Shape, Solid);
-        const FOffer One{ Fills_sr(Shape, Camera) * Mean * (bHeld ? Holding : 1.0), Id, Tag, Shapes.Num(), Mean > 0.5f };
+        const FOffer One{ Fills_sr(Shape, Camera) * Mean, Id, Tag, Shapes.Num(), Mean > 0.5f };
         auto First = [](const FOffer& A, const FOffer& B) { return GoesFirst(A, B); };
         if (Best.Num() == MaxCandidates)
         {
@@ -724,89 +864,55 @@ namespace RS::Thermal::Mirror
         Shapes.Add(Shape);
     }
 
-    void FChooser::CountWhatShows()
+    void FChooser::MeasureWhatShows(const double Cut)
     {
-        // The lines of sight, the same ones always: all round, closer together near the horizon, where a wet road's mirrored rays go.
-        static constexpr float Lowest = -0.6f;
-        static const TArray<FVector3f> Lines = []()
+        // In the order of Best, which is by what they fill: the covers of a point add up in one order, whatever order was offered.
+        TArray<FSeen> Seen;
+        TArray<int32> Hiders;
+        Seen.Reserve(Best.Num());
+        for (int32 i = 0; i < Best.Num(); ++i)
         {
-            constexpr float GoldenAngle = 2.39996323f;
-            TArray<FVector3f> Out;
-            for (int32 i = 0; i < SightLines; ++i)
-            {
-                const float At = Lowest + (1.0f - Lowest) * (static_cast<float>(i) + 0.5f) / SightLines, Up = At * FMath::Abs(At);
-                const float Level = FMath::Sqrt(1.0f - Up * Up), Round = GoldenAngle * static_cast<float>(i);
-                Out.Add(FVector3f(Level * FMath::Cos(Round), Level * FMath::Sin(Round), Up));
-            }
-            return Out;
-        }();
-        struct FHit
-        {
-            int32 Line = 0;
-            float In = 0.0f;
-        };
-        // Of a height, the first line that may reach up to it: they go up from the first to the last.
-        auto LineAtHeight = [](const float Up)
-        {
-            const float At = Up < 0.0f ? -FMath::Sqrt(-Up) : FMath::Sqrt(Up);
-            return (At - Lowest) / (1.0f - Lowest) * SightLines - 0.5f;
-        };
-        TArray<TArray<FHit, TInlineAllocator<8>>> HitsOf;
-        HitsOf.SetNum(Best.Num());
-        ParallelFor(TEXT("RsMirrorSight"), Best.Num(), 16, [&](const int32 b)
-        {
-            auto& Hits = HitsOf[b];
-            const FBoxShape& Shape = Shapes[Best[b].Shape];
-            const FVector3f To(Shape.Centre - Camera);
-            const float Radius2 = static_cast<float>(Shape.Half.SizeSquared()), Far2 = To.SizeSquared();
-            FVector3f Rows[3], From;
-            for (int32 k = 0; k < 3; ++k)
-            {
-                Rows[k] = FVector3f(SideNormal(Shape, 2 * k + 1) / Shape.Half[k]);
-                From[k] = -FVector3f::DotProduct(To, Rows[k]);
-            }
-            int32 First = 0, Last = SightLines - 1;
-            if (Far2 > Radius2)
-            {
-                // Only the lines between its ball's lower and its upper end, seen from here.
-                const float High = FMath::Asin(FMath::Clamp(To.Z / FMath::Sqrt(Far2), -1.0f, 1.0f)), Round = FMath::Asin(FMath::Sqrt(Radius2 / Far2));
-                First = FMath::Max(FMath::FloorToInt32(LineAtHeight(High - Round > -UE_HALF_PI ? FMath::Sin(High - Round) : -1.0f)), 0);
-                Last = FMath::Min(FMath::CeilToInt32(LineAtHeight(High + Round < UE_HALF_PI ? FMath::Sin(High + Round) : 1.0f)), SightLines - 1);
-            }
-            for (int32 i = First; i <= Last; ++i)
-            {
-                const float Along = FVector3f::DotProduct(To, Lines[i]);
-                if (Far2 > Radius2 && (Along < 0.0f || Far2 - Along * Along > Radius2)) { continue; }
-                const FVector3f Dir(FVector3f::DotProduct(Lines[i], Rows[0]), FVector3f::DotProduct(Lines[i], Rows[1]), FVector3f::DotProduct(Lines[i], Rows[2]));
-                float In = 0.0f, Out = 0.0f;
-                int32 Side = 0;
-                if (!Meets(From, Dir, In, Out, Side)) { continue; }
-                Hits.Add(FHit{ i, In });
-            }
-        });
-        TArray<float> Wall;
-        Wall.Init(MAX_flt, SightLines);
-        for (int32 b = 0; b < Best.Num(); ++b)
-        {
-            if (!Best[b].bHides) { continue; }
-            for (const FHit& Hit : HitsOf[b]) { Wall[Hit.Line] = FMath::Min(Wall[Hit.Line], Hit.In); }
+            Seen.Emplace(Shapes[Best[i].Shape], Camera);
+            if (Best[i].bHides) { Hiders.Add(i); }
         }
-        // One that no line meets is small, and nobody knows; a hidden one still comes before nothing.
-        for (int32 b = 0; b < Best.Num(); ++b)
+        // In steps of a fixed length: how far this looks must not depend on the number of threads. The first step is mostly the last.
+        constexpr int32 FirstStep = 128, NextStep = 32;
+        constexpr double Least = 0.02;   // a hidden one still comes before nothing
+        int32 Num = 0;
+        for (bool bDone = false; !bDone;)
         {
-            int32 Shows = 0;
-            for (const FHit& Hit : HitsOf[b]) { Shows += Hit.In <= Wall[Hit.Line]; }
-            Best[b].Fills *= HitsOf[b].Num() == 0 ? 0.5 : FMath::Max(static_cast<double>(Shows) / HitsOf[b].Num(), 0.02);
+            const int32 From = Num;
+            Num = FMath::Min(From + (From == 0 ? FirstStep : NextStep), Best.Num());
+            ParallelFor(TEXT("RsMirrorShows"), Num - From, 4, [&](const int32 i)
+            {
+                double& Fills = Best[From + i].Fills;
+                Fills *= FadeIn(Fills, Cut) * FMath::Max(static_cast<double>(ShareThatShows(From + i, Seen, Hiders)), Least);
+            });
+            // None of the rest fills more than the next of them would in full view.
+            int32 NumAbove = 0;
+            for (int32 i = 0; Num < Best.Num() && i < Num; ++i) { NumAbove += Best[i].Fills >= Best[Num].Fills; }
+            bDone = Num == Best.Num() || NumAbove > MaxBoxes;
         }
+        Best.SetNum(Num);
     }
 
-    TArray<int64> FChooser::Take()
+    TArray<FChooser::FTaken> FChooser::Take()
     {
-        if (Best.Num() > MaxBoxes) { CountWhatShows(); }
-        Best.Sort([](const FOffer& A, const FOffer& B) { return GoesFirst(B, A); });
-        TArray<int64> Out;
-        for (int32 i = 0; i < FMath::Min(Best.Num(), MaxBoxes); ++i) { Out.Add(Best[i].Tag); }
-        NumTooMany += FMath::Max(Best.Num() - MaxBoxes, 0);
+        auto First = [](const FOffer& A, const FOffer& B) { return GoesFirst(B, A); };
+        Best.Sort(First);
+        const bool bAll = Best.Num() <= MaxBoxes;
+        if (!bAll)
+        {
+            const double Cut = NumTooMany > 0 ? Best.Last().Fills : 0.0;   // what the last that is looked at more closely fills, when some are not
+            NumTooMany += Best.Num() - MaxBoxes;
+            MeasureWhatShows(Cut);
+            Best.Sort(First);
+        }
+        TArray<FTaken> Out;
+        for (int32 i = 0; i < FMath::Min(Best.Num(), MaxBoxes); ++i)
+        {
+            Out.Add(FTaken{ Best[i].Tag, bAll ? 1.0f : static_cast<float>(FadeIn(Best[i].Fills, Best[MaxBoxes].Fills)) });
+        }
         Best.Reset();
         Shapes.Reset();
         return Out;

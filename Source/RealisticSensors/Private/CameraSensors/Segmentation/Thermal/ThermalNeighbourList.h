@@ -199,7 +199,7 @@ namespace RS::Thermal::Mirror
             int32 Box = INDEX_NONE;
             FRef Ref;
             int32 Part = INDEX_NONE;
-            uint64 Id = 0;
+            float Share = 1.0f;      // of one taken: how far it has faded in (FChooser::FTaken)
         };
 
         struct FLookKind
@@ -273,7 +273,8 @@ namespace RS::Thermal::Mirror
 
         /** The last list: what was offered and taken, and what it was found for. */
         TArray<FOffered> Taken;
-        TSet<uint64> Held, HeldInParts;
+        /** The things whose mesh's boxes were taken, not their one box: they stay so for a while (Holding). */
+        TSet<uint64> HeldInParts;
         FVector ChosenFrom = FVector::ZeroVector;
         bool bChosen = false;
         /** Each cell with its bounds, side by side: every flat box asks all of them. */

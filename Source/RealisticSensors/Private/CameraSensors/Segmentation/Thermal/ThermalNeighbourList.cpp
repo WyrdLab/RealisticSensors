@@ -936,15 +936,14 @@ namespace RS::Thermal::Mirror
         if (!bParts || !PlaceOf(Component, Thing.Instance, World))
         {
             const FVector3f Solid = Component.Boxes ? (*Component.Boxes)[0].Solid : FVector3f::OneVector;
-            Chooser.Offer(Thing.Shape, Solid, Thing.Id, Held.Contains(Thing.Id), Offered.Add(FOffered{ nullptr, INDEX_NONE, Ref, INDEX_NONE, Thing.Id }));
+            Chooser.Offer(Thing.Shape, Solid, Thing.Id, Offered.Add(FOffered{ nullptr, INDEX_NONE, Ref }));
             return;
         }
         HeldInParts.Add(Thing.Id);
         for (int32 p = 1; p < Component.Boxes->Num(); ++p)
         {
             const FRsMeshBox& Box = (*Component.Boxes)[p];
-            const uint64 Id = HashWith(Thing.Id, static_cast<uint64>(p));
-            Chooser.Offer(ShapeOf(FVector(Box.Centre), FVector(Box.Half), World), Box.Solid, Id, Held.Contains(Id), Offered.Add(FOffered{ nullptr, INDEX_NONE, Ref, p, Id }));
+            Chooser.Offer(ShapeOf(FVector(Box.Centre), FVector(Box.Half), World), Box.Solid, HashWith(Thing.Id, static_cast<uint64>(p)), Offered.Add(FOffered{ nullptr, INDEX_NONE, Ref, p }));
         }
     }
 
@@ -977,22 +976,20 @@ namespace RS::Thermal::Mirror
             for (int32 o = 0; o < Cell.Order.Num(); ++o)
             {
                 const int32 b = Cell.Order[o];
-                if (Holding * MostFills_sr(Cell.Sides[b], Pair.Key) < Chooser.Least_sr()) { Chooser.Skip(Cell.Order.Num() - o); break; }
+                if (MostFills_sr(Cell.Sides[b], Pair.Key) < Chooser.Least_sr()) { Chooser.Skip(Cell.Order.Num() - o); break; }
                 const FJoined& Box = Cell.Ground->Boxes[b];
-                if (Holding * MostFills_sr(Cell.Sides[b], FMath::Max(FVector::Dist(Box.Shape.Centre, In.Camera) - Box.Shape.Half.Size(), 0.0)) < Chooser.Least_sr()) { Chooser.Skip(1); continue; }
+                if (MostFills_sr(Cell.Sides[b], FMath::Max(FVector::Dist(Box.Shape.Centre, In.Camera) - Box.Shape.Half.Size(), 0.0)) < Chooser.Least_sr()) { Chooser.Skip(1); continue; }
                 if (IsGround(In, Box.Shape, Cell.Open[b])) { continue; }
                 if (Box.Pieces.Num() == 1) { OfferThing(In, Chooser, Offered, Cell.Members[Box.Pieces[0]]); }
-                else { Chooser.Offer(Box.Shape, Box.Solid, Box.Id, Held.Contains(Box.Id), Offered.Add(FOffered{ &Cell, b, FRef(), INDEX_NONE, Box.Id })); }
+                else { Chooser.Offer(Box.Shape, Box.Solid, Box.Id, Offered.Add(FOffered{ &Cell, b })); }
             }
         }
         Taken.Reset();
-        Held.Reset();
         TSet<uint64> InParts;
-        for (const int64 Tag : Chooser.Take())
+        for (const FChooser::FTaken& Place : Chooser.Take())
         {
-            const FOffered& One = Offered[Tag];
-            Taken.Add(One);
-            Held.Add(One.Id);
+            FOffered& One = Taken.Add_GetRef(Offered[Place.Tag]);
+            One.Share = Place.Share;
             if (One.Part != INDEX_NONE) { InParts.Add(Components[One.Ref.Component].Things[One.Ref.Thing].Id); }
         }
         HeldInParts = MoveTemp(InParts);
@@ -1045,11 +1042,14 @@ namespace RS::Thermal::Mirror
         {
             // Pictures and prints are outlines on a surface: a box of theirs would be a slab of heat. Not mirrored.
             if (Spot.bPrint || Spot.Shape == EThermalUseShape::Picture || Spot.Rise_C < SpotRise_C) { continue; }
-            // It lies on the actor's box it is in, or nearest to; of several the largest: a grille lies on the car, not on its lamp.
+            // It lies on the actor's box it is in, or nearest to; of several the largest: a grille lies on the car, not on its lamp. On one
+            // that has hardly faded in it would not be seen: that one waits.
             int32 On = INDEX_NONE;
             double Nearest = MAX_dbl, Size = 0.0;
+            const bool bAnyThere = Boxes.ContainsByPredicate([this](const int32 i) { return Taken[i].Share >= 0.5f; });
             for (const int32 i : Boxes)
             {
+                if (bAnyThere && Taken[i].Share < 0.5f) { continue; }
                 const FBoxShape& Shape = List[i].Shape;
                 const double Off = (Shape.Turn.UnrotateVector(Spot.World.GetLocation() - Shape.Centre).GetAbs() - Shape.Half).ComponentMax(FVector::ZeroVector).Size();
                 const double Volume = Shape.Half.X * Shape.Half.Y * Shape.Half.Z;
@@ -1163,13 +1163,13 @@ namespace RS::Thermal::Mirror
                         Insets = InsetsOn(Was[i], k, Shapes, [&](const int32 p) { return Components[Cell.Members[Pieces[p]].Component].Looks == Odd.Kind; });
                     }
                     const int32 On = OnSides.Add(FOnSide{ i, k, Odd.Share, Sends, ComesIn, Odd.Area });
-                    for (const FInset& Inset : *Insets) { Found.Add(FFound{ Apart * Inset.Area, Surface(ShapeAt(Pieces[Inset.Piece]).Half), On, &Inset }); }
+                    for (const FInset& Inset : *Insets) { Found.Add(FFound{ Apart * Inset.Area * Taken[i].Share, Surface(ShapeAt(Pieces[Inset.Piece]).Half), On, &Inset }); }
                 }
             }
         }
         if (Found.Num() == 0) { return; }
 
-        // Of too many those that show most: unlike and large.
+        // Of too many those that show most: unlike, large, and on a box that has faded in.
         Found.StableSort([](const FFound& A, const FFound& B) { return A.Counts > B.Counts; });
         int32 Room = MaxListSpots;
         TArray<int32, TInlineAllocator<MaxBoxes>> Num;
@@ -1286,14 +1286,14 @@ namespace RS::Thermal::Mirror
             {
                 const FJoined& Box = One.Cell->Ground->Boxes[One.Box];
                 Listed.Shape = Box.Shape;   // no row: its pixels carry many
-                Listed.Solid = Box.Solid;
+                Listed.Solid = Box.Solid * One.Share;
                 continue;
             }
             const FComponent& Component = Components[One.Ref.Component];
             const FThing& Thing = Component.Things[One.Ref.Thing];
             Listed.Row = Component.Row;
             Listed.Shape = Thing.Shape;
-            if (Component.Boxes) { Listed.Solid = (*Component.Boxes)[FMath::Max(One.Part, 0)].Solid; }
+            Listed.Solid = (Component.Boxes ? (*Component.Boxes)[FMath::Max(One.Part, 0)].Solid : FVector3f::OneVector) * One.Share;
             FTransform World;
             if (One.Part != INDEX_NONE && PlaceOf(Component, Thing.Instance, World))
             {
@@ -1324,10 +1324,12 @@ namespace RS::Thermal::Mirror
         for (const TPair<const AActor*, TArray<int32>>& Pair : InUse) { AddSpots(In, Around, *Pair.Key, Pair.Value, List); }
         AddInsets(In, Around, Was, Reaches, List);
         float Cold = Own.ReflectedCold, Hottest = Own.ReflectedWarm;
-        for (const FListed& Listed : List)
+        for (int32 i = 0; i < List.Num(); ++i)
         {
-            for (const float Side : Listed.Radiance) { Cold = FMath::Min(Cold, Side); Hottest = FMath::Max(Hottest, Side); }
-            for (const FListedSpot& Spot : Listed.Spots) { Cold = FMath::Min(Cold, Spot.Radiance); Hottest = FMath::Max(Hottest, Spot.Radiance); }
+            // A box pulls the scale no more than it has faded in, or a hot one would coarsen the whole mirror at once.
+            auto Take = [&, Share = Taken[i].Share](const float Sends) { Cold = FMath::Min(Cold, Own.ReflectedCold * (1.0f - Share) + Sends * Share); Hottest = FMath::Max(Hottest, Own.ReflectedWarm * (1.0f - Share) + Sends * Share); };
+            for (const float Side : List[i].Radiance) { Take(Side); }
+            for (const FListedSpot& Spot : List[i].Spots) { Take(Spot.Radiance); }
         }
         SortBySize(List);
 
