@@ -474,20 +474,45 @@ namespace RS::Thermal::Branch
         {
             bDirty = false;
             // Each object's key in the world: its sensors' keys, each named by the sensor's serial (stable while the
-            // sensor stays, so one sensor leaving changes only the keys it took part in).
-            TMap<ObjectKey, FString> Joined;
+            // sensor stays, so one sensor leaving changes only the keys it took part in). Written once per different key, not
+            // once per object: a city has tens of thousands of objects and some hundred keys.
+            TArray<FString> Keys;
+            TMap<ObjectKey, int32> Joined;   // each object's place in Keys, in the order objects arrive
             for (const FSensor& S : Sensors)
             {
+                TMap<FString, int32> AloneOf;              // the place of a key of this sensor alone
+                TMap<TPair<int32, int32>, int32> BothOf;   // the place of an earlier sensors' key with one of this
                 for (const TPair<ObjectKey, FString>& Pair : S.KeyOfObject)
                 {
                     if (Pair.Value.IsEmpty()) { continue; }
-                    Joined.FindOrAdd(Pair.Key) += FString::Printf(TEXT("%d=%s|"), S.Serial, *Pair.Value);
+                    const int32* Alone = AloneOf.Find(Pair.Value);
+                    if (!Alone) { Alone = &AloneOf.Add(Pair.Value, Keys.Add(FString::Printf(TEXT("%d=%s|"), S.Serial, *Pair.Value))); }
+                    int32& Place = Joined.FindOrAdd(Pair.Key, INDEX_NONE);
+                    if (Place == INDEX_NONE)
+                    {
+                        Place = *Alone;
+                        continue;
+                    }
+                    const TPair<int32, int32> Both(Place, *Alone);
+                    const int32* Found = BothOf.Find(Both);
+                    if (!Found)
+                    {
+                        FString Key = Keys[Both.Key] + Keys[Both.Value];
+                        Found = &BothOf.Add(Both, Keys.Add(MoveTemp(Key)));
+                    }
+                    Place = *Found;
                 }
             }
+            TArray<int32> RowOfKey;   // by place in Keys; 0: none yet
+            RowOfKey.Init(0, Keys.Num());
             for (TPair<FString, int32>& Pair : RowOfJoined) { HeldRows[Pair.Value - 1] = false; }
-            for (const TPair<ObjectKey, FString>& Pair : Joined)
+            for (const TPair<ObjectKey, int32>& Pair : Joined)
             {
-                if (const int32* Row = RowOfJoined.Find(Pair.Value)) { HeldRows[*Row - 1] = true; }
+                int32& Row = RowOfKey[Pair.Value];
+                if (Row != 0) { continue; }
+                const int32* Found = RowOfJoined.Find(Keys[Pair.Value]);
+                Row = Found ? *Found : INDEX_NONE;
+                if (Found) { HeldRows[Row - 1] = true; }
             }
             // Free every row no object holds now, then give each new key the lowest free row.
             for (auto It = RowOfJoined.CreateIterator(); It; ++It)
@@ -500,14 +525,11 @@ namespace RS::Thermal::Branch
             FreeRows.Sort();
             int32 Full = 0;
             TMap<ObjectKey, int32> NewRowOf;
-            for (const TPair<ObjectKey, FString>& Pair : Joined)
+            NewRowOf.Reserve(Joined.Num());
+            for (const TPair<ObjectKey, int32>& Pair : Joined)
             {
-                int32 Row = 0;
-                if (const int32* Found = RowOfJoined.Find(Pair.Value))
-                {
-                    Row = *Found;
-                }
-                else if (FreeRows.Num() > 0 || 1 + JoinedOfRow.Num() < TableRows)
+                int32& Row = RowOfKey[Pair.Value];
+                if (Row == INDEX_NONE && (FreeRows.Num() > 0 || 1 + JoinedOfRow.Num() < TableRows))
                 {
                     if (FreeRows.Num() > 0)
                     {
@@ -520,15 +542,12 @@ namespace RS::Thermal::Branch
                         HeldRows.Add(false);
                         Row = JoinedOfRow.Num();   // row 0 is the defaults' own
                     }
-                    JoinedOfRow[Row - 1] = Pair.Value;
+                    JoinedOfRow[Row - 1] = Keys[Pair.Value];
                     HeldRows[Row - 1] = true;
-                    RowOfJoined.Add(Pair.Value, Row);
-                }
-                else
-                {
-                    ++Full;
+                    RowOfJoined.Add(Keys[Pair.Value], Row);
                 }
                 if (Row > 0) { NewRowOf.Add(Pair.Key, Row); }
+                else { ++Full; }
             }
             for (const TPair<ObjectKey, int32>& Pair : NewRowOf)
             {
