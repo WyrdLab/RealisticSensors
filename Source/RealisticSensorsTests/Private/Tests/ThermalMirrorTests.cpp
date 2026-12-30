@@ -6,7 +6,8 @@
 //     camera are listed, whatever order they are offered in; a room round the camera is left out.
 //   .Fading — on four drives past 240 cars and walls no box of the list comes or goes at once, though many do come and go; the
 //     order they are offered in changes no bit; while there is room for all of them each is there in full. What stands in a yard is
-//     in the list before the houses its walls hide; with more houses than are looked at nothing comes at once either.
+//     in the list before the houses its walls hide; with more houses than are looked at nothing comes at once either,
+//     nor what stands behind a box that comes to be looked at.
 //   .Sides — what a side sends: warmer in the sun than turned away from it or in shade, and the more of the surroundings the
 //     less it is a black body.
 //   .Neighbours — the C++ copy of the shader's search: the nearest box is met, the second behind it where the first is not
@@ -331,6 +332,24 @@ bool FRSThermalMirrorFadingTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("precondition: more than are looked at"), Yard.Num() > MaxCandidates);
     const FDrive InYard = Drive(Yard, FVector(-500.0, 60.0, 160.0), FVector(0.25, 0.0, 0.0), 1600);
     TestTrue(*FString::Printf(TEXT("nor does one come at once when it comes to be looked at: the most is %.3f"), InYard.Largest), InYard.Largest <= 0.1f);
+
+    // More posts behind the camera than are looked at closely, and ahead a far wall that shows a third of itself past a near one. A small
+    // box stands before that third and comes to be looked at as the camera nears it.
+    TArray<FBoxShape> Posts;
+    for (int32 i = 0; i < 300; ++i)
+    {
+        const double Angle = FMath::DegreesToRadians(90.0 + 0.6 * (i + 0.5)), Dist = 2000.0 + 2000.0 * ((113 * i) % 300) / 300.0;
+        Posts.Add(Box(FVector(Dist * FMath::Cos(Angle) - 300.0, Dist * FMath::Sin(Angle), 60.0), FVector(10.0, 10.0, 120.0)));
+    }
+    const int32 FarWall = Posts.Num();
+    Posts.Add(Box(FVector(20000.0, 0.0, 160.0), FVector(50.0, 600.0, 600.0)));
+    Posts.Add(Box(FVector(3000.0, -986.5, 160.0), FVector(20.0, 2000.0, 1000.0)));
+    Posts.Add(Box(FVector(1500.0, 14.625, 160.0), FVector(14.0, 14.0, 14.0)));
+    float WallShare = 0.0f;
+    for (const FChooser::FTaken& One : Taken(Posts, FVector(0.0, 0.0, 160.0), false)) { if (One.Tag == FarWall) { WallShare = One.Share; } }
+    TestTrue(*FString::Printf(TEXT("precondition: the far wall is there in part (%.2f)"), WallShare), WallShare > 0.1f && WallShare < 0.9f);
+    const FDrive ToPost = Drive(Posts, FVector(-250.0, 0.0, 160.0), FVector(1.0, 0.0, 0.0), 500);
+    TestTrue(*FString::Printf(TEXT("nor does what a box hides that comes to be looked at: the most is %.3f"), ToPost.Largest), ToPost.Largest <= 0.1f);
     return true;
 }
 

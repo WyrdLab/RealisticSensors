@@ -719,6 +719,7 @@ namespace RS::Thermal::Mirror
             FVector3f To, Toward;             // to its middle, and the way there
             FVector3f Axes[3], From, Half;    // its axes; the camera from its middle, along them; its half sizes
             float Dist = 0.0f, Near = 0.0f;   // to its middle, to its nearest point
+            float Hides = 1.0f;               // how far it hides what is behind it, 0 to 1
             float Radius = 0.0f, Sine = 0.0f;   // of the ball round it, and of half the angle that fills; 1 inside it
 
             FSeen(const FBoxShape& Shape, const FVector& Camera) : To(Shape.Centre - Camera), Half(Shape.Half)
@@ -837,7 +838,7 @@ namespace RS::Thermal::Mirror
                     if (In >= Out) { continue; }
                     const float Nearer = FMath::Min((Point.Dist - In) / (InOver * Point.Dist + InOver_cm), 1.0f);
                     if (Nearer <= 0.0f) { continue; }
-                    Covered += Nearer * Covers(Hider.From, Way, Hider.Half, Wide);
+                    Covered += Hider.Hides * Nearer * Covers(Hider.From, Way, Hider.Half, Wide);
                     if (Covered >= 1.0f) { break; }
                 }
                 All += Point.Sr;
@@ -873,7 +874,9 @@ namespace RS::Thermal::Mirror
         for (int32 i = 0; i < Best.Num(); ++i)
         {
             Seen.Emplace(Shapes[Best[i].Shape], Camera);
-            if (Best[i].bHides) { Hiders.Add(i); }
+            // One near the cut hides as little as it counts: or all behind it would jump when it comes into Best or drops out.
+            Seen.Last().Hides = static_cast<float>(FadeIn(Best[i].Fills, Cut));
+            if (Best[i].bHides && Seen.Last().Hides > 0.0f) { Hiders.Add(i); }
         }
         // In steps of a fixed length: how far this looks must not depend on the number of threads. The first step is mostly the last.
         constexpr int32 FirstStep = 128, NextStep = 32;

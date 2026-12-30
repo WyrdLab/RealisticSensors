@@ -29,7 +29,8 @@ bonnet, is a patch on that side. On a wet road that is what one sees; in a polis
    side that faces the camera, each with a soft edge that is wider the more of the view its piece of the side fills, less what nearer
    solid boxes cover of it. So it does not jump while the camera moves, for a small box either. While more than 64 are there, a box
    fades in: it is there in full once it shows twice as much as the first one without a place, and until then what stands behind it
-   shines through. Only the 256 that fill most are looked at so closely; with more, a box fades in by what the last of those fills too.
+   shines through. Only the 256 that fill most are looked at so closely; with more, a box fades in by what the last of those fills too,
+   and it hides what stands behind it only as far as it has faded in.
    A thing behind the camera that fills much of the view counts too: a bonnet mirrors it.
 5. **What stands out of a box's side stays, as a patch.** A piece at least 0.5 m long and 0.25 m² large that differs from its side
    by more than 3 °C (it fades in from 2 °C) keeps its own place and temperature. At most 32 patches a box, 8 of them for the warm
@@ -64,8 +65,9 @@ On the card it takes 0.7 ms at 1920 × 1080 on one desktop computer. On the game
 or vanishes, 1.3 ms in one in which temperatures have drifted apart enough to join a square again. Three captures cost more: a
 sensor's first in that block, about 36 ms for its list; one in which a landscape came, went or moved, about 7 ms; and one in which
 a single stone moved in a component of 19,000 instances, about 10.5 ms, for all of them are looked at and joined again.
-These times are from before boxes faded in. The choice among more than 64 boxes now takes 0.3 ms by itself, measured on another
-computer.
+These times are from before boxes faded in. Driven through a street of a large city, with 1,570 components that count and some 1,800
+boxes offered a picture, the list takes more: 5.2 ms a capture (nine in ten below 5.5; in the development editor), 2.4 of them up
+to the joining and 2.4 for the choice. It took 5.0 before boxes faded in.
 
 ## Limits
 
@@ -88,10 +90,12 @@ computer.
   54.2 °C is right. Before one of 300 °C it reads 71 °C, where 131 °C would be right.
 - **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
   twenty misses what it should meet.
-- **A mirror image can still come quickly.** On a model of four city streets with some 400 boxes each and six ways through them,
-  2.7 cm a picture, 769 of 7176 pictures stood out from their neighbours before boxes faded in, and 132 do now, at the same average
-  error. 94 of these are on the one way that leads through people and bins: what the camera is about to walk into hides half the street,
-  and then nothing. Down the middle of the street it is 1 of 1196 (before: 135), and 30 cm beside parked cars 31 (before: 103).
+- **A mirror image can still come quickly.** On a slow drive through a large city (2.7 cm a picture, the traffic standing) none of 299
+  pictures stands out by more than 1 %, and no box changes by more than 0.07 of itself at once; before boxes faded in 9 stood out.
+  On a model of four city streets with some 400 boxes each and six ways through them, 769 of 7176 pictures stood out from their
+  neighbours before, and 124 do now, at the same average error. 92 of these are on the one way that leads through people and bins:
+  what the camera is about to walk into hides half the street, and then nothing. Down the middle of the street it is 1 of 1196
+  (before: 135), and 30 cm beside parked cars 25 (before: 103). Not measured: traffic that moves between the camera and what it hides.
 - **These still come at once**: a box that is created, streamed in or cut into its parts, one the camera walks out of, a wall that
   ends at a box which comes into the list (it grows into it by up to a metre), and a warm spot of an object in use, when the part it
   lies on has half faded in.
