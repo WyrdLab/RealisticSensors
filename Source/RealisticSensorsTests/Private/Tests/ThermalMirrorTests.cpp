@@ -4,8 +4,9 @@
 //     with an alley between them stay two; a piece 12 C warmer in a cold wall stays a box of its own, and the mirror still meets
 //     it, one 8 C warmer vanishes; the order the pieces come in changes nothing. Of too many boxes those that show most from the
 //     camera are listed, whatever order they are offered in; a room round the camera is left out.
-//   .Fading — on four drives past 240 cars and walls no box of the list comes or goes at once, though many do come and go; the
-//     order they are offered in changes no bit; while there is room for all of them each is there in full. What stands in a yard is
+//   .Fading — on four drives past 240 cars and walls no box of the list comes or goes at once, though many do come and go, nor when
+//     the camera passes a car closely; the order they are offered in changes no bit; while there is room for all of them each is
+//     there in full. What stands in a yard is
 //     in the list before the houses its walls hide; with more houses than are looked at nothing comes at once either,
 //     nor what stands behind a box that comes to be looked at.
 //   .Sides — what a side sends: warmer in the sun than turned away from it or in shade, and the more of the surroundings the
@@ -307,6 +308,9 @@ bool FRSThermalMirrorFadingTest::RunTest(const FString& Parameters)
         TestTrue(*FString::Printf(TEXT("none of them at once: from one pose to the next the most is %.3f"), Is.Largest), Is.Largest <= 0.1f);
         TestTrue(TEXT("the order they are offered in changes nothing"), Is.bSameBackward);
     }
+
+    const FDrive Close = Drive(Street, FVector(255.0, 420.0, 60.0), FVector(0.02, 0.0, 0.0), 800);
+    TestTrue(*FString::Printf(TEXT("nor when the camera leaves a car 7 cm beside it behind: the most is %.3f"), Close.Largest), Close.Largest <= 0.1f);
 
     const TArray<FChooser::FTaken> Few = Taken(FBoxes(Street).Left(MaxBoxes), FVector(0.0, 30.0, 160.0), false);
     bool bFull = Few.Num() == MaxBoxes;

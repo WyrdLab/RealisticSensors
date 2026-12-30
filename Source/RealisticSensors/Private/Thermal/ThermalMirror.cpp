@@ -838,7 +838,9 @@ namespace RS::Thermal::Mirror
                     if (In >= Out) { continue; }
                     const float Nearer = FMath::Min((Point.Dist - In) / (InOver * Point.Dist + InOver_cm), 1.0f);
                     if (Nearer <= 0.0f) { continue; }
-                    Covered += Hider.Hides * Nearer * Covers(Hider.From, Way, Hider.Half, Wide);
+                    // A box right beside the camera is left behind bit by bit too: Covers asks along the line both ways.
+                    const float Ahead = FMath::Min(Out / (2.0f * Wide), 1.0f);
+                    Covered += Hider.Hides * Ahead * Nearer * Covers(Hider.From, Way, Hider.Half, Wide);
                     if (Covered >= 1.0f) { break; }
                 }
                 All += Point.Sr;
