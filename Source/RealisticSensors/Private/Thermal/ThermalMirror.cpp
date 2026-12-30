@@ -859,10 +859,14 @@ namespace RS::Thermal::Mirror
         return Left;
     }
 
-    float WarmEnd(const float Cold, const float Warm, const float Hottest, const float PerC)
+    FWarmEnd WarmEnd(const float Cold, const float Warm, const float Hottest, const float PerC)
     {
         // Rounding moves a place by half a step at most.
-        return FMath::Max(Warm, FMath::Min(Hottest, Cold + 2.0f * PlaceSteps * MostRounding_C * PerC));
+        const float Fine = Cold + 2.0f * PlaceSteps * MostRounding_C * PerC;
+        if (Hottest <= FMath::Max(Fine, Warm)) { return { FMath::Max(Warm, Hottest), 1.0f }; }
+        const float Bend = Cold + FineShare * (Fine - Cold);
+        const float End = FMath::Max(Warm, FMath::Min(Hottest, Bend + 2.0f * (1.0f - FineShare) * PlaceSteps * MostRoundingHot_C * PerC));
+        return { End, (Bend - Cold) / (End - Cold) };
     }
 
     void Rescale(Branch::FShineValues& Shine, const float Cold, const float Warm)

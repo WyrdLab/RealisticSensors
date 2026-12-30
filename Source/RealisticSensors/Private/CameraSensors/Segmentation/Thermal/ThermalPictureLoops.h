@@ -41,9 +41,11 @@ namespace RS::Thermal
         /** The sky-view factor of a pixel past the end of the sky-view array: the environment's openness in [0, 1]. */
         float FallbackSkyView = 0.0f;
 
-        /** What a mirroring pixel's place 0 and 1 stand for, in the radiance model's units (RS ADR-0060). */
+        /** What a mirroring pixel's place 0 and 1 stand for, in the radiance model's units (RS ADR-0060), and the place where the
+         *  stored one bends (1: nowhere). */
         float ReflectedCold = 0.0f;
         float ReflectedWarm = 0.0f;
+        float ReflectedKnee = 1.0f;
     };
 
     /** The arrays of one picture's radiance balance. The outputs are sized by the caller to T_surface.Num(). */
@@ -65,8 +67,8 @@ namespace RS::Thermal
         /** Out: whether the pixel carries thermal data (the detector stack's valid mask). */
         TArray<bool>& Valid;
 
-        /** The reflected radiance's place between the setup's ReflectedCold and ReflectedWarm; NaN at a pixel that does not
-         *  mirror. Null: no pixel does. */
+        /** The reflected radiance's stored place between the setup's ReflectedCold and ReflectedWarm (FDecodedPixel::Reflected);
+         *  NaN at a pixel that does not mirror. Null: no pixel does. */
         const TArray<float>* Reflected = nullptr;
         /** Out, when not null: the temperature of the reflected radiance, deg C (NaN where there is no surface). */
         TArray<float>* ReflectedTemperature = nullptr;

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Thermal/ThermalMirror.h"   // Mirror::FineShare
 #include <limits>
 
 namespace RS::Thermal
@@ -17,7 +18,8 @@ namespace RS::Thermal
         float T_C   = 0.0f;   // surface temperature, deg C; NaN when there is no surface
         float FSky  = 0.0f;   // per-pixel sky-view factor, [0,1]; NaN on a mirroring pixel, which carries Reflected instead
         /** A mirroring pixel's reflected radiance (RS ADR-0060): its place between the picture's coldest (0) and warmest (1)
-         *  surroundings, linear in radiance (FThermalFrameSettings::ReflectedCold, ReflectedWarm); NaN on any other. */
+         *  surroundings (FThermalFrameSettings::ReflectedCold, ReflectedWarm) as it is stored; ReflectedPlace makes it linear in
+         *  radiance. NaN on any other. */
         float Reflected = std::numeric_limits<float>::quiet_NaN();
         bool  bBackground = false;  // no geometry here — this pixel IS the sky
     };
@@ -30,7 +32,8 @@ namespace RS::Thermal
      *   G = |T_surface|, deg C
      *   B = per-pixel F_sky where T_surface >= 0; F_sky + 2 where T_surface < 0.
      *       On a mirroring pixel (RS ADR-0060): 4 + 4x where T_surface >= 0, 8 + 8x where T_surface < 0, x in (0, 1) the
-     *       reflected radiance's place between the picture's coldest and warmest surroundings
+     *       reflected radiance's place between the picture's coldest and warmest surroundings. It is linear in radiance, but in a
+     *       picture with something hot around: there it bends, so that cold and hot both fit (ReflectedPlace)
      *   A = validity
      * The temperature cannot carry its own sign: the engine cuts a material's emissive colour at 0
      * (MaterialTemplate.ush, GetMaterialEmissive), so a negative G arrived as 0 and every surface below
@@ -108,5 +111,21 @@ namespace RS::Thermal
         Out.T_C  = bBelowZero ? -Px.G : Px.G;
         Out.FSky = FMath::Clamp(bBelowZero ? Px.B - 2.0f : Px.B, 0.0f, 1.0f);
         return Out;
+    }
+
+    /**
+     * A mirroring pixel's place, linear in radiance, from the stored one (the inverse of ThermalPixelEncode.ush's bend). The
+     * places 0 to Knee are stored in Mirror::FineShare of the steps, those from Knee to 1 in the rest. So a bent picture can only
+     * be averaged after this: a mean of stored places on both sides of the bend is not the mean radiance's.
+     * Test: RealisticSensors.Thermal.PixelDecode.Mirror.
+     * @param Stored  FDecodedPixel::Reflected.
+     * @param Knee    FThermalFrameSettings::ReflectedKnee; not between 0 and 1: no bend, and Stored comes back as it is.
+     * @return The place, 0 to 1.
+     */
+    FORCEINLINE float ReflectedPlace(const float Stored, const float Knee)
+    {
+        constexpr float FineShare = Mirror::FineShare;
+        if (!(Knee > 0.0f && Knee < 1.0f)) { return Stored; }
+        return Stored <= FineShare ? Stored * Knee / FineShare : Knee + (Stored - FineShare) * (1.0f - Knee) / (1.0f - FineShare);
     }
 }

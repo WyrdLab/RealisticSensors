@@ -1,7 +1,7 @@
 #include "CameraSensors/Segmentation/Thermal/ThermalPictureLoops.h"
 #include "Core/PixelParallel.h"      // RS::ForEachPixelParallel
 #include "Thermal/MaterialTypeId.h"     // RS::MaterialTypeId::DecodeIdSample
-#include "Thermal/ThermalPixelDecode.h" // RS::Thermal::DecodeMaterialPassPixel
+#include "Thermal/ThermalPixelDecode.h" // RS::Thermal::DecodeMaterialPassPixel, ReflectedPlace
 #include <limits>
 
 namespace
@@ -87,12 +87,12 @@ void RS::Thermal::TemperatureFieldPixel(int32 Index, const FTemperatureFieldSetu
     // content, which is the DEBT(physics) recorded there.
     //
     // ADR-0060: a mirroring pixel carries the radiance it reflects (its sky view reads NaN), and none of this applies to it.
-    const float Place = Arrays.Reflected ? (*Arrays.Reflected)[i] : std::numeric_limits<float>::quiet_NaN();
+    const float Stored = Arrays.Reflected ? (*Arrays.Reflected)[i] : std::numeric_limits<float>::quiet_NaN();
     FThermalRadianceResult Rad;
     float Environment;   // the reflected radiance, in the radiance model's units
-    if (!FMath::IsNaN(Place))
+    if (!FMath::IsNaN(Stored))
     {
-        Environment = FMath::Lerp(Setup.ReflectedCold, Setup.ReflectedWarm, Place);
+        Environment = FMath::Lerp(Setup.ReflectedCold, Setup.ReflectedWarm, ReflectedPlace(Stored, Setup.ReflectedKnee));
         Rad = Setup.Radiance->Balance(T_surface, Eps, Environment);
     }
     else

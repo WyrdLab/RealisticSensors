@@ -12,8 +12,8 @@
 //     rough surface softens an edge, the more the farther off, a floor more upward than to the sides, and none where a wall goes on
 //     in the next box.
 //   .Packing — a full list of turned boxes with all their spots goes into its lines and comes back: every box is met on each
-//     of its sides with that side's radiance. Surroundings moved onto a wider scale keep their radiances, and the scale
-//     stops where the cold sky would come in steps.
+//     of its sides with that side's radiance. Surroundings moved onto a wider scale keep their radiances; the scale bends for a
+//     hot thing where the cold sky would come in steps, and stops where the hot thing would.
 //   .World — a small world: a thing hidden, moved, added or taken away is hidden, moved, there or gone in the next list, and only
 //     its own piece of ground is joined again; a second sensor joins nothing again; the order the world lists its things in
 //     changes no number. In a wall of plates a warm door and a cold window are seen at their own temperatures, the wall between them
@@ -21,7 +21,9 @@
 //     of their material as without one. A warm spot for one material warms that one's part of the side.
 //   .Changes — what did not fit a mirror when it was first seen, a thing of no size or an instance in a pool, is there once it does.
 //     A canopy that was the ground while no landscape lay under it is a canopy once one does, and the other way round.
-//   .FrameScale — a frame's copy is decoded on the scale its list was packed on.
+//   .FrameScale — a frame's copy is decoded on the scale its list was packed on, the bend for a hot thing included.
+//   .HotThing — a road that mirrors a thing of 150 C reads what the balance of the radiances gives, and a mirror of the air in the
+//     same picture still reads the air.
 //   .ShaderNumbers — the positions and sizes the shader names again are the C++ ones.
 // What the shader itself draws needs a GPU, and no test here has one.
 //
@@ -47,9 +49,11 @@
 #include "../TestJudgesOwnLogLines.h"
 #include "../TestPolledSensors.h"
 #include "../TestSwitchedMaterial.h"
+#include "../TestThermalFrames.h"
 #include "../TestWorldHelpers.h"
 #include "Control/ThermalWorldSubsystem.h"
 #include "Thermal/ThermalMirror.h"
+#include "Thermal/ThermalPixelDecode.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -401,9 +405,17 @@ bool FRSThermalMirrorPackingTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("and so does the sky"), 2.0f + 10.0f * Shine.SkyByDirection[90], 4.0f, 1.0e-5f);
 
     // Rounding to half of one of the 1024 steps moves a mirror that reads as the air by 0.05 C at most.
-    TestEqual(TEXT("something a little warmer is taken in whole"), WarmEnd(1.0f, 2.0f, 2.5f, 0.02f), 2.5f);
-    TestEqual(TEXT("something hot only up to there"), WarmEnd(1.0f, 2.0f, 50.0f, 0.02f), 1.0f + 0.02f * 0.05f * 2048.0f, 1.0e-5f);
-    TestEqual(TEXT("and the scale is never cut below what it was"), WarmEnd(1.0f, 9.0f, 50.0f, 0.02f), 9.0f);
+    // Here that is up to 3.048; for something hotter the scale bends at 2.28 and reaches up to 9.96, in steps of 1 C.
+    auto Ends = [this](const TCHAR* What, const FWarmEnd& End, const float Warm, const float Knee)
+    {
+        TestEqual(*FString::Printf(TEXT("%s: the warm end"), What), End.Warm, Warm, 1.0e-5f);
+        TestEqual(*FString::Printf(TEXT("%s: the bend"), What), End.Knee, Knee, 1.0e-5f);
+    };
+    Ends(TEXT("something a little warmer is taken in whole"), WarmEnd(1.0f, 2.0f, 2.5f, 0.02f), 2.5f, 1.0f);
+    Ends(TEXT("so is something hot"), WarmEnd(1.0f, 2.0f, 8.0f, 0.02f), 8.0f, 1.28f / 7.0f);
+    Ends(TEXT("something extreme only up to a limit"), WarmEnd(1.0f, 2.0f, 50.0f, 0.02f), 9.96f, 1.28f / 8.96f);
+    Ends(TEXT("the scale is never cut below what it was"), WarmEnd(1.0f, 12.0f, 50.0f, 0.02f), 12.0f, 1.28f / 11.0f);
+    Ends(TEXT("and with nothing hotter than that it does not bend"), WarmEnd(1.0f, 12.0f, 12.0f, 0.02f), 12.0f, 1.0f);
     return true;
 }
 
@@ -821,6 +833,61 @@ bool FRSThermalMirrorFrameScaleTest::RunTest(const FString& Parameters)
     FThermalRadianceModel Radiance;
     Radiance.InitRGrey();
     TestEqual(TEXT("a pixel that mirrors the cube is decoded as the cube"), Radiance.ApparentTempC(FMath::Lerp(Copy.ReflectedCold, Copy.ReflectedWarm, Place)), 30.0f, 0.02f);
+    TestEqual(TEXT("and its place does not bend"), Copy.ReflectedKnee, 1.0f);
+
+    // The cube hot: the pass bends the places it stores, and the frame's copy says where.
+    for (int32 i = 1; i <= Sensor->BranchLineMIDs.Num(); ++i) { Values[i * Branch::LineFloats + 4] = 150.0f; }
+    Timing.FrameNumber = 8;
+    Sensor->RecordFrameSettings(Timing.FrameNumber);
+    Sensor->ListNeighbours(Values, Scene, {}, Timing.FrameNumber);
+    TestTrue(TEXT("the next frame's copy is there"), Sensor->CapturedFrames.Take(Timing.FrameNumber, Copy));
+    TestTrue(*FString::Printf(TEXT("a hot cube bends the scale (at %.3f)"), Copy.ReflectedKnee), Copy.ReflectedKnee > 0.0f && Copy.ReflectedKnee < 0.625f);
+    TestEqual(TEXT("the pass bends where the frame's copy says"), Values[Branch::ShineTexel * 4 + 3], Copy.ReflectedKnee);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorHotThingTest, "RealisticSensors.Thermal.Mirror.HotThing", RsMirrorTest::TestFlags)
+bool FRSThermalMirrorHotThingTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorTest;
+    // A sky of -60 C, air and ground of 15 C, a cube of 150 C.
+    FSmallWorld W;
+    if (!TestNotNull(TEXT("precondition: the engine's cube"), W.Cube)) { return false; }
+    W.Add<UStaticMeshComponent>(FVector(500.0, 0.0, 50.0), FVector(100.0), 150.0f);
+    W.List.Gather(W.Sources);
+    W.Next();
+    if (!TestEqual(TEXT("precondition: the cube is mirrored as hot as it is"), W.LookNorth(0.0), 150.0f, 0.05f)) { return false; }
+    const float Cube = Neighbours(W.Lines, FVector(-500.0, 0.0, 50.0), FVector::ForwardVector, FVector::ForwardVector, 0, 0.0f, -1.0f);
+    TArray<float> Line;
+    Line.SetNumZeroed(Branch::LineFloats);
+    Branch::PackSurroundings(Line, W.Shine);
+    const float Knee = Line[Branch::ShineTexel * 4 + 3];
+
+    // Two pixels as the thermal pass writes them: a road of 9 C that mirrors the cube with a share of 0.2, and a perfect mirror of the air.
+    FFrameInput In;
+    In.Settings.SourceMode = EThermalSourceMode::Material;
+    In.Settings.ShineStrength = 1.0f;
+    In.Settings.bExportAllDebugChannels = true;
+    In.Settings.ReflectedCold = W.Shine.ReflectedCold;
+    In.Settings.ReflectedWarm = W.Shine.ReflectedWarm;
+    In.Settings.ReflectedKnee = W.Shine.ReflectedKnee;
+    In.Pixels = RealisticSensorsTests::MakeHdr16ReadbackFrame({ RealisticSensorsTests::ThermalMirrorPixel(9.0f, 0.8f, Cube, Knee),
+        RealisticSensorsTests::ThermalMirrorPixel(9.0f, 0.0f, W.Shine.Ground, Knee) }, 2, 1);
+    In.Memory = MakeShared<FFrameMemory, ESPMode::ThreadSafe>();
+    TArray<float> Read = { 0.0f, 0.0f };
+    int32 Channels = 0;
+    for (const FSensorFrameRecord& R : ComputeFrame(MoveTemp(In)).Records)
+    {
+        if (R.Channel != TEXT("debug_surface_temp") && R.Channel != TEXT("debug_apparent_minus_surface")) { continue; }
+        ++Channels;
+        for (int32 i = 0; i < 2; ++i) { Read[i] += R.Payload->GetHdr()[i].R; }
+    }
+    if (!TestEqual(TEXT("precondition: the picture's channels"), Channels, 2)) { return false; }
+    // (0.8 * 282.15^4 + 0.2 * 423.15^4)^(1/4) - 273.15
+    TestEqual(TEXT("a road of 9 C with a fifth of 150 C in it"), Read[0], 54.2f, 1.0f);
+    TestEqual(TEXT("a mirror of the air reads the air"), Read[1], 15.0f, 0.1f);
+    AddInfo(FString::Printf(TEXT("the road reads %.2f C, the mirror of the air %.2f C; the scale ends at %.1f C and bends at %.4f"), Read[0], Read[1],
+        [&W] { FThermalRadianceModel Radiance; Radiance.InitRGrey(); return Radiance.ApparentTempC(W.Shine.ReflectedWarm); }(), Knee));
     return true;
 }
 #endif

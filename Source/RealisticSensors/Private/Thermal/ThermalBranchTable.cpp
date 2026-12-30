@@ -170,6 +170,7 @@ namespace RS::Thermal::Branch
         Line[ShineTexel * 4 + 0] = Shine.Ground;
         Line[ShineTexel * 4 + 1] = static_cast<float>(Shine.NeighbourLine);
         Line[ShineTexel * 4 + 2] = Shine.NeighbourLeast;
+        Line[ShineTexel * 4 + 3] = Shine.ReflectedKnee;
         FMemory::Memcpy(&Line[ShineTiltTexel * 4], Shine.SkyByTilt, sizeof(Shine.SkyByTilt));
         FMemory::Memcpy(&Line[ShineDirectionTexel * 4], Shine.SkyByDirection, sizeof(Shine.SkyByDirection));
     }

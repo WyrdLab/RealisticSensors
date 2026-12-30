@@ -15,6 +15,7 @@
 //   UnrealEditor-Cmd.exe <Project.uproject> -run=Automation -unattended -nullrhi \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal; Quit"
 
+#include "../TestThermalFrames.h"
 #include "Interfaces/IPluginManager.h"
 #include "Math/Float16.h"
 #include "Misc/AutomationTest.h"
@@ -157,12 +158,13 @@ bool FRSThermalPixelDecodeMirrorTest::RunTest(const FString& Parameters)
 {
     // RsThermalEncodeMirrorPixel, held to its text below, through the 16-bit float the render target holds; Fog is what a
     // see-through surface's colour is multiplied by on its way out (Content/Python/thermal_scene_build.py).
+    using RS::Thermal::ReflectedPlace;
     constexpr float Step = 0.0009765625f;
-    const auto Through = [](const float T, const float Place, const float Fog = 1.0f)
+    const auto Through = [](const float T, const float Place, const float Fog = 1.0f, const float Knee = 1.0f)
     {
-        const float X = FMath::Clamp(Place, Step, 1.0f - Step);
-        return RS::Thermal::DecodeMaterialPassPixel(FLinearColor(FFloat16(0.6f * Fog).GetFloat(),
-            FFloat16(FMath::Abs(T) * Fog).GetFloat(), FFloat16((T < 0.0f ? 8.0f + 8.0f * X : 4.0f + 4.0f * X) * Fog).GetFloat(), 1.0f));
+        const FLinearColor Px = RealisticSensorsTests::ThermalMirrorPixel(T, 0.6f, Place, Knee);
+        return RS::Thermal::DecodeMaterialPassPixel(FLinearColor(FFloat16(Px.R * Fog).GetFloat(),
+            FFloat16(Px.G * Fog).GetFloat(), FFloat16(Px.B * Fog).GetFloat(), 1.0f));
     };
     int32 Wrong = 0;
     float Worst = 0.0f;
@@ -183,6 +185,44 @@ bool FRSThermalPixelDecodeMirrorTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("every place, on both sides of 0 C and through the fog factor: a mirroring surface, its temperature's sign kept"), Wrong, 0);
     TestTrue(*FString::Printf(TEXT("the place to two steps of 1/1024 (worst %.5f)"), Worst), Worst < 2.0f * Step);
 
+    // With something hot around the stored place bends: fine steps up to the bend, coarse ones above it.
+    TestEqual(TEXT("the bend lies at five eighths of the steps"), ReflectedPlace(0.625f, 0.25f), 0.25f);
+    TestEqual(TEXT("half of the fine steps is half the way to it"), ReflectedPlace(0.3125f, 0.25f), 0.125f);
+    TestEqual(TEXT("half of the coarse ones half the way on"), ReflectedPlace(0.8125f, 0.25f), 0.625f);
+    int32 Lost = 0, Falls = 0, Moved = 0;
+    float WorstSteps = 0.0f;
+    for (const float T : { -45.0f, -0.01f, 0.0f, 21.5f })
+    {
+        for (const float Knee : { 0.1f, 0.24f, 0.6f })
+        {
+            float Last = 0.0f;
+            for (int32 i = 0; i <= 4096; ++i)
+            {
+                const float Place = static_cast<float>(i) / 4096.0f;
+                const RS::Thermal::FDecodedPixel D = Through(T, Place, 1.0f, Knee);
+                const float Back = ReflectedPlace(D.Reflected, Knee);
+                Lost += D.bBackground || !FMath::IsNaN(D.FSky) || (T < 0.0f) != (D.T_C < 0.0f) ? 1 : 0;
+                Falls += Back < Last ? 1 : 0;
+                WorstSteps = FMath::Max(WorstSteps, FMath::Abs(Back - Place) / (Step * (Place <= Knee ? Knee / 0.625f : (1.0f - Knee) / 0.375f)));
+                Last = Back;
+            }
+        }
+        // 1: nothing hot; 0: never set.
+        for (const float None : { 1.0f, 0.0f })
+        {
+            for (int32 i = 0; i <= 4096; ++i)
+            {
+                const float Place = static_cast<float>(i) / 4096.0f, X = FMath::Clamp(Place, Step, 1.0f - Step);
+                const float B = FFloat16(T < 0.0f ? 8.0f + 8.0f * X : 4.0f + 4.0f * X).GetFloat();
+                Moved += ReflectedPlace(Through(T, Place, 1.0f, None).Reflected, None) != (T < 0.0f ? (B - 8.0f) / 8.0f : (B - 4.0f) / 4.0f) ? 1 : 0;
+            }
+        }
+    }
+    TestEqual(TEXT("bent: every place is a mirroring surface's, its temperature's sign kept"), Lost, 0);
+    TestEqual(TEXT("bent: a warmer place never comes back colder"), Falls, 0);
+    TestTrue(*FString::Printf(TEXT("bent: the place to one step of its piece (worst %.4f)"), WorstSteps), WorstSteps < 1.01f);
+    TestEqual(TEXT("without a bend every place comes back bit for bit as the stored one"), Moved, 0);
+
     // The other layouts read no place, up to the top of theirs.
     for (const float B : { 0.0f, 0.5f, 1.0f, 2.0f, 2.5f, 3.0f })
     {
@@ -194,10 +234,14 @@ bool FRSThermalPixelDecodeMirrorTest::RunTest(const FString& Parameters)
     FString Shader;
     TestTrue(TEXT("ThermalPixelEncode.ush was read"), Plugin.IsValid()
         && FFileHelper::LoadFileToString(Shader, *(Plugin->GetBaseDir() / TEXT("Shaders/Private/ThermalPixelEncode.ush"))));
-    for (const TCHAR* Want : { TEXT("const float Step = 0.0009765625;"), TEXT("clamp(Reflected, Step, 1.0 - Step)"),
-                               TEXT("T_C < 0.0 ? 8.0 + 8.0 * X : 4.0 + 4.0 * X") })
+    for (const FString& Want : { FString(TEXT("const float Step = 0.0009765625;")), FString(TEXT("clamp(Stored, Step, 1.0 - Step)")),
+                                 FString(TEXT("T_C < 0.0 ? 8.0 + 8.0 * X : 4.0 + 4.0 * X")),
+                                 FString::Printf(TEXT("const float FineShare = %.3f;"), RS::Thermal::Mirror::FineShare),
+                                 FString(TEXT("float Stored = Reflected;")), FString(TEXT("if (Knee > 0.0 && Knee < 1.0)")),
+                                 FString(TEXT("Stored = Reflected <= Knee ? Reflected * FineShare / Knee")),
+                                 FString(TEXT(": FineShare + (Reflected - Knee) * (1.0 - FineShare) / (1.0 - Knee);")) })
     {
-        TestTrue(*FString::Printf(TEXT("the shader says '%s'"), Want), Shader.Contains(Want, ESearchCase::CaseSensitive));
+        TestTrue(*FString::Printf(TEXT("the shader says '%s'"), *Want), Shader.Contains(Want, ESearchCase::CaseSensitive));
     }
     return true;
 }

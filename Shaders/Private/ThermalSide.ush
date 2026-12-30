@@ -421,10 +421,10 @@ float RsThermalNeighbours(Texture2D ValuesTex, int Head, float3 WorldPos, float3
 //   N, V          the mesh's normal and the unit vector toward the camera
 //   WorldPos, Row the pixel's place, and the row of its object: for what stands around it
 // Returns (the emissivity in force, the reflected radiance's place between the picture's coldest and warmest surroundings,
-// 1 = it mirrors). Every surrounding is a place on that same scale, so mixing places mixes radiances: mixing sky shares
-// instead was up to 4.5 C wrong.
+// 1 = it mirrors, where the stored place bends: RsThermalEncodeMirrorPixel). Every surrounding is a place on that same scale, so
+// mixing places mixes radiances: mixing sky shares instead was up to 4.5 C wrong.
 // Test: RealisticSensors.Thermal.Shine.ShaderNumbers holds the numbers here to the C++ copy its formula is tested with.
-float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, float Eps, float FSky, float Openness, float3 N,
+float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, float Eps, float FSky, float Openness, float3 N,
                       float3 V, float3 WorldPos, int Row)
 {
     const int ShineTexel = 56;            // ThermalBranchTable.h
@@ -447,7 +447,7 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;
     float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
 
-    float3 Around = ValuesTex.Load(int3(ShineTexel, 0, 0)).xyz;   // the ground; the neighbours' first line, 0 without; Least
+    float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));   // the ground; the neighbours' first line, 0 without; Least; the bend
     float Ground = Around.x;
     float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
     float Diffuse = lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
@@ -470,7 +470,7 @@ float3 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
         }
     }
 
-    return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);
+    return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0, Around.w);
 }
 
 static const int PictureTileTexels = 256;   // RS::Thermal::Pictures::TileTexels
@@ -811,8 +811,8 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     // OwnRoughness below 0: how smooth the surface is was never said. It mirrors nothing.
     [branch] if (S1.z > 0.0 && OwnRoughness >= 0.0)
     {
-        float3 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
-        if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y); }
+        float4 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
+        if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y, Shine.w); }
     }
     return lerp(Encoded, V5.x, S1.y);
 }

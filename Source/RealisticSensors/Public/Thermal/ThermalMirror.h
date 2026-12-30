@@ -12,7 +12,7 @@
 //   FChooser     of all boxes, those that fill most of the surroundings as seen from the camera.
 //   SideRadiance what one side sends, from the values its pixels are drawn with.
 //   InsetsOn     the doors and windows of a joined wall that look unlike it: spots on its side.
-//   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing.
+//   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing, and where its steps turn coarse.
 //   PackBoxes    the list, as lines of the values picture; Neighbours is the shader's search over them, for the tests.
 //
 // One rule, one place: the sensor packs with these functions, the shader reads the same positions (a change here is a change
@@ -330,19 +330,34 @@ namespace RS::Thermal::Mirror
     inline constexpr float PlaceSteps = 1024.0f;
     /** The most that rounding to those steps may move a pixel that is a perfect mirror and reads as warm as the air, °C. */
     inline constexpr float MostRounding_C = 0.05f;
+    /** With something hot in the list the stored place bends: this share of the steps lies below the bend, as fine as they are
+     *  without it (ThermalPixelEncode.ush states it again). */
+    inline constexpr float FineShare = 0.625f;
+    /** The most that rounding may move such a pixel above the bend, °C, again by what a degree is worth at the air's temperature. */
+    inline constexpr float MostRoundingHot_C = 0.5f;
+
+    /** The warm end of the scale of the reflected radiance. */
+    struct FWarmEnd
+    {
+        /** Its radiance: place 1. */
+        float Warm = 0.0f;
+        /** The place on the scale, linear in radiance, where the stored place bends (ThermalPixelDecode.h); 1: nowhere. */
+        float Knee = 1.0f;
+    };
 
     /**
      * How far up the scale of the reflected radiance goes. A hot thing in the list would stretch the scale until the cold sky, at
-     * its other end, came in steps one can see; so the scale stops where a step's rounding reaches MostRounding_C, and what is
-     * hotter is mirrored as hot as that.
+     * its other end, came in steps one can see. So up to where a step's rounding reaches MostRounding_C the scale stretches evenly;
+     * for anything hotter it bends: FineShare of the steps stay as fine as that, and the rest reach up to the hot thing, or to where
+     * their rounding reaches MostRoundingHot_C. What is hotter still is mirrored as hot as that.
      * @param Cold     The cold end.
      * @param Warm     The warm end without any neighbour: never lowered.
      * @param Hottest  The hottest radiance in the list.
      * @param PerC     How much a black surface's radiance grows with one °C where the pixels read: at the air's temperature, or
      *                 the ground's when that is colder.
-     * @return The warm end.
+     * @return The warm end, and the bend: none while nothing in the list is hotter than Warm and than the even scale reaches.
      */
-    REALISTICSENSORS_API float WarmEnd(float Cold, float Warm, float Hottest, float PerC);
+    REALISTICSENSORS_API FWarmEnd WarmEnd(float Cold, float Warm, float Hottest, float PerC);
 
     /**
      * Move the surroundings onto a wider scale: the same radiances, as places between the new ends.

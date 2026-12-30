@@ -23,6 +23,22 @@ namespace RealisticSensorsTests
         return FLinearColor(Eps, FMath::Abs(T_C), T_C < 0.0f ? SkyView + 2.0f : SkyView, 1.0f);
     }
 
+    /** One that mirrors, as RsThermalEncodeMirrorPixel writes it (RealisticSensors.Thermal.PixelDecode.Mirror holds the shader's text
+     *  to this).
+     *  @param Place  The reflected radiance's place, linear in radiance.
+     *  @param Knee   Where the stored one bends; 1: nowhere. */
+    inline FLinearColor ThermalMirrorPixel(float T_C, float Eps, float Place, float Knee = 1.0f)
+    {
+        constexpr float Step = 0.0009765625f, FineShare = 0.625f;
+        float Stored = Place;
+        if (Knee > 0.0f && Knee < 1.0f)
+        {
+            Stored = Place <= Knee ? Place * FineShare / Knee : FineShare + (Place - Knee) * (1.0f - FineShare) / (1.0f - Knee);
+        }
+        const float X = FMath::Clamp(Stored, Step, 1.0f - Step);
+        return FLinearColor(Eps, FMath::Abs(T_C), T_C < 0.0f ? 8.0f + 8.0f * X : 4.0f + 4.0f * X, 1.0f);
+    }
+
     /** The input of TimingInfo's frame as Sensor would hand it over now: its copy (MakeOwnCopy), Pixels at Width x Height
      *  landed as they are, a memory of its own (no previous frame), no id pass, no live view. */
     inline RS::Thermal::FFrameInput MakeThermalFrame(UTestQueuedThermalSensor& Sensor, const FSensorTimingInfo& TimingInfo,

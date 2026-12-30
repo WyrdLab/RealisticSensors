@@ -44,7 +44,7 @@ sees of it.
    nothing mirrors, said once.
 4. **The reflected radiance travels in channel B.** All four channels are taken, so a mirroring pixel gives up its sky
    view: `B = 4 + 4x` at or above 0 °C, `8 + 8x` below, where `x` is the place of the reflected radiance between the
-   coldest and the warmest thing this picture can reflect. Each range is one half-float octave, 1024 steps. `x` stays
+   coldest and the warmest thing this picture can reflect. Each range is one half-float octave, 1024 steps. With something hot around, the steps are not even (ADR-0065, Limits). `x` stays
    one step inside both ends. `ThermalPixelDecode.h` states the layout.
 5. **One set of surroundings per picture.** `ResolveShine` works out the two ends and the tables once at the capture,
    from the environment kept with that frame, and the decode reads the ends from the same copy. A picture decoded some

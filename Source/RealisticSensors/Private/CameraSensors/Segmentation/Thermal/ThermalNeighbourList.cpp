@@ -1333,8 +1333,9 @@ namespace RS::Thermal::Mirror
 
         const float Ground_C = Radiance.ApparentTempC(FMath::Lerp(Own.ReflectedCold, Own.ReflectedWarm, Own.Ground));
         const float Read_C = FMath::Min(In.Air_C, Ground_C);
-        const float Warm = WarmEnd(Cold, Own.ReflectedWarm, Hottest, RadiancePerC(Radiance, Read_C));
+        const auto [Warm, Knee] = WarmEnd(Cold, Own.ReflectedWarm, Hottest, RadiancePerC(Radiance, Read_C));
         Rescale(Shine, Cold, Warm);
+        Shine.ReflectedKnee = Knee;
         Shine.NeighbourLine = Branch::FirstMirrorLine;
         // A pixel reads its change of radiance over how much a degree is worth where it reads. The colder, the less: so where a wet
         // surface on a clear night reads, 15 degrees below the air.

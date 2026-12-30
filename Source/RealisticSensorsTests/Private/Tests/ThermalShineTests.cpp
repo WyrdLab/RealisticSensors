@@ -91,14 +91,6 @@ namespace RsShineTest
         return { 1.0f - Rho, FMath::Lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0f };
     }
 
-    /** The pixel RsThermalEncodeMirrorPixel writes. */
-    FLinearColor MirrorPixel(const FShinePixel& P, const float T_C)
-    {
-        constexpr float Step = 0.0009765625f;
-        const float X = FMath::Clamp(P.Place, Step, 1.0f - Step);
-        return FLinearColor(P.Eps, FMath::Abs(T_C), T_C < 0.0f ? 8.0f + 8.0f * X : 4.0f + 4.0f * X, 1.0f);
-    }
-
     /** The unit vector toward a camera this far from overhead, to the north. */
     FVector3f Toward(const float FromOverheadDeg)
     {
@@ -254,7 +246,7 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         TEXT("float R = saturate(Roughness);"),
         TEXT("float Grazing = 1.0 - saturate(abs(dot(N, V)));"),
         TEXT("float Rho0 = 1.0 - Eps;"),
-        TEXT("float3 Around = ValuesTex.Load(int3(ShineTexel, 0, 0)).xyz;"),
+        TEXT("float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));"),
         TEXT("float Ground = Around.x;"),
         TEXT("float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));"),
         TEXT("float Diffuse = lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);"),
@@ -273,7 +265,8 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         TEXT("float3 M = 2.0 * dot(N, V) * N - V;"),
         TEXT("float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;"),
         TEXT("float Mirror = lerp(Ground, Sky, Above * saturate(Openness));"),
-        TEXT("return float3(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0);"),
+        TEXT("return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0, Around.w);"),
+        TEXT("RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y, Shine.w);"),
     };
     for (const FString& Want : Wants)
     {
@@ -357,11 +350,11 @@ bool FRSThermalShineSurroundingsTest::RunTest(const FString& Parameters)
     constexpr float Eps = 0.85f, T_C = 12.0f, FromOverheadDeg = 70.0f;
     const auto Picture = [&](const FThermalFrameSettings& Own, const FShineValues& Values)
     {
+        const FShinePixel Mirroring = Shine(SceneLineOf(Values), 0.0f, Eps, 1.0f, 1.0f, FVector3f(0.0f, 0.0f, 1.0f), Toward(FromOverheadDeg));
         FFrameInput In;
         In.Timing = Timing(1);
         In.Settings = Own;
-        In.Pixels = MakeHdr16ReadbackFrame({ MirrorPixel(Shine(SceneLineOf(Values), 0.0f, Eps, 1.0f, 1.0f,
-            FVector3f(0.0f, 0.0f, 1.0f), Toward(FromOverheadDeg)), T_C), ThermalSurfacePixel(T_C, 0.6f, 1.0f),
+        In.Pixels = MakeHdr16ReadbackFrame({ ThermalMirrorPixel(T_C, Mirroring.Eps, Mirroring.Place), ThermalSurfacePixel(T_C, 0.6f, 1.0f),
             FLinearColor(0.0f, 0.0f, 0.0f, 1.0f) }, 3, 1);
         In.Memory = MakeShared<FFrameMemory, ESPMode::ThreadSafe>();
         TMap<FString, TArray<float>> Fields;

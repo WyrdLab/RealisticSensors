@@ -102,8 +102,8 @@ namespace RS::Thermal
      * the frame's computing reads, called when the copy is made, so what the thermal pass draws with and what the picture is
      * decoded with cannot come from two moments.
      * Test: RealisticSensors.Thermal.Shine.SurroundingsAreTheCaptures.
-     * @param Frame     The frame's copy, its environment and ground filled in; its ShineStrength, ReflectedCold and
-     *                  ReflectedWarm are set here (all 0 when no surface mirrors).
+     * @param Frame     The frame's copy, its environment and ground filled in; its ShineStrength, ReflectedCold,
+     *                  ReflectedWarm and ReflectedKnee are set here (0, and a knee of 1, when no surface mirrors).
      * @param Strength  FThermalConfig::ShineStrength; clamped to 0..1, not finite reads 0.
      * @param Out       In: the sensor's last ones, kept while what they were worked out from is unchanged. Out: the values
      *                  for the thermal pass's scene line; Strength 0 when no surface mirrors.

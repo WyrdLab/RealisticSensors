@@ -1044,11 +1044,12 @@ struct FThermalFrameSettings
     bool   bHaveLandscapeLevel = false;
     /** RS ADR-0060: the shine strength in force (FThermalConfig::ShineStrength; 0 without a resolved sky, and in stencil
      *  mode), and the radiances, in the radiance model's units, of the coldest and the warmest surroundings, between which
-     *  a mirroring pixel's reflected radiance lies. Set from Env and GroundTemperature_C, together with what the thermal
-     *  pass draws with (RS::Thermal::ResolveShine). */
+     *  a mirroring pixel's reflected radiance lies; and the place between them where the pixel's stored one bends (1: nowhere).
+     *  Set from Env and GroundTemperature_C, together with what the thermal pass draws with (RS::Thermal::ResolveShine). */
     float  ShineStrength = 0.0f;
     float  ReflectedCold = 0.0f;
     float  ReflectedWarm = 0.0f;
+    float  ReflectedKnee = 1.0f;
     /** Stencil mode: the stencil table in force at the capture (RS ADR-0051), so a label or override changed
      *  between the capture and its computing does not reach the frame. Unset in material mode. */
     TSharedPtr<const FThermalStencilTable> StencilTable;

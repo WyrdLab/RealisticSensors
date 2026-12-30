@@ -27,7 +27,7 @@ namespace
                                               //   while the thermal clock stands
         TArray<float> MaterialType;           // ADR-0023: the material-type id (0 background, 1 untyped, 2 + index a
                                               //   library type); empty in stencil mode and without an id pass
-        TArray<float> Reflected;              // RS ADR-0060: a mirroring pixel's reflected radiance, by its place between
+        TArray<float> Reflected;              // RS ADR-0060: a mirroring pixel's reflected radiance, by its stored place between
                                               //   the picture's coldest and warmest surroundings, NaN at any other; empty
                                               //   when no surface mirrors
         TArray<float> ReflectedTemperature;   // the temperature of the reflected radiance, deg C; empty when no output asks
@@ -411,6 +411,7 @@ void ComputeTemperatureField(const FThermalFrameSettings& Frame, FIntPoint Raste
     // ADR-0060: what the thermal pass measured a mirroring pixel's reflected radiance between (ResolveShine).
     Setup.ReflectedCold = Frame.ReflectedCold;
     Setup.ReflectedWarm = Frame.ReflectedWarm;
+    Setup.ReflectedKnee = Frame.ReflectedKnee;
     const bool bWantsReflected = (Frame.bExportAllDebugChannels && InDebugDump(Frame, EThermalDebugChannel::ReflectedTemperature))
         || Frame.Outputs.ContainsByPredicate([](const FThermalOutputConfig& O)
             { return O.IsValid() && O.DebugChannel == EThermalDebugChannel::ReflectedTemperature; });
@@ -521,6 +522,7 @@ bool ResolveSurroundings(const FThermalFrameSettings& Frame, RS::Thermal::Branch
 bool RS::Thermal::ResolveShine(FThermalFrameSettings& Frame, float Strength, Branch::FShineValues& Out)
 {
     Frame.ShineStrength = Frame.ReflectedCold = Frame.ReflectedWarm = 0.0f;
+    Frame.ReflectedKnee = 1.0f;
     if (!FMath::IsFinite(Strength) || !(Strength > 0.0f)) { Out.Strength = 0.0f; return true; }
 
     // About 0.2 ms of the game thread, so only when something it reads has changed since the last capture.
@@ -537,6 +539,7 @@ bool RS::Thermal::ResolveShine(FThermalFrameSettings& Frame, float Strength, Bra
     Frame.ShineStrength = Out.Strength;
     Frame.ReflectedCold = Out.ReflectedCold;
     Frame.ReflectedWarm = Out.ReflectedWarm;
+    Frame.ReflectedKnee = Out.ReflectedKnee;
     return true;
 }
 

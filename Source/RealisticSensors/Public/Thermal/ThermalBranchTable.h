@@ -116,8 +116,8 @@ namespace RS::Thermal::Branch
     inline constexpr int32 PastSunTexel = 11;
 
     /** The scene line's surroundings, for a surface that mirrors (RS ADR-0060): texel ShineTexel = (the ground, the first line of
-     *  the neighbours' list or 0, the least change of a place worth its search, 0); then the sky by tilt and by direction
-     *  (FShineValues), four entries to a texel. */
+     *  the neighbours' list or 0, the least change of a place worth its search, where the stored place bends); then the sky by
+     *  tilt and by direction (FShineValues), four entries to a texel. */
     inline constexpr int32 ShineTexel = PastSunTexel + 1 + 4 * (MaxSuns - 1);
     inline constexpr int32 ShineTiltTexel = ShineTexel + 1;
     inline constexpr int32 ShineDirectionTexel = ShineTiltTexel + (TiltTableEntries + 3) / 4;
@@ -216,6 +216,9 @@ namespace RS::Thermal::Branch
         /** The radiances of place 0 and 1, in the sensor's radiance model's units; ReflectedWarm 0: not worked out yet. */
         float ReflectedCold = 0.0f;
         float ReflectedWarm = 0.0f;
+        /** The place where a pixel's stored one bends, for something hot around (Mirror::WarmEnd); 1: nowhere. The values here
+         *  and the list's are never bent. */
+        float ReflectedKnee = 1.0f;
         /** The first line of the list of what stands around (FirstMirrorLine), 0: a mirror shows sky and ground alone. */
         int32 NeighbourLine = 0;
         /** A pixel whose reflected place no neighbour could change by more than this does not search the list. */

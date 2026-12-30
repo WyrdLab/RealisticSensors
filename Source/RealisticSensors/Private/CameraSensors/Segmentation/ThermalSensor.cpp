@@ -7171,6 +7171,7 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
     {
         Captured.ReflectedCold = Shine.ReflectedCold;
         Captured.ReflectedWarm = Shine.ReflectedWarm;
+        Captured.ReflectedKnee = Shine.ReflectedKnee;
     });
     TArray<float> Out;
     Out.Append(Lines[0].V, Lines.Num() * LineFloats);

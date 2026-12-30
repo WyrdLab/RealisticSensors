@@ -72,11 +72,14 @@ a single stone moved in a component of 19,000 instances, about 10.5 ms, for all 
   wall is one mesh with openings, a window or a door behind its face is no patch and only shifts the side's mean.
 - **Windows on several sides of one solid block** reach into each other: what a side sends between its own windows still counts those of
   the other sides. In one calculated case, a block at 12 °C with colder windows on four sides, the wall between them reads 11.5 °C.
-- **A hot thing is mirrored only up to a limit.** The reflected radiance is stored in 1024 steps from the coldest to the warmest
-  thing mirrored, and the warm end stops where a step's rounding would show (0.05 °C at the air's temperature). With air of
-  15 °C and a sky of -60 °C at the cold end, everything hotter than 56.9 °C is mirrored as 56.9 °C; with a cold end of 0 °C the
-  limit is 78.9 °C. A road pixel of 9 °C that mirrors with a share of 0.2 reads 21 °C before a thing of 150 °C, where 54 °C
-  would be right.
+- **A very hot thing is mirrored only up to a limit.** The reflected radiance is stored in 1024 steps from the coldest to the
+  warmest thing mirrored. While nothing in the list is hotter than even steps can reach with a rounding of 0.05 °C at the air's
+  temperature (56.9 °C with air of 15 °C and a sky of -60 °C at the cold end), the steps are even. For anything hotter, 640 of
+  them stay as fine as that, up to 27.7 °C in this case, and the other 384 are coarser and reach on to the hot thing: at most up to
+  where their rounding is 0.5 °C, again at the air's temperature. In this case that is 187 °C, and 196 °C with a cold end of 0 °C;
+  what is hotter is mirrored as hot as that. (These figures are for the grey radiance model; with the 8 to 14 µm band the limit
+  is 215 °C in place of 187.) A road pixel of 9 °C that mirrors with a share of 0.2 reads 54.1 °C before a thing of 150 °C, where
+  54.2 °C is right. Before one of 300 °C it reads 71 °C, where 131 °C would be right.
 - **More than 64 things**: the rest is mirrored as sky or ground. In the city block about one mirrored ray in
   twenty misses what it should meet.
 - **A box enters and leaves the list at once.** While the camera drives through that block, a front or a car appears in a wet
