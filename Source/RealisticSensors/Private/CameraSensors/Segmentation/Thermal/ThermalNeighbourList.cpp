@@ -240,6 +240,7 @@ namespace RS::Thermal::Mirror
     void FNeighbourList::TakeUp(FComponent& Component, const FSource& Source, UMeshComponent& Mesh)
     {
         Component.Mesh = &Mesh;
+        Component.Key = &Mesh;
         Component.Owner = Mesh.GetOwner();
         Component.bInUse = Source.bInUse;
         // Its number: from its name, so that a level gives the same list in every run.
@@ -585,7 +586,7 @@ namespace RS::Thermal::Mirror
         }
         // Its number goes to another component, so no cell may keep it.
         for (const FIntPoint& Key : Touched) { Cells[Key]->Members.RemoveAll([c](const FRef& Ref) { return Ref.Component == c; }); }
-        for (auto It = ComponentOf.CreateIterator(); It; ++It) { if (It.Value() == c) { It.RemoveCurrent(); break; } }
+        ComponentOf.Remove(Components[c].Key);
         Components.RemoveAt(c);
     }
 

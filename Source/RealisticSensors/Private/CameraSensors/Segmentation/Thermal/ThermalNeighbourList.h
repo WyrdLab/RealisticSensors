@@ -124,6 +124,7 @@ namespace RS::Thermal::Mirror
         struct FComponent
         {
             TWeakObjectPtr<UMeshComponent> Mesh;
+            TObjectKey<UMeshComponent> Key;  // in ComponentOf, when the mesh is gone too
             const AActor* Owner = nullptr;   // compared, never read
             const UObject* Asset = nullptr;  // compared, never read
             EKind Kind = EKind::Single;
