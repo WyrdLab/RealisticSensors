@@ -96,7 +96,7 @@ bool USensorWorldSubsystem::SetLabelDefinition(USemanticPaletteAsset* Palette, c
     }
     LabelPalette = FSoftObjectPath(Palette);
     LabelTagPrefix = TagPrefix;
-    ++LabelGeneration;
+    NoteWorldRelabelled();
     LoadedLabelPalette = Palette;
     LoadedLabelPalettePath = LabelPalette;
     UE_LOG(LogRealisticSensors, Log, TEXT("SensorWorldSubsystem: labels use the data asset '%s' and the tag prefix '%s'"),
@@ -237,7 +237,7 @@ bool USensorWorldSubsystem::AddLabelReader(const UObject* Sensor, ERsLabelReader
     {
         // The first reader: the world labels every mesh from its tags (RS ADR-0051 decision 5).
         bLabelling = true;
-        ++LabelGeneration;
+        NoteWorldRelabelled();
         RelabelWorld();
     }
     else if (IsSegmentationUse(Use))
@@ -518,8 +518,11 @@ void USensorWorldSubsystem::RelabelActorMeshes(AActor* Actor, FHandStencilled& H
         {
             FRsMeshLabel& Rec = TouchMeshLabel(Mesh);
             const uint8 OwnerClass = bConsumed ? static_cast<uint8>(ActorClass) : 0;
-            LabelGeneration += (!Rec.bTagged || Rec.ClassID != Class || Rec.PartClassID != PartClass
-                || Rec.bOwnerTagged != bConsumed || Rec.OwnerClassID != OwnerClass) ? 1 : 0;
+            if (!Rec.bTagged || Rec.ClassID != Class || Rec.PartClassID != PartClass
+                || Rec.bOwnerTagged != bConsumed || Rec.OwnerClassID != OwnerClass)
+            {
+                NoteActorRelabelled(*Actor);
+            }
             Rec.ClassID = static_cast<uint8>(Class);
             Rec.PartClassID = static_cast<uint8>(PartClass);
             Rec.bOwnerTagged = bConsumed;
@@ -539,7 +542,7 @@ void USensorWorldSubsystem::RelabelActorMeshes(AActor* Actor, FHandStencilled& H
             Existing->bOwnerTagged = false;
             Existing->OwnerClassID = 0;
             Existing->bTagged = false;
-            ++LabelGeneration;
+            NoteActorRelabelled(*Actor);
         }
         // A stencil typed by hand is not a label (decision 3): its custom depth goes off while a reader lives. Judged on
         // what the mesh shows without the world's writes: its originals when the world touched it (a private number is
@@ -767,7 +770,7 @@ void USensorWorldSubsystem::RelabelActor(AActor* Actor)
         // NOTE: no reader lives, so nothing is labelled; RS was told of a change on the actor all the same, and a sensor
         // that reads tags without being a reader (thermal in material mode) keeps classes it reads again when the
         // generation moves, told of the edit or not. Test: RealisticSensors.Labels.Readers.ThermalMaterialClassFollowsATagEdit.
-        ++LabelGeneration;
+        NoteActorRelabelled(*Actor);
         return;
     }
     FHandStencilled Hand;
@@ -806,7 +809,7 @@ void USensorWorldSubsystem::ForgetActorLabels(AActor* Actor)
     {
         SwitchedOffPrimitives.Remove(FObjectKey(Primitive));
     }
-    LabelGeneration += bForgot ? 1 : 0;
+    if (bForgot) { NoteActorRelabelled(*Actor); }
 }
 
 void USensorWorldSubsystem::RestoreAllLabels()
@@ -838,7 +841,39 @@ void USensorWorldSubsystem::RestoreAllLabels()
     MeshLabels.Empty();
     SwitchedOffPrimitives.Empty();
     bLabelling = false;
+    NoteWorldRelabelled();
+}
+
+void USensorWorldSubsystem::NoteActorRelabelled(const AActor& Actor)
+{
     ++LabelGeneration;
+    const TObjectKey<AActor> Key(&Actor);
+    if (Relabelled.Num() > 0 && Relabelled.Last().Value == Key)   // its next mesh
+    {
+        Relabelled.Last().Key = LabelGeneration;
+        return;
+    }
+    if (Relabelled.Num() >= MaxRelabelled)
+    {
+        // The older half goes: whoever has not looked since then reads every label again.
+        RelabelledFrom = Relabelled[MaxRelabelled / 2 - 1].Key;
+        Relabelled.RemoveAt(0, MaxRelabelled / 2);
+    }
+    Relabelled.Emplace(LabelGeneration, Key);
+}
+
+void USensorWorldSubsystem::NoteWorldRelabelled()
+{
+    ++LabelGeneration;
+    Relabelled.Reset();
+    RelabelledFrom = LabelGeneration;
+}
+
+bool USensorWorldSubsystem::FindRelabelledSince(const uint32 Generation, TSet<TObjectKey<AActor>>& OutActors) const
+{
+    if (Generation < RelabelledFrom) { return false; }
+    for (int32 i = Relabelled.Num() - 1; i >= 0 && Relabelled[i].Key > Generation; --i) { OutActors.Add(Relabelled[i].Value); }
+    return true;
 }
 
 void USensorWorldSubsystem::RequestRelabelWorld(const UObject* Requester)

@@ -2282,41 +2282,39 @@ private:
 
     /** The terrain's values of this capture (ComputeLandscapePassValues), for the scene line. */
     RS::Thermal::Branch::FSceneValues BranchLand;
-    /** True until the next resolve walk: set by a rescan, a told change, a removal, a level added to or removed from
-     *  the world (HandleLevelAdded, HandleLevelRemoved), and by each capture's check of the world
-     *  (NoteBranchSceneChanges): a new label generation, a change of the landscape's grass components, of any
-     *  component, its mesh or its materials. */
+    /** Every actor is walked by the next resolve: set by a rescan of the world and by a change of the sensor's settings, or
+     *  of every label of the world. Any other change names its actors (BranchTouchedActors), and they alone are walked:
+     *  a walk of a whole city stalls a capture for more than a second. */
     bool bBranchRowsDirty = true;
     /** Why every row is to be resolved again, each reason once, said by the resolve's log line and emptied by it. */
     TArray<const TCHAR*, TInlineAllocator<4>> BranchRowsDirtyReasons = { TEXT("the first resolve") };
     /** Set bBranchRowsDirty and record why, for the resolve's log line.
      *  @param Reason  A short plain reason (a string literal: it is kept as a pointer). */
     void MarkBranchRowsDirty(const TCHAR* Reason);
-    /** The landscape grass components the rows were resolved with (GrassComponentsHash): the engine builds and drops
-     *  them itself, telling no one, so a material-mode capture compares them with the world's. */
-    uint64 BranchGrassHash = 0;
+    /** A level came or went since BranchUnvisited was gathered: the next resolve gathers it again. */
+    bool bBranchUnvisitedStale = false;
     /** The world's components as the last resolve left them (SceneComponentsHash), compared at every capture. */
     uint64 BranchSceneHash = 0;
-    /** Material mode's check before each capture that the world is as the rows were resolved: sets bBranchRowsDirty
-     *  when the label generation, the landscape's grass components or the world's components (SceneComponentsHash: a
-     *  component added to or taken from any actor, a mesh or a material replaced on one) changed since. The engine
+    /** Material mode's check before each capture that the world is as the rows were resolved: finds the actors that were
+     *  relabelled (USensorWorldSubsystem::FindRelabelledSince) or whose components changed (SceneComponentsHash: a
+     *  component added to or taken from an actor, a mesh or a material replaced on one) since. The engine
      *  tells no one of a component registered on an actor already in the world, nor of SetMaterial or SetStaticMesh,
      *  so this is how a mesh attached later is drawn, and a material with no switch put on a drawn component is left
      *  out, in the first picture after the change.
      *  @param World  The sensor's world. */
     void NoteBranchSceneChanges(UWorld& World);
     /** Whether the world is as this sensor's last resolve left it, asked now (NoteBranchSceneChanges's checks, without
-     *  setting anything): no change was told since, and the label generation, the landscape's grass components and the
-     *  world's components are as they were. What get_thermal_left_out answers as "resolved".
+     *  setting anything): no change was told since, and the labels and the world's components are as they were. What
+     *  get_thermal_left_out answers as "resolved".
      *  @param World  The sensor's world.
      *  @return True when the next capture would not resolve again. */
     bool BranchRowsMatchWorld(const UWorld& World) const;
     /** A level streamed into the sensor's world: its actors were loaded, not spawned, so no spawn tells the sensors of
-     *  them. Each is rescanned here (its tags bound, both modes) and the rows are resolved again at the next capture.
+     *  them. Each is rescanned here (its tags bound, both modes), and its rows are resolved at the next capture.
      *  @param Level  The level added.
      *  @param InWorld  The world it was added to; another world's is ignored. */
     void HandleLevelAdded(ULevel* Level, UWorld* InWorld);
-    /** A level streamed out of the sensor's world: the rows are resolved again at the next capture.
+    /** A level streamed out of the sensor's world: the next capture finds its actors gone.
      *  @param Level  The level removed (null: every level).
      *  @param InWorld  The world it was removed from; another world's is ignored. */
     void HandleLevelRemoved(ULevel* Level, UWorld* InWorld);
@@ -2493,9 +2491,9 @@ private:
      *  (ECaptureList::HideKeptOff), so an object that has no component is drawn and nothing the resolve kept off is. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchHidden;
     /** The registered primitive components of the sensor's world that the walk never visits, found at each full
-     *  resolve: those of no actor (the world's debug-line batchers, a level's brush geometry) and those of an actor the
+     *  resolve and at the first one after a level came or went: those of no actor (the world's debug-line batchers, a level's brush geometry) and those of an actor the
      *  world's actor iterator skips (a level not in the active collection). On BranchHidden; one registered after the
-     *  last full resolve is not, until the next. */
+     *  last such resolve is not, until the next. */
     TArray<TWeakObjectPtr<UPrimitiveComponent>> BranchUnvisited;
     /** Appends the actors of the levels the world's actor iterator skips now: a level the engine is adding or removing
      *  over several frames, whose components are registered while the resolve cannot see its actors. The branch pass
@@ -2530,6 +2528,7 @@ private:
         bool bCounted = false;         // a visible mesh walked to its cells
         bool bNumbered = false;        // ... that got a key
         bool bHidden = false;          // a hidden mesh (its key kept)
+        bool bLineLost = false;        // a value set of its found no line: walked again when one is free
     };
     /** Every component of the world as the last resolve left it, by component. */
     TMap<TObjectKey<UPrimitiveComponent>, FBranchComponentState> BranchStates;
@@ -2547,7 +2546,7 @@ private:
     TSet<TObjectKey<AActor>> BranchTouchedActors;
     /** An actor rescanned or removed: its components are walked again at the next capture (all of them when no
      *  states are kept).
-     *  @param Actor  The actor; none walks every actor. */
+     *  @param Actor  The actor (a landscape's streaming proxies count with it); none walks every actor. */
     void NoteBranchActorChanged(AActor* Actor);
     /** The rows brought up to date as the capture needs them: every actor walked when bBranchRowsDirty, else the actors
      *  told of a change alone (BranchTouchedActors), else nothing.
@@ -2555,10 +2554,8 @@ private:
     void ResolveStaleBranchRows(UWorld& World);
     /** When the world's components no longer hash as the last resolve left them: the actors whose components came,
      *  went or changed their mesh or a material, added to BranchTouchedActors.
-     *  @param PerActor  Each actor's hash now (SceneActorHashes).
-     *  @return False when every actor must be walked instead (no states kept, or more than an eighth of the actors and
-     *          at least 64 changed). */
-    bool FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor);
+     *  @param PerActor  Each actor's hash now (SceneActorHashes). */
+    void FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor);
     /** A member level's probe follows its actor: each member whose actor moved more than 1 m from its probe is
      *  registered again there (RestampMemberIfMoved). The resolve walk runs only on a change, and a move changes no
      *  row, so this runs per capture.
@@ -2616,7 +2613,7 @@ private:
     // material bundle that key carries — set only when the answer IS a pooled class MID; left
     // `bPooled=false` for a per-actor binding and for the ambient MID.
     UMaterialInstanceDynamic* ResolveMIDForMesh(const UMeshComponent* Mesh,
-        const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID,
+        const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*>& SetOfActor,
         FThermalPooledSlot* OutPooled = nullptr) const;
 
     // ADR-0020/0021: resolve the MID for ONE material slot. Precedence:
@@ -2631,18 +2628,18 @@ private:
 
     /** Material mode: the value set of a terrain whose ordinary material carries the switch, for one material it draws,
      *  taken as a mesh slot takes its type: the library's binding of the material (ResolvePerSlotMID's rung 3), else
-     *  the actor's (ResolveMIDForMesh: its binding by name; in hide mode nothing more; the class of its own label tag),
+     *  the actor's (ResolveMIDForMesh: its own value set; in hide mode nothing more; the class of its own label tag),
      *  else the general values. A streaming proxy of a partitioned terrain with neither a binding nor a label class of
      *  its own takes its main landscape actor's. One value set per material the terrain draws: a value set per painted
      *  layer is not in this version.
      *  @param Owner           The terrain's actor.
      *  @param Material        A material the terrain draws.
-     *  @param ActorNameToMID  The per-actor value sets, by actor name.
+     *  @param SetOfActor  The value sets bound to actors.
      *  @param OutSharedKey    Set to the level key of the answer when it is a shared value set (a library type, a
      *                         label class, the ambient one); left unset for an actor's own.
      *  @return The value set; null in hide mode when neither the library nor the actor gives one. */
     UMaterialInstanceDynamic* ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
-        const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const;
+        const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*>& SetOfActor, TOptional<FThermalLevelKey>& OutSharedKey) const;
 
     /** Material mode: the terrain's own line for a shared value set (BranchTerrainSets), made once per set. Its values
      *  are the set's but for PatternMean, read from the set's level key at every table write (BranchLineScalar): with

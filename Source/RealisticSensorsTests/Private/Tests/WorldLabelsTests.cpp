@@ -325,7 +325,7 @@ struct FRSThermalLabelsTestAccess
         const UMeshComponent* Mesh, uint8 ClassID)
     {
         const TObjectPtr<UMaterialInstanceDynamic>* Held = Thermal->ClassFallbackMIDs.Find(ClassID);
-        const TMap<FString, UMaterialInstanceDynamic*> NoActorBindings;   // the mesh's actor binds no material of its own
+        const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*> NoActorBindings;   // the mesh's actor binds no material of its own
         return { Thermal->ResolveMIDForMesh(Mesh, NoActorBindings), Held ? Held->Get() : nullptr };
     }
 
@@ -3516,7 +3516,8 @@ bool FRSLabelsGenerationNumbersTest::RunTest(const FString& Parameters)
     ULiDARSensor* Lidar = Rig.AddLidar(TEXT("Lidar"));
     FLabelsRig::Init(Lidar);
 
-    uint32 Before = Rig.WS->GetLabelGeneration();
+    const uint32 First = Rig.WS->GetLabelGeneration();
+    uint32 Before = First;
     UThermalSensor* Thermal = Rig.AddThermal(TEXT("Thermal"), EThermalSourceMode::Stencil);
     FLabelsRig::Init(Thermal);
     TestTrue(TEXT("a private number handed out moves the generation"), Rig.WS->GetLabelGeneration() != Before);
@@ -3532,6 +3533,19 @@ bool FRSLabelsGenerationNumbersTest::RunTest(const FString& Parameters)
     FLabelsRig::Shutdown(Seg);
     TestTrue(TEXT("...and instance numbers given back (the last instance reader leaves)"), Rig.WS->GetLabelGeneration() != Before);
     TestEqual(TEXT("the mesh's class never changed"), static_cast<int32>(Rig.WS->ClassOfMesh(Hot)), 7);
+
+    // Who keeps something per actor asks whose class changed: nobody's here, then the retagged one's, then anybody's.
+    TSet<TObjectKey<AActor>> Relabelled;
+    TestTrue(TEXT("no actor was relabelled by any of it"), Rig.WS->FindRelabelledSince(First, Relabelled) && Relabelled.Num() == 0);
+    Before = Rig.WS->GetLabelGeneration();
+    Hot->GetOwner()->Tags = { FName(TEXT("RS_Seg=9")) };
+    Rig.WS->NotifyActorMutated(Hot->GetOwner());
+    TestTrue(TEXT("a retag names its actor"), Rig.WS->FindRelabelledSince(Before, Relabelled) && Relabelled.Num() == 1
+             && Relabelled.Contains(TObjectKey<AActor>(Hot->GetOwner())));
+    Relabelled.Reset();
+    TestTrue(TEXT("... to whoever looked before it alone"), Rig.WS->FindRelabelledSince(Rig.WS->GetLabelGeneration(), Relabelled) && Relabelled.Num() == 0);
+    FLabelsRig::Shutdown(Lidar);
+    TestFalse(TEXT("the last reader's leave may have changed any"), Rig.WS->FindRelabelledSince(Before, Relabelled));
     return true;
 }
 

@@ -60,12 +60,12 @@
 //   .SceneHashCost — the check's cost on 10,000 mesh components (told, not judged); the hash is stable and moves with
 //     one material. On 50,000 Nanite mesh components of six slots it costs 10 ms or less (judged).
 //   .ChangeCost — a picture's branch stages at 10,000 and 50,000 mesh components, the world still and with one component
-//     coming or going before every picture, beside a walk of every actor (told, not judged).
+//     or one level coming or going before every picture, beside a walk of every actor (told, not judged).
 //   .ChangedActorsOnly — after each kind of change (an actor spawned, found by the check or told by a rescan; a mesh
 //     attached; a material or a mesh replaced; a component hidden and shown; an actor removed; a component destroyed;
-//     several of them between two pictures; each with two sensors in the world) the capture walks the changed actors
-//     alone, after a move none, after a setting changed, a level streamed in or out or more than the limit of actors
-//     changed at once every actor; and what that leaves equals what a walk of every actor leaves: the capture's lists,
+//     several of them between two pictures; a level streamed in or out; a label given, changed or taken away; 70 actors at
+//     once; each with two sensors in the world) the capture walks the changed actors alone, after a move none, after a
+//     setting changed every actor; and what that leaves equals what a walk of every actor leaves: the capture's lists,
 //     each component's key and row, the index picture, the lines, the member counts and the world's hash.
 //   .LeftOutList — the RPC get_thermal_left_out answers every left-out component of the world's material-mode sensor,
 //     with its material and reason; a sensor in material mode is not listed; "resolved" is asked when the list is (a
@@ -845,9 +845,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     TestFlags)
 bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
 {
-    // What makes the next capture resolve the rows again: an actor spawned (the world's dispatch rescans it a tick
-    // later: RescanActor), a level added to or removed from the sensor's world, the landscape's grass components
-    // changing (GrassComponentsHash, compared per capture: not driven here). A level of another world does not.
+    // What makes the next capture resolve rows again: an actor spawned (the world's dispatch rescans it a tick later:
+    // RescanActor), and a level added to the sensor's world, whose actors are walked and no others. Then, and when a
+    // level went, the components of no actor are gathered again. A level of another world changes nothing.
     RealisticSensorsTests::FControllerFixture Fx;
     UThermalSensor* Sensor = NewObject<UThermalSensor>(Fx.HostActor);
     Sensor->Config.SourceMode = EThermalSourceMode::Material;
@@ -862,30 +862,42 @@ bool FRSThermalBranchLateContentTest::RunTest(const FString& Parameters)
     AddCube(Spawned, Switched);
     Sensor->RescanActor(Spawned);
     TestTrue(TEXT("a spawned actor's rescan makes the next capture resolve it"),
-             Sensor->bBranchRowsDirty || Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Spawned)));
+             !Sensor->bBranchRowsDirty && Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Spawned)));
+    Sensor->ResolveStaleBranchRows(*Fx.World);
+    TestTrue(TEXT("precondition: nothing left to resolve"), Sensor->BranchRowsMatchWorld(*Fx.World));
 
-    // Each says why, for the resolve's log line, and the resolve empties the reasons.
-    auto HasReason = [Sensor](const TCHAR* Want)
+    // A level of one actor, and a component of no actor registered with it, as a level's brushes are.
+    ULevel* const Level = NewObject<ULevel>(Fx.World);
+    Level->Actors = { Spawned };
+    auto OfNoActor = [&Fx, Switched]()
     {
-        for (const TCHAR* Reason : Sensor->BranchRowsDirtyReasons) { if (FCString::Strcmp(Reason, Want) == 0) { return true; } }
-        return false;
+        UStaticMeshComponent* const Mesh = NewObject<UStaticMeshComponent>(Fx.World);
+        Mesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")));
+        Mesh->SetMaterial(0, Switched);
+        Mesh->RegisterComponentWithWorld(Fx.World);
+        return Mesh;
     };
-    Sensor->ResolveBranchRows(*Fx.World);
-    TestEqual(TEXT("a resolve empties the reasons"), Sensor->BranchRowsDirtyReasons.Num(), 0);
-    Sensor->HandleLevelAdded(Fx.World->PersistentLevel, Fx.World);
-    TestTrue(TEXT("a level added to its world does"), Sensor->bBranchRowsDirty);
-    TestTrue(TEXT("... and says so"), HasReason(TEXT("a level was added to the world")));
-    Sensor->ResolveBranchRows(*Fx.World);
-    Sensor->HandleLevelRemoved(Fx.World->PersistentLevel, Fx.World);
-    TestTrue(TEXT("a level removed from it does"), Sensor->bBranchRowsDirty);
-    TestTrue(TEXT("... and says so"), HasReason(TEXT("a level was removed from the world")));
-    TestFalse(TEXT("... and not the reason before the last resolve"), HasReason(TEXT("a level was added to the world")));
+    auto IsHidden = [Sensor](UPrimitiveComponent* const Prim) { return Sensor->BranchHidden.Contains(TWeakObjectPtr<UPrimitiveComponent>(Prim)); };
+    UStaticMeshComponent* const Brush = OfNoActor();
+    Sensor->HandleLevelAdded(Level, Fx.World);
+    TestTrue(TEXT("a level added: its actor is walked, no other"),
+             !Sensor->bBranchRowsDirty && Sensor->BranchTouchedActors.Num() == 1 && Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Spawned)));
+    Sensor->ResolveStaleBranchRows(*Fx.World);
+    TestTrue(TEXT("... and what came with it and is no actor's is kept out of the picture"), IsHidden(Brush));
 
-    Sensor->ResolveBranchRows(*Fx.World);
+    UStaticMeshComponent* const Later = OfNoActor();
+    Sensor->HandleLevelRemoved(Level, Fx.World);
+    TestTrue(TEXT("a level gone: no actor of the others is walked"), !Sensor->bBranchRowsDirty && Sensor->BranchTouchedActors.Num() == 0);
+    TestFalse(TEXT("... and the rows are not as the world is"), Sensor->BranchRowsMatchWorld(*Fx.World));
+    Sensor->ResolveStaleBranchRows(*Fx.World);
+    TestTrue(TEXT("... until what is no actor's was gathered again"), IsHidden(Later) && Sensor->BranchRowsMatchWorld(*Fx.World));
+    Brush->DestroyComponent();
+    Later->DestroyComponent();
+
     UWorld* Other = UWorld::CreateWorld(EWorldType::Game, false, TEXT("RsBranchLateOther"));
     Sensor->HandleLevelAdded(Other->PersistentLevel, Other);
     Sensor->HandleLevelRemoved(Other->PersistentLevel, Other);
-    TestFalse(TEXT("another world's levels do not"), Sensor->bBranchRowsDirty);
+    TestTrue(TEXT("another world's levels change nothing"), Sensor->BranchRowsMatchWorld(*Fx.World));
     Other->DestroyWorld(false);
     Sensor->LeaveBranchWorld();
     return true;
@@ -1302,8 +1314,9 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
     // A picture's branch stages on the game thread, as CaptureBranchPass runs them (the check of the world,
     // NoteBranchSceneChanges; the rows, ResolveBranchRows when the world changed, then UpdateBranchWorldRows), in a
     // world of N mesh components (N / 100 actors of 100 cubes): (a) nothing changes between pictures, (b) one component
-    // comes or goes before every picture, as crowds and traffic do. The times are told, not judged (they are the
-    // machine's).
+    // comes or goes before every picture, as crowds and traffic do, (c) a level of ten actors comes or goes before every
+    // picture, as a camera's drive through a city makes them. Each actor has a value set of its own. The times are told,
+    // not judged (they are the machine's).
     for (const int32 N : { 10000, 50000 })
     {
         RealisticSensorsTests::FControllerFixture Fx;
@@ -1312,10 +1325,16 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
         S->Config.SourceMode = EThermalSourceMode::Material;
         Fx.HostActor->AddInstanceComponent(S);
         S->RegisterComponent();
+        auto AddBlock = [&Fx, Switched]()
+        {
+            AActor* const Actor = Fx.World->SpawnActor<AActor>();
+            Actor->Tags.Add(FName(TEXT("RS_Thermal=40")));
+            for (int32 c = 0; c < 100; ++c) { AddCube(Actor, Switched); }
+            return Actor;
+        };
         for (int32 a = 0; a < N / 100; ++a)
         {
-            AActor* Actor = Fx.World->SpawnActor<AActor>();
-            for (int32 c = 0; c < 100; ++c) { AddCube(Actor, Switched); }
+            AddBlock();
         }
         double SceneMs = 0.0, RowsMs = 0.0;
         auto Picture = [S, &Fx, &SceneMs, &RowsMs]()
@@ -1330,7 +1349,8 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
             RowsMs = 1000.0 * (T2 - T1);
             return SceneMs + RowsMs;
         };
-        Picture();   // the first resolve
+        S->Rescan();   // the tags' value sets
+        Picture();     // the first resolve
         TArray<double> Still, Changing, StillScene, ChangingScene, ChangingRows;
         for (int32 k = 0; k < 11; ++k)
         {
@@ -1355,6 +1375,23 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
             ChangingRows.Add(RowsMs);
             TestFalse(TEXT("the rows are resolved after each picture"), S->bBranchRowsDirty);
         }
+        ULevel* const Level = NewObject<ULevel>(Fx.World);
+        TArray<double> Streaming;
+        for (int32 k = 0; k < 12; ++k)
+        {
+            if (Level->Actors.Num() > 0)
+            {
+                for (AActor* const Actor : Level->Actors) { Actor->Destroy(); }
+                S->HandleLevelRemoved(Level, Fx.World);
+                Level->Actors.Reset();
+            }
+            else
+            {
+                for (int32 i = 0; i < 10; ++i) { Level->Actors.Add(AddBlock()); }
+                S->HandleLevelAdded(Level, Fx.World);
+            }
+            Streaming.Add(Picture());
+        }
         // For comparison: what every one of those pictures cost when any change walked every actor.
         TArray<double> FullWalk;
         for (int32 k = 0; k < 5; ++k)
@@ -1365,13 +1402,14 @@ bool FRSThermalBranchChangeCostTest::RunTest(const FString& Parameters)
             S->UpdateBranchWorldRows(*Fx.World);
             FullWalk.Add(1000.0 * (FPlatformTime::Seconds() - T0));
         }
-        for (TArray<double>* A : { &Still, &Changing, &StillScene, &ChangingScene, &ChangingRows, &FullWalk }) { A->Sort(); }
+        for (TArray<double>* A : { &Still, &Changing, &StillScene, &ChangingScene, &ChangingRows, &Streaming, &FullWalk }) { A->Sort(); }
         const FString Told = FString::Printf(
             TEXT("ChangeCost: %d mesh components, per picture (median / max of 11, ms): (a) nothing changes %.3f / %.3f ")
             TEXT("(the check %.3f); (b) one component comes or goes %.3f / %.3f (the check %.3f, the rows %.3f / %.3f); ")
+            TEXT("(c) a level of ten actors comes or goes %.3f / %.3f (of 12); ")
             TEXT("the rows of a walk of every actor, median of 5: %.3f"),
             N, Still[5], Still.Last(), StillScene[5], Changing[5], Changing.Last(), ChangingScene[5], ChangingRows[5],
-            ChangingRows.Last(), FullWalk[2]);
+            ChangingRows.Last(), Streaming[6], Streaming.Last(), FullWalk[2]);
         UE_LOG(LogTemp, Display, TEXT("%s"), *Told);
         AddInfo(Told);
         S->LeaveBranchWorld();
@@ -1459,6 +1497,7 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
         for (UThermalSensor* T : Sensors)
         {
             T->NoteBranchSceneChanges(*Fx.World);
+            T->RefreshMaterialClasses();
             T->ResolveStaleBranchRows(*Fx.World);
             T->UpdateBranchWorldRows(*Fx.World);
         }
@@ -1559,6 +1598,8 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
         TInlineComponentArray<UStaticMeshComponent*> Cubes(Actors[0]);
         Cubes[0]->SetVisibility(true);
     });
+    Step(TEXT("an actor hidden, as a pool of cars does"), [&]() { Actors[2]->SetActorHiddenInGame(true); });
+    Step(TEXT("... and shown again"), [&]() { Actors[2]->SetActorHiddenInGame(false); });
     StepWith(TEXT("a tagged actor moved (its rows do not change)"), EWalk::None, [&]()
     {
         Actors[2]->SetActorLocation(FVector(3000.0, 0.0, 0.0));
@@ -1590,9 +1631,10 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
     {
         S->Config.UntaggedFallback = EUntaggedFallback::Ambient;
     });
-    // A level streamed in and out (its handlers, as the world calls them): every actor is walked.
+    // A level streamed in and out (its handlers, as the world calls them): its actors are walked, no others.
+    ULevel* const Level = NewObject<ULevel>(Fx.World);
     TArray<AActor*> Streamed;
-    StepWith(TEXT("a level streamed in"), EWalk::Every, [&]()
+    Step(TEXT("a level streamed in"), [&]()
     {
         for (int32 i = 0; i < 3; ++i)
         {
@@ -1601,18 +1643,72 @@ bool FRSThermalBranchChangedActorsOnlyTest::RunTest(const FString& Parameters)
             AddCube(A, Switched);
             Streamed.Add(A);
         }
-        for (UThermalSensor* T : Sensors) { T->HandleLevelAdded(Fx.World->PersistentLevel, Fx.World); }
+        for (AActor* A : Streamed) { Level->Actors.Add(A); }
+        for (UThermalSensor* T : Sensors) { T->HandleLevelAdded(Level, Fx.World); }
+        TestEqual(TEXT("a level streamed in: its actors alone"), S->BranchTouchedActors.Num(), Streamed.Num());
     });
-    StepWith(TEXT("the level streamed out"), EWalk::Every, [&]()
+    Step(TEXT("the level streamed out"), [&]()
     {
         for (AActor* A : Streamed) { A->Destroy(); }
-        for (UThermalSensor* T : Sensors) { T->HandleLevelRemoved(Fx.World->PersistentLevel, Fx.World); }
+        for (UThermalSensor* T : Sensors) { T->HandleLevelRemoved(Level, Fx.World); }
     });
-    // Past the limit (more than an eighth of the actors and at least 64 changed at once): every actor is walked.
-    StepWith(TEXT("70 actors spawned at once"), EWalk::Every, [&]()
+    Step(TEXT("70 actors spawned at once"), [&]()
     {
         for (int32 i = 0; i < 70; ++i) { AddCube(Fx.World->SpawnActor<AActor>(), Switched); }
     });
+    // Labels: a mesh with no value set of its own takes its class's, so a label given, changed or taken away changes its row.
+    // The sensor is not told: the world's labels say whose changed.
+    USensorWorldSubsystem* const Labels = Fx.World->GetSubsystem<USensorWorldSubsystem>();
+    AActor* const Labelled = Fx.World->SpawnActor<AActor>();
+    AddCube(Labelled, Other);
+    StepWith(TEXT("classes with values of their own"), EWalk::Every, [&]()
+    {
+        S->Config.UntaggedFallback = EUntaggedFallback::StencilClass;
+        for (const uint8 Class : { 7, 9 })
+        {
+            S->ClassFallbackMIDs.Add(Class, UMaterialInstanceDynamic::Create(S->Config.ThermalPassMaterial, S));
+        }
+    });
+    auto KeyOfLabelled = [S, Labelled]()
+    {
+        const auto* const State = S->BranchStates.Find(TObjectKey<UPrimitiveComponent>(Labelled->FindComponentByClass<UStaticMeshComponent>()));
+        return State ? State->Key : FString();
+    };
+    TArray<FString> KeysSeen = { KeyOfLabelled() };
+    for (const TCHAR* const Tag : { TEXT("RS_Seg=7"), TEXT("RS_Seg=9"), TEXT("") })
+    {
+        Step(*FString::Printf(TEXT("the label '%s'"), Tag), [&]()
+        {
+            Labelled->Tags.Reset();
+            if (*Tag) { Labelled->Tags.Add(Tag); }
+            Labels->NotifyActorMutated(Labelled);
+        });
+        KeysSeen.Add(KeyOfLabelled());
+    }
+    TestTrue(FString::Printf(TEXT("each label gives the mesh another key, none its first again (%s)"), *FString::Join(KeysSeen, TEXT(" / "))),
+             KeysSeen[1] != KeysSeen[0] && KeysSeen[2] != KeysSeen[1] && KeysSeen[2] != KeysSeen[0] && KeysSeen[3] == KeysSeen[0]);
+    // Every line of values taken: an actor that comes then finds none, and is given one when lines are free again.
+    {
+        UMaterialInstanceDynamic* const Filler = UMaterialInstanceDynamic::Create(S->Config.ThermalPassMaterial, S);
+        const TObjectKey<UMaterialInstanceDynamic> FillerKey(Filler);
+        for (const int32 Line : S->BranchFreeLines) { S->BranchLineKeys[Line - 1] = FillerKey; }
+        S->BranchFreeLines.Reset();
+        while (1 + S->BranchLineMIDs.Num() < RS::Thermal::Branch::FirstMirrorLine)
+        {
+            S->BranchLineMIDs.Add(Filler);
+            S->BranchLineKeys.Add(FillerKey);
+        }
+        AActor* const Late = Fx.World->SpawnActor<AActor>();
+        Late->Tags.Add(FName(TEXT("RS_Thermal=88")));
+        const TObjectKey<UPrimitiveComponent> LateKey(AddCube(Late, Other));   // no library type, so its tag's own value set
+        S->RescanActor(Late);
+        AddExpectedMessagePlain(TEXT("found none left"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 1);
+        Picture();   // at its end the filler's lines are free: no key reads them
+        TestTrue(TEXT("with no line left it draws its kind's values"), S->BranchStates.FindChecked(LateKey).Key.IsEmpty());
+        Picture();
+        TestFalse(TEXT("the next picture gives it a line of its own"), S->BranchStates.FindChecked(LateKey).Key.IsEmpty());
+        TestTrue(TEXT("... and asks for no more"), S->BranchRowsMatchWorld(*Fx.World));
+    }
     // Two sensors of the world: each walks the changed actors alone, and each equals its walk of every actor.
     UTestRenderNotingThermalSensor* S2 = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, TEXT("BranchChangedOnlyTwo"));
     S2->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
@@ -2032,15 +2128,34 @@ bool FRSThermalBranchTerrainProxyTagTest::RunTest(const FString& Parameters)
     }
     UMaterialInstanceDynamic* MainSet = UMaterialInstanceDynamic::Create(Sensor->Config.ThermalPassMaterial, Sensor);
     UMaterialInstanceDynamic* OwnSet = UMaterialInstanceDynamic::Create(Sensor->Config.ThermalPassMaterial, Sensor);
-    const TMap<FString, UMaterialInstanceDynamic*> ByName = { { Main->GetName(), MainSet }, { OwnProxy->GetName(), OwnSet } };
+    const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*> Sets = { { TObjectKey<AActor>(Main), MainSet }, { TObjectKey<AActor>(OwnProxy), OwnSet } };
 
     TOptional<FThermalLevelKey> Shared;
     TestTrue(TEXT("a proxy with no value set of its own takes its main landscape's"),
-             Sensor->ResolveTerrainMID(Proxy, nullptr, ByName, Shared) == MainSet);
+             Sensor->ResolveTerrainMID(Proxy, nullptr, Sets, Shared) == MainSet);
     TestFalse(TEXT("that value set is the main landscape's own, not a shared one"), Shared.IsSet());
-    TestTrue(TEXT("a proxy with a value set of its own keeps it"), Sensor->ResolveTerrainMID(OwnProxy, nullptr, ByName, Shared) == OwnSet);
-    TestTrue(TEXT("the main landscape takes its own"), Sensor->ResolveTerrainMID(Main, nullptr, ByName, Shared) == MainSet);
-    const TMap<FString, UMaterialInstanceDynamic*> None;
+    TestTrue(TEXT("a proxy with a value set of its own keeps it"), Sensor->ResolveTerrainMID(OwnProxy, nullptr, Sets, Shared) == OwnSet);
+    TestTrue(TEXT("the main landscape takes its own"), Sensor->ResolveTerrainMID(Main, nullptr, Sets, Shared) == MainSet);
+    const AActor* const Namesake = NewObject<AActor>(GetTransientPackage(), Main->GetFName());
+    TestTrue(TEXT("an actor of the same name elsewhere (another level) does not"), Sensor->ResolveTerrainMID(Namesake, nullptr, Sets, Shared) != MainSet);
+    Sensor->ResolveBranchRows(*Fx.World);
+    Sensor->NoteBranchActorChanged(Main);
+    TestTrue(TEXT("a change of the main landscape is a change of its proxies"), Sensor->BranchTouchedActors.Num() == 3
+             && Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Proxy)));
+
+    // A main landscape whose level has streamed out lives on without a world until the next garbage collection.
+    ULevel* const GoneLevel = NewObject<ULevel>(NewObject<UWorld>(GetTransientPackage()));
+    ALandscape* const Gone = NewObject<ALandscape>(GoneLevel);
+    Proxy->SetLandscapeActor(Gone);
+    if (!TestTrue(TEXT("precondition: a main landscape with no world"), Proxy->GetLandscapeActor() == Gone && !Gone->GetWorld())) { return false; }
+    Sensor->BranchTouchedActors.Reset();
+    Sensor->NoteBranchActorChanged(Gone);
+    TestTrue(TEXT("its going is a change of the proxy that stays"), Sensor->BranchTouchedActors.Contains(TObjectKey<AActor>(Proxy)));
+    const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*> GoneSets = { { TObjectKey<AActor>(Gone), MainSet } };
+    TestTrue(TEXT("... which takes its values no longer"), Sensor->ResolveTerrainMID(Proxy, nullptr, GoneSets, Shared) != MainSet);
+    Proxy->SetLandscapeActor(Main);
+    Sensor->LeaveBranchWorld();
+    const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*> None;
     Sensor->ResolveTerrainMID(Proxy, nullptr, None, Shared);
     TestTrue(TEXT("with no value set anywhere, the general (shared) values"),
              Shared.IsSet() && Shared.GetValue() == RS::Thermal::MakeAmbientKey());

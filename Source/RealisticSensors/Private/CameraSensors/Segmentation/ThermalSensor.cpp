@@ -14,7 +14,6 @@
 #include "LandscapeProxy.h"                  // ADR-0036: a landscape keeps its member levels while grass is owned
 #include "Landscape.h"                       // material mode: a streaming proxy's main landscape actor
 #include "LandscapeComponent.h"              // material mode: a landscape component's materials, its Nanite switch
-#include "Components/HierarchicalInstancedStaticMeshComponent.h"   // material mode: the landscape grass components
 #include "Materials/MaterialInstanceConstant.h"
 #include "Thermal/SlotKeyResolve.h"     // ResolveOverrideSlotIndices — per-slot override keying (ADR-0022)
 #include "Thermal/MaterialTypeId.h"     // debug_material_type A-channel codec (ADR-0023)
@@ -183,23 +182,6 @@ namespace
             }
             Out.Add(M);
         }
-    }
-
-    /** The landscape grass components a world holds now, as an order-independent hash of their identities: the
-     *  engine builds and drops them around the cameras without an event, so material mode compares this per capture.
-     *  @param World  The world.
-     *  @return The hash; 0 with no grass component. */
-    uint64 GrassComponentsHash(const UWorld& World)
-    {
-        uint64 Hash = 0;
-        for (TActorIterator<ALandscapeProxy> It(const_cast<UWorld*>(&World)); It; ++It)
-        {
-            for (const TObjectPtr<UHierarchicalInstancedStaticMeshComponent>& C : It->FoliageComponents)
-            {
-                if (C) { Hash += (uint64(GetTypeHash(C.Get())) + 1) * 0x9E3779B97F4A7C15ull; }
-            }
-        }
-        return Hash;
     }
 
     /** The thermal pictures' show flags: the pass draws only emissive (the unlit pass material, or a scene material's
@@ -468,15 +450,21 @@ void UThermalSensor::HandleLevelAdded(ULevel* Level, UWorld* InWorld)
     // (USensorWorldSubsystem::HandleActorSpawned).
     for (AActor* Actor : Level->Actors)
     {
-        if (IsValid(Actor)) { RescanActor(Actor); }
+        if (IsValid(Actor)) { RescanActor(Actor); }   // material mode: the next capture resolves these actors' rows
     }
-    MarkBranchRowsDirty(TEXT("a level was added to the world"));
+    bBranchUnvisitedStale = true;
 }
 
-void UThermalSensor::HandleLevelRemoved(ULevel* /*Level*/, UWorld* InWorld)
+void UThermalSensor::HandleLevelRemoved(ULevel* Level, UWorld* InWorld)
 {
     if (!InWorld || InWorld != GetWorld()) { return; }
-    MarkBranchRowsDirty(TEXT("a level was removed from the world"));
+    // Its actors are found gone by the next capture's check of the world (NoteBranchSceneChanges).
+    bBranchUnvisitedStale = true;
+    if (!Level || !RS::Thermal::UsesPassInstances(Config.SourceMode)) { return; }
+    for (AActor* Actor : Level->Actors)
+    {
+        if (ALandscape* const Main = Cast<ALandscape>(Actor)) { NoteBranchActorChanged(Main); }   // its proxies stay, without its values
+    }
 }
 
 void UThermalSensor::TeardownSensor()
@@ -573,11 +561,20 @@ void UThermalSensor::RefreshMaterialClasses()
     const UWorld* World = GetWorld();
     const USensorWorldSubsystem* Subsystem = World ? World->GetSubsystem<USensorWorldSubsystem>() : nullptr;
     const uint32 Generation = Subsystem ? Subsystem->GetLabelGeneration() : 0;
-    if (Generation != MaterialClassGeneration)
+    if (Generation == MaterialClassGeneration) { return; }
+    TSet<TObjectKey<AActor>> Relabelled;
+    if (Subsystem && Subsystem->FindRelabelledSince(MaterialClassGeneration, Relabelled))
+    {
+        for (const TObjectKey<AActor>& Key : Relabelled)
+        {
+            if (const AActor* const Actor = Key.ResolveObjectPtr()) { ForgetMaterialClasses(Actor); }
+        }
+    }
+    else
     {
         ForgetMaterialClasses(nullptr);
-        MaterialClassGeneration = Generation;
     }
+    MaterialClassGeneration = Generation;
 }
 
 void UThermalSensor::ForgetMaterialClasses(const AActor* Actor)
@@ -4989,7 +4986,7 @@ void UThermalSensor::FillPooledTypeSlot(FName TypeName, FThermalPooledSlot* OutP
 }
 
 UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent* Mesh,
-    const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID,
+    const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*>& SetOfActor,
     FThermalPooledSlot* OutPooled) const
 {
     // ADR-0027 2b: every `return` below says whether the MID it hands back is a POOLED class MID,
@@ -5001,7 +4998,7 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent
     // 1. Per-actor binding wins.
     if (const AActor* Owner = Mesh->GetOwner())
     {
-        if (UMaterialInstanceDynamic* const* Found = ActorNameToMID.Find(Owner->GetName()))
+        if (UMaterialInstanceDynamic* const* Found = SetOfActor.Find(TObjectKey<AActor>(Owner)))
         {
             return *Found;
         }
@@ -5042,7 +5039,7 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveMIDForMesh(const UMeshComponent
 }
 
 UMaterialInstanceDynamic* UThermalSensor::ResolveTerrainMID(const AActor* Owner, const UMaterialInterface* Material,
-    const TMap<FString, UMaterialInstanceDynamic*>& ActorNameToMID, TOptional<FThermalLevelKey>& OutSharedKey) const
+    const TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*>& SetOfActor, TOptional<FThermalLevelKey>& OutSharedKey) const
 {
     // As a mesh slot: the material's binding (ResolvePerSlotMID's rung 3, through the parent chain), then the actor's
     // value set (ResolveMIDForMesh, with the class of the actor's own tag: a terrain carries no mesh tag).
@@ -5069,12 +5066,13 @@ UMaterialInstanceDynamic* UThermalSensor::ResolveTerrainMID(const AActor* Owner,
     if (const ALandscapeProxy* Proxy = Cast<ALandscapeProxy>(Owner))
     {
         const AActor* Main = Proxy->GetLandscapeActor();
-        if (Main && Main != Owner && !ActorNameToMID.Contains(Owner->GetName()) && ClassOf(Owner) == 0)
+        // One whose level has gone has no world, though it lives until the next garbage collection.
+        if (Main && Main != Owner && Main->GetWorld() && !SetOfActor.Contains(TObjectKey<AActor>(Owner)) && ClassOf(Owner) == 0)
         {
             From = Main;
         }
     }
-    if (UMaterialInstanceDynamic* const* Found = From ? ActorNameToMID.Find(From->GetName()) : nullptr)
+    if (UMaterialInstanceDynamic* const* Found = From ? SetOfActor.Find(TObjectKey<AActor>(From)) : nullptr)
     {
         return *Found;
     }
@@ -5640,11 +5638,12 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     TMap<TObjectKey<UPrimitiveComponent>, FString> KeyOf;   // this resolve's view of the objects, for the world's rows
 
     RefreshMaterialTypeReverseMap();
-    TMap<FString, UMaterialInstanceDynamic*> ActorNameToMID;
-    ActorNameToMID.Reserve(ActorMIDBindings.Num());
+    // By actor, never by name: two levels of one world may each hold an actor of the same name.
+    TMap<TObjectKey<AActor>, UMaterialInstanceDynamic*> SetOfActor;
+    SetOfActor.Reserve(ActorMIDBindings.Num());
     for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
     {
-        if (Binding.MID && Binding.Actor.IsValid()) { ActorNameToMID.Add(Binding.ActorName, Binding.MID); }
+        if (const AActor* const Bound = Binding.MID ? Binding.Actor.Get() : nullptr) { SetOfActor.Add(TObjectKey<AActor>(Bound), Binding.MID); }
     }
     FVector SunDirToward = FVector::ZeroVector;
     const UThermalWorldSubsystem* Subsys = World.GetSubsystem<UThermalWorldSubsystem>();
@@ -5814,7 +5813,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
             ++ActorsWalked;
             TArray<UPrimitiveComponent*> Prims;
             (*It)->GetComponents<UPrimitiveComponent>(Prims);
-            const bool bActorBound = ActorNameToMID.Contains(It->GetName());
+            const bool bActorBound = SetOfActor.Contains(ActorKey);
             for (UPrimitiveComponent* Prim : Prims)
             {
                 if (!Prim) { continue; }
@@ -6220,7 +6219,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                         for (UMaterialInterface* const M : TerrainMats)
                         {
                             TOptional<FThermalLevelKey> SharedKey;
-                            UMaterialInstanceDynamic* ValueSet = ResolveTerrainMID(Prim->GetOwner(), M, ActorNameToMID, SharedKey);
+                            UMaterialInstanceDynamic* ValueSet = ResolveTerrainMID(Prim->GetOwner(), M, SetOfActor, SharedKey);
                             if (!ValueSet) { continue; }
                             bAnyValueSet = true;
                             float UsesTexture = 0.0f;
@@ -6240,7 +6239,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                             const int32 Column = FMath::RoundToInt(ColumnValue);
                             if (Column >= HeatColumn) { continue; }   // a type past the table's: background
                             const int32 Line = LineFor(ValueSet);
-                            if (Line == INDEX_NONE) { continue; }   // no line left: the column's default
+                            if (Line == INDEX_NONE)   // no line left: the column's default
+                            {
+                                State->bLineLost = true;
+                                continue;
+                            }
                             Cells.Add(FCell{ Column, Line });
                         }
                         if (Textured)
@@ -6295,7 +6298,7 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                 ++Components;
                 State->bCounted = true;
                 FThermalPooledSlot ActorPooled;
-                UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, ActorNameToMID, &ActorPooled);
+                UMaterialInstanceDynamic* ActorMID = ResolveMIDForMesh(Mesh, SetOfActor, &ActorPooled);
                 TSet<FThermalLevelKey> MemberKeysThisMesh;
                 TArray<FCell> Cells;
                 bool bAnyValueSet = false;   // hide mode draws a mesh one of whose slots has a value set, as material mode
@@ -6335,7 +6338,11 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
                     const int32 Column = FMath::RoundToInt(ColumnValue);
                     if (Column >= HeatColumn) { continue; }   // a type past the table's: background
                     const int32 Line = LineFor(SlotMID);
-                    if (Line == INDEX_NONE) { continue; }   // no line left: the column's default, the kind's values
+                    if (Line == INDEX_NONE)   // no line left: the column's default, the kind's values
+                    {
+                        State->bLineLost = true;
+                        continue;
+                    }
                     Cells.Add(FCell{ Column, Line });
                     if (Line > 0) { State->SlotLines.Emplace(i, FCell{ Column, Line }); }
                 }
@@ -6417,17 +6424,21 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
         }
         // The world's registered components the walk never visits, which the capture would otherwise draw with their
         // own look: those of no actor (the world's debug-line batchers, ULevel::ModelComponents' brush geometry) and
-        // those of an actor in a level the actor iterator skips. Found here at a full resolve, by one pass over the
-        // primitive components in memory (not at every capture: in a large world that pass costs milliseconds); kept
-        // across the partial resolves, a component walked since excepted.
-        // NOTE: one registered after the last full resolve on no actor (game code's own NewObject in the world) is not
-        // on the list until the next full resolve, and is drawn with its own look until then: no capture-time check
+        // those of an actor in a level the actor iterator skips. Found here at a full resolve and at the first one after
+        // a level came or went, by one pass over the primitive components in memory (not at every capture: in a large
+        // world that pass costs milliseconds); kept across the other resolves, a component walked since excepted.
+        // NOTE: one registered after the last such pass on no actor (game code's own NewObject in the world) is not
+        // on the list until the next, and is drawn with its own look until then: no capture-time check
         // sees it (SceneComponentsHash counts the actors' components). The actors of a level added or removed since
         // are hidden by the capture itself (AppendActorsOfUnwalkedLevels).
-        if (!bPartial)
+        if (!bPartial || bBranchUnvisitedStale)
         {
             const double SweepStart = FPlatformTime::Seconds();
+            bBranchUnvisitedStale = false;
             BranchUnvisited.Reset();
+            // What is kept of components that are gone goes too.
+            for (auto It = MaterialClassCache.CreateIterator(); It; ++It) { if (!It.Key().ResolveObjectPtr()) { It.RemoveCurrent(); } }
+            for (auto It = Shared.CustomDepthOn.CreateIterator(); It; ++It) { if (!It.Value().IsValid()) { It.RemoveCurrent(); } }
             TArray<FString> UnvisitedNames;
             ForEachObjectOfClass(UPrimitiveComponent::StaticClass(), [this, &World, &UnvisitedNames](UObject* Object)
             {
@@ -6526,6 +6537,14 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     bBranchStatesValid = true;
     ++BranchResolves;
     BranchTouchedActors.Reset();
+    if (BranchFreeLines.Num() > 0)
+    {
+        // Lines are free again: whoever found none is walked once more by the next capture.
+        for (const TPair<TObjectKey<UPrimitiveComponent>, FBranchComponentState>& Pair : BranchStates)
+        {
+            if (Pair.Value.bLineLost) { BranchTouchedActors.Add(Pair.Value.Owner); }
+        }
+    }
 
     UE_LOG(LogRealisticSensors, Log,
         TEXT("ThermalSensor[material] %s: rows resolved %s: %d components, %d numbered (%d value keys), %d hidden (keys kept), ")
@@ -7189,9 +7208,12 @@ uint64 UThermalSensor::ComponentHash(const UPrimitiveComponent& Prim)
         return X ^ (X >> 31);
     };
     // Identity: the address and the object's index (a component made again at a freed address takes a new index
-    // unless the slot was freed too); and whether it is visible (a mesh shown again is resolved before the picture).
+    // unless the slot was freed too); whether it is visible and whether it is drawn at all, its actor's hidden switch
+    // included (a mesh shown again is resolved before the picture); and its custom depth, which the labels switch too and a
+    // see-through slot needs on.
     uint64 H = Mix(UPTRINT(&Prim) ^ (uint64(uint32(Prim.GetUniqueID())) << 48));
-    H = Mix(H ^ (Prim.IsVisible() ? 0x5bd1e995ull : 0ull));
+    H = Mix(H ^ ((Prim.IsVisible() ? 1u : 0u) | (Prim.ShouldRender() ? 2u : 0u) | (Prim.bHiddenInSceneCapture ? 4u : 0u)
+                 | (Prim.bRenderCustomDepth ? 8u : 0u)));
     if (const UMeshComponent* Mesh = Cast<UMeshComponent>(&Prim))
     {
         // What decides a slot's material, read directly: the mesh, the component's own materials (SetMaterial writes
@@ -7262,19 +7284,17 @@ uint64 UThermalSensor::SceneActorHashes(const UWorld& World, TArray<TPair<TObjec
     return Sum;
 }
 
-bool UThermalSensor::FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor)
+void UThermalSensor::FindBranchChangedActors(const TArray<TPair<TObjectKey<AActor>, uint64>>& PerActor)
 {
-    if (!bBranchStatesValid) { return false; }
     // Each actor whose components' hash is not the one the last resolve left it (a component came, went, or changed
     // its mesh or a material), and each actor the resolve left a hash for that has none now (it went, or lost every
     // registered component).
-    TSet<TObjectKey<AActor>> Changed;
     int32 Met = 0;
     for (const TPair<TObjectKey<AActor>, uint64>& Pair : PerActor)
     {
         const uint64* Was = BranchActorHashes.Find(Pair.Key);
         Met += Was ? 1 : 0;
-        if (!Was || *Was != Pair.Value) { Changed.Add(Pair.Key); }
+        if (!Was || *Was != Pair.Value) { BranchTouchedActors.Add(Pair.Key); }
     }
     if (Met < BranchActorHashes.Num())
     {
@@ -7283,13 +7303,9 @@ bool UThermalSensor::FindBranchChangedActors(const TArray<TPair<TObjectKey<AActo
         for (const TPair<TObjectKey<AActor>, uint64>& Pair : PerActor) { Now.Add(Pair.Key); }
         for (const TPair<TObjectKey<AActor>, uint64>& Pair : BranchActorHashes)
         {
-            if (!Now.Contains(Pair.Key)) { Changed.Add(Pair.Key); }
+            if (!Now.Contains(Pair.Key)) { BranchTouchedActors.Add(Pair.Key); }
         }
     }
-    // Many actors changed at once (a level streamed in): one walk of every actor is as cheap, and simpler.
-    if (Changed.Num() > FMath::Max(64, PerActor.Num() / 8)) { return false; }
-    BranchTouchedActors.Append(Changed);
-    return true;
 }
 
 void UThermalSensor::ResolveStaleBranchRows(UWorld& World)
@@ -7299,7 +7315,7 @@ void UThermalSensor::ResolveStaleBranchRows(UWorld& World)
         ResolveBranchRows(World);
         return;
     }
-    if (BranchTouchedActors.Num() == 0) { return; }
+    if (BranchTouchedActors.Num() == 0 && !bBranchUnvisitedStale) { return; }
     const TSet<TObjectKey<AActor>> Touched = MoveTemp(BranchTouchedActors);
     BranchTouchedActors.Reset();
     ResolveBranchRows(World, &Touched);
@@ -7477,6 +7493,15 @@ void UThermalSensor::NoteBranchActorChanged(AActor* Actor)
     if (bBranchStatesValid && Actor)
     {
         BranchTouchedActors.Add(TObjectKey<AActor>(Actor));
+        // The streaming proxies of a landscape take its value set and its class (ResolveTerrainMID).
+        if (const ALandscape* const Main = Cast<ALandscape>(Actor))
+        {
+            // The sensor's world: a landscape whose level has just gone has none.
+            for (TActorIterator<ALandscapeProxy> It(GetWorld()); It; ++It)
+            {
+                if (It->GetLandscapeActor() == Main) { BranchTouchedActors.Add(TObjectKey<AActor>(*It)); }
+            }
+        }
     }
     else if (!bBranchStatesValid)
     {
@@ -7497,9 +7522,11 @@ void UThermalSensor::MarkBranchRowsDirty(const TCHAR* Reason)
 bool UThermalSensor::BranchRowsMatchWorld(const UWorld& World) const
 {
     const USensorWorldSubsystem* Labels = World.GetSubsystem<USensorWorldSubsystem>();
-    return !bBranchRowsDirty && BranchTouchedActors.Num() == 0 && BranchSettingsHash() == BranchSettingsHashAtResolve
-        && (Labels ? Labels->GetLabelGeneration() : 0) == BranchRowsLabelGeneration
-        && GrassComponentsHash(World) == BranchGrassHash && SceneComponentsHash(World) == BranchSceneHash;
+    TSet<TObjectKey<AActor>> Relabelled;
+    return !bBranchRowsDirty && BranchTouchedActors.Num() == 0 && !bBranchUnvisitedStale
+        && BranchSettingsHash() == BranchSettingsHashAtResolve
+        && (!Labels || (Labels->FindRelabelledSince(BranchRowsLabelGeneration, Relabelled) && Relabelled.Num() == 0))
+        && SceneComponentsHash(World) == BranchSceneHash;
 }
 
 uint64 UThermalSensor::BranchSettingsHash() const
@@ -7534,14 +7561,21 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     const uint32 Generation = Labels ? Labels->GetLabelGeneration() : 0;
     if (Generation != BranchRowsLabelGeneration)
     {
+        // A row takes an object's class alone, never a number: the actors relabelled since (none when only numbers moved).
+        TSet<TObjectKey<AActor>> Relabelled;
+        if (Labels && Labels->FindRelabelledSince(BranchRowsLabelGeneration, Relabelled))
+        {
+            for (const TObjectKey<AActor>& Key : Relabelled)
+            {
+                // One that is gone is found by the check below.
+                if (AActor* const Actor = Key.ResolveObjectPtr()) { NoteBranchActorChanged(Actor); }
+            }
+        }
+        else
+        {
+            MarkBranchRowsDirty(TEXT("every label of the world may have changed"));
+        }
         BranchRowsLabelGeneration = Generation;
-        MarkBranchRowsDirty(TEXT("the label numbering changed"));
-    }
-    const uint64 GrassHash = GrassComponentsHash(World);
-    if (GrassHash != BranchGrassHash)
-    {
-        BranchGrassHash = GrassHash;
-        MarkBranchRowsDirty(TEXT("the landscape's grass components changed"));
     }
     // NOTE: a hash of the whole world per capture, not an event: the engine has none for a component registered on an
     // actor already in the world in a game (MarkRenderStateDirtyEvent fires for a component that already has a render
@@ -7550,16 +7584,14 @@ void UThermalSensor::NoteBranchSceneChanges(UWorld& World)
     // is one pass over the actors' components that reads, per component, its visibility, its mesh, its own materials
     // and its Nanite switches (ComponentHash; no GetMaterial, which audits every slot of a Nanite mesh per call): the
     // scene_check stage of rs.Thermal.StageTiming. When it moved, the actors whose components changed are found from
-    // the same pass (FindBranchChangedActors), and the next resolve walks those alone; with no states to compare, or
-    // many actors changed, every actor.
+    // the same pass (FindBranchChangedActors), and the next resolve walks those alone, however many they are: a level
+    // streamed in or out, the landscape's grass built or dropped around a camera (its components are its proxy's).
+    // With no states to compare, every actor.
     TArray<TPair<TObjectKey<AActor>, uint64>> PerActor;
     PerActor.Reserve(BranchActorHashes.Num() + 16);
-    if (SceneActorHashes(World, &PerActor) != BranchSceneHash && !bBranchRowsDirty && !FindBranchChangedActors(PerActor))
-    {
-        // FindBranchChangedActors gives up without states to compare, or when many actors changed at once.
-        MarkBranchRowsDirty(bBranchStatesValid ? TEXT("many actors changed at once")
-                                               : TEXT("the world's components changed with no states to compare"));
-    }
+    if (SceneActorHashes(World, &PerActor) == BranchSceneHash || bBranchRowsDirty) { return; }
+    if (bBranchStatesValid) { FindBranchChangedActors(PerActor); }
+    else { MarkBranchRowsDirty(TEXT("the world's components changed with no states to compare")); }
 }
 
 void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)

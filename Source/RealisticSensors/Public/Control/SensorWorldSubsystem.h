@@ -1348,9 +1348,17 @@ public:
      *  an actor with one destroyed), so whatever is built from the tables is built again: a relabel that changed one,
      *  a tag edit RS is told of while no reader lives (nothing is labelled then, but a tag reader that is no reader
      *  must read again), the first reader's start, the last reader's leave, SetLabelDefinition. A sensor that keeps
-     *  classes of its own (thermal in material mode) drops them when it moves.
+     *  classes of its own (thermal in material mode) asks FindRelabelledSince whose to drop when it moves.
      *  @return The count; equal counts mean no class changed in between. */
     uint32 GetLabelGeneration() const { return LabelGeneration; }
+
+    /** The actors a mesh of which may have changed its class since a generation, so that whoever keeps something per actor
+     *  looks at those alone. A number that changed hands moves the generation and names no actor.
+     *  @param Generation  The label generation the asker last looked at (GetLabelGeneration).
+     *  @param OutActors   The actors are added to it; one may be gone by now.
+     *  @return False when any mesh's class may have changed since (the first reader's start, the last reader's leave,
+     *          SetLabelDefinition), or when so much changed that it is no longer listed: OutActors is left as it was. */
+    bool FindRelabelledSince(uint32 Generation, TSet<TObjectKey<AActor>>& OutActors) const;
 
     /** The world's tables (RS ADR-0051): what each stencil value stands for now. Built from the records the first time
      *  they are asked for after the label generation moved, never per frame; a segmentation frame copies them at its
@@ -1795,6 +1803,16 @@ protected:
 
     /** See GetLabelGeneration. */
     uint32 LabelGeneration = 0;
+    /** The most entries Relabelled holds: far more than change between two captures. */
+    static constexpr int32 MaxRelabelled = 8192;
+    /** The actors relabelled, each with the generation that made, in order (FindRelabelledSince). */
+    TArray<TPair<uint32, TObjectKey<AActor>>> Relabelled;
+    /** Relabelled holds every actor relabelled after this generation. */
+    uint32 RelabelledFrom = 0;
+    /** A mesh of the actor changed its class, or may have: moves the generation. @param Actor  The actor. */
+    void NoteActorRelabelled(const AActor& Actor);
+    /** Any mesh of the world may have changed its class: moves the generation. */
+    void NoteWorldRelabelled();
     /** The world numbers instances: from the first NumberInstances to the last instance reader's leave. */
     bool bNumbering = false;
     /** The sensors that asked for the world's instance numbers (NumberInstances), until they leave. */
