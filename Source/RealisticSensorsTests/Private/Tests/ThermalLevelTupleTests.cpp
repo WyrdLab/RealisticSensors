@@ -52,7 +52,8 @@ namespace
     FLevelTuple TupleOf(const FMaterialThermal& M)
     {
         FLevelTuple T;
-        M.GetLevelTuple(T.Eps, T.Alpha, T.Inertia, T.Offset, T.bFixed, T.FixedT, T.SkyView, T.GroundP, T.AirScale);
+        int32 WaterHold = 0;   // came later than the old function; RealisticSensors.Thermal.Wetness.WhatItHolds has it
+        M.GetLevelTuple(T.Eps, T.Alpha, T.Inertia, T.Offset, T.bFixed, T.FixedT, T.SkyView, T.GroundP, T.AirScale, WaterHold);
         return T;
     }
 

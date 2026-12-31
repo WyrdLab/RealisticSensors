@@ -41,6 +41,7 @@
 #include "CoreMinimal.h"
 #include "Control/ThermalInertia.h"   // EThermalInertia (hoisted to break the include cycle with ThermalObjectComponent.h)
 #include "Thermal/ThermalEquilibrium.h"   // RS::Thermal sanitisers — ONE spelling of "what this material IS", shared with the blend
+#include "Thermal/ThermalWetness.h"       // RS::Thermal::Wet::SanitizeHold_mm — the same for the rain it holds
 #include "MaterialThermal.generated.h"
 
 /**
@@ -181,6 +182,22 @@ struct REALISTICSENSORS_API FMaterialThermal
      *  coupling). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal")
     float BulkTempOffset_C = 0.0f;
+
+    /** How much rain stays on it, mm; the rest runs off (RS ADR-0066). It says how long the surface stays wet, and from 0.2 mm on
+     *  that it is porous, so it darkens. 0: it does not get wet. A shallow puddle is its depth. Below 0 (the default): not said;
+     *  then 0.4 with a ground term, 0 at a fixed temperature, else 0.05, and in a library, palette or slot override saved before
+     *  this field was there its preset says it. NOTE: the presets' values have no source; they fit one watered street. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal",
+        meta = (ClampMin = "-1.0", ClampMax = "100.0"))
+    float WaterHold_mm = -1.0f;
+
+    /** WaterHold_mm as every reader takes it, mm: sanitised, and answered where nobody has said it
+     *  (RS::Thermal::Wet::SanitizeHold_mm).
+     *  @return 0 to 100. */
+    float GetWaterHold_mm() const
+    {
+        return RS::Thermal::Wet::SanitizeHold_mm(WaterHold_mm, bFixedTemperature, GroundThermalInertia_tiu);
+    }
 
     // ========================================================================
     // Fixed-temperature escape hatch
@@ -337,6 +354,8 @@ struct REALISTICSENSORS_API FMaterialThermal
      * so a level whose P changed cannot keep a temperature computed under the old P.
      * ADR-0029: `AirCouplingScale` joins it for the same reason — a weight in the blend,
      * and through `TauScale` a different tau.
+     * RS ADR-0066: `WaterHold_mm` joins it: the level's wet twin holds that much, so two materials
+     * that hold unlike amounts cannot share one film.
      *
      * The float fields are scaled and rounded to the nearest integer; OutInertia is the enum's
      * value and OutFixed the bool as they are. Emissivity, SolarAbsorptivity, BulkTempOffset_C,
@@ -359,10 +378,12 @@ struct REALISTICSENSORS_API FMaterialThermal
      *                     (non-finite or <= 0 gives 0, capped at 5000), in whole tiu.
      * @param OutAirScale  AirCouplingScale after RS::Thermal::SanitizeAirCouplingScale
      *                     (non-finite gives 1, clamped to [1, 20]), in hundredths.
+     * @param OutWaterHold GetWaterHold_mm, in hundredths of a mm.
      */
     void GetLevelTuple(int32& OutEps, int32& OutAlpha, uint8& OutInertia,
                        int32& OutOffset, bool& OutFixed, int32& OutFixedT,
-                       int32& OutSkyView, int32& OutGroundP, int32& OutAirScale) const
+                       int32& OutSkyView, int32& OutGroundP, int32& OutAirScale,
+                       int32& OutWaterHold) const
     {
         OutEps      = QuantizeLevelValue(Emissivity * 1000.f);
         OutAlpha    = QuantizeLevelValue(SolarAbsorptivity * 1000.f);
@@ -385,6 +406,7 @@ struct REALISTICSENSORS_API FMaterialThermal
         // [1, 20], so 0.01 is finer than any authored value and coarse enough that a
         // float round-trip through tag parsing is not an edit.
         OutAirScale = FMath::RoundToInt(RS::Thermal::SanitizeAirCouplingScale(AirCouplingScale) * 100.f);
+        OutWaterHold = FMath::RoundToInt(GetWaterHold_mm() * 100.f);
     }
 
     /** True when `O` would give a level identical PHYSICS to this one. A false here makes
@@ -392,25 +414,29 @@ struct REALISTICSENSORS_API FMaterialThermal
      *  temperature, so only a field the level reads may make it false: FixedTemperature_C
      *  counts only for a fixed material (GetLevelTuple).
      *  @param O  The material to compare with.
-     *  @return true when all nine GetLevelTuple values are equal: two materials that differ
+     *  @return true when all ten GetLevelTuple values are equal: two materials that differ
      *          only in FixedTemperature_C are equal when neither is fixed. */
     bool LevelEquals(const FMaterialThermal& O) const
     {
-        int32 A[4]; uint8 AI; bool AF; int32 AFT, ASV, AGP, AAS;
-        int32 B[4]; uint8 BI; bool BF; int32 BFT, BSV, BGP, BAS;
-        GetLevelTuple(A[0], A[1], AI, A[2], AF, AFT, ASV, AGP, AAS);
-        O.GetLevelTuple(B[0], B[1], BI, B[2], BF, BFT, BSV, BGP, BAS);
+        int32 A[4]; uint8 AI; bool AF; int32 AFT, ASV, AGP, AAS, AWH;
+        int32 B[4]; uint8 BI; bool BF; int32 BFT, BSV, BGP, BAS, BWH;
+        GetLevelTuple(A[0], A[1], AI, A[2], AF, AFT, ASV, AGP, AAS, AWH);
+        O.GetLevelTuple(B[0], B[1], BI, B[2], BF, BFT, BSV, BGP, BAS, BWH);
         return A[0] == B[0] && A[1] == B[1] && AI == BI && A[2] == B[2]
-            && AF == BF && AFT == BFT && ASV == BSV && AGP == BGP && AAS == BAS;
+            && AF == BF && AFT == BFT && ASV == BSV && AGP == BGP && AAS == BAS && AWH == BWH;
     }
 
     /** Hash over the same set — for pooling keys that carry a level.
-     *  @return HashCombine over the nine GetLevelTuple values; equal for any two materials
-     *          LevelEquals calls equal. */
+     *  @return HashCombine over the GetLevelTuple values; equal for any two materials LevelEquals calls
+     *          equal. The water it holds counts only where it is not what a material like it holds when
+     *          nobody has said it: the hash is in the name of an inline material's level
+     *          (RS::Thermal::MakeInlineKey), and one that says nothing of water keeps its name. The
+     *          presets that hold another amount, and so give a new name: Vegetation, Water, Ice,
+     *          Asphalt, Plaster, Wood and Fabric. */
     uint32 LevelHash() const
     {
-        int32 Eps, Alpha, Offset, FixedT, SkyView, GroundP, AirScale; uint8 Inertia; bool bFixed;
-        GetLevelTuple(Eps, Alpha, Inertia, Offset, bFixed, FixedT, SkyView, GroundP, AirScale);
+        int32 Eps, Alpha, Offset, FixedT, SkyView, GroundP, AirScale, WaterHold; uint8 Inertia; bool bFixed;
+        GetLevelTuple(Eps, Alpha, Inertia, Offset, bFixed, FixedT, SkyView, GroundP, AirScale, WaterHold);
         uint32 H = GetTypeHash(Eps);
         H = HashCombine(H, GetTypeHash(Alpha));
         H = HashCombine(H, GetTypeHash(Inertia));
@@ -420,6 +446,10 @@ struct REALISTICSENSORS_API FMaterialThermal
         H = HashCombine(H, GetTypeHash(SkyView));
         H = HashCombine(H, GetTypeHash(GroundP));
         H = HashCombine(H, GetTypeHash(AirScale));
+        if (WaterHold != FMath::RoundToInt(RS::Thermal::Wet::DefaultHold_mm(bFixed, (float)GroundP) * 100.f))
+        {
+            H = HashCombine(H, GetTypeHash(WaterHold));
+        }
         return H;
     }
 

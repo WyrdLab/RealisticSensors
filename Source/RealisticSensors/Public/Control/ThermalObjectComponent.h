@@ -550,6 +550,11 @@ public:
     // USceneComponent interface
     // ========================================================================
 
+    /** A slot override saved before FMaterialThermal::WaterHold_mm was there takes it from its preset (FillWaterHoldFromPreset).
+     *  NOTE: where the preset holds another amount than a material that says nothing, the slot's inline level gets another name
+     *  (FMaterialThermal::LevelHash). */
+    virtual void PostLoad() override;
+
     virtual void OnRegister() override;
     virtual void OnUnregister() override;
 

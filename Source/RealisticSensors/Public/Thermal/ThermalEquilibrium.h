@@ -345,6 +345,15 @@ struct FThermalEqInputs
     // the level resolver (so the seed's 24 hourly samples carry it too); explicitly 0 for a
     // component, which carries no `FMaterialThermal` to author one (contract §4).
     float BulkTempOffsetC = 0.0f;        // °C, a source expressed at the reference exchange
+    // ---- a film of rain (RS ADR-0066) ----
+    // Two more CONDUCTANCES in the blend, as the ground is one: the evaporation, linearised at the present temperature
+    // (its slope, and where that line is zero), and the rain that falls and is warmed. 0 adds nothing to either accumulator
+    // and is bit-identical to the model without them. Set by RS::Thermal::Wet::BalanceOf for a level's wet twin; explicitly 0
+    // for a dry level and for a component, whose evaporation is a flux (SurfFluxWPerM2).
+    float EvapHWPerM2K = 0.0f;           // [W/m²K]
+    float EvapTC = 0.0f;                 // [°C]
+    float RainHWPerM2K = 0.0f;           // rain rate · c_water               [W/m²K]
+    float RainTC = 0.0f;                 // the rain's own temperature        [°C]
 };
 
 /** What the one blend DID, beside producing a temperature (ADR-0028 decisions 1/2/6).
@@ -390,8 +399,8 @@ struct FThermalEqDetail
  *  (this function), RealisticSensors.Thermal.NonFiniteHold.* (the hold).
  *  @param In           The resolved inputs (units on FThermalEqInputs). Eps is clamped to
  *                      [0, 1] (a NaN reads 1), ForcedConvectionMultiplier and AirCouplingScale
- *                      go through their sanitisers, GroundHWPerM2K is floored at 0 and ASurfM2
- *                      at 1e-3 m².
+ *                      go through their sanitisers, GroundHWPerM2K, EvapHWPerM2K and RainHWPerM2K
+ *                      are floored at 0 and ASurfM2 at 1e-3 m².
  *  @param OutTauScale  When not null, receives W_baseline / H clamped to [0.01, 1], where
  *                      W_baseline = h_c_natural + h_r (no wind) and H is the blend's total
  *                      weight.

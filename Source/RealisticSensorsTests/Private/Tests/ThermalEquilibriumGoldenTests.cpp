@@ -385,6 +385,10 @@ bool FRSThermalEqFirstNonFiniteInputTest::RunTest(const FString& Parameters)
         { &FThermalEqInputs::TDeepC,                     TEXT("TDeepC") },
         { &FThermalEqInputs::AirCouplingScale,           TEXT("AirCouplingScale") },
         { &FThermalEqInputs::BulkTempOffsetC,            TEXT("BulkTempOffsetC") },
+        { &FThermalEqInputs::EvapHWPerM2K,               TEXT("EvapHWPerM2K") },
+        { &FThermalEqInputs::EvapTC,                     TEXT("EvapTC") },
+        { &FThermalEqInputs::RainHWPerM2K,               TEXT("RainHWPerM2K") },
+        { &FThermalEqInputs::RainTC,                     TEXT("RainTC") },
     };
     TestEqual(TEXT("FThermalEqInputs is exactly these float fields (a new field must join this test and the helper)"),
               (int32)sizeof(FThermalEqInputs), (int32)(UE_ARRAY_COUNT(Fields) * sizeof(float)));

@@ -176,6 +176,12 @@ FVector UThermalObjectComponent::GetEffectiveDirectionOrPosition() const
     return GetComponentLocation();
 }
 
+void UThermalObjectComponent::PostLoad()
+{
+    Super::PostLoad();
+    for (FThermalSlotOverride& Slot : SlotOverrides) { FillWaterHoldFromPreset(Slot.InlineThermal, Slot.ThermalPreset); }
+}
+
 void UThermalObjectComponent::OnRegister()
 {
     Super::OnRegister();

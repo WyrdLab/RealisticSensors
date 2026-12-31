@@ -171,6 +171,22 @@ float ComputeEquilibrium_C(const FThermalEqInputs& In, float* OutTauScale /*=nul
         WeightTotal += (double)h_x;
     }
 
+    // A film of rain (RS ADR-0066): the evaporation, linearised, toward the temperature where its line is zero, and the rain
+    // toward its own. Per-area W/m²K and outside W_env, as the ground's; 0 adds nothing to either accumulator, so a dry
+    // surface's result is bit-identical.
+    const float h_evap = FMath::Max(In.EvapHWPerM2K, 0.0f);
+    if (h_evap > 0.0f)
+    {
+        WeightedSum += (double)h_evap * (double)In.EvapTC;
+        WeightTotal += (double)h_evap;
+    }
+    const float h_rain = FMath::Max(In.RainHWPerM2K, 0.0f);
+    if (h_rain > 0.0f)
+    {
+        WeightedSum += (double)h_rain * (double)In.RainTC;
+        WeightTotal += (double)h_rain;
+    }
+
     if (OutDetail)
     {
         // Dilution of EVERY zeroth-order input, solar and the authored offset included: the
@@ -189,8 +205,8 @@ float ComputeEquilibrium_C(const FThermalEqInputs& In, float* OutTauScale /*=nul
     if (OutTauScale)
     {
         // τ_eff = τ_preset · (W_baseline / W_actual). With all weights in per-area
-        // W/m²K, WeightTotal IS W_actual (= W_env + Σ per-source w_i_pa + h_g + h_x) and the
-        // ratio is dimensionless. Clamped to [0.01, 1.0]: the upper clamp guards
+        // W/m²K, WeightTotal IS W_actual (= W_env + Σ per-source w_i_pa + h_g + h_x + a wet
+        // surface's h_evap + h_rain) and the ratio is dimensionless. Clamped to [0.01, 1.0]: the upper clamp guards
         // floating noise pushing scale > 1 when baseline ≈ actual; the lower clamp
         // keeps τ from collapsing to numerical zero (StepLevel_C's 0.1 s floor is
         // the final safety net).
@@ -251,6 +267,10 @@ const TCHAR* RS::Thermal::FirstNonFiniteInput(const FThermalEqInputs& In)
     RS_FIRST_NON_FINITE(TDeepC)
     RS_FIRST_NON_FINITE(AirCouplingScale)
     RS_FIRST_NON_FINITE(BulkTempOffsetC)
+    RS_FIRST_NON_FINITE(EvapHWPerM2K)
+    RS_FIRST_NON_FINITE(EvapTC)
+    RS_FIRST_NON_FINITE(RainHWPerM2K)
+    RS_FIRST_NON_FINITE(RainTC)
 #undef RS_FIRST_NON_FINITE
     return nullptr;
 }

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Misc/Optional.h"
 #include "Thermal/MaterialThermal.h"   // FMaterialThermal — the per-key material bundle
 #include "ThermalLevelRegistry.generated.h"
 
@@ -132,6 +133,37 @@ FORCEINLINE uint32 GetTypeHash(const FThermalLevelKey& K)
                        GetTypeHash(K.Actor));
 }
 
+/** A level where the rain falls on it (RS ADR-0066): the same surface with a film of water, which has lived the same history. The
+ *  level itself stays the dry surface, as it is under a roof. Stepped by UThermalWorldSubsystem::AdvanceLevels after the level,
+ *  with RS::Thermal::Wet::StepFilm; plain state. */
+struct FThermalWetTwin
+{
+    /** The film, mm. A double, as RS::Thermal::Wet::StepFilm has it: what a deep puddle loses in one short step is less than a
+     *  float of it can show. */
+    double Water_mm = 0.0;
+
+    /** The share of the surface that is wet, 0..1 (RS::Thermal::Wet::FResult::Share): while it rains the one the last step was taken
+     *  with, else the one the film wets; the hand-set one where there is one (FThermalEnvironment::Wetness). */
+    float WetShare = 0.0f;
+
+    /** The surface temperature, °C; the level's own at a pinned or fixed level. */
+    float T_C = 0.0f;
+
+    /** The deep temperature, °C. */
+    float T_deep_C = 0.0f;
+
+    /** What is left of a solar rise of the dry surface's own, as FThermalLevel::LastSolvedSolarDilution is for the level. The
+     *  darkening is not in it. */
+    float SolarDilution = 1.0f;
+
+    /** FThermalLevel::AbsorptionSlope_C and DeepAbsorptionSlope_C of the wet surface, °C per unit of its own absorptivity. */
+    float AbsorptionSlope_C = 0.0f;
+    float DeepAbsorptionSlope_C = 0.0f;
+
+    /** True while a step was not taken because it was not finite: the twin keeps its last values, as a level does. */
+    bool bHoldingNonFinite = false;
+};
+
 /** One level per key (surface-state contract §§2/5). Plain state, no UObject. */
 USTRUCT()
 struct REALISTICSENSORS_API FThermalLevel
@@ -241,6 +273,10 @@ struct REALISTICSENSORS_API FThermalLevel
     /** The same slope of `T_deep_C`, °C per unit of absorptivity: the twin's own ground. Seeded only for a level with
      *  a ground term, the only one that reads it. */
     float DeepAbsorptionSlope_C = 0.0f;
+
+    /** The same surface wet (RS ADR-0066). Set from the first rain at the level's probe until its water is gone and it is as warm
+     *  as the level again (RS::Thermal::Wet::SameWithin_C); nothing in the level reads it. */
+    TOptional<FThermalWetTwin> WetTwin;
 
     // ========================================================================
     // Non-finite hold (testbed 2.1i, the owner's decision 2026-11-01)

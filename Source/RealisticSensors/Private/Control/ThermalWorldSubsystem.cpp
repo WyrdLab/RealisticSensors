@@ -12,6 +12,7 @@
 #include "Core/SensorInterface.h"   // ISensorInterface — for ClearAllStageAuthoring's sensor sweep
 #include "Core/SensorExportUtils.h"   // FSensorExportUtils::ParseRsTag — THE RS_ tag grammar
 #include "Thermal/ThermalEquilibrium.h"   // THE Tier-1 equilibrium (surface-state contract §4)
+#include "Thermal/ThermalWetness.h"   // a level's wet twin (RS ADR-0066)
 #include "Thermal/ThermalLevelKeys.h"   // MakeActorKeyName / FindActorByKeyName — ADR-0024's
                                       // identity rule has exactly one spelling
 
@@ -435,6 +436,146 @@ namespace
             if (Residual < ToleranceC) { break; }
         }
         return Slope_C;
+    }
+
+    /** A level's wet twin before its first rain: the level itself, with no film (RS ADR-0066). */
+    FThermalWetTwin DryTwinOf(const FThermalLevel& L)
+    {
+        FThermalWetTwin Twin;
+        Twin.T_C                   = L.T_C;
+        Twin.T_deep_C              = L.T_deep_C;
+        Twin.SolarDilution         = L.LastSolvedSolarDilution;
+        Twin.AbsorptionSlope_C     = L.AbsorptionSlope_C;
+        Twin.DeepAbsorptionSlope_C = L.DeepAbsorptionSlope_C;
+        return Twin;
+    }
+
+    /** The weather input of a film that is not a number; nullptr when all are. The equilibrium's own are
+     *  RS::Thermal::FirstNonFiniteInput's. */
+    const TCHAR* FirstNonFiniteWeather(const FThermalEnvironment& Env)
+    {
+        if (!FMath::IsFinite(Env.Humidity_pct))           { return TEXT("Humidity_pct"); }
+        if (!FMath::IsFinite(Env.PrecipitationIntensity)) { return TEXT("PrecipitationIntensity"); }
+        if (!FMath::IsFinite(Env.Wetness))                { return TEXT("Wetness"); }
+        return nullptr;
+    }
+
+    /**
+     * Advance a level's wet twin after the level itself (RS ADR-0066): it is born with the first rain, steps with the level's own
+     * inputs, and goes when it is the dry surface again. Writes L.WetTwin and nothing else of the level. A level in no rain, with
+     * no twin, ends at the first test.
+     * @param Key             The level's key, for the Error of a hold.
+     * @param L               The level, already stepped.
+     * @param Before          The level before that step (DryTwinOf): what a twin starts as.
+     * @param In              The level's resolved inputs of the step.
+     * @param SolarPerAlphaC  Its solar rise per unit of absorptivity, °C.
+     * @param Env             The environment they were resolved from.
+     * @param Dt_s            The step, s.
+     * @param bSettle         No time passes, or none that counts (a cold start, a steady-state solve): in rain the surface holds all
+     *                        the water it can and is in balance with it, and without rain it is dry. A solve asks this at each of
+     *                        its iterations and goes on from where the last one settled; a cold start starts from the dry surface.
+     * @return True when the step was not finite and the twin was held.
+     */
+    bool AdvanceWetTwin(const FThermalLevelKey& Key, FThermalLevel& L, const FThermalWetTwin& Before, const FThermalEqInputs& In,
+                        float SolarPerAlphaC, const FThermalEnvironment& Env, double Dt_s, bool bSettle)
+    {
+        namespace Wet = RS::Thermal::Wet;
+        const bool bByHand = Env.Wetness >= 0.0f;
+        const bool bRain   = Env.PrecipitationType == EPrecipitationType::Rain && Env.PrecipitationIntensity > 0.0f;
+        const bool bWetted = bByHand ? Env.Wetness > 0.0f : bRain;
+        if (!bWetted && !L.WetTwin.IsSet()) { return false; }
+
+        Wet::FSurface Surface;
+        Surface.Hold_mm           = L.Mat.GetWaterHold_mm();
+        Surface.SolarAbsorptivity = FMath::Clamp(L.Mat.SolarAbsorptivity, 0.0f, 1.0f);
+        Surface.SolarPerAlphaC    = SolarPerAlphaC;
+        Surface.GroundInertia_tiu = L.Mat.GroundThermalInertia_tiu;
+        Surface.PresetTau_s       = L.Mat.GetTauSeconds();
+        if (Surface.Hold_mm <= 0.0f || (bSettle && !bWetted)) { L.WetTwin.Reset(); return false; }
+
+        Wet::FWeather Weather;
+        Weather.Rain_mm_per_h = bRain ? Env.PrecipitationIntensity : 0.0f;
+        Weather.Humidity_pct  = Env.Humidity_pct;
+        Weather.RainC         = Wet::WetBulb_C(Env.AirTemperature_C, Env.Humidity_pct);
+        Weather.HeldShare     = bByHand ? Env.Wetness : -1.0f;
+
+        // A pinned or fixed level's twin has the level's temperature; only its film steps.
+        const bool bGiven = L.bPinned || L.Mat.bFixedTemperature;
+        FThermalWetTwin Twin = bSettle ? DryTwinOf(L) : L.WetTwin.Get(Before);
+        // A cold start is a step of 0 s and stays with the dry surface: a seed does not depend on what was before it.
+        if (bSettle && Dt_s > 0.0 && L.WetTwin.IsSet()) { Twin.T_C = L.WetTwin->T_C; }
+        if (bGiven)
+        {
+            const double Water_mm = Twin.Water_mm;
+            const float  Share    = Twin.WetShare;
+            Twin = DryTwinOf(L);
+            Twin.Water_mm = Water_mm;
+            Twin.WetShare = Share;
+        }
+
+        const TCHAR* BadInput = FirstNonFiniteWeather(Env);
+        bool bFinite = BadInput == nullptr;
+        auto Take = [&Twin, &BadInput, &bFinite, bGiven](const Wet::FResult& Step)
+        {
+            if (!FMath::IsFinite(Step.T_C) || !FMath::IsFinite(Step.Water_mm) || !FMath::IsFinite(Step.SolarDilution))
+            {
+                BadInput = RS::Thermal::FirstNonFiniteInput(Step.Balance.In);
+                bFinite  = false;
+                return;
+            }
+            Twin.T_C      = Step.T_C;
+            Twin.Water_mm = Step.Water_mm;
+            Twin.WetShare = Step.Share;
+            if (!bGiven) { Twin.SolarDilution = Step.SolarDilution; }
+        };
+
+        if (bFinite && bSettle)
+        {
+            const Wet::FResult Settled = Wet::SettleFilm(In, Surface, Weather, Twin.T_C, Twin.T_deep_C, bGiven);
+            Take(Settled);
+            if (bFinite && !bGiven)
+            {
+                Twin.AbsorptionSlope_C = SettleAbsorptionSlope(Settled.Balance.In, Settled.Balance.SolarPerAlphaC,
+                                                               Twin.DeepAbsorptionSlope_C);
+            }
+        }
+        else if (bFinite)
+        {
+            // A film takes short steps, whatever the clock's. Without one the twin takes the level's own step, so that it comes to
+            // the level and not to a finer solution of the same surface. A wetness set by hand is there at once, so with a clock that
+            // stands still it takes one step of 0 s.
+            const bool  bFilm  = bWetted || Twin.Water_mm > 0.0;
+            const int32 Steps  = FMath::Max(bFilm ? Wet::NumSteps(Dt_s) : (Dt_s > 0.0 ? 1 : 0), bByHand ? 1 : 0);
+            const float Step_s = Steps > 0 ? static_cast<float>((bFilm ? FMath::Min(Dt_s, Wet::LongestSpan_s) : Dt_s) / Steps) : 0.0f;
+            for (int32 i = 0; i < Steps && bFinite; ++i)
+            {
+                const Wet::FResult Step = Wet::StepFilm(In, Surface, Weather, Twin.Water_mm, Twin.T_C, Twin.T_deep_C, Step_s, bGiven);
+                Take(Step);
+                if (!bFinite || bGiven || Step_s <= 0.0f) { continue; }
+                Twin.AbsorptionSlope_C = StepAbsorptionSlope(Step.Balance.In, Step.Balance.SolarPerAlphaC, Twin.AbsorptionSlope_C,
+                    Twin.T_C, Step_s, [&Step](float, float TwinWeight) { return Step.Balance.Tau_s(TwinWeight); },
+                    Twin.DeepAbsorptionSlope_C);
+                // The level's own order: the ground stands still while the surface moves, then follows it.
+                Twin.T_deep_C              = RS::Thermal::StepDeep_C(Twin.T_deep_C, Twin.T_C, Step_s);
+                Twin.DeepAbsorptionSlope_C = RS::Thermal::StepDeep_C(Twin.DeepAbsorptionSlope_C, Twin.AbsorptionSlope_C, Step_s);
+            }
+        }
+
+        if (!bFinite)
+        {
+            // The level's rule: what is not finite is not taken, and one Error says why.
+            if (!L.WetTwin.IsSet()) { L.WetTwin = Before; }
+            LogLevelHeldOnce(L.WetTwin->bHoldingNonFinite, TEXT("AdvanceLevels"), Key, TEXT("the wet surface"), BadInput,
+                FString::Printf(TEXT("%.4f C with %.4f mm of water"), L.WetTwin->T_C, L.WetTwin->Water_mm));
+            return true;
+        }
+        Twin.bHoldingNonFinite = false;
+
+        const bool bSame = FMath::Abs(Twin.T_C - L.T_C) < Wet::SameWithin_C
+            && (!LevelReadsGround(L.Mat) || FMath::Abs(Twin.T_deep_C - L.T_deep_C) < Wet::SameWithin_C);
+        if (!bWetted && Twin.Water_mm <= 0.0 && bSame) { L.WetTwin.Reset(); }
+        else                                            { L.WetTwin = Twin; }
+        return false;
     }
 
     /**
@@ -2363,6 +2504,8 @@ FThermalEnvironment UThermalWorldSubsystem::LerpEnvironment(const FThermalEnviro
     // PrecipitationType is a non-lerpable enum: take the dominant side. (Slice 3 makes rain-vs-snow
     // phase emergent from air temp, so this discrete edge choice is superseded there.)
     R.PrecipitationType = (Tc >= 0.5f) ? B.PrecipitationType : A.PrecipitationType;
+    // So does a wetness set by hand: -1 is "from the rain" and no number to blend.
+    R.Wetness = (Tc >= 0.5f) ? B.Wetness : A.Wetness;
 
     // ---- The clear-sky driver pair (ADR-0030 decision 2) ----
     // Same model on both sides: nothing to decide — carry the model and lerp the fixed value as
@@ -3137,11 +3280,12 @@ namespace
 
     // R14 slice 4 — Lewis-analogy evap. Module-local thermodynamic constants used by the
     // Wet kind's Q_evap producer in EvaluateSurfaceConditions. PLAN.md §M3.10.12 slice 4.
-    constexpr float kRhoAir_kg_per_m3   = 1.225f;       // Sea-level standard; v1 ignores T-variation.
-    constexpr float kCpAir_J_per_kgK    = 1005.0f;      // Specific heat capacity of air at constant pressure.
-    constexpr float kLatentVap_J_per_kg = 2.45e6f;      // Latent heat of vaporization of water near 25 °C.
-    constexpr float kMolarMassWater_kg_per_mol = 0.01801528f;
-    constexpr float kGasConstant_J_per_molK    = 8.31446f;
+    // The values are those of a level's film (Thermal/ThermalWetness.h).
+    constexpr float kRhoAir_kg_per_m3   = RS::Thermal::Wet::AirDensity_kg_per_m3;   // Sea-level standard; v1 ignores T-variation.
+    constexpr float kCpAir_J_per_kgK    = RS::Thermal::Wet::AirHeat_J_per_kgK;      // Specific heat capacity of air at constant pressure.
+    constexpr float kLatentVap_J_per_kg = RS::Thermal::Wet::LatentHeat_J_per_kg;    // Latent heat of vaporization of water near 25 °C.
+    constexpr float kMolarMassWater_kg_per_mol = RS::Thermal::Wet::MolarMassWater_kg_per_mol;
+    constexpr float kGasConstant_J_per_molK    = RS::Thermal::Wet::GasConstant_J_per_molK;
 
     // Magnus form saturation vapor pressure (Alduchov & Eskridge 1996,
     // "Improved Magnus Form Approximation of Saturation Vapor Pressure",
@@ -4128,6 +4272,11 @@ bool UThermalWorldSubsystem::PinLevel(const FThermalLevelKey& Key, float T_C)
     // A pinned level READS its pin — don't make the caller wait for an advance.
     Level.T_C       = T_C;
     Level.AbsorptionSlope_C = 0.0f;   // held whatever it absorbs: the twin is held at the same value
+    if (Level.WetTwin.IsSet())        // and so is the wet surface; its film stays
+    {
+        Level.WetTwin->T_C = T_C;
+        Level.WetTwin->AbsorptionSlope_C = 0.0f;
+    }
     // Stamp the clock: a pin is a real, dated state. Without this, pinning and then
     // RELEASING before the first advance leaves LastThermalSeconds < 0, and the next
     // advance takes the cold-start branch — teleporting the level to T_eq instead of
@@ -4169,6 +4318,7 @@ void UThermalWorldSubsystem::RegisterLevel(const FThermalLevelKey& Key,
         // at rate 0 nothing else seeds) and would swallow the new episode's Error (review fix, 2026-11-01).
         Level.bHoldingNonFinite     = false;
         Level.bDeepHoldingNonFinite = false;
+        Level.WetTwin.Reset();             // a film on the old material (RS ADR-0066)
     }
 
     // A level whose PHYSICS changed cannot keep a temperature computed under the old
@@ -4450,6 +4600,8 @@ namespace
         // puts it in every one of the `T_d` seed's 24 hourly samples exactly ONCE, through
         // the same blend the level solves with.
         In.BulkTempOffsetC   = Mat.BulkTempOffset_C;
+        In.EvapHWPerM2K      = 0.0f;                         // RS ADR-0066: a level is the dry surface;
+        In.RainHWPerM2K      = 0.0f;                         // its wet twin adds these to a copy
         return In;
     }
 }
@@ -4663,7 +4815,8 @@ FThermalEqInputs UThermalWorldSubsystem::ResolveLevelInputs(
     const FThermalLevelKey& Key,
     const FThermalLevel& L,
     FThermalInputsProvenance* OutProvenance /*=nullptr*/,
-    float* OutSolarPerAlphaC /*=nullptr*/) const
+    float* OutSolarPerAlphaC /*=nullptr*/,
+    FThermalEnvironment* OutEnv /*=nullptr*/) const
 {
     // The level twin of the same fence — see ResolveComponentInputs. A scene of levels
     // only (no registered components) still has to be told its solar share is zero.
@@ -4671,6 +4824,7 @@ FThermalEqInputs UThermalWorldSubsystem::ResolveLevelInputs(
 
     const FThermalEnvironment Env =
         GetEnvironmentAt(L.bHasProbe ? L.EnvProbeLocation : FVector::ZeroVector);
+    if (OutEnv) { *OutEnv = Env; }
 
     // RESOLVER ONLY (surface-state contract §4). Every term a KEY cannot have resolves
     // to its neutral value EXPLICITLY here, never implicitly inside the pure fn.
@@ -4845,6 +4999,11 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             // The restore step is linear, so the twin's rise above the level steps by the same rule.
             L.DeepAbsorptionSlope_C = RS::Thermal::StepDeep_C(L.DeepAbsorptionSlope_C, L.AbsorptionSlope_C, (float)Dt);
             L.bDeepHoldingNonFinite = false;
+            if (L.WetTwin.IsSet() && (L.bPinned || L.Mat.bFixedTemperature))
+            {
+                L.WetTwin->T_deep_C              = L.T_deep_C;   // one given temperature above, one ground below
+                L.WetTwin->DeepAbsorptionSlope_C = L.DeepAbsorptionSlope_C;
+            }
             return false;
         };
 
@@ -4852,6 +5011,10 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
         const double Dt = bColdStart
             ? 0.0
             : FMath::Max(0.0, ThermalSecondsNow - L.LastThermalSeconds);
+
+        // RS ADR-0066: what the wet twin starts as if it rains in this step, and whether the step is one of no time that counts.
+        const FThermalWetTwin Before = DryTwinOf(L);
+        const bool bSettleWet = bColdStart || DeepMode == EThermalDeepAdvance::Hold;
 
         // A HELD level (pinned / fixed-temperature) still has to publish the dilution and the
         // τ a pattern about it needs: the sensor scales `Land_SolarGain_C` by
@@ -4871,11 +5034,15 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
         // publishes nothing — the dilution and the tau keep their last values — and one Error per
         // episode names the bad input. Its dilution may well be finite (a NaN source leaves the
         // weights alone); a ratio read off a blend that failed is still not one to render by.
-        auto PublishBlendState = [this, &Pair, &L](float TSelfC) -> bool   // true: held
+        //
+        // The wet twin after it (RS ADR-0066): a held level is wetted and dries too, at the temperature it is held at.
+        auto PublishBlendState = [this, &Pair, &L, &Before, Dt, bSettleWet](float TSelfC) -> bool   // true: held
         {
             FThermalLevel Probe = L;
             Probe.T_C = TSelfC;
-            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, Probe);
+            float SolarPerAlphaC = 0.0f;
+            FThermalEnvironment Env;
+            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, Probe, nullptr, &SolarPerAlphaC, &Env);
             float TauScale = 1.0f;
             FThermalEqDetail Detail;
             const float TEq_C = ComputeEquilibrium_C(In, &TauScale, &Detail);
@@ -4892,7 +5059,7 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             L.LastSolvedSolarDilution = Detail.SolarDilution;
             L.LastSolvedTau_s = Tau_s;
             L.bHoldingNonFinite = false;
-            return false;
+            return AdvanceWetTwin(Pair.Key, L, Before, In, SolarPerAlphaC, Env, Dt, bSettleWet);
         };
 
         // A DECLARED temperature (a pin, a fixed material) that is not finite is not taken either:
@@ -4964,6 +5131,13 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             // A held seed keeps the cold-start sentinel: the seed is retried at the next advance, cold
             // start or solve, instead of the level leaving its cold start at the pre-seed value.
             if (bSurfaceSeedHeld) { L.LastThermalSeconds = -1.0; }
+            else
+            {
+                float SolarPerAlphaC = 0.0f;
+                FThermalEnvironment Env;
+                const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, L, nullptr, &SolarPerAlphaC, &Env);
+                bHeldNow |= AdvanceWetTwin(Pair.Key, L, DryTwinOf(L), In, SolarPerAlphaC, Env, Dt, bSettleWet);
+            }
             bHeldNow |= bSurfaceSeedHeld || bGroundSeedHeld;
         }
         else
@@ -4972,7 +5146,8 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
             // `get_thermal_inputs` also calls, so the RPC cannot report a resolution this
             // advance did not make.
             float SolarPerAlphaC = 0.0f;
-            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, L, nullptr, &SolarPerAlphaC);
+            FThermalEnvironment Env;
+            const FThermalEqInputs In = ResolveLevelInputs(Pair.Key, L, nullptr, &SolarPerAlphaC, &Env);
 
             float TauScale = 1.0f;
             FThermalEqDetail Detail;
@@ -5034,6 +5209,7 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
                 // the split is unconditionally stable — there is no step-size rule to honour at a
                 // clock-rate jump, and the splitting error is O(dt/tau_d) (0.35 % at 300 s).
                 bHeldNow |= AdvanceDeep(L.T_C, Dt);
+                bHeldNow |= AdvanceWetTwin(Pair.Key, L, Before, In, SolarPerAlphaC, Env, Dt, bSettleWet);
             }
         }
         FoldMaxDelta(MaxDelta, FMath::Abs(L.T_C - TPrev_C));
@@ -5455,6 +5631,7 @@ FThermalSolveReport UThermalWorldSubsystem::DiurnalSpinup(float TargetHour, floa
                 FString::Printf(TEXT("T_C %.4f C"), L.T_C));
         }
         L.LastThermalSeconds = ThermalSeconds;   // the pre-march clock
+        L.WetTwin.Reset();   // the march starts dry; its own rain wets it (RS ADR-0066)
         bool bReseedHeld = false;
         // ADR-0028 decision 4: the GROUND is re-seeded here too, at its hour-free 24-hour
         // mean — NOT cold-started at air like the surface. The two are different claims: a

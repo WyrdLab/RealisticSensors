@@ -280,6 +280,12 @@ struct REALISTICSENSORS_API FThermalEnvironment
      *  default; ~20% desert; ~95% tropical / pre-rain. */
     UPROPERTY(BlueprintReadOnly, Category = "Thermal|Weather", meta = (ClampMin = "0.0", ClampMax = "100.0"))
     float Humidity_pct = 50.0f;
+
+    // Nothing sets it yet: no profile, volume or override carries it.
+    /** How wet the surfaces of levels are here, set by hand (RS ADR-0066): 0 dry whatever rains, 1 wholly wet, held there. -1 (the
+     *  default): from the rain. */
+    UPROPERTY(BlueprintReadOnly, Category = "Thermal|Weather", meta = (ClampMin = "-1.0", ClampMax = "1.0"))
+    float Wetness = -1.0f;
 };
 
 /**

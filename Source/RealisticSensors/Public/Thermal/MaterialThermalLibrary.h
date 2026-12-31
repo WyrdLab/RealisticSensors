@@ -266,6 +266,9 @@ public:
     FMaterialThermal ResolveSlotThermal(FName OverrideType, FName LibraryType,
                                         const FMaterialThermal& ActorDefault) const;
 
+    /** A library saved before WaterHold_mm was there takes it from each type's preset (FillWaterHoldFromPreset). */
+    virtual void PostLoad() override;
+
 #if WITH_EDITOR
     /** Stamp a type's preset into its `Thermal` when ThermalPreset changes (ADR-0022). */
     virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;

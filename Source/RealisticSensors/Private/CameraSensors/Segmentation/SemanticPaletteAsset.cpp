@@ -188,11 +188,15 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
         Out.Thickness_mm = Thickness_mm;
     };
 
+    // NOTE: how much rain stays on each (WaterHold_mm, RS ADR-0066) has no source: 0.25 mm of asphalt and 0.4 mm of the rougher
+    // ones were fitted to the cooling of a watered street in Paris (arXiv 1412.2165); a smooth surface keeps drops only.
+
     switch (Preset)
     {
         case EThermalMaterialPreset::Blackbody:
             Out.Emissivity = 1.00f; Out.SolarAbsorptivity = 1.00f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(2700.0f, 900.0f, 200.0f, 5.0f);   // a calibration plate: blackened aluminium
             break;
 
@@ -201,6 +205,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.bFixedTemperature = true;  Out.FixedTemperature_C = 37.0f;
             Out.ThermalInertia = EThermalInertia::Fast;
             Out.AbsorptionDetail = 0.0f;   // its colour misleads: skin reflects much of the near-infrared (ADR-0058)
+            Out.WaterHold_mm = 0.0f;   // left out: a wet person or cloth is not modelled
             Body(1050.0f, 3500.0f, 0.30f, 50.0f);   // a limb
             break;
 
@@ -263,6 +268,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // Leafy/clumpy → high noise + moderate curvature (ADR-0010 M2/M3).
             Out.CurvatureGain = 0.5f; Out.NoiseScale = 0.04f; Out.NoiseAmplitude_C = 1.5f;
             Out.AbsorptionDetail = 0.0f;   // its colour misleads: a dark green leaf is bright in near-infrared (ADR-0058)
+            Out.WaterHold_mm = 0.4f;
             Body(800.0f, 3600.0f, 0.40f, 0.3f);   // one leaf
             break;
 
@@ -277,6 +283,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.Emissivity = 0.96f; Out.SolarAbsorptivity = 0.06f;
             Out.ThermalInertia = EThermalInertia::Slow;
             Out.AbsorptionDetail = 0.0f;   // what is seen in it is its bed or a reflection, not its surface (ADR-0058)
+            Out.WaterHold_mm = 0.0f;   // it is water already
             Body(1000.0f, 4186.0f, 0.60f, 1000.0f);   // still water; one that stirs forgets a touch at once
             break;
 
@@ -289,6 +296,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // orders out of place on the other two. Content that knows which it has authors it.
             Out.Emissivity = 0.97f; Out.SolarAbsorptivity = 0.20f;
             Out.ThermalInertia = EThermalInertia::Slow;
+            Out.WaterHold_mm = 0.0f;   // and rain on ice is not modelled
             Body(917.0f, 2100.0f, 2.20f, 100.0f);   // ice, not snow
             break;
 
@@ -305,6 +313,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1000.0f;
             // Rough, granular → high curvature + noise.
             Out.CurvatureGain = 1.0f; Out.NoiseScale = 0.02f; Out.NoiseAmplitude_C = 2.0f;
+            Out.WaterHold_mm = 0.4f;
             Body(1600.0f, 1200.0f, 0.52f, 1000.0f);   // sqrt(k rho c) = 1000, the inertia above
             break;
 
@@ -326,6 +335,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.Emissivity = 0.91f; Out.SolarAbsorptivity = 0.60f;
             Out.ThermalInertia = EThermalInertia::Slow;
             Out.CurvatureGain = 0.3f; Out.NoiseScale = 0.01f; Out.NoiseAmplitude_C = 0.3f;
+            Out.WaterHold_mm = 0.4f;
             Body(2680.0f, 840.0f, 2.19f, 200.0f);
             break;
 
@@ -344,6 +354,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1205.0f;
             // Mostly smooth, slight aggregate texture.
             Out.CurvatureGain = 0.2f; Out.NoiseScale = 0.005f; Out.NoiseAmplitude_C = 0.4f;
+            Out.WaterHold_mm = 0.25f;
             Body(2300.0f, 920.0f, 0.75f, 100.0f);
             break;
 
@@ -364,6 +375,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1785.0f;
             // Smooth surface, mild form-line variation.
             Out.CurvatureGain = 0.3f; Out.NoiseScale = 0.01f; Out.NoiseAmplitude_C = 0.3f;
+            Out.WaterHold_mm = 0.4f;
             Body(2400.0f, 880.0f, 1.40f, 100.0f);
             break;
 
@@ -378,6 +390,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.GroundThermalInertia_tiu = 1065.0f;
             // Mortar grooves → high curvature.
             Out.CurvatureGain = 1.5f; Out.NoiseScale = 0.03f; Out.NoiseAmplitude_C = 0.8f;
+            Out.WaterHold_mm = 0.4f;
             Body(2000.0f, 840.0f, 0.70f, 100.0f);
             break;
 
@@ -388,6 +401,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // its skin. Oke's tables carry no plaster row either, so there is nothing to cite.
             Out.Emissivity = 0.91f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.4f;
             Body(750.0f, 1000.0f, 0.17f, 12.5f);   // plasterboard
             break;
 
@@ -404,6 +418,7 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             // trunk's defect really is inertia, and this is where that defect would be paid.)
             // Grain texture → fine noise.
             Out.CurvatureGain = 0.4f; Out.NoiseScale = 0.05f; Out.NoiseAmplitude_C = 1.0f;
+            Out.WaterHold_mm = 0.2f;
             Body(600.0f, 1700.0f, 0.15f, 20.0f);
             break;
 
@@ -411,78 +426,91 @@ FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset)
             Out.Emissivity = 0.90f; Out.SolarAbsorptivity = 0.15f;
             Out.ThermalInertia = EThermalInertia::Medium;
             Out.AbsorptionDetail = 0.0f;   // what is seen through it is not its surface (ADR-0058)
+            Out.WaterHold_mm = 0.05f;
             Body(2500.0f, 840.0f, 1.05f, 4.0f);
             break;
 
         case EThermalMaterialPreset::Plastic:
             Out.Emissivity = 0.92f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.05f;
             Body(1200.0f, 1700.0f, 0.20f, 3.0f);
             break;
 
         case EThermalMaterialPreset::Rubber:
             Out.Emissivity = 0.95f; Out.SolarAbsorptivity = 0.90f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.05f;
             Body(1150.0f, 1900.0f, 0.20f, 10.0f);
             break;
 
         case EThermalMaterialPreset::Fabric:
             Out.Emissivity = 0.90f; Out.SolarAbsorptivity = 0.50f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.0f;   // left out, as skin is
             Body(300.0f, 1300.0f, 0.06f, 1.0f);
             break;
 
         case EThermalMaterialPreset::PaintBlack:
             Out.Emissivity = 0.95f; Out.SolarAbsorptivity = 0.90f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(750.0f, 1000.0f, 0.17f, 12.5f);   // what lies under the paint counts, and is not known: a wall board
             break;
 
         case EThermalMaterialPreset::PaintWhite:
             Out.Emissivity = 0.92f; Out.SolarAbsorptivity = 0.20f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(750.0f, 1000.0f, 0.17f, 12.5f);   // what lies under the paint counts, and is not known: a wall board
             break;
 
         case EThermalMaterialPreset::AluminumPolished:
             Out.Emissivity = 0.05f; Out.SolarAbsorptivity = 0.15f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.05f;
             Body(2700.0f, 900.0f, 240.0f, 2.0f);
             break;
 
         case EThermalMaterialPreset::AluminumOxidized:
             Out.Emissivity = 0.25f; Out.SolarAbsorptivity = 0.40f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.05f;
             Body(2700.0f, 900.0f, 240.0f, 2.0f);
             break;
 
         case EThermalMaterialPreset::SteelPolished:
             Out.Emissivity = 0.10f; Out.SolarAbsorptivity = 0.40f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(7850.0f, 500.0f, 50.0f, 1.0f);   // plain steel; stainless conducts a third of it
             break;
 
         case EThermalMaterialPreset::SteelOxidized:
             Out.Emissivity = 0.80f; Out.SolarAbsorptivity = 0.70f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(7850.0f, 500.0f, 50.0f, 1.0f);
             break;
 
         case EThermalMaterialPreset::CopperPolished:
             Out.Emissivity = 0.03f; Out.SolarAbsorptivity = 0.25f;
             Out.ThermalInertia = EThermalInertia::Fast;
+            Out.WaterHold_mm = 0.05f;
             Body(8960.0f, 385.0f, 401.0f, 1.0f);
             break;
 
         case EThermalMaterialPreset::IronCast:
             Out.Emissivity = 0.65f; Out.SolarAbsorptivity = 0.70f;
             Out.ThermalInertia = EThermalInertia::Medium;
+            Out.WaterHold_mm = 0.05f;
             Body(7200.0f, 450.0f, 50.0f, 10.0f);   // cast iron; pure iron conducts 80
             break;
 
         case EThermalMaterialPreset::SkyLWIR:
             Out.Emissivity = 1.00f; Out.SolarAbsorptivity = 0.00f;
             Out.bFixedTemperature = true;  Out.FixedTemperature_C = -40.0f;
+            Out.WaterHold_mm = 0.0f;
             break;
 
         case EThermalMaterialPreset::Custom:
@@ -517,6 +545,20 @@ FMaterialThermal FSemanticClassEntry::GetEffectiveMaterialThermal() const
     // sensible starting values, then bump CurvatureGain / NoiseAmplitude_C for
     // micro-variation — and have those edits actually take effect.
     return Thermal;
+}
+
+void FillWaterHoldFromPreset(FMaterialThermal& Thermal, EThermalMaterialPreset Preset)
+{
+    if (Thermal.WaterHold_mm < 0.0f && Preset != EThermalMaterialPreset::Custom)
+    {
+        Thermal.WaterHold_mm = GetThermalPresetProperties(Preset).WaterHold_mm;
+    }
+}
+
+void USemanticPaletteAsset::PostLoad()
+{
+    Super::PostLoad();
+    for (FSemanticClassEntry& Entry : Classes) { FillWaterHoldFromPreset(Entry.Thermal, Entry.ThermalPreset); }
 }
 
 // ============================================================================

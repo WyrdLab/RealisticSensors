@@ -15,6 +15,12 @@ FMaterialThermal UMaterialThermalLibrary::ThermalForPreset(EThermalMaterialPrese
     return GetThermalPresetProperties(Preset);
 }
 
+void UMaterialThermalLibrary::PostLoad()
+{
+    Super::PostLoad();
+    for (FMaterialTypeEntry& Entry : Types) { FillWaterHoldFromPreset(Entry.Thermal, Entry.ThermalPreset); }
+}
+
 void UMaterialThermalLibrary::BuildReverseMap(
     TMap<const UMaterialInterface*, FName>& OutMap) const
 {

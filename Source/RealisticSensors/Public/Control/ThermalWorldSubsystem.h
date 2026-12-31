@@ -2209,6 +2209,11 @@ public:
      *  which is why SolveSteadyState reads the count: a held value has not converged.
      *  Tests: RealisticSensors.Thermal.NonFiniteHold.*.
      *
+     *  RAIN (RS ADR-0066): where it rains at a level's probe, the level gets a wet twin (FThermalLevel::WetTwin), stepped here
+     *  after the level with the same inputs. The level stays the dry surface and never reads it. A cold start and a
+     *  steady-state solve settle the twin with all the water it holds, in rain, and drop it without. It counts in
+     *  `OutHeldCount` as any other value of its level, and not in `OutMaxDeltaC`. Tests: RealisticSensors.Thermal.Wetness.*.
+     *
      *  @param ThermalSecondsNow  The thermal clock (simulated seconds) to advance to.
      *  @param OutMaxDeltaC       Optional; as above (0 when there are no levels).
      *  @param DeepMode           Whether the deep (ground) temperature advances too: Advance for
@@ -2876,11 +2881,13 @@ public:
      * @param L              The level: its material, probe and current temperature.
      * @param OutProvenance  Optional; as above.
      * @param OutSolarPerAlphaC  Optional; as ResolveComponentInputs gives it.
+     * @param OutEnv         Optional; receives the environment they were resolved from.
      * @return The resolved equilibrium inputs.
      */
     FThermalEqInputs ResolveLevelInputs(const FThermalLevelKey& Key, const FThermalLevel& L,
                                         FThermalInputsProvenance* OutProvenance = nullptr,
-                                        float* OutSolarPerAlphaC = nullptr) const;
+                                        float* OutSolarPerAlphaC = nullptr,
+                                        FThermalEnvironment* OutEnv = nullptr) const;
 
     /**
      * Per-actor surface-condition evaluator (R14 / M3.10.12; ADR-0006). Returns the list of

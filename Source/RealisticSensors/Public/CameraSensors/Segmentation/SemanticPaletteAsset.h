@@ -73,6 +73,11 @@ enum class EThermalMaterialPreset : uint8
  *          defaults with SolarAbsorptivity 0.5 instead of the struct's 0.7. */
 REALISTICSENSORS_API FMaterialThermal GetThermalPresetProperties(EThermalMaterialPreset Preset);
 
+/** Say how much rain stays on a material that was saved before FMaterialThermal::WaterHold_mm was there: its preset's.
+ *  @param Thermal  The values; changed only where WaterHold_mm is below 0.
+ *  @param Preset   The preset recorded beside them; Custom says nothing. */
+REALISTICSENSORS_API void FillWaterHoldFromPreset(FMaterialThermal& Thermal, EThermalMaterialPreset Preset);
+
 // ============================================================================
 // Semantic Class Entry
 // ============================================================================
@@ -157,6 +162,9 @@ class REALISTICSENSORS_API USemanticPaletteAsset : public UDataAsset
 
 public:
     USemanticPaletteAsset();
+
+    /** A palette saved before WaterHold_mm was there takes it from each class's preset (FillWaterHoldFromPreset). */
+    virtual void PostLoad() override;
 
 #if WITH_EDITOR
     /** The editor's add (ArrayAdd on Classes) gives the new entry one above the highest other
