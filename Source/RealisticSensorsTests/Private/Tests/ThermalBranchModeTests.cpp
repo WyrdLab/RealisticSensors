@@ -76,6 +76,8 @@
 //   .DrawnSlotsOnly — only the slots some section of a built mesh draws are judged: a slot no section draws, with no
 //     switch or no material, leaves the mesh in; a drawn slot without a switch or without a material leaves it out; a
 //     mesh with no render data has every slot judged. The library's DrawnSlots (the scene tool's) says the same.
+//   .RespawnedUnderItsName — actors removed and spawned again under the same RS_Name have their levels and count in the
+//       render set, for each sensor.
 //   .MemberFollowsMove — a member level's probe follows its actor in material mode (FollowBranchMembers): moved 5 m it is
 //     registered again where the actor is, moved 0.5 m it stays; 200 members moving 2 m per picture among 2,000 actors,
 //     the time per picture told.
@@ -1932,6 +1934,94 @@ bool FRSThermalBranchDrawnSlotsOnlyTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("a drawn slot with no material leaves it out"), LeftOut(DrawnEmpty));
     TestTrue(TEXT("with no render data every slot is judged"), LeftOut(NoRenderData));
     Sensor->LeaveBranchWorld();
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalBranchRespawnedUnderItsNameTest,
+    "RealisticSensors.Thermal.BranchMode.RespawnedUnderItsName",
+    TestFlags)
+bool FRSThermalBranchRespawnedUnderItsNameTest::RunTest(const FString& Parameters)
+{
+    // A host that removes its vehicles after one recording and spawns them again under the same RS_Name for the next: the
+    // new ones have the levels, and count in the render set, as the first ones did, for each of two sensors.
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World->GetSubsystem<UThermalWorldSubsystem>();
+    if (!TestNotNull(TEXT("precondition: the thermal world subsystem"), Subsys)) { return false; }
+    UMaterial* Switched = MakeSwitchedMaterial(TEXT("RsBranchTestRespawned"));
+    UMaterialThermalLibrary* Lib = NewObject<UMaterialThermalLibrary>(GetTransientPackage());
+    FMaterialTypeEntry Steel;
+    Steel.TypeName = FName("Steel");
+    Lib->Types = { Steel };
+    FMaterialBinding Binding;
+    Binding.Material = Switched;
+    Binding.TypeName = FName("Steel");
+    Lib->MaterialBindings = { Binding };
+
+    TArray<UThermalSensor*> Sensors;
+    for (const TCHAR* Name : { TEXT("BranchRespawnA"), TEXT("BranchRespawnB") })
+    {
+        UTestRenderNotingThermalSensor* S = NewObject<UTestRenderNotingThermalSensor>(Fx.HostActor, Name);
+        S->GetCommonSettings().ControlMode = ESensorControlMode::Manual;
+        S->GetCommonSettings().bExportConfigMetadata = false;
+        S->GetCommonSettings().bExportFrameMetadata = false;
+        S->ImageWidth = 16;
+        S->ImageHeight = 16;
+        S->Config.SourceMode = EThermalSourceMode::Material;
+        S->Config.MaterialLibrary = Lib;
+        Fx.HostActor->AddInstanceComponent(S);
+        S->RegisterComponent();
+        static_cast<UCameraSensorBase*>(S)->InitializeSensor();
+        if (!TestTrue(TEXT("precondition: the sensor started under this RHI"), S->IsInitialized())) { return false; }
+        Sensors.Add(S);
+    }
+    auto SpawnCars = [&Fx, Switched]()
+    {
+        TArray<AActor*> Cars;
+        for (int32 i = 0; i < 3; ++i)
+        {
+            AActor* Car = Fx.World->SpawnActor<AActor>();
+            Car->Tags.Add(FName(*FString::Printf(TEXT("RS_Name:RespawnTest_%d"), i)));
+            AddCube(Car, Switched);
+            AddCube(Car, Switched);
+            Cars.Add(Car);
+        }
+        return Cars;
+    };
+    auto Check = [&](const TCHAR* When, const TArray<AActor*>& Cars)
+    {
+        for (UThermalSensor* S : Sensors)
+        {
+            S->NoteBranchSceneChanges(*Fx.World);
+            S->ResolveStaleBranchRows(*Fx.World);
+        }
+        for (const UThermalSensor* S : Sensors)
+        {
+            const FString Who = FString::Printf(TEXT("%s, %s"), When, *S->GetName());
+            TestEqual(FString::Printf(TEXT("%s: the components in the render set"), *Who), S->PendingRenderSetComponentCount, 6);
+            TSet<const AActor*> Held;
+            for (const TPair<FThermalLevelKey, FThermalMemberMID>& Member : S->MemberMIDs)
+            {
+                Held.Add(Member.Value.Actor.Get());
+                TestNotNull(FString::Printf(TEXT("%s: the level of %s"), *Who, *Member.Key.Actor.ToString()), Subsys->GetLevel(Member.Key));
+            }
+            for (const AActor* Car : Cars) { TestTrue(FString::Printf(TEXT("%s: %s is a member"), *Who, *Car->GetName()), Held.Contains(Car)); }
+        }
+    };
+    TArray<AActor*> Cars = SpawnCars();
+    Check(TEXT("first recording"), Cars);
+    for (AActor* Car : Cars) { Car->Destroy(); }
+    Cars = SpawnCars();
+    Check(TEXT("spawned again"), Cars);
+
+    // The same for one vehicle replaced between two pictures: the walk of the changed actors alone.
+    Cars[1]->Destroy();
+    AActor* Replaced = Fx.World->SpawnActor<AActor>();
+    Replaced->Tags.Add(FName(TEXT("RS_Name:RespawnTest_1")));
+    AddCube(Replaced, Switched);
+    AddCube(Replaced, Switched);
+    Cars[1] = Replaced;
+    Check(TEXT("one replaced"), Cars);
     return true;
 }
 

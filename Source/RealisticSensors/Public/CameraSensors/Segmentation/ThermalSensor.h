@@ -1967,6 +1967,7 @@ private:
     /** Material mode: only the slots a section draws are judged (.DrawnSlotsOnly), a member's probe follows its actor
      *  (.MemberFollowsMove), the left-out Warning is given once (.LeftOutWarnedOnce). */
     friend class FRSThermalBranchDrawnSlotsOnlyTest;
+    friend class FRSThermalBranchRespawnedUnderItsNameTest;
     friend class FRSThermalBranchMemberFollowsMoveTest;
     friend class FRSThermalBranchLeftOutWarnedOnceTest;
 

@@ -5723,6 +5723,10 @@ void UThermalSensor::ResolveBranchRows(UWorld& World, const TSet<TObjectKey<AAct
     // The walk: the per-slot decision (ResolveMIDForMesh, ResolvePerSlotMID, EnsureMemberMID), written as each
     // object's row. Its member mints are deferred until the walk ends (FLevelColdStartDeferral).
     const double ResolveStart = FPlatformTime::Seconds();
+    // The members whose actor is gone go before the walk, not only after it: an actor spawned under the RS_Name of one that
+    // is gone has its key, would be given its entry, and lose it to the sweep at the end of this walk.
+    // Test: RealisticSensors.Thermal.BranchMode.RespawnedUnderItsName.
+    SweepMemberMIDs(/*bAfterFullWalk=*/false);
     MemberComponentsThisWalk.Reset();
     BranchLeftOut.Reset();
     BranchLeftOutList.Reset();
