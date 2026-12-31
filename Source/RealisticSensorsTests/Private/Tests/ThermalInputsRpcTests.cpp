@@ -594,6 +594,48 @@ bool FRSThermalInputsLevelMatchesResolverTest::RunTest(const FString& Parameters
 }
 
 // ----------------------------------------------------------------------------
+// 2b — a level that rain has wetted says so beside its dry numbers (RS ADR-0066)
+// ----------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRSThermalInputsWetLevelTest,
+    "RealisticSensors.Thermal.InputsRpc.WetLevel",
+    TestFlags)
+bool FRSThermalInputsWetLevelTest::RunTest(const FString& Parameters)
+{
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    UThermalClimateProfile* Profile = NewObject<UThermalClimateProfile>(Fx.World);
+    Subsys->DefaultClimateProfile = Profile;
+    FMaterialThermal Road;
+    Road.WaterHold_mm = 0.25f;
+    FThermalLevelKey Key;
+    Key.Scope = EThermalLevelScope::Type;
+    Key.Name  = FName(TEXT("Road"));
+    Subsys->RegisterLevel(Key, Road, FVector::ZeroVector);
+    auto EntryOf = [Subsys, &Key]()
+    {
+        Subsys->ColdStartLevels();
+        TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+        RS::ThermalInputs::FillLevelEntry(*Subsys, Key, *Subsys->GetLevel(Key), *Entry);
+        return Entry;
+    };
+    TestFalse(TEXT("dry: no such object"), EntryOf()->HasField(TEXT("wet")));
+
+    Profile->PrecipitationRate_mm_per_h = 5.0f;
+    const TSharedPtr<FJsonObject> Entry = EntryOf();
+    const TSharedPtr<FJsonObject>* Wet = nullptr;
+    if (!TestTrue(TEXT("in the rain: there is one"), Entry->TryGetObjectField(TEXT("wet"), Wet))) { return false; }
+    TestEqual(TEXT("all the water the road holds, mm"), (*Wet)->GetNumberField(TEXT("water_mm")), 0.25, 1.0e-6);
+    TestEqual(TEXT("wet all over"), (*Wet)->GetNumberField(TEXT("wet_share")), 1.0);
+    const FThermalLevel* Level = Subsys->GetLevel(Key);
+    TestEqual(TEXT("its own temperature"), static_cast<float>((*Wet)->GetNumberField(TEXT("t_c"))), Level->WetTwin->T_C, 1.0e-4f);
+    TestTrue(TEXT("which is below the dry one's"), Level->WetTwin->T_C < Level->T_C);
+    TestEqual(TEXT("outputs.t_now_c is still the dry surface's"), static_cast<float>(Entry->GetObjectField(TEXT("outputs"))->GetNumberField(TEXT("t_now_c"))), Level->T_C, 1.0e-4f);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
 // 3 — the fence goes RED: perturbing ANY of the listed fields is caught
 //
 // Without this, tests 1 and 2 are claims about the comparator. Here each field is

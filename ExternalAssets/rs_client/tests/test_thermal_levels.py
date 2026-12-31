@@ -161,6 +161,15 @@ def test_get_inputs_returns_the_whole_envelope_not_one_array():
     assert out["components"] and out["levels"]
 
 
+def test_get_inputs_hands_on_a_levels_wet_surface():
+    # RS ADR-0066: only a level that rain has wetted has the entry; the dry one beside it has none.
+    wet = {"water_mm": 0.25, "wet_share": 1.0, "t_c": 16.5}
+    levels = [{"key": {"scope": "type", "name": "Asphalt", "class_id": 0}, "outputs": {"t_now_c": 24.0}, "wet": wet},
+              {"key": {"scope": "type", "name": "Skin", "class_id": 0}, "outputs": {"t_now_c": 33.0}}]
+    out = ThermalOps(_StubClient(result={**INPUTS_OK, "levels": levels})).get_inputs()
+    assert [level.get("wet") for level in out["levels"]] == [wet, None]
+
+
 def test_get_inputs_empty_actor_is_sent_not_swallowed():
     # actor="" is a caller bug the SERVER refuses (-32602, "must be a NON-EMPTY
     # string"). The client's job is to let it reach that refusal: dropping it here

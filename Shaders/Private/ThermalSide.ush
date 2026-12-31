@@ -3,8 +3,8 @@
 // M_ThermalPass's thermal pixel, with every per-surface value read from the plugin's table instead of a material
 // instance, and every scene-wide value from the table's scene line instead of MPC_ThermalScene (a material may hold
 // at most two parameter collections, and the scene's own materials may use both). One texture holds the table, its index and
-// the past suns' shadow maps: each one more would count against the 64 a scene material may bind. The table's layout is stated in
-// Public/Thermal/ThermalBranchTable.h; the positions below are its positions.
+// the shadow maps of the past suns and of the rain: each one more would count against the 64 a scene material may bind. The
+// table's layout is stated in Public/Thermal/ThermalBranchTable.h; the positions below are its positions.
 //
 // Called from MF_ThermalSide's one Custom node, inside a [branch] on the view's user flag, so a view without the flag
 // runs none of this. The pixel it returns is M_ThermalPass's, node for node:
@@ -17,6 +17,9 @@
 // FThermalConfig::AbsorptionDetailStrength is above 0; RS ADR-0058), T is shifted by RsThermalAbsorptionDetail.
 // Where the value set carries a memory (texel 6's second channel, written only while FThermalConfig::bShadowMemory is on;
 // RS ADR-0059), SunPattern is the remembered one, RsThermalSunMemory.
+// Where the value set is wet (texel 7's fourth channel, written only while rain has wetted its level and
+// FThermalConfig::bWetSurfaces is on; RS ADR-0066), a pixel the rain reaches goes from the dry surface to the wet one: its
+// temperature, its emissivity and its roughness, before the mirror and before the heat of use.
 // Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
 // material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060). It
 // mirrors what stands around it too where the scene line names the list of that (FThermalConfig::bMirrorNeighbours).
@@ -200,6 +203,45 @@ float RsThermalSunMemory(Texture2D ValuesTex, int Line, float MeanSum, float Tai
     float Back = 0.0;
     [branch] if (bAnyUnseen) { Back = max(Unseen + TailGain * saturate(dot(N, OldestSun)) * (1.0 - TailLit) - max(Left - Shaded, 0.0), 0.0); }
     return Sum + TailGain * (saturate(dot(N, OldestSun)) * TailLit) - MeanSum + Back;
+}
+
+// How much of the rain reaches a point, 0 to 1 (RS ADR-0066): it falls straight down on what faces the sky, and what stands over the
+// point keeps it dry. C++ copy: RS::Thermal::Wet::RainReaching (ThermalWetPixel.h); change them together.
+// Test: RealisticSensors.Thermal.WetPixel.ShaderNumbers holds these numbers to the C++ ones, as text.
+static const int RainCoverTexel = 113;        // ThermalBranchTable.h
+static const int RainCoverSlot = 11;          // ThermalShadowHistory.h, CoverSlot
+static const int RainWetTexel = 76;           // ThermalBranchTable.h
+static const float RainFacingFull = 0.35;       // RS::Thermal::Wet::FacingFull
+static const float RainWaterEmissivity = 0.98;  // RS::Thermal::Wet::WaterEmissivity
+static const float RainWetRoughness = 0.25;     // RS::Thermal::Wet::WetRoughness
+
+//   bUnderWay   the object moved since the map from above was drawn: the map knows nothing of where it stands
+float RsThermalRainReaching(Texture2D ValuesTex, float3 WorldPos, float3 N, bool bUnderWay)
+{
+    const int Tile = 1024;       // ThermalShadowHistory.h, TileTexels
+    const int TilesX = 3;        // ThermalShadowHistory.h, TilesX
+    const float Facing = smoothstep(0.0, RainFacingFull, N.z);
+    const float4 Middle = ValuesTex.Load(int3(RainCoverTexel, 0, 0));   // the footprint's middle; 1 = there is a map
+    if (Facing <= 0.0 || bUnderWay || !(Middle.w > 0.5)) { return Facing; }
+    const float4 U = ValuesTex.Load(int3(RainCoverTexel + 1, 0, 0)), V = ValuesTex.Load(int3(RainCoverTexel + 2, 0, 0));
+    const float4 D = ValuesTex.Load(int3(RainCoverTexel + 3, 0, 0));
+    const float3 Rel = WorldPos - Middle.xyz;
+    const float2 At = float2(dot(Rel, U.xyz) + U.w, dot(Rel, V.xyz) + V.w);
+    if (any(At < 0.0) || any(At >= (float)Tile)) { return Facing; }   // past the map: open sky
+    const float Dist = dot(Rel, D.xyz) + D.w;
+    const int2 Corner = int2(RainCoverSlot % TilesX, RainCoverSlot / TilesX) * Tile, Mid = (int2)floor(At);
+    // Compared at each texel with the surface's own plane there, never deeper than the pixel, as a past sun's map is (above).
+    const float2 Slope = float2(dot(N, U.xyz) / dot(U.xyz, U.xyz), dot(N, V.xyz) / dot(V.xyz, V.xyz)) / max(N.z, 0.01);
+    float Open = 0.0;
+    [loop] for (int i = -1; i <= 1; ++i)
+    {
+        [loop] for (int j = -1; j <= 1; ++j)
+        {
+            const int2 T = clamp(Mid + int2(i, j), 0, Tile - 1);
+            Open += step(Dist + min(dot((float2)T + 0.5 - At, Slope), 0.0), RsThermalPastDepth(ValuesTex, Corner + T));
+        }
+    }
+    return Facing * (Open / 9.0);
 }
 
 // One entry of a table of the scene line, four to a texel from texel First on, at the fractional position Pos.
@@ -715,9 +757,10 @@ int RsThermalIndex(Texture2D ValuesTex, int2 Cell)
     return (int)floor(ValuesTex.Load(int3(IndexTexel + Cell.x, Cell.y, 0)).r + 0.5);
 }
 
-//   ValuesTex     the values (line 0 = the scene line, lines 1.. = value sets), the index and the past suns' shadow maps
+//   ValuesTex     the values (line 0 = the scene line, lines 1.. = value sets), the index, the past suns' shadow maps and the rain's
 //   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none). A quarter on top
-//                 of the row marks an object that moved within the kept times: it takes the sun of this instant alone
+//                 of the row marks an object that moved within the kept times: it takes the sun of this instant alone.
+//                 An eighth marks one that moved since the map from above was drawn: the rain reaches it whatever stands there
 //   WorldPos      world position, as M_ThermalPass hands it to MF_ThermalCore (masked to xyz)
 //   ShadowPos     world position, as MF_SunShadowVis reads it
 //   ShadowNormal  vertex world normal, as MF_SunShadowVis reads it, and of the heat-source term (as M_ThermalPass's
@@ -758,9 +801,9 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     float4 V2 = ValuesTex.Load(int3(2, Line, 0));   // CurvatureGain, NoiseScale, NoiseAmplitude_C, SurfaceVariationStrength
     float4 V3 = ValuesTex.Load(int3(3, Line, 0));   // bUseThermalTexture, ThermalTexMin_C, ThermalTexMax_C, ThermalTexOffset_C
     float4 V4 = ValuesTex.Load(int3(4, Line, 0));   // NumHeatSources, KGain, DMin, HeatSrcRefContribution_C
-    float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId
+    float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId, the wet surface's gain for the pixel's colour
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, has a memory, its mean sum, the gain before the oldest
-    float4 V7 = ValuesTex.Load(int3(7, Line, 0));   // AbsorptionSlope_C, detail strength, detail limit, 0
+    float4 V7 = ValuesTex.Load(int3(7, Line, 0));   // AbsorptionSlope_C, detail strength, detail limit, 1 + the wet share or 0
     if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
 
     float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal * FacingSign, ShadowTex, ShadowTexSampler, S1.x,
@@ -769,7 +812,8 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
 
     float GainC = V0.y * V1.y;                                            // alpha x SolarGain_C
     float SunPatternC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, GainC, V1.w);
-    const bool bMemory = V6.y > 0.5 && frac(Row) < 0.125;
+    const float Marks = frac(Row);   // MovedMark 0.25 and MovedUnderRainMark 0.125, ThermalBranchTable.h
+    const bool bMemory = V6.y > 0.5 && Marks < 0.1875;
     float MemoryPerAlphaC = 0.0;
     [branch] if (bMemory)
     {
@@ -783,11 +827,35 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     float HeatC = RsThermalSideHeatSources(ValuesTex, Line, (int)V4.x, WorldPos, N, V0.x, TScalars, V2.w, V4.y, V4.z)
                   - V4.w;
     float T_C = (HeatC + TSurface) + MicroVarC;
+    float PatternPerAlphaC = 0.0;
     [branch] if (V7.y > 0.0)
     {
-        float PatternPerAlphaC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w);
+        PatternPerAlphaC = RsThermalSunPattern(N, S0.xyz, S0.w, ShadowVis, V1.y, V1.w);
         if (bMemory) { PatternPerAlphaC = MemoryPerAlphaC; }
         T_C += RsThermalAbsorptionDetail(V7, OwnColour, ColourMean, V0.y, PatternPerAlphaC);
+    }
+    // The wet surface, where the rain reaches this pixel. C++ copy: RS::Thermal::Wet::WetPixel (ThermalWetPixel.h).
+    float Eps = saturate(V0.x), Roughness = OwnRoughness;
+    [branch] if (V7.w > 0.0)
+    {
+        const float Reached = RsThermalRainReaching(ValuesTex, ShadowPos, N, frac(Marks * 4.0) > 0.25);
+        const float3 Wet = ValuesTex.Load(int3(RainWetTexel, Line, 0)).yzw;   // its level less the dry one, its gain over the dry one's, its AbsorptionSlope_C (per unit of the dry absorptivity)
+        float TWet = lerp(lerp(SunPatternC * Wet.y + (V1.x + Wet.x), V0.z, V0.w), TTexture, V3.x);
+        TWet = (HeatC + TWet) + MicroVarC;
+        // The colour has a gain of its own (V5.z): a film darkens a dark pixel less than a light one, so the two differ less when wet.
+        [branch] if (V7.y > 0.0)
+        {
+            TWet += RsThermalAbsorptionDetail(float4(Wet.z, V7.yz, 0.0), OwnColour, ColourMean, V0.y, PatternPerAlphaC * V5.z);
+        }
+        T_C = lerp(T_C, TWet, Reached);
+        const float Film = (V7.w - 1.0) * Reached;
+        Eps = lerp(Eps, RainWaterEmissivity, Film);
+        // A film is smooth on any surface, one whose own roughness was never said (below 0) too. It makes none rougher.
+        if (Film > 0.0)
+        {
+            const float Own = OwnRoughness < 0.0 ? 1.0 : OwnRoughness;
+            Roughness = min(Own, lerp(Own, RainWetRoughness, Film));
+        }
     }
     // Heat from use. Its rises are not for a surface whose temperature is given (fixed, or a heat-pattern texture's): that
     // is what it reads in use too. A print is: what touches it pulls it from there.
@@ -807,11 +875,11 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);
     float FSky = min(V1.z, 1.0 * FSkyPixel);
 
-    float3 Encoded = RsThermalEncodePixel(saturate(V0.x), T_C, saturate(FSky));
-    // OwnRoughness below 0: how smooth the surface is was never said. It mirrors nothing.
-    [branch] if (S1.z > 0.0 && OwnRoughness >= 0.0)
+    float3 Encoded = RsThermalEncodePixel(Eps, T_C, saturate(FSky));
+    // Roughness below 0: how smooth the surface is was never said. It mirrors nothing.
+    [branch] if (S1.z > 0.0 && Roughness >= 0.0)
     {
-        float4 Shine = RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
+        float4 Shine = RsThermalShine(ValuesTex, S1.z, Roughness, Eps, saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
         if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y, Shine.w); }
     }
     return lerp(Encoded, V5.x, S1.y);

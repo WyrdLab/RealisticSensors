@@ -296,6 +296,15 @@ struct REALISTICSENSORS_API FThermalConfig
         meta = (DisplayName = "Mirror Neighbours", EditCondition = "SourceMode == EThermalSourceMode::Material"))
     bool bMirrorNeighbours = true;
 
+    /** Rain wets what the sensor sees (material mode, on by default): while the climate or a weather volume has rain, or a Wetness_frac set
+     *  by hand, what faces the sky and has nothing over it cools, darkens, gets smoother and so mirrors, and dries again after. Under
+     *  a bridge or a parked car it stays dry. False = every surface is drawn dry. In a world without rain it changes nothing and
+     *  costs nothing; with it, 48 MB of video memory, shared with bShadowMemory, and one more small depth map every 5 simulated
+     *  minutes. Objects with a thermal component of their own have that component's weather rule either way. (RS ADR-0066.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (DisplayName = "Wet Surfaces", EditCondition = "SourceMode == EThermalSourceMode::Material"))
+    bool bWetSurfaces = true;
+
     // ========================================================================
     // Display / Normalization
     // ========================================================================
@@ -1943,6 +1952,9 @@ private:
     friend class FRSThermalShineOwnRoughnessWireTest;
     friend class FRSThermalShineSurroundingsTest;   // the scene line's surroundings beside the frame's copy
     friend class FRSThermalMirrorFrameScaleTest;    // the list of what stands around beside the frame's copy
+    friend class FRSThermalWetPixelSensorLinesTest;   // the lines of wet levels
+    friend class FRSThermalWetPixelMarksTest;         // the marks on the rows of what moves in the rain
+    friend class FRSThermalWetPixelKeepsTheRoomTest;  // from past suns to rain in one capture
     friend class FRSThermalAbsorptionDetailOldTablesTest;
     /** RealisticSensors.Thermal.AbsorptionDetail.InlineMultiplier mints inline value sets as the resolve walk does, pushes
      *  them as a capture does, and reads their scalars. */
@@ -2361,6 +2373,9 @@ private:
                                  const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, int64 Frame);
     /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
     TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
+    /** The same holder for its map of what the rain does not reach (RS ADR-0066); null while Config.bWetSurfaces is off, and while no
+     *  level of the world is wet. */
+    TWeakObjectPtr<class URsThermalShadowHistory> RainCover;
     /** True once the Warning that shadow memory needs the sun's shadow map was given. */
     bool bSaidNoShadowMap = false;
     /** What a value line needs of its surface to remember the sun with. */
@@ -2388,11 +2403,16 @@ private:
     /** Is shadow memory asked for, and is there a sun shadow map for it to remember?
      *  @return Config.bShadowMemory, where the sensor renders the sun's shadow map. */
     bool CanRememberShadows() const { return Config.bShadowMemory && bThermalUsesSunShadowDepthMap && Config.ThermalSceneMPC; }
-    /** Join or leave the world's shadow memory as the settings say, before the rows.
+    /** Join or leave the world's shadow memory and its rain cover as the settings and the weather say, before the maps are drawn.
      *  @param World  The sensor's world. */
     void UpdateShadowMemory(UWorld& World);
-    /** Leave the world's shadow memory, and take the moved objects' marks off when it was the last sensor. */
+    /** Leave the world's shadow memory, and take off the moved objects' marks that no sensor needs then. */
     void LeaveShadowMemory();
+    /** Leave its rain cover, and take off those marks. */
+    void LeaveRainCover();
+    /** Each instance of this sensor that draws a level, with the level's key.
+     *  @param Do  Called with the instance, the key, and the actor whose own shape the level is solved for (null: a flat sheet). */
+    void ForEachLevelSet(TFunctionRef<void(UMaterialInstanceDynamic&, const FThermalLevelKey&, const AActor*)> Do);
     /** Fill MemorySources from the value sets' levels and components. */
     void CollectMemorySources();
     /** Put the remembered sun into this capture's lines (RS::Thermal::Branch::PackSunMemory) and the past suns into its
@@ -2400,6 +2420,10 @@ private:
      *  @param Values    The lines, packed; the scene line first.
      *  @param NumLines  How many there are. */
     void PackShadowMemory(TArray<float>& Values, int32 NumLines);
+    /** Put each wet level into this capture's lines (RS::Thermal::Branch::PackWetSurface) and the rain cover into its scene line.
+     *  @param Values    The lines, packed; the scene line first.
+     *  @param NumLines  How many there are. */
+    void PackWetSurfaces(TArray<float>& Values, int32 NumLines);
 
     /** Each binding's heat sources of this capture, by its pass instance (PushPerActorHeatSourcesToMIDs): written into
      *  the instance's line. */

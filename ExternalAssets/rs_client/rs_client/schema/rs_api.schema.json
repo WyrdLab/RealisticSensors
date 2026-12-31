@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/scottgreenwood/realisticsensors/schema/rs_api.schema.json",
   "title": "RealisticSensors Python API (M3 HTTP + JSON-RPC)",
-  "version": "2026-12-26.1",
+  "version": "2026-12-30.1",
   "x-timeout-margin": 3,
   "x-measured-on": {
     "date": "2026-10-23",
@@ -137,6 +137,7 @@
         "humidity_pct": {"oneOf": [{"type": "number", "minimum": 0, "maximum": 100}, {"type": "null"}], "description": "Relative humidity, %. 0 to 100."},
         "cloud_cover_frac": {"oneOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}], "description": "Cloud cover, 0 to 1. 0 to 1."},
         "precipitation_rate_mm_per_h": {"oneOf": [{"type": "number", "minimum": 0}, {"type": "null"}], "description": "Precipitation rate, mm/h; rain or snow by the composed air temperature (ADR-0018). The world layer's seeds the sky's precipitation (ADR-0030 decision 2b). At least 0, finite as a float."},
+        "wetness_frac": {"oneOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"type": "null"}], "description": "How wet the surfaces of thermal levels are, set by hand and held there (RS ADR-0066, since schema 2026-12-30.1): 0 dry whatever rains, 1 wholly wet; -1, or any value below 0, the rain wets them and they dry. It wets surfaces only: no rain falls and the sky stays as it is. An object with a thermal component keeps its own wetness, from the rain or its RS_SurfaceCondition tag. -1 to 1."},
         "wind_velocity_m_per_s": {"oneOf": [{"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}, {"type": "null"}], "description": "Wind, a WORLD vector [x, y, z], m/s. Replaces whatever wind the layer resolves, a wind actor's included."}
       },
       "additionalProperties": false
@@ -173,6 +174,7 @@
         "humidity_pct": {"oneOf": [{"type": "number"}, {"type": "null"}], "description": "Relative humidity, %."},
         "cloud_cover_frac": {"oneOf": [{"type": "number"}, {"type": "null"}], "description": "Cloud cover, 0 to 1."},
         "precipitation_rate_mm_per_h": {"oneOf": [{"type": "number"}, {"type": "null"}], "description": "Precipitation rate, mm/h; rain or snow by the composed air temperature (ADR-0018). The world layer's seeds the sky's precipitation (ADR-0030 decision 2b)."},
+        "wetness_frac": {"oneOf": [{"type": "number"}, {"type": "null"}], "description": "How wet the surfaces of thermal levels are, set by hand and held there, 0 to 1; below 0: from the rain (RS ADR-0066, since schema 2026-12-30.1)."},
         "wind_velocity_m_per_s": {"oneOf": [{"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}, {"type": "null"}], "description": "Wind, a WORLD vector [x, y, z], m/s. Replaces whatever wind the layer resolves, a wind actor's included."}
       },
       "additionalProperties": false
@@ -196,7 +198,7 @@
           "required": ["climate", "weather"],
           "properties": {
             "climate": { "$ref": "#/definitions/env_climate_values", "required": ["air_temperature_mean_c", "air_temperature_range_c", "air_temperature_peak_hour_h", "clear_sky_model", "clear_sky_temperature_c", "convection_coefficient_w_per_m2k", "solar_bulk_gain_c", "solar_surface_gain_c"] },
-            "weather": { "$ref": "#/definitions/env_weather_values", "required": ["air_temperature_c", "humidity_pct", "cloud_cover_frac", "precipitation_rate_mm_per_h", "wind_velocity_m_per_s"] }
+            "weather": { "$ref": "#/definitions/env_weather_values", "required": ["air_temperature_c", "humidity_pct", "cloud_cover_frac", "precipitation_rate_mm_per_h", "wetness_frac", "wind_velocity_m_per_s"] }
           },
           "additionalProperties": false
         },
@@ -1447,7 +1449,7 @@
           },
           "levels": {
             "type": "array",
-            "description": "One entry per registry level (filtered by 'scope'), each { key, inputs, outputs, provenance }. The key is get_thermal_levels' key.",
+            "description": "One entry per registry level (filtered by 'scope'), each { key, inputs, outputs, provenance }, and 'wet' while the level is wet or still drying. The key is get_thermal_levels' key.",
             "items": {
               "type": "object",
               "required": ["key", "inputs", "outputs", "provenance"],
@@ -1464,7 +1466,17 @@
                 },
                 "inputs": { "$ref": "#/definitions/thermal_eq_inputs" },
                 "outputs": { "$ref": "#/definitions/thermal_eq_outputs" },
-                "provenance": { "$ref": "#/definitions/thermal_inputs_provenance" }
+                "provenance": { "$ref": "#/definitions/thermal_inputs_provenance" },
+                "wet": {
+                  "type": "object",
+                  "description": "The level's wet surface (RS ADR-0066, since schema 2026-12-30.1), stepped beside the dry one that inputs and outputs are about. Left out when the level has none: no rain has wet it, or it has dried and come back to the dry temperature.",
+                  "required": ["water_mm", "wet_share", "t_c"],
+                  "properties": {
+                    "water_mm": { "type": "number", "description": "The water on the surface, mm. 0 once it has dried and is only still cooler or warmer than the dry surface." },
+                    "wet_share": { "type": "number", "description": "The share of the surface that is wet, 0 to 1." },
+                    "t_c": { "type": "number", "description": "The wet surface's temperature, deg C. What the rain does not reach (a wall, the ground under a roof) stays at outputs.t_now_c." }
+                  }
+                }
               }
             }
           }

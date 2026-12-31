@@ -34,6 +34,9 @@
 //                                                   profile, an inherit flag) and the world holds no air
 //                                                   pin; a volume's wind is a WORLD vector; the sky model
 //                                                   is "humidity"/"fixed"; wind is [x, y, z]
+//   Thermal.EnvRpc.Set.WetnessWetsTheGround         a wetness in the world's weather wets a road without
+//                                                   rain, a volume's own replaces it inside, a value
+//                                                   outside -1..1 is refused, null dries it (RS ADR-0066)
 //   Thermal.EnvRpc.Get.Selection                    {} is the world and every volume, {"world": true} the
 //                                                   world, {"volumes": [...]} those; an unknown name and
 //                                                   `at` beside a selector are refused
@@ -55,6 +58,8 @@
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Thermal/MaterialThermal.h"
+#include "Thermal/ThermalLevelKeys.h"
 
 #include <limits>
 
@@ -572,6 +577,59 @@ bool FRSThermalEnvRpcAtTest::RunTest(const FString& Parameters)
 }
 
 // ----------------------------------------------------------------------------
+// 9b. A wetness set by hand, from the wire to the ground (RS ADR-0066).
+// ----------------------------------------------------------------------------
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalEnvRpcWetnessTest,
+    "RealisticSensors.Thermal.EnvRpc.Set.WetnessWetsTheGround", TestFlags)
+
+bool FRSThermalEnvRpcWetnessTest::RunTest(const FString& Parameters)
+{
+    FEnvRpcWorld Fx;
+    if (!Fx.Ok()) { AddError(TEXT("fixture: world / subsystems missing")); return false; }
+    AWeatherEnvironmentVolume* Puddle = Fx.Spawn(/*bUnbound=*/true, TEXT("RS_Name:WX_Puddle"), /*bProfile=*/false);
+    if (!Puddle) { AddError(TEXT("could not spawn the volume")); return false; }
+    FMaterialThermal Road;
+    Road.WaterHold_mm = 0.25f;
+    const FThermalLevelKey Key = RS::Thermal::MakeTypeKey(FName(TEXT("WetByHand")));
+    Fx.Subsys->RegisterLevel(Key, Road, FVector::ZeroVector);
+    auto ShareOfRoad = [&Fx, &Key]()   // -1: no wet surface
+    {
+        Fx.Subsys->ColdStartLevels();
+        const FThermalLevel* L = Fx.Subsys->GetLevel(Key);
+        return L && L->WetTwin.IsSet() ? L->WetTwin->WetShare : -1.0f;
+    };
+    auto WetnessThere = [&Fx]()
+    {
+        return NumberOf(At(ResultOf(Fx.Call(TEXT("get_environment"), TEXT(R"({"at": [0, 0, 0]})"))), TEXT("values.weather")), TEXT("wetness_frac"));
+    };
+    TestEqual(TEXT("nobody has set one: from the rain"), WetnessThere(), -1.0);
+    TestEqual(TEXT("and there is none"), ShareOfRoad(), -1.0f);
+
+    Fx.Call(TEXT("set_environment"), TEXT(R"({"world": {"weather": {"wetness_frac": 0.5}}})"));
+    TestEqual(TEXT("the world's"), WetnessThere(), 0.5);
+    TestEqual(TEXT("half the road is wet"), ShareOfRoad(), 0.5f);
+    Fx.Call(TEXT("set_environment"), TEXT(R"({"volumes": {"WX_Puddle": {"weather": {"wetness_frac": 1}}}})"));
+    TestEqual(TEXT("the volume's own, over it"), WetnessThere(), 1.0);
+    TestEqual(TEXT("all of it is"), ShareOfRoad(), 1.0f);
+
+    for (const TCHAR* Bad : { TEXT("1.5"), TEXT("-2") })
+    {
+        const RealisticSensorsTests::FRpcReply R = Fx.Call(TEXT("set_environment"), FString::Printf(TEXT(R"({"world": {"weather": {"wetness_frac": %s}}})"), Bad));
+        TestEqual(FString::Printf(TEXT("%s: refused (%s)"), Bad, *R.ErrorMessage()), R.ErrorCode(), -32602);
+    }
+    Fx.Call(TEXT("set_environment"), TEXT(R"({"world": null, "volumes": null})"));
+    TestEqual(TEXT("cleared: from the rain again"), WetnessThere(), -1.0);
+    TestEqual(TEXT("and dry"), ShareOfRoad(), -1.0f);
+
+    Puddle->bOverride_Wetness = true;
+    Puddle->Wetness_frac = 0.25f;
+    TestEqual(TEXT("one authored on the volume"), WetnessThere(), 0.25);
+    TestEqual(TEXT("is in its `authored`"),
+              NumberOf(At(ResultOf(Fx.Call(TEXT("get_environment"), TEXT("{}"))), TEXT("volumes.WX_Puddle.authored.weather")), TEXT("wetness_frac")), 0.25);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
 // 10. `authored`, and the enum and wind encodings.
 // ----------------------------------------------------------------------------
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalEnvRpcAuthoredTest,
@@ -606,7 +664,7 @@ bool FRSThermalEnvRpcAuthoredTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("world: the sky model is \"humidity\""), WC.IsValid() && WC->GetStringField(TEXT("clear_sky_model")) == TEXT("humidity"));
     TestTrue(TEXT("world: no air pin, so the air is null"), IsNull(WW, TEXT("air_temperature_c")));
     TestEqual(TEXT("world: every climate field is there"), WC.IsValid() ? WC->Values.Num() : 0, 8);
-    TestEqual(TEXT("world: every weather field is there"), WW.IsValid() ? WW->Values.Num() : 0, 5);
+    TestEqual(TEXT("world: every weather field is there"), WW.IsValid() ? WW->Values.Num() : 0, 6);
 
     // No profile: the climate is null, the authored humidity is there, the wind is a WORLD vector.
     const TSharedPtr<FJsonObject> BC = At(R, TEXT("volumes.WX_Bare.authored.climate")), BW = At(R, TEXT("volumes.WX_Bare.authored.weather"));

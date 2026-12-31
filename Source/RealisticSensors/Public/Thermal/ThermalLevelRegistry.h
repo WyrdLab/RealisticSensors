@@ -152,13 +152,15 @@ struct FThermalWetTwin
     /** The deep temperature, °C. */
     float T_deep_C = 0.0f;
 
-    /** What is left of a solar rise of the dry surface's own, as FThermalLevel::LastSolvedSolarDilution is for the level. The
-     *  darkening is not in it. */
-    float SolarDilution = 1.0f;
+    /** Its sun pattern over the level's: 1 at the first drop and where the temperature is given, else stepped as T_C is. */
+    RS::Thermal::Wet::FSunFactors Sun;
 
-    /** FThermalLevel::AbsorptionSlope_C and DeepAbsorptionSlope_C of the wet surface, °C per unit of its own absorptivity. */
+    /** FThermalLevel::AbsorptionSlope_C and DeepAbsorptionSlope_C of the wet surface, °C per unit of the DRY surface's absorptivity. */
     float AbsorptionSlope_C = 0.0f;
     float DeepAbsorptionSlope_C = 0.0f;
+
+    /** Is it being wetted now: by rain, or by a wetness set by hand? Else it dries. */
+    bool bWetted = false;
 
     /** True while a step was not taken because it was not finite: the twin keeps its last values, as a level does. */
     bool bHoldingNonFinite = false;

@@ -60,6 +60,8 @@ namespace RS::Thermal::Wet
     inline constexpr double LongestSpan_s = 7.0 * 86400.0;
     /** A wet surface is the dry one again when its film is gone and it is this near to it, °C. */
     inline constexpr float SameWithin_C = 0.02f;
+    /** And its sun pattern this near to the dry one's: what either of FSunFactors may still be off 1. */
+    inline constexpr float SameFactorWithin = 0.002f;
 
     /**
      * What a surface holds where nobody has said it, from what else is known of it.
@@ -116,6 +118,13 @@ namespace RS::Thermal::Wet
      * @return Its absorptivity wholly wet.
      */
     REALISTICSENSORS_API float WetAbsorptivity(float Dry, float Hold_mm);
+
+    /** How fast WetAbsorptivity rises with the dry one: 1 for a surface that keeps its own, 0.79 for concrete, below 1 for what is
+     *  dark already.
+     *  @param Dry      As for WetAbsorptivity.
+     *  @param Hold_mm  As for WetAbsorptivity.
+     *  @return Its derivative by Dry. */
+    REALISTICSENSORS_API float WetAbsorptivitySlope(float Dry, float Hold_mm);
 
     /** The evaporation of one step, as the equilibrium takes it: a conductance toward a temperature, or a plain flux. */
     struct FEvaporation
@@ -209,7 +218,8 @@ namespace RS::Thermal::Wet
         FEvaporation Evaporation;
         /** The wet share it was made with, 0..1. */
         float Share = 0.0f;
-        /** The wet surface's solar rise per unit of its own absorptivity, °C. */
+        /** The wet surface's solar rise per unit of the DRY surface's absorptivity, °C: a film darkens a dark surface less than a
+         *  light one. */
         float SolarPerAlphaC = 0.0f;
         /** What a solar rise of the dry surface is multiplied by for the wet one, whose air and sky exchange is larger: the sun's
          *  heat is the same, and FThermalEqInputs gives it as a temperature at that exchange. */
@@ -255,6 +265,21 @@ namespace RS::Thermal::Wet
         /** What is left of a solar rise of the dry surface's own, SourceScale in: the wet surface's
          *  FThermalLevel::LastSolvedSolarDilution. */
         float SolarDilution = 1.0f;
+        /** The time constant of the step, s; of the balance it settled in, for a settling. */
+        float Tau_s = 0.0f;
+    };
+
+    /** The wet surface's sun pattern over the dry one's: how far its sunlit places stand above its shaded ones. That is a difference of
+     *  two temperatures and moves as they do. Taken as settled from the first drop, shaded ground was shown 17 °C too warm. */
+    struct FSunFactors
+    {
+        /** For the pattern of the surface's own absorptivity. */
+        float Gain = 1.0f;
+        /** For the pattern of a small difference in absorptivity, a pixel's own colour. */
+        float Colour = 1.0f;
+
+        /** @return Whether the pattern is the dry surface's again. */
+        bool IsDry() const { return FMath::Abs(Gain - 1.0f) < SameFactorWithin && FMath::Abs(Colour - 1.0f) < SameFactorWithin; }
     };
 
     /**
@@ -288,4 +313,24 @@ namespace RS::Thermal::Wet
      */
     REALISTICSENSORS_API FResult SettleFilm(const FThermalEqInputs& Dry, const FSurface& Surface, const FWeather& Weather, float T_C,
                                             float TDeep_C, bool bTemperatureGiven = false);
+
+    /**
+     * Where the sun factors come to rest under a step's balance: what the wet surface takes up over what the dry one does, times what
+     * each keeps of it.
+     * @param Surface           What it is.
+     * @param Step              The step, or the settling.
+     * @param DrySolarDilution  The dry surface's own (FThermalLevel::LastSolvedSolarDilution); at 0 or below the factors are 1.
+     * @return The factors; Gain is 1 for a surface that takes up no sun.
+     */
+    REALISTICSENSORS_API FSunFactors SettledSunFactors(const FSurface& Surface, const FResult& Step, float DrySolarDilution);
+
+    /**
+     * One step of the sun factors, at the pace of the wet surface's temperature.
+     * @param Before   Before the step.
+     * @param Settled  Where the step's balance leads (SettledSunFactors).
+     * @param Tau_s    The step's time constant, s (FResult::Tau_s).
+     * @param Dt_s     The step, s; at 0 nothing moves.
+     * @return After it.
+     */
+    REALISTICSENSORS_API FSunFactors StepSunFactors(const FSunFactors& Before, const FSunFactors& Settled, float Tau_s, float Dt_s);
 }

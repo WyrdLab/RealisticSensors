@@ -21,6 +21,7 @@
 #include "Thermal/ThermalLevelKeys.h"   // the level-key vocabulary (MakeClassKey … MakeLandscapeKey)
 #include "Thermal/ThermalRenderSet.h"  // the per-capture render-set accumulator
 #include "Thermal/ThermalBranchTable.h"     // material mode's table
+#include "Thermal/ThermalWetPixel.h"        // a wet level as a line has it (RS ADR-0066)
 #include "Thermal/ThermalBranchSettings.h"  // material mode's row slot and view bit
 #include "Thermal/ThermalBranchPins.h"     // material mode: a switched pin that still compiles its constant
 #include "Thermal/ThermalNonSurface.h"     // effects, sprites, the sky: never drawn as a surface
@@ -5284,8 +5285,8 @@ namespace
     {
         RS::Thermal::Branch::TWorldRows<TObjectKey<UPrimitiveComponent>, TObjectKey<UThermalSensor>> Rows;
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> Components;
-        /** Those of them whose row carries MovedMark. */
-        TSet<TObjectKey<UPrimitiveComponent>> Marked;
+        /** Those of them whose row carries a mark (RS::Thermal::Branch::MovedMark, MovedUnderRainMark), and what it adds. */
+        TMap<TObjectKey<UPrimitiveComponent>, float> Marked;
         /** The components with a see-through slot whose custom depth material mode switched on (it was off), so the
          *  world's last material-mode sensor to leave switches each off again. */
         TMap<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>> CustomDepthOn;
@@ -5302,12 +5303,7 @@ namespace
     };
     TMap<TObjectKey<UWorld>, FBranchWorld> GBranchWorlds;
 
-    /** What an object's row reads with the mark "moved within the kept times" on it (RS ADR-0059): the shader rounds the
-     *  row, so the mark changes the row for no sensor, and only a line with a memory looks at it.
-     *  NOTE: on the object, not in its value line: a line is shared by every object of its value set. */
-    constexpr float MovedMark = 0.25f;
-
-    /** Put the number an object reads its row by: its row, with the mark when it moved.
+    /** Put the number an object reads its row by: its row, with the marks it has.
      *  @return True when it was not that already. */
     bool WriteBranchRow(UPrimitiveComponent& Prim, const int32 RowSlot, const float Want)
     {
@@ -5320,16 +5316,18 @@ namespace
     /** Bring the marks of a world's moved objects up to date; History null takes every one off. */
     void UpdateMovedMarks(FBranchWorld& Shared, const URsThermalShadowHistory* History)
     {
+        using namespace RS::Thermal::Branch;
         if (!History && Shared.Marked.IsEmpty()) { return; }
         const int32 RowSlot = GetDefault<URsThermalBranchSettings>()->RowSlot;
         for (const auto& Pair : Shared.Components)
         {
             UPrimitiveComponent* const Prim = Pair.Value.Get();
             if (!Prim) { continue; }
-            const bool bWant = History && History->IsMovedReceiver(*Prim);
-            if (bWant == Shared.Marked.Contains(Pair.Key)) { continue; }
-            if (bWant) { Shared.Marked.Add(Pair.Key); } else { Shared.Marked.Remove(Pair.Key); }
-            WriteBranchRow(*Prim, RowSlot, Shared.Rows.RowOfObject(Pair.Key) + (bWant ? MovedMark : 0.0f));
+            const float Want = (History && History->IsMovedReceiver(*Prim) ? MovedMark : 0.0f)
+                             + (History && History->HasMovedSinceCover(*Prim) ? MovedUnderRainMark : 0.0f);
+            if (Want == Shared.Marked.FindRef(Pair.Key)) { continue; }
+            if (Want != 0.0f) { Shared.Marked.Add(Pair.Key, Want); } else { Shared.Marked.Remove(Pair.Key); }
+            WriteBranchRow(*Prim, RowSlot, Shared.Rows.RowOfObject(Pair.Key) + Want);
         }
         if (!History) { Shared.Marked.Reset(); }
     }
@@ -5459,6 +5457,7 @@ void UThermalSensor::LeaveBranchWorld()
     MarkBranchRowsDirty(TEXT("the sensor left the world's rows"));
     if (GBranchTableWriter.Get() == this) { GBranchTableWriter.Reset(); }
     LeaveShadowMemory();
+    LeaveRainCover();
     UWorld* World = GetWorld();
     FBranchWorld* Shared = World ? GBranchWorlds.Find(World) : nullptr;
     if (!Shared) { return; }
@@ -5519,7 +5518,7 @@ void UThermalSensor::UpdateBranchWorldRows(UWorld& World)
                 continue;
             }
             const float Row = static_cast<float>(Shared.Rows.RowOfObject(It.Key()));
-            if (WriteBranchRow(*Prim, RowSlot, Shared.Marked.Contains(It.Key()) ? Row + MovedMark : Row)) { ++Rewritten; }
+            if (WriteBranchRow(*Prim, RowSlot, Row + Shared.Marked.FindRef(It.Key()))) { ++Rewritten; }
         }
         UE_LOG(LogRealisticSensors, Log,
             TEXT("ThermalSensor[material] %s: the world's rows handed out: %d rows, %d component(s) rewritten (row slot %d)."),
@@ -5590,8 +5589,8 @@ bool UThermalSensor::LoadBranchTables()
     BranchValuesRT = LoadObject<UTextureRenderTarget2D>(nullptr, ValuesPath);
     PictureSheetRT = LoadObject<UTextureRenderTarget2D>(nullptr, PictureSheetPath);
     // NOTE: the size is read back, never assumed: an unattended editor clamped a render target above 2048 silently when
-    // it was made, so a wrong one is refused here. Only shadow memory resizes the table, and only its past maps' part,
-    // which the thermal side reads by texel (URsThermalShadowHistory::EnsureRoom).
+    // it was made, so a wrong one is refused here. Only shadow memory and wet surfaces resize the table, and only the
+    // part of their maps, which the thermal side reads by texel (URsThermalShadowHistory::EnsureRoom).
     FString Why;
     if (!BranchValuesRT || !PictureSheetRT)
     {
@@ -6812,7 +6811,17 @@ void UThermalSensor::LeaveShadowMemory()
     UThermalWorldSubsystem* const Subsystem = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
     if (Subsystem) { Subsystem->LeaveShadowHistory(*this); }
     FBranchWorld* const Shared = World ? GBranchWorlds.Find(World) : nullptr;
-    if (Shared && !(Subsystem && Subsystem->GetShadowHistory())) { UpdateMovedMarks(*Shared, nullptr); }
+    if (Shared) { UpdateMovedMarks(*Shared, Subsystem ? Subsystem->GetShadowHistory() : nullptr); }
+}
+
+void UThermalSensor::LeaveRainCover()
+{
+    RainCover.Reset();
+    UWorld* const World = GetWorld();
+    UThermalWorldSubsystem* const Subsystem = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (Subsystem) { Subsystem->LeaveRainCover(*this); }
+    FBranchWorld* const Shared = World ? GBranchWorlds.Find(World) : nullptr;
+    if (Shared) { UpdateMovedMarks(*Shared, Subsystem ? Subsystem->GetShadowHistory() : nullptr); }
 }
 
 void UThermalSensor::UpdateShadowMemory(UWorld& World)
@@ -6825,16 +6834,43 @@ void UThermalSensor::UpdateShadowMemory(UWorld& World)
             TEXT("ThermalSensor[material] %s: shadow memory is on and the sun's shadow map is off ")
             TEXT("(bThermalUsesSunShadowDepthMap, Config.ThermalSceneMPC): there are no shadows to remember."), *GetName());
     }
-    if (!Subsystem || !CanRememberShadows())
-    {
-        if (ShadowHistory.IsValid()) { LeaveShadowMemory(); }
-        return;
-    }
-    ShadowHistory = Subsystem->JoinShadowHistory(*this);
+    const bool bSuns = Subsystem && CanRememberShadows();
+    const bool bRain = Subsystem && Config.bWetSurfaces && Subsystem->HasWetLevels();
+    // Joined before the other is left, so the room the two share is not given back in between.
+    if (bSuns) { ShadowHistory = Subsystem->JoinShadowHistory(*this); }
+    if (bRain) { RainCover = Subsystem->JoinRainCover(*this); }
+    if (!bSuns && ShadowHistory.IsValid()) { LeaveShadowMemory(); }
+    if (!bRain && RainCover.IsValid()) { LeaveRainCover(); }
+    if (!bSuns && !bRain) { return; }
+    URsThermalShadowHistory* const Maps = Subsystem->GetShadowHistory();
     FBranchWorld& Shared = BranchWorldOf(World);
-    ShadowHistory->Follow(*Subsystem, Shared.Components);
-    UpdateMovedMarks(Shared, ShadowHistory.Get());
-    CollectMemorySources();
+    Maps->Follow(*Subsystem, Shared.Components);
+    UpdateMovedMarks(Shared, Maps);
+    if (bSuns) { CollectMemorySources(); }
+}
+
+void UThermalSensor::ForEachLevelSet(TFunctionRef<void(UMaterialInstanceDynamic&, const FThermalLevelKey&, const AActor*)> Do)
+{
+    auto Give = [&Do](UMaterialInstanceDynamic* MID, const FThermalLevelKey& Key, const AActor* Actor)
+    {
+        if (MID) { Do(*MID, Key, Actor); }
+    };
+    for (const auto& Pair : ClassFallbackMIDs) { Give(Pair.Value, RS::Thermal::MakeClassKey(Pair.Key), nullptr); }
+    for (const auto& Pair : MaterialTypeMIDs)  { Give(Pair.Value, RS::Thermal::MakeTypeKey(Pair.Key), nullptr); }
+    for (const auto& Pair : InlineOverrideMIDs) { Give(Pair.Value, RS::Thermal::MakeInlineKey(Pair.Key.LevelHash), nullptr); }
+    Give(AmbientFallbackMID, RS::Thermal::MakeAmbientKey(), nullptr);
+    for (const TPair<FThermalLevelKey, FThermalMemberMID>& Pair : MemberMIDs)
+    {
+        const AActor* const Actor = Pair.Value.Actor.Get();
+        if (!Actor) { continue; }
+        Give(Pair.Value.MID, Pair.Key, Actor);
+        for (UMaterialInstanceDynamic* const Other : Pair.Value.OtherDetailMIDs) { Give(Other, Pair.Key, Actor); }
+    }
+    for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
+    {
+        AActor* const Actor = Binding.Actor.Get();
+        if (Binding.bUsesTier1 && Actor) { Give(Binding.MID, RS::Thermal::MakeActorOverrideKey(Actor), Actor); }
+    }
 }
 
 void UThermalSensor::CollectMemorySources()
@@ -6846,42 +6882,27 @@ void UThermalSensor::CollectMemorySources()
     // The gain is the one the value set's own push uses (PushPerActorEnvironmentToMIDs, PushMemberMIDScalars), but for the
     // sun's height, which each kept time has its own of. A pinned level holds its temperature whatever the sun did, so
     // it takes the sun of this instant, as a surface that reads the air does.
-    auto OfLevel = [this, Subsystem](UMaterialInstanceDynamic* MID, const FThermalLevelKey& Key, const float Gain_C,
-                                     const AActor* Shape)
+    const AActor* GainOf = nullptr;   // one object's instances come one after another: its environment is asked once
+    float GainThere_C = 0.0f;
+    ForEachLevelSet([&](UMaterialInstanceDynamic& MID, const FThermalLevelKey& Key, const AActor* Shape)
     {
-        const FThermalLevel* const Level = MID ? Subsystem->GetLevel(Key) : nullptr;
+        const FThermalLevel* const Level = Subsystem->GetLevel(Key);
         if (!Level || Level->bPinned || !(Level->LastSolvedTau_s > 0.0f)) { return; }
-        FMemorySource& Source = MemorySources.Add(MID);
+        if (Shape && Shape != GainOf)
+        {
+            GainOf = Shape;
+            GainThere_C = ResolveThermalEnvironmentAt(Shape->GetActorLocation()).SolarSurfaceGain_C;
+        }
+        FMemorySource& Source = MemorySources.Add(&MID);
         Source.Answer = { Level->LastSolvedTau_s, RS::Thermal::HasGroundTerm(Level->Mat.GroundThermalInertia_tiu) };
-        Source.Gain_C = Gain_C * Level->LastSolvedSolarDilution;
+        Source.Gain_C = (Shape ? GainThere_C : CapturedEnvironment.SolarSurfaceGain_C) * Level->LastSolvedSolarDilution;
         Source.Shape = Shape;
-    };
-    const float Pooled_C = CapturedEnvironment.SolarSurfaceGain_C;
-    for (const auto& Pair : ClassFallbackMIDs) { OfLevel(Pair.Value, RS::Thermal::MakeClassKey(Pair.Key), Pooled_C, nullptr); }
-    for (const auto& Pair : MaterialTypeMIDs)  { OfLevel(Pair.Value, RS::Thermal::MakeTypeKey(Pair.Key), Pooled_C, nullptr); }
-    for (const auto& Pair : InlineOverrideMIDs)
-    {
-        OfLevel(Pair.Value, RS::Thermal::MakeInlineKey(Pair.Key.LevelHash), Pooled_C, nullptr);
-    }
-    OfLevel(AmbientFallbackMID, RS::Thermal::MakeAmbientKey(), Pooled_C, nullptr);
-    for (const TPair<FThermalLevelKey, FThermalMemberMID>& Pair : MemberMIDs)
-    {
-        const AActor* const Actor = Pair.Value.Actor.Get();
-        if (!Actor) { continue; }
-        const float Gain_C = ResolveThermalEnvironmentAt(Actor->GetActorLocation()).SolarSurfaceGain_C;
-        OfLevel(Pair.Value.MID, Pair.Key, Gain_C, Actor);
-        for (UMaterialInstanceDynamic* const Other : Pair.Value.OtherDetailMIDs) { OfLevel(Other, Pair.Key, Gain_C, Actor); }
-    }
+    });
     for (const FThermalMaterialModeBinding& Binding : ActorMIDBindings)
     {
         AActor* const Actor = Binding.Actor.Get();
-        if (!Binding.MID || !Actor) { continue; }
+        if (!Binding.MID || !Actor || Binding.bUsesTier1) { continue; }
         const float Gain_C = ResolveThermalEnvironmentAt(Actor->GetActorLocation()).SolarSurfaceGain_C;
-        if (Binding.bUsesTier1)
-        {
-            OfLevel(Binding.MID, RS::Thermal::MakeActorOverrideKey(Actor), Gain_C, Actor);
-            continue;
-        }
         const UThermalObjectComponent* const Comp = FindTemperatureOwningComponent(Actor);
         if (!Comp || Comp->bSkipDynamics || Comp->IsDirectional()) { continue; }
         FMemorySource& Source = MemorySources.Add(Binding.MID);
@@ -7005,6 +7026,37 @@ void UThermalSensor::PackShadowMemory(TArray<float>& Values, const int32 NumLine
     }
 }
 
+void UThermalSensor::PackWetSurfaces(TArray<float>& Values, const int32 NumLines)
+{
+    using namespace RS::Thermal::Branch;
+    const URsThermalShadowHistory* const History = RainCover.Get();
+    const UWorld* const World = GetWorld();
+    const UThermalWorldSubsystem* const Subsystem = World ? World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!History || !Subsystem) { return; }
+    auto LineOf = [&Values](int32 k) { return reinterpret_cast<FLine*>(Values.GetData() + k * LineFloats); };
+    if (const FThermalPastMap* const Cover = History->GetCover())
+    {
+        PackRainCover(*LineOf(0), Cover->Center, Cover->Right, Cover->Up, Cover->Forward, UThermalWorldSubsystem::SunShadowOrthoWidth,
+                      UThermalWorldSubsystem::SunShadowReach, URsThermalShadowHistory::TileTexels);
+    }
+    // Read from the levels at each capture and kept nowhere: a level that is gone, or dry again, leaves its lines dry.
+    // NOTE: a surface with a thermal component of its own has no level, and its weather is the component's (RS_SurfaceCondition).
+    TMap<TObjectKey<UMaterialInstanceDynamic>, FWetSurface> Wet;
+    ForEachLevelSet([&Wet, Subsystem](UMaterialInstanceDynamic& MID, const FThermalLevelKey& Key, const AActor*)
+    {
+        const FThermalLevel* const Level = Subsystem->GetLevel(Key);
+        if (Level && Level->WetTwin.IsSet()) { Wet.Add(&MID, RS::Thermal::Wet::SurfaceOf(*Level)); }
+    });
+    if (Wet.IsEmpty()) { return; }
+    for (int32 k = 1; k < NumLines; ++k)
+    {
+        UMaterialInstanceDynamic* const MID = BranchLineMIDs[k - 1].Get();
+        if (!MID) { continue; }
+        const FBranchTerrainSet* const Terrain = BranchTerrainSets.Find(MID);
+        if (const FWetSurface* const Surface = Wet.Find(Terrain ? Terrain->Set.Get() : MID)) { PackWetSurface(*LineOf(k), *Surface); }
+    }
+}
+
 void UThermalSensor::EnqueueBranchTableWrite(const float EmitMaterialId, const int64 Frame)
 {
     using namespace RS::Thermal::Branch;
@@ -7057,6 +7109,7 @@ void UThermalSensor::EnqueueBranchTableWrite(const float EmitMaterialId, const i
     }
 
     if (EmitMaterialId == 0.0f && ShadowHistory.IsValid()) { PackShadowMemory(Values, NumLines); }   // the id picture has no temperature
+    if (EmitMaterialId == 0.0f && RainCover.IsValid()) { PackWetSurfaces(Values, NumLines); }
 
     // The heat lines (RS ADR-0061), at this capture's poses: they lie from the picture's last line down, so the region
     // starts at the highest place in use. The id picture has no temperature and reads none.
@@ -7740,6 +7793,16 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
             DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
         }
     }
+    // What the rain does not reach. It is needed at night too, and by a sensor that asks for no shadow of the sun.
+    if (URsThermalShadowHistory* const History = RainCover.Get())
+    {
+        {
+            RS_THERMAL_STAGE_SCOPE(StageClock, ShadowDepth);
+            const USceneCaptureComponent2D* const View = History->RainUsers[0].Get();
+            History->KeepCover(*World->GetSubsystem<UThermalWorldSubsystem>(), View ? *View : *this, SunShadowShowFlags);
+        }
+        DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
+    }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchTable);
         EnqueueBranchTableWrite(0.0f, TimingInfo.FrameNumber);   // after the shadow map: it sets the SunShadow_* values the scene line reads
@@ -8093,6 +8156,8 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
             FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f);
         // Those mirrors show what stands around them too. Written always.
         ThermalObj->SetBoolField(TEXT("mirror_neighbours"), Config.bMirrorNeighbours);
+        // ADR-0066: rain wets what the sensor draws. Written always.
+        ThermalObj->SetBoolField(TEXT("wet_surfaces"), Config.bWetSurfaces);
     }
 
     Builder.AddCustomObject(TEXT("thermal_config"), ThermalObj);

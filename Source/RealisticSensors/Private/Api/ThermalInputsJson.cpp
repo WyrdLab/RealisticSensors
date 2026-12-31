@@ -277,4 +277,13 @@ void RS::ThermalInputs::FillLevelEntry(const UThermalWorldSubsystem& TWS,
         OutputsToJson(TEqC, TauScale, Level.T_C,
                       Level.bPinned, Level.Mat.bFixedTemperature, Detail));
     OutEntry.SetObjectField(TEXT("provenance"), ProvenanceToJson(Prov));
+    // RS ADR-0066: only while there is a wet surface, so a dry level's entry is what it was.
+    if (Level.WetTwin.IsSet())
+    {
+        TSharedPtr<FJsonObject> Wet = MakeShared<FJsonObject>();
+        Wet->SetNumberField(TEXT("water_mm"),  Level.WetTwin->Water_mm);
+        Wet->SetNumberField(TEXT("wet_share"), Level.WetTwin->WetShare);
+        Wet->SetNumberField(TEXT("t_c"),       Level.WetTwin->T_C);
+        OutEntry.SetObjectField(TEXT("wet"), Wet);
+    }
 }

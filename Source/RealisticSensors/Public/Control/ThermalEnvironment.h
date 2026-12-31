@@ -281,7 +281,6 @@ struct REALISTICSENSORS_API FThermalEnvironment
     UPROPERTY(BlueprintReadOnly, Category = "Thermal|Weather", meta = (ClampMin = "0.0", ClampMax = "100.0"))
     float Humidity_pct = 50.0f;
 
-    // Nothing sets it yet: no profile, volume or override carries it.
     /** How wet the surfaces of levels are here, set by hand (RS ADR-0066): 0 dry whatever rains, 1 wholly wet, held there. -1 (the
      *  default): from the rain. */
     UPROPERTY(BlueprintReadOnly, Category = "Thermal|Weather", meta = (ClampMin = "-1.0", ClampMax = "1.0"))
@@ -404,6 +403,7 @@ enum class EThermalEnvOverrideField : uint8
     Humidity_pct,
     CloudCover_frac,
     PrecipitationRate_mm_per_h,
+    Wetness_frac,
     WindVelocity_m_per_s,
 };
 
@@ -447,6 +447,8 @@ struct REALISTICSENSORS_API FThermalEnvOverrides
     TOptional<float> CloudCover_frac;
     /** Precipitation rate, mm/h; the world layer's seeds the sky's precipitation. */
     TOptional<float> PrecipitationRate_mm_per_h;
+    /** How wet the surfaces of levels are, held by hand, 0 to 1; -1: from the rain (RS ADR-0066). */
+    TOptional<float> Wetness_frac;
     /** Wind, world space, m/s. Replaces whatever wind the layer resolves, a wind actor's included. */
     TOptional<FVector> WindVelocity_m_per_s;
 
@@ -654,6 +656,13 @@ public:
     /** Precipitation rate (mm/hr) — see FThermalEnvironment::PrecipitationIntensity. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weather", meta = (ClampMin = "0.0"))
     float PrecipitationRate_mm_per_h = 0.0f;
+
+    // NOTE: it wets levels, not objects with a thermal component: those keep the wetness the rain gives them
+    // (UThermalWorldSubsystem::EvaluateSurfaceConditions) or the one an RS_SurfaceCondition tag authors.
+    /** How wet surfaces are, set by hand: 0 dry whatever rains, 1 wholly wet, held there for as long as it is set. -1 (the
+     *  default): the rain wets them and they dry (RS ADR-0066). See FThermalEnvironment::Wetness. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weather", meta = (ClampMin = "-1.0", ClampMax = "1.0"))
+    float Wetness_frac = -1.0f;
 
     /** Relative humidity [0..100] %. Since ADR-0030 this is a FIRST-ORDER thermal input, not just
      *  an evaporation knob: under the default `Humidity` sky model it sets the vapour overhead and

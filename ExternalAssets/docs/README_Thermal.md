@@ -285,6 +285,7 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "shadow_memory": false,              // whether it is in force: "Shadows that fade"
     "shine_strength": 1.0,               // material mode only: "Smooth surfaces that mirror"
     "mirror_neighbours": true,           // material mode only: whether they mirror what stands around them too
+    "wet_surfaces": true,                // material mode only: "Rain: wet ground and dry patches"
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
         "solar_absorptivity": 0.85, "fixed_temperature": false,
@@ -746,7 +747,8 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   matt pixel of emissivity 0.99 or more reads its surface temperature, with no reflected part.)
   `debug_sky_view_factor` is NaN on a mirroring pixel. `bExportAllDebugChannels` writes the new channel while the
   strength is above 0; an output whose `DebugChannel` is `ReflectedTemperature` writes it always.
-- **A wet road** is a road whose material has a low roughness (0.05): there is no model of wetness.
+- **A wet road** in rain mirrors by itself ("Rain", below). One that is to be wet in any weather is a road whose material has a low
+  roughness (0.05), or a world with `wetness_frac` 1.
 - **Limits:** a neighbour is a box, and an open door or gate shows as wall, and so does a window or a door set back behind the face
   of a wall that is one mesh with openings; a hot neighbour is mirrored only up to a limit, 56.9 °C with air of 15 °C and a sky of
   -60 °C (RS ADR-0065); normal maps are not used; the
@@ -758,6 +760,33 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
   work does not depend on the picture size); none under a still one. The neighbours cost 0.7 ms more on the card, at 1920 × 1080
   over a wet road with 64 boxes listed, and 0.3 to 1.4 ms of the game thread in a city block (RS ADR-0065).
+
+### Rain: wet ground and dry patches
+
+In material mode rain wets what it falls on: the ground, roofs and bonnets get cooler, take up a little more sun, and mirror the
+sky and what stands around them. When the rain stops they dry: asphalt in about an hour of summer afternoon, metal sooner. What has something over
+it stays dry, so there is a dry patch where a car was parked through the shower (RS ADR-0066).
+
+```python
+rs.thermal.set_environment({"world": {"weather": {"precipitation_rate_mm_per_h": 5.0}}})
+rs.thermal.advance_thermal_seconds(600.0)     # ten minutes of rain; without time nothing gets wet
+rs.thermal.set_environment({"world": {"weather": {"precipitation_rate_mm_per_h": 0.0}}})
+```
+
+- **By hand:** `{"weather": {"wetness_frac": 1.0}}` wets the ground at once and keeps it wet, 0 keeps it dry whatever falls, and `None`
+  leaves it to the rain again. A climate profile and a weather volume have it too (`Wetness_frac`).
+- **On by default.** `Config.bWetSurfaces` False draws the surfaces dry; `wet_surfaces` in `sensor_config.json` says which it was. While
+  nothing is wet the picture is the same either way, byte for byte.
+- **How much water a surface holds** is `WaterHold_mm` of its thermal material: 0.25 mm on asphalt, 0.05 on metal, none on skin.
+- **`get_thermal_inputs`** gives a wet level an entry `wet`: its water in mm, the share of it that is wet, its temperature. The
+  level's other values are those of the dry surface.
+- **A car counts as parked** once it has stood for 5 simulated minutes. One that leaves within 5 minutes of the first picture of a
+  shower leaves no patch.
+- **Limits:** rain falls straight down, so walls stay dry; nothing flows or splashes; ground that a car comes to stand on turns dry at once;
+  mirrors show the surroundings dry; wet ground in the shade can read up to 3.5 °C off; a glass roof covers nothing, and a gap up to 0.4 m wide
+  in any other roof lets no rain through; the cover is known within 105 m of the spot the first camera looks at; an object with
+  a thermal component of its own is wet only while it rains, and the tags `RS_SurfaceCondition` and `RS_WeatherShelter` act on such objects alone;
+  a landscape whose material calls `MF_Thermalize` gets no film.
 
 ### An object in use: heat from use
 

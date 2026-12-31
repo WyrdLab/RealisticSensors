@@ -1,9 +1,36 @@
-// ThermalShadowHistory.usf — lays a past sun's shadow map into the thermal table (Private/Control/ThermalShadowHistory.cpp).
+// ThermalShadowHistory.usf — lays a past sun's shadow map, or the map of what the rain does not reach, into the thermal table
+// (Private/Control/ThermalShadowHistory.cpp).
 
 #include "/Engine/Public/Platform.ush"
 
 Texture2D<float> Map;
 int2 Corner;
+/** 1: close the holes of the map that are at most two texels wide. */
+int CloseHoles;
+
+float Stored(int2 At, int2 Last)
+{
+    return Map.Load(int3(clamp(At, 0, Last), 0));
+}
+
+// The map with its small holes closed (a closing: the least depth around each neighbour, then the greatest of those). It never opens
+// what is covered, and leaves a slope as it is.
+// NOTE: for the rain (RS ADR-0066). A depth map does not hold glass, so it looks through a car's windows, and between the seats of a
+// simple model to the ground: the rain would wet a spot under a closed car, or not, by where the texels fall.
+float Closed(int2 At)
+{
+    int2 Size;
+    Map.GetDimensions(Size.x, Size.y);
+    float Deepest = 0.0;
+    [loop] for (int j = 0; j < 9; ++j)
+    {
+        const int2 Around = At + int2(j % 3, j / 3) - 1;
+        float Least = Stored(Around, Size - 1);
+        [loop] for (int i = 0; i < 9; ++i) { Least = min(Least, Stored(Around + int2(i % 3, i / 3) - 1, Size - 1)); }
+        Deepest = max(Deepest, Least);
+    }
+    return Deepest;
+}
 
 // Four texels of the map side by side into the four channels of one of the table, bit for bit: RsThermalPastDepth
 // (ThermalSide.ush) reads them back.
@@ -11,5 +38,9 @@ float4 PackPS(float4 SvPosition : SV_POSITION) : SV_Target0
 {
     int2 At = int2(SvPosition.xy) - Corner;
     At.x *= 4;
+    [branch] if (CloseHoles != 0)
+    {
+        return float4(Closed(At), Closed(At + int2(1, 0)), Closed(At + int2(2, 0)), Closed(At + int2(3, 0)));
+    }
     return float4(Map.Load(int3(At, 0)), Map.Load(int3(At + int2(1, 0), 0)), Map.Load(int3(At + int2(2, 0), 0)), Map.Load(int3(At + int2(3, 0), 0)));
 }

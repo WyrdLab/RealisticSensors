@@ -43,7 +43,8 @@ float UThermalClimateProfile::SampleAirTemperatureWith_C(float TimeOfDay_Hours, 
     X(AirTemperatureMean_C) X(AirTemperatureRange_C) X(AirTemperaturePeakHour_h) X(ClearSkyModel) \
     X(ClearSkyTemperature_C) X(ConvectionCoefficient_W_per_m2K) X(SolarBulkGain_C) X(SolarSurfaceGain_C)
 #define RS_ENV_OVERRIDE_WEATHER_FIELDS(X) \
-    X(AirTemperature_C) X(Humidity_pct) X(CloudCover_frac) X(PrecipitationRate_mm_per_h) X(WindVelocity_m_per_s)
+    X(AirTemperature_C) X(Humidity_pct) X(CloudCover_frac) X(PrecipitationRate_mm_per_h) X(Wetness_frac) \
+    X(WindVelocity_m_per_s)
 #define RS_ENV_OVERRIDE_FIELDS(X) RS_ENV_OVERRIDE_CLIMATE_FIELDS(X) RS_ENV_OVERRIDE_WEATHER_FIELDS(X)
 
 bool FThermalEnvOverrides::IsEmpty() const

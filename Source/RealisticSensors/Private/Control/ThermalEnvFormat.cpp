@@ -319,6 +319,7 @@ const TArray<FEnvField>& Fields()
             { E::Humidity_pct,                    EKind::Number, &O::Humidity_pct,                      0.0, 100.0 },
             { E::CloudCover_frac,                 EKind::Number, &O::CloudCover_frac,                   0.0,  1.0 },
             { E::PrecipitationRate_mm_per_h,      EKind::Number, &O::PrecipitationRate_mm_per_h,        0.0, FloatMax },
+            { E::Wetness_frac,                    EKind::Number, &O::Wetness_frac,                     -1.0,  1.0 },
             { E::WindVelocity_m_per_s,            EKind::Vector, nullptr,                                0.0,  0.0 },
         };
         const TArray<FString> Names = FThermalEnvOverrides::FieldNames();
@@ -619,6 +620,7 @@ TSharedRef<FJsonObject> EnvironmentToJson(const FThermalEnvironment& Env)
     V.Humidity_pct                    = Env.Humidity_pct;
     V.CloudCover_frac                 = Env.CloudCover;
     V.PrecipitationRate_mm_per_h      = Env.PrecipitationIntensity;
+    V.Wetness_frac                    = Env.Wetness;
     V.WindVelocity_m_per_s            = Env.WindVelocity;
     return ValuesToJson(V, /*bEveryField=*/false);
 }

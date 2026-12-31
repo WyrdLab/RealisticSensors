@@ -62,6 +62,7 @@ namespace
         { TEXT("weather"), TEXT("humidity_pct"),                     TEXT("Humidity_pct") },
         { TEXT("weather"), TEXT("cloud_cover_frac"),                 TEXT("CloudCover_frac") },
         { TEXT("weather"), TEXT("precipitation_rate_mm_per_h"),      TEXT("PrecipitationRate_mm_per_h") },
+        { TEXT("weather"), TEXT("wetness_frac"),                     TEXT("Wetness_frac") },
         { TEXT("weather"), TEXT("wind_velocity_m_per_s"),            TEXT("WindVelocity_m_per_s") },
     };
 
@@ -84,7 +85,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalEnvNamesFormatMapsToAssetFieldsTest,
 bool FRSThermalEnvNamesFormatMapsToAssetFieldsTest::RunTest(const FString& Parameters)
 {
     using namespace RS::Thermal::EnvFormat;
-    TestEqual(TEXT("the ADR's table has 13 fields"), (int32)UE_ARRAY_COUNT(EnvNameTable), 13);
+    TestEqual(TEXT("the ADR's table has 14 fields"), (int32)UE_ARRAY_COUNT(EnvNameTable), 14);
 
     // The production unit list is the ADR's.
     TArray<FString> AdrUnits;
@@ -111,7 +112,7 @@ bool FRSThermalEnvNamesFormatMapsToAssetFieldsTest::RunTest(const FString& Param
 
     // The format's fields are the table's, in its order and groups: what the RPCs read and write.
     const TArray<FEnvField>& Format = Fields();
-    TestEqual(TEXT("the format has 13 fields"), Format.Num(), (int32)UE_ARRAY_COUNT(EnvNameTable));
+    TestEqual(TEXT("the format has 14 fields"), Format.Num(), (int32)UE_ARRAY_COUNT(EnvNameTable));
     for (int32 i = 0; i < Format.Num() && i < (int32)UE_ARRAY_COUNT(EnvNameTable); ++i)
     {
         const FEnvNameRow& Row = EnvNameTable[i];
@@ -155,7 +156,7 @@ bool FRSThermalEnvNamesFormatMapsToAssetFieldsTest::RunTest(const FString& Param
     // The runtime override set's fields (not reflected: its exported field list, which the code's own
     // field macro writes, so each name is a member and an EThermalEnvOverrideField value).
     const TArray<FString> Fields = FThermalEnvOverrides::FieldNames();
-    TestEqual(TEXT("FThermalEnvOverrides has 13 fields"), Fields.Num(), (int32)UE_ARRAY_COUNT(EnvNameTable));
+    TestEqual(TEXT("FThermalEnvOverrides has 14 fields"), Fields.Num(), (int32)UE_ARRAY_COUNT(EnvNameTable));
     for (int32 i = 0; i < Fields.Num() && i < (int32)UE_ARRAY_COUNT(EnvNameTable); ++i)
     {
         TestTrue(FString::Printf(TEXT("FThermalEnvOverrides field %d is %s (got %s)"), i, EnvNameTable[i].Cpp, *Fields[i]),

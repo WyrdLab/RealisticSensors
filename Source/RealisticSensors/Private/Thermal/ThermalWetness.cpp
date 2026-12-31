@@ -19,14 +19,20 @@ namespace RS::Thermal::Wet
             return FMath::Min(Share * FullShare_mm, Hold_mm);
         }
 
-        /** The answer of a balance: its equilibrium, and what is left in it of the dry surface's solar rise. */
-        float Solve(const FBalance& Balance, float& OutTau_s, float& OutSolarDilution)
+        /** The equilibrium of a result's balance; its time constant and what it keeps of a solar rise go into the result. */
+        float Solve(FResult& Result)
         {
             FThermalEqDetail Detail;
-            const float TEq_C = ComputeEquilibrium_C(Balance.In, nullptr, &Detail);
-            OutTau_s = Balance.Tau_s(Detail.WeightTotalWPerM2K);
-            OutSolarDilution = Balance.SourceScale * Detail.SolarDilution;
+            const float TEq_C = ComputeEquilibrium_C(Result.Balance.In, nullptr, &Detail);
+            Result.Tau_s         = Result.Balance.Tau_s(Detail.WeightTotalWPerM2K);
+            Result.SolarDilution = Result.Balance.SourceScale * Detail.SolarDilution;
             return TEq_C;
+        }
+
+        /** How fast a partly wet surface's absorptivity rises with the dry one's. */
+        float DarkeningSlope(const FSurface& Surface, const float Share)
+        {
+            return FMath::Lerp(1.0f, WetAbsorptivitySlope(Surface.SolarAbsorptivity, Surface.Hold_mm), Share);
         }
     }
 
@@ -56,6 +62,13 @@ namespace RS::Thermal::Wet
         if (Hold_mm < PorousHold_mm) { return Dry; }
         const float Albedo = 1.0f - FMath::Clamp(Dry, 0.0f, 1.0f);
         return 1.0f - Albedo / (WaterIndex * WaterIndex * (1.0f - Albedo) + Albedo);
+    }
+
+    float WetAbsorptivitySlope(const float Dry, const float Hold_mm)
+    {
+        if (Hold_mm < PorousHold_mm) { return 1.0f; }
+        const float Alpha = FMath::Clamp(Dry, 0.0f, 1.0f), Square = WaterIndex * WaterIndex;
+        return Square / FMath::Square(Square * Alpha + (1.0f - Alpha));
     }
 
     FEvaporation Evaporate(const float T_C, const float AirC, const float Humidity_pct, const float AirExchange_W_per_m2K,
@@ -118,7 +131,7 @@ namespace RS::Thermal::Wet
         const float DarkerBy = Share * (WetAbsorptivity(Surface.SolarAbsorptivity, Surface.Hold_mm) - Surface.SolarAbsorptivity);
         In.DeltaSolarC      = (Dry.DeltaSolarC + DarkerBy * Surface.SolarPerAlphaC) * Out.SourceScale;
         In.BulkTempOffsetC  = Dry.BulkTempOffsetC * Out.SourceScale;
-        Out.SolarPerAlphaC *= Out.SourceScale;
+        Out.SolarPerAlphaC *= Out.SourceScale * DarkeningSlope(Surface, Share);
 
         // Vapour leaves through the same air layer as heat, so a leaf's evaporation is as much faster as its exchange with the air.
         const float Air_W_per_m2K = SanitizeAirCouplingScale(Dry.AirCouplingScale)
@@ -141,9 +154,8 @@ namespace RS::Thermal::Wet
 
         FResult Out;
         Out.Balance = BalanceOf(Dry, Surface, Weather, T_C, TDeep_C, Share);
-        float Tau_s = 0.0f;
-        float TEq_C = Solve(Out.Balance, Tau_s, Out.SolarDilution);
-        float Heat_W = Out.Balance.Evaporation.HeatAt_W_per_m2(bTemperatureGiven ? T_C : MeanOverStep_C(T_C, TEq_C, Tau_s, Dt_s));
+        float TEq_C = Solve(Out);
+        float Heat_W = Out.Balance.Evaporation.HeatAt_W_per_m2(bTemperatureGiven ? T_C : MeanOverStep_C(T_C, TEq_C, Out.Tau_s, Dt_s));
         if (!bHeld && Dt_s > 0.0f)
         {
             // A millimetre of water on a square metre is a kilogram.
@@ -155,11 +167,11 @@ namespace RS::Thermal::Wet
                 Out.Balance.Evaporation.FluxWPerM2 = Heat_W;
                 Out.Balance.In.EvapHWPerM2K        = 0.0f;
                 Out.Balance.In.SurfFluxWPerM2      = Dry.SurfFluxWPerM2 - Heat_W;
-                TEq_C = Solve(Out.Balance, Tau_s, Out.SolarDilution);
+                TEq_C = Solve(Out);
             }
         }
         // At 0 s StepLevel_C would still round.
-        Out.T_C = bTemperatureGiven || Dt_s <= 0.0f ? T_C : StepLevel_C(T_C, TEq_C, Tau_s, /*TauScale*/ 1.0f, Dt_s);
+        Out.T_C = bTemperatureGiven || Dt_s <= 0.0f ? T_C : StepLevel_C(T_C, TEq_C, Out.Tau_s, /*TauScale*/ 1.0f, Dt_s);
         Out.Water_mm = bHeld ? WaterOfShare_mm(Share, Surface.Hold_mm)
                              : StepWater_mm(Water_mm, Weather.Rain_mm_per_h, Heat_W, Surface.Hold_mm, Dt_s);
         Out.Share = bHeld || Weather.Rain_mm_per_h > 0.0f ? Share : WetShare(Out.Water_mm);
@@ -182,13 +194,29 @@ namespace RS::Thermal::Wet
         for (int32 Pass = 0; ; ++Pass)
         {
             Out.Balance = BalanceOf(Dry, Surface, Weather, Out.T_C, TDeep_C, Out.Share);
-            float Tau_s = 0.0f;
-            const float TEq_C = Solve(Out.Balance, Tau_s, Out.SolarDilution);
+            const float TEq_C = Solve(Out);
             if (bTemperatureGiven || Pass == MaxPasses) { return Out; }
             const float Moved_C = FMath::Abs(TEq_C - Out.T_C);
             if (Moved_C < ToleranceC) { return Out; }
             Out.T_C = TEq_C;
             if (!FMath::IsFinite(TEq_C)) { return Out; }   // for the hold to find
         }
+    }
+
+    FSunFactors SettledSunFactors(const FSurface& Surface, const FResult& Step, const float DrySolarDilution)
+    {
+        FSunFactors Out;
+        if (!(DrySolarDilution > 0.0f)) { return Out; }
+        const float Kept = Step.SolarDilution / DrySolarDilution, Dry = Surface.SolarAbsorptivity, Share = Step.Balance.Share;
+        Out.Colour = DarkeningSlope(Surface, Share) * Kept;
+        if (Dry > 0.0f) { Out.Gain = FMath::Lerp(Dry, WetAbsorptivity(Dry, Surface.Hold_mm), Share) / Dry * Kept; }
+        return Out;
+    }
+
+    FSunFactors StepSunFactors(const FSunFactors& Before, const FSunFactors& Settled, const float Tau_s, const float Dt_s)
+    {
+        if (Dt_s <= 0.0f) { return Before; }   // StepLevel_C would still round
+        return { StepLevel_C(Before.Gain, Settled.Gain, Tau_s, /*TauScale*/ 1.0f, Dt_s),
+                 StepLevel_C(Before.Colour, Settled.Colour, Tau_s, /*TauScale*/ 1.0f, Dt_s) };
     }
 }

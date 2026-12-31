@@ -40,7 +40,7 @@ namespace RS::Thermal::Branch
         static_assert(LineWrittenFloat < LineFloats, "the written mark is inside the line");
         FLine Line;
         const TArray<FName>& Names = SurfaceScalarNames();
-        check(Names.Num() <= LineWrittenFloat);
+        check(Names.Num() <= LineWetColourFloat && LineWetColourFloat < LineWrittenFloat);
         for (int32 k = 0; k < Names.Num(); ++k)
         {
             Line.V[k] = ReadScalar(Names[k]);
@@ -99,24 +99,63 @@ namespace RS::Thermal::Branch
         Line.V[LineMemoryTailFloat] = TailGain;
     }
 
+    namespace
+    {
+        void PutTexel(FLine& Line, const int32 Texel, const FVector& V, const double W)
+        {
+            Line.V[Texel * 4 + 0] = static_cast<float>(V.X);
+            Line.V[Texel * 4 + 1] = static_cast<float>(V.Y);
+            Line.V[Texel * 4 + 2] = static_cast<float>(V.Z);
+            Line.V[Texel * 4 + 3] = static_cast<float>(W);
+        }
+
+        /** The three rows of a map seen along Forward, from texel First on: a position counted from Origin becomes a texel (x, y) of
+         *  its square, and the depth to compare with, cm. */
+        void PutMapRows(FLine& Line, const int32 First, const FVector& Origin, const FVector& Center, const FVector& Right,
+                        const FVector& Up, const FVector& Forward, const double Width_cm, const double BackDist_cm, const int32 TileTexels)
+        {
+            const double PerCm = TileTexels / Width_cm;
+            // A lookup compares each of its texels with the depth of the surface's own plane there; the texel taken off
+            // here is for what is not a plane.
+            const double Texel_cm = Width_cm / TileTexels;
+            const FVector Off = Origin - Center;
+            PutTexel(Line, First + 0, Right * PerCm, FVector::DotProduct(Off, Right) * PerCm + 0.5 * TileTexels);
+            PutTexel(Line, First + 1, -Up * PerCm, 0.5 * TileTexels - FVector::DotProduct(Off, Up) * PerCm);
+            PutTexel(Line, First + 2, Forward, FVector::DotProduct(Off, Forward) + BackDist_cm - Texel_cm);
+        }
+    }
+
+    void PackWetSurface(FLine& Line, const FWetSurface& Wet)
+    {
+        static_assert(WetTexel < ScalarTexels + 2 * HeatSourceSlots, "beside the visibilities, behind the gains");
+        if (Line.V[LineWrittenFloat] == 0.0f) { return; }
+        if (!FMath::IsFinite(Wet.Share) || !FMath::IsFinite(Wet.LessDry_C) || !FMath::IsFinite(Wet.GainFactor)
+            || !FMath::IsFinite(Wet.AbsorptionSlope_C) || !FMath::IsFinite(Wet.ColourGainFactor))
+        {
+            return;
+        }
+        Line.V[LineWetFloat] = 1.0f + FMath::Clamp(Wet.Share, 0.0f, 1.0f);
+        Line.V[WetTexel * 4 + 1] = Wet.LessDry_C;
+        Line.V[WetTexel * 4 + 2] = Wet.GainFactor;
+        Line.V[WetTexel * 4 + 3] = Wet.AbsorptionSlope_C;
+        Line.V[LineWetColourFloat] = Wet.ColourGainFactor;
+    }
+
+    void PackRainCover(FLine& Line, const FVector& Center, const FVector& Right, const FVector& Up, const FVector& Forward,
+                       const double Width_cm, const double BackDist_cm, const int32 TileTexels)
+    {
+        static_assert(RainCoverTexel + 4 <= LineTexels, "the rain cover ends inside the scene line");
+        PutTexel(Line, RainCoverTexel, Center, 1.0);
+        PutMapRows(Line, RainCoverTexel + 1, Center, Center, Right, Up, Forward, Width_cm, BackDist_cm, TileTexels);
+    }
+
     void PackPastSuns(FLine& Line, TConstArrayView<FPastSun> Suns, const double Width_cm, const double BackDist_cm,
                       const int32 TileTexels)
     {
         static_assert(PastSunTexel + 1 + 4 * (MaxSuns - 1) <= LineTexels, "the past suns end inside the scene line");
         if (Suns.Num() == 0) { return; }
         check(Suns.Num() < MaxSuns);
-        auto Put = [&Line](int32 Texel, const FVector& V, double W)
-        {
-            Line.V[Texel * 4 + 0] = static_cast<float>(V.X);
-            Line.V[Texel * 4 + 1] = static_cast<float>(V.Y);
-            Line.V[Texel * 4 + 2] = static_cast<float>(V.Z);
-            Line.V[Texel * 4 + 3] = static_cast<float>(W);
-        };
         const FVector Origin = Suns[0].Center;
-        const double PerCm = TileTexels / Width_cm;
-        // A lookup compares each of its four texels with the depth of the surface's own plane there; the texel taken off
-        // here is for what is not a plane.
-        const double Texel_cm = Width_cm / TileTexels;
         Line.V[PastSunTexel * 4 + 0] = static_cast<float>(Suns.Num());
         Line.V[PastSunTexel * 4 + 1] = static_cast<float>(Origin.X);
         Line.V[PastSunTexel * 4 + 2] = static_cast<float>(Origin.Y);
@@ -125,11 +164,8 @@ namespace RS::Thermal::Branch
         {
             const FPastSun& Sun = Suns[k];
             const int32 First = PastSunTexel + 1 + 4 * k;
-            const FVector Off = Origin - Sun.Center;
-            Put(First + 0, Sun.Right * PerCm, FVector::DotProduct(Off, Sun.Right) * PerCm + 0.5 * TileTexels);
-            Put(First + 1, -Sun.Up * PerCm, 0.5 * TileTexels - FVector::DotProduct(Off, Sun.Up) * PerCm);
-            Put(First + 2, Sun.Forward, FVector::DotProduct(Off, Sun.Forward) + BackDist_cm - Texel_cm);
-            Put(First + 3, Sun.SunToward, Sun.Slot);
+            PutMapRows(Line, First, Origin, Sun.Center, Sun.Right, Sun.Up, Sun.Forward, Width_cm, BackDist_cm, TileTexels);
+            PutTexel(Line, First + 3, Sun.SunToward, Sun.Slot);
         }
     }
 

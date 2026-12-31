@@ -466,6 +466,29 @@ def test_get_thermal_inputs_returns_the_whole_eq_input_struct():
     m = _only_match(r'^struct\s+(?:\w+_API\s+)?FThermalEqInputs\s*\{', "the definition of struct FThermalEqInputs")
     body = _brace_body(m.string, m.end() - 1)
     fields = re.findall(r'^\s*(?:float|int32|bool)\s+(\w+)', body, re.M)
+    # RS ADR-0066: the evaporation and the falling rain of a level's wet surface. The entry's inputs are the dry surface's
+    # and a component's, where the resolvers set all four to 0; the wet one has its own entry, `wet`.
+    of_the_wet_surface = {"EvapHWPerM2K", "EvapTC", "RainHWPerM2K", "RainTC"}
+    assert of_the_wet_surface <= set(fields), "a wet surface's input was renamed: say here what it is called now"
+    fields = [f for f in fields if f not in of_the_wet_surface]
     assert len(fields) == len(req), (
         f"FThermalEqInputs has {len(fields)} fields {sorted(fields)}; "
         f"schema declares {len(req)}: {sorted(req)}")
+
+
+def test_wetness_frac_is_settable_from_minus_one_to_one():
+    # RS ADR-0066: -1 = from the rain, 0 to 1 = by hand. The server's own range is the same (ThermalEnvFormat.cpp).
+    change = _schema()["definitions"]["env_weather_change"]["properties"]["wetness_frac"]["oneOf"][0]
+    assert (change["minimum"], change["maximum"]) == (-1, 1)
+    m = _only_match(r'\{\s*E::Wetness_frac,\s*EKind::Number,\s*&O::Wetness_frac,\s*([-\d.]+),\s*([-\d.]+)\s*\}', "the format's row of Wetness_frac")
+    assert (float(m.group(1)), float(m.group(2))) == (-1.0, 1.0)
+
+
+def test_a_wet_level_entry_names_what_the_server_writes():
+    # An optional object of the level entry: the builder writes it only while the level has a wet surface.
+    level = _schema()["methods"]["get_thermal_inputs"]["returns"]["properties"]["levels"]["items"]
+    assert "wet" not in level["required"]
+    m = _only_match(r'^void\s+RS::ThermalInputs::FillLevelEntry\(', "the definition of FillLevelEntry")
+    body = _brace_body(m.string, m.string.index("{", m.end()))
+    written = re.findall(r'Wet->SetNumberField\(TEXT\("(\w+)"\)', body)
+    assert sorted(written) == sorted(level["properties"]["wet"]["required"]) == ["t_c", "water_mm", "wet_share"]

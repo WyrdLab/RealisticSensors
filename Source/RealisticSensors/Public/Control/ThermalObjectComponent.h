@@ -400,6 +400,8 @@ public:
 
     // ========================================================================
     // Weather coupling (R14 / M3.10.12) — see ADR-0006 + ADR-0011
+    // NOTE: an object with a component is wet as long as it rains, by the rate. The film that stays and dries, and the climate's
+    // Wetness_frac, are for surfaces with a thermal level (RS ADR-0066); a component keeps this rule by decision.
     // ========================================================================
 
     /** Gates environmentally-driven surface conditions (rain → wet, snowfall → snow). True

@@ -258,7 +258,8 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         TEXT("float4 A = ValuesTex.Load(int3(First + (Lo >> 2), 0, 0));"),
         TEXT("float4 B = ValuesTex.Load(int3(First + (Hi >> 2), 0, 0));"),
         TEXT("return lerp(A[Lo & 3], B[Hi & 3], saturate(Pos - (float)Lo));"),
-        TEXT("RsThermalShine(ValuesTex, S1.z, OwnRoughness, saturate(V0.x), saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);"),
+        TEXT("float Eps = saturate(V0.x), Roughness = OwnRoughness;"),   // before the rain (RS ADR-0066)
+        TEXT("RsThermalShine(ValuesTex, S1.z, Roughness, Eps, saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);"),
         TEXT("float S = Grazing * Grazing * Grazing * Grazing * Grazing;"),
         TEXT("float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;"),
         TEXT("float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));"),

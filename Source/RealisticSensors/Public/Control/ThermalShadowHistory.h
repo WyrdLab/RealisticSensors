@@ -1,4 +1,5 @@
-// ThermalShadowHistory.h — the past sun shadow maps of a world (RS ADR-0059).
+// ThermalShadowHistory.h — the past sun shadow maps of a world (RS ADR-0059), and its map of what the rain does not reach (RS
+// ADR-0066): who holds the room for them in the thermal table.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -63,6 +64,11 @@ public:
     /** The table's width with the squares in it. */
     static constexpr int32 WideColumns = RS::Thermal::Branch::TableColumns + TilesX * TileTexels / 4;
     static_assert(TilesY * TileTexels == RS::Thermal::Branch::TableRows);
+    /** The rain cover's square: the one behind the past suns'. */
+    static constexpr int32 CoverSlot = RS::Thermal::Branch::MaxSuns - 1;
+    static_assert(CoverSlot == RS::Thermal::ShadowMemory::MaxPastMaps && CoverSlot < TilesX * TilesY);
+    /** While something is wetted, the rain cover is drawn again after this much simulated time, s. */
+    static constexpr double CoverInterval_s = 300.0;
 
     /**
      * Look at the clock and at what moved since the last capture. Call it once per capture, before the objects' marks
@@ -82,6 +88,30 @@ public:
      */
     void Keep(UThermalWorldSubsystem& Subsystem, const USceneCaptureComponent2D& SensorView,
               const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags);
+
+    /**
+     * Bring the rain cover up to this capture (RS ADR-0066): the scene's depth straight from above, without what moves. It is drawn
+     * the first time, then every CoverInterval_s while something is wetted, and where the view has left its footprint; after the rain
+     * it stays as it is, so the dry patch under a car parked through the shower is still there when the car has gone. The first one is
+     * drawn again at once when something it took for parked moves within CoverInterval_s.
+     * @param Subsystem        The world's thermal subsystem: the clock, whether any level is being wetted, the depth render.
+     * @param SensorView       The sensor whose view the footprint follows (the first of RainUsers).
+     * @param AdjustShowFlags  As for Keep.
+     */
+    void KeepCover(UThermalWorldSubsystem& Subsystem, const USceneCaptureComponent2D& SensorView,
+                   const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags);
+
+    /** The rain cover.
+     *  @return Its map (SunToward is straight up); null while there is none: then the rain reaches everything under the sky. */
+    const FThermalPastMap* GetCover() const { return Cover.IsSet() && Cover->Slot >= 0 ? &Cover.GetValue() : nullptr; }
+
+    /**
+     * Did this object move since the rain cover was drawn (or is it an animated one)? The cover does not hold it, and says nothing of
+     * where it stands: it is wetted by which way it faces alone.
+     * @param Component  A component of the last Follow.
+     * @return True for a surface that must not ask the cover; false without a rain user.
+     */
+    bool HasMovedSinceCover(const UPrimitiveComponent& Component) const;
 
     /** The kept past maps, the newest first.
      *  @return At most ShadowMemory::MaxPastMaps of them. */
@@ -125,9 +155,14 @@ public:
      *  @return False when shadow memory would draw the shadows of the instant. */
     static bool HasRoomFor(const UWorld& World);
 
-    /** The number of sensors that use this history, and which sensor's view it follows (null: none). */
-    TArray<TWeakObjectPtr<const USceneCaptureComponent2D>> Users;
+    /** The sensors that remember past suns, and those that draw wet surfaces: either keeps the room. The first of each is the one
+     *  whose view its maps follow. */
+    TArray<TWeakObjectPtr<const USceneCaptureComponent2D>> Users, RainUsers;
 
+    /** Drop the past suns: the last of Users has left, and the room stays for the rain. The next one assumes its past anew. */
+    void ForgetSuns();
+    /** Drop the rain cover: the last of RainUsers has left. The next one starts with a new one. */
+    void ForgetCover();
     /** Give the room back (the table's width, and the claim on it). Called when the last sensor leaves and when the world ends. */
     void Release();
 
@@ -140,10 +175,23 @@ private:
         double LastMoved_s = -DBL_MAX;
         /** Seen to move (or to arrive) since the last map of a present was taken; an assumed past is none. */
         bool bMovedSinceMap = false;
+        /** Seen to move (or to arrive) since the rain cover was last due and drawn. Of its own, for the past suns' forget at every
+         *  clock that is set. */
+        bool bMovedSinceCover = false;
+        /** When that was, s: a map that is due leaves out what moved within CoverInterval_s. Lowest = never, or in a time nobody saw. */
+        double MovedForCover_s = -DBL_MAX;
         /** Its shape moves (IsAnimated in the .cpp): a walking figure. */
         bool bAnimated = false;
     };
 
+    /** Mark one component for the rain cover, at the clock of this Follow.
+     *  @param Entry       What is known of it.
+     *  @param bNew       It arrived.
+     *  @param bMoved     It stands elsewhere than at the last Follow, or it was hidden or shown.
+     *  @param bOnItsWay  It passes: it says it has speed, or it was seen to move.
+     *  @param bUnseen    More than CoverInterval_s passed since the last Follow, or the clock was set back: where it stands now, it
+     *                    may have stood for long. */
+    void FollowForCover(FFollowed& Entry, bool bNew, bool bMoved, bool bOnItsWay, bool bUnseen);
     /** Take the room: load the table, claim it for this world's maps, make it as wide as they need. */
     bool EnsureRoom();
     /** The past from the present geometry along the sun's own path, all maps at once. */
@@ -156,7 +204,10 @@ private:
         /** The first of them: what moves (IsHiddenFromNewMap). The rest is movable and not followed. */
         int32 NumMoving = 0;
     };
-    FHidden HiddenFromNewMap(const UWorld* World) const;
+    /** @param bCover  For the rain cover: what moved since that was drawn, instead of since the last map of a sun. */
+    FHidden HiddenFromNewMap(const UWorld* World, bool bCover = false) const;
+    /** Has the view left a map's footprint: does it look at a point more than a quarter of the width off its middle? */
+    static bool IsOutside(const FThermalPastMap& Map, const FVector& Focus);
     /** Render one map of the present geometry with the sun of its time, around a focus, into its square. */
     void RenderMap(UThermalWorldSubsystem& Subsystem, const FVector& Focus, const FHidden& Hidden,
                    const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags, FThermalPastMap& Map);
@@ -171,6 +222,14 @@ private:
     int32 FreeSlot() const;
 
     TArray<FThermalPastMap> Maps;
+    /** The map from above. Its Slot is CoverSlot, or -1 where it could not be rendered. */
+    TOptional<FThermalPastMap> Cover;
+    /** Nothing is known yet of what moves under the rain: Follow goes by speed. */
+    bool bJudgeCover = true;
+    /** When the first cover was drawn, with what moves told by speed alone, s; lowest once one was drawn by what was seen to move. */
+    double CoverGuessed_s = -DBL_MAX;
+    /** Set by Follow: something the first cover took for parked was passing. */
+    bool bCoverWrong = false;
     TMap<TObjectKey<UPrimitiveComponent>, FFollowed> Followed;
     uint32 NextId = 1;
     /** Counts every move, arrival and departure Follow saw. */
@@ -179,6 +238,8 @@ private:
     /** The clock at the last Follow. */
     double Seconds = 0.0;
     float Hour = 0.0f;
+    /** The clock at the last Keep, s: what the past suns have seen of it. */
+    double LastKeep_s = 0.0;
     /** Toward the sun when the clock last ran, or the past was assumed. */
     FVector SunSeen = FVector::ZeroVector;
     /** The clock when the last map was taken, or the past assumed; and when the past was last assumed, s. */

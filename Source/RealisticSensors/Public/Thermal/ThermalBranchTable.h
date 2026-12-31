@@ -18,8 +18,9 @@
 //                      material's kind. The COLUMN is a scalar parameter of the material (ColumnParameterName): 0 for
 //                      a material of no library type, 1 + i for library type i. The last column, HeatColumn, is no
 //                      material's: there an object in use names its first heat line.
-//   the PAST suns' shadow maps (from texel TableColumns on), there only while a sensor has shadow memory on: the sheet is
-//                      made wider then (URsThermalShadowHistory, RS ADR-0059).
+//   the PAST suns' shadow maps and the map of what the rain does not reach (from texel TableColumns on), there only while a
+//                      sensor has shadow memory on or draws a wet surface: the sheet is made wider then
+//                      (URsThermalShadowHistory, RS ADR-0059, RS ADR-0066).
 //
 // NOTE: one sheet, not one for each. Every texture the thermal side binds is one that every prepared material binds, and a
 // shader takes 64: a large project's own materials come close to that by themselves, and one past it does not compile.
@@ -92,15 +93,21 @@ namespace RS::Thermal::Branch
     /**
      * The per-surface scalars a line holds, in line order: scalar k sits in texel k / 4, channel k % 4.
      * They are M_ThermalPass's scalar parameters, read from the pass instance a line stands for.
-     * @return The names, 24 of them (texels 0 to 5).
+     * @return The names, 22 of them (texels 0 to 5; LineWetColourFloat comes after them).
      */
     REALISTICSENSORS_API const TArray<FName>& SurfaceScalarNames();
 
     /** Float index, in a line, of the "this line is written" mark (1). A line that reads 0 there was never written. */
     inline constexpr int32 LineWrittenFloat = 24;
 
-    /** The texel of a line that holds the absorption detail: (AbsorptionSlope_C, strength, limit, 0). */
+    /** The texel of a line that holds the absorption detail: (AbsorptionSlope_C, strength, limit); its fourth channel is
+     *  LineWetFloat's. */
     inline constexpr int32 AbsorptionDetailTexel = 7;
+    /** Float of a value line: 1 + the wet share while rain has wetted its surface or it is not yet the dry one again (RS ADR-0066),
+     *  0 for every other. NOTE: 1 more than the share, for a surface that has dried is still cooler for hours. */
+    inline constexpr int32 LineWetFloat = AbsorptionDetailTexel * 4 + 3;
+    /** Float of a value line, behind the scalars in texel 5: FWetSurface::ColourGainFactor. 0 where LineWetFloat is. */
+    inline constexpr int32 LineWetColourFloat = 22;
 
     /** The most kept times of the sun and its shadow the thermal side sums: now, and the past ones (RS ADR-0059). */
     inline constexpr int32 MaxSuns = 12;
@@ -111,6 +118,9 @@ namespace RS::Thermal::Branch
     /** The first texel of a value line that holds its kept times' gains: gain k at texel SunGainTexel + k / 3, channel
      *  1 + k % 3. These channels lie beside the heat sources' visibilities, which use the first one alone. */
     inline constexpr int32 SunGainTexel = ScalarTexels + HeatSourceSlots;
+    /** The texel of a value line that holds the rest of its wet surface, in the channels 1 to 3, beside a visibility as the gains
+     *  are: (FWetSurface::LessDry_C, GainFactor, AbsorptionSlope_C). */
+    inline constexpr int32 WetTexel = SunGainTexel + (MaxSuns + 2) / 3;
     /** The scene line's past suns: texel PastSunTexel = (how many, the point their matrices count from, cm); then
      *  four texels each (PackPastSuns). */
     inline constexpr int32 PastSunTexel = 11;
@@ -121,6 +131,15 @@ namespace RS::Thermal::Branch
     inline constexpr int32 ShineTexel = PastSunTexel + 1 + 4 * (MaxSuns - 1);
     inline constexpr int32 ShineTiltTexel = ShineTexel + 1;
     inline constexpr int32 ShineDirectionTexel = ShineTiltTexel + (TiltTableEntries + 3) / 4;
+    /** The scene line's map of what the rain does not reach (RS ADR-0066), four texels: (its middle, cm; 1 = there is one), then its
+     *  three rows (PackRainCover). */
+    inline constexpr int32 RainCoverTexel = ShineDirectionTexel + (SkyDirectionEntries + 3) / 4;
+
+    /** What an object's row reads with a mark on it: the shader rounds the row, so a mark changes the row for no sensor. A quarter:
+     *  it moved within the kept times (RS ADR-0059), and only a line with a memory looks at it. An eighth: it moved since the rain
+     *  cover was drawn (RS ADR-0066), and only a wet line looks at it. Both: three eighths.
+     *  NOTE: on the object, not in its value line: a line is shared by every object of its value set. */
+    inline constexpr float MovedMark = 0.25f, MovedUnderRainMark = 0.125f;
 
     /** One line of the values picture. */
     struct FLine
@@ -174,6 +193,32 @@ namespace RS::Thermal::Branch
      */
     REALISTICSENSORS_API void PackSunMemory(FLine& Line, TConstArrayView<float> Gains, float TailGain, float MeanSum);
 
+    /** A surface where rain wets it, beside the dry one its line's other values are (RS ADR-0066). Pixel by pixel the thermal side goes
+     *  from one to the other by how much of the rain gets there. */
+    struct FWetSurface
+    {
+        /** The share of it that is wet, 0..1. */
+        float Share = 0.0f;
+        /** Its temperature less the dry surface's, °C. */
+        float LessDry_C = 0.0f;
+        /** What the dry surface's sun pattern is multiplied by: the wet one is darker, and gives more of its heat away. */
+        float GainFactor = 1.0f;
+        /** Its AbsorptionSlope_C for the absorption detail, °C per unit of the DRY surface's absorptivity, which a pixel's own colour
+         *  is counted in: a film darkens a dark pixel less than a light one. */
+        float AbsorptionSlope_C = 0.0f;
+        /** What the dry sun pattern of a unit of absorptivity is multiplied by for that colour. Not GainFactor: that is the ratio of
+         *  what the two surfaces take up, this one is how it changes with the dry one's absorptivity. */
+        float ColourGainFactor = 1.0f;
+    };
+
+    /**
+     * Put a value set's wet surface into its line. A line that was never written stays as it is, and so does one with a value that is
+     * not finite.
+     * @param Line  The line, its heat sources and its remembered sun already in.
+     * @param Wet   The surface.
+     */
+    REALISTICSENSORS_API void PackWetSurface(FLine& Line, const FWetSurface& Wet);
+
     /** FPastSun::Slot of a sun that was up and has no square to read. With a gain of 0 the live map stands for it, its weight
      *  in the live gain; with a gain nothing was seen then, and the live shadow stands in, no deeper than the instant one. */
     inline constexpr int32 LiveSlot = -1;
@@ -201,6 +246,21 @@ namespace RS::Thermal::Branch
      */
     REALISTICSENSORS_API void PackPastSuns(FLine& Line, TConstArrayView<FPastSun> Suns, double Width_cm,
                                            double BackDist_cm, int32 TileTexels);
+
+    /**
+     * Put the map of what the rain does not reach into the scene line: its middle, then three rows as a past sun's, for a world
+     * position counted from that middle.
+     * @param Line         The scene line.
+     * @param Center       The middle of its footprint.
+     * @param Right        The picture's right, a unit vector.
+     * @param Up           The picture's up.
+     * @param Forward      The way it looks: down.
+     * @param Width_cm     The side of its footprint.
+     * @param BackDist_cm  How far above its middle its depth starts.
+     * @param TileTexels   The side of its square, texels.
+     */
+    REALISTICSENSORS_API void PackRainCover(FLine& Line, const FVector& Center, const FVector& Right, const FVector& Up,
+                                            const FVector& Forward, double Width_cm, double BackDist_cm, int32 TileTexels);
 
     /** What a mirroring surface can reflect in one picture (RS ADR-0060): each value is a radiance's place between the
      *  picture's coldest (0) and warmest (1) surroundings, linear in radiance (RS::Thermal::ResolveShine). */
@@ -258,7 +318,8 @@ namespace RS::Thermal::Branch
      * 1 = (SunShadowEnabled, EmitMaterialId, Shine.Strength, 1 = written); 2..7 = SunShadowCenter, Right, Up, Forward, Params, Bias;
      * 8 = (LandBaseT_C, LandSolarGain_C, LandSkyView, LandPatternMean); 9 = (LandEnvFieldMin.xy, LandEnvFieldSize.xy);
      * 10 = (LandEnvFieldActive, 0, 0, 0); from ShineTexel on, the surroundings, 0 unless Shine.Strength is above 0 and
-     * the id pass is not the one drawn (its strength is then packed as 0 too). MF_ThermalScene (Content/Python/thermal_scene_build.py) reads these
+     * the id pass is not the one drawn (its strength is then packed as 0 too). The past suns (PackPastSuns) and the rain cover
+     * (PackRainCover) are put in after it. MF_ThermalScene (Content/Python/thermal_scene_build.py) reads these
      * positions.
      * @param Scene  The scene-wide values of this capture.
      * @return The scene line.

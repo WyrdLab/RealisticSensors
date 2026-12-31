@@ -177,6 +177,16 @@ public:
         meta = (ClampMin = "0.0", EditCondition = "bOverride_PrecipitationRate"))
     float PrecipitationRate_mm_per_h = 0.0f;
 
+    /** Use Wetness_frac below inside this volume, instead of its profile's value (with no profile,
+     *  the outer stack's). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weather", meta = (InlineEditConditionToggle))
+    bool bOverride_Wetness = false;
+    /** How wet surfaces are inside this volume, set by hand: 0 dry whatever rains, 1 wholly wet, held
+     *  there. -1: the rain wets them and they dry (RS ADR-0066). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weather",
+        meta = (ClampMin = "-1.0", ClampMax = "1.0", EditCondition = "bOverride_Wetness"))
+    float Wetness_frac = -1.0f;
+
     /** Use Humidity_pct below inside this volume, instead of its profile's value (with no profile,
      *  the outer stack's). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weather", meta = (InlineEditConditionToggle))

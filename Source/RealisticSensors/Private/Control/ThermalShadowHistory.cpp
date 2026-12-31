@@ -30,6 +30,7 @@ public:
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, Map)
         SHADER_PARAMETER(FIntPoint, Corner)
+        SHADER_PARAMETER(int32, CloseHoles)
         RENDER_TARGET_BINDING_SLOTS()
     END_SHADER_PARAMETER_STRUCT()
 };
@@ -38,7 +39,7 @@ IMPLEMENT_GLOBAL_SHADER(FThermalShadowMapPackPS, "/RealisticSensors/Private/Ther
 namespace
 {
     /** The history whose maps the table holds: the table is one asset of the plugin, so one world of the process has
-     *  shadow memory at a time. */
+     *  shadow memory, and cover from the rain, at a time. */
     TWeakObjectPtr<URsThermalShadowHistory> GRoomOwner;
 
     /** Is this a surface whose shape moves: a skinned mesh, unless nothing can move its bones (no animation instance, no
@@ -70,7 +71,8 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
     // not added up in that mode, and an hour the owner sets back or on by less than a minute a capture goes unnoticed.
     const bool bTwoClocks = Subsystem.GetTimeSource()
                             && Subsystem.GetOwnerPhysicsClock() == EThermalOwnerPhysicsClock::WorldSeconds;
-    if (!bAssume && !RS::Thermal::ShadowMemory::ClockRan(Now_s - Seconds, Now_s - (bTwoClocks ? Seconds : LastTaken_s),
+    // NOTE: the gap counts from the last Keep: a sensor that only draws rain calls Follow too, and sees nothing for the past suns.
+    if (!bAssume && !RS::Thermal::ShadowMemory::ClockRan(Now_s - LastKeep_s, Now_s - (bTwoClocks ? Seconds : LastTaken_s),
                                                          static_cast<double>(NowHour) - (bTwoClocks ? Hour : LastTakenHour)))
     {
         bAssume = true;
@@ -83,8 +85,11 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
         AssumeReason = TEXT("the sun was turned while the clock stood still");
     }
     if (bAssume || Now_s != Seconds) { SunSeen = SunNow; }   // kept while the clock stands: small turns add up
-    // The past is assumed from what stands here now, wherever it came from.
-    if (bAssume)
+    // The past is assumed from what stands here now, wherever it came from. With no sensor that remembers suns bAssume waits for the
+    // first, and nothing is assumed.
+    const bool bSuns = Users.Num() > 0, bRain = RainUsers.Num() > 0;
+    const bool bAssumeNow = bAssume && bSuns;
+    if (bAssumeNow)
     {
         for (TPair<TObjectKey<UPrimitiveComponent>, FFollowed>& Pair : Followed)
         {
@@ -92,12 +97,13 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
             Pair.Value.bMovedSinceMap = false;
         }
     }
+    // Over a longer gap than the cover's own, or a clock that was set back, nobody saw when a thing that stands elsewhere got there.
+    const bool bUnseen = Now_s - Seconds > CoverInterval_s || Now_s < Seconds;
     Seconds = Now_s;
     Hour = NowHour;
 
     // NOTE: a step of a hundredth of a radian or a centimetre is no move: a body at rest in the physics scene trembles.
     // The transform is kept at the last move, so a slow one adds up to a move.
-    const bool bAssumeNow = bAssume;
     for (const TPair<TObjectKey<UPrimitiveComponent>, TWeakObjectPtr<UPrimitiveComponent>>& Pair : Components)
     {
         const UPrimitiveComponent* const Prim = Pair.Value.Get();
@@ -128,11 +134,14 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
             ++SceneChanges;
             Entry->Transform = Pose;
         }
+        // In the present an assumed past is made of, one thing tells a passing object from a parked one: its speed. So it is with the
+        // first cover from the rain, and after a time nobody saw.
+        const bool bHasSpeed = (bAssumeNow || (bRain && (bJudgeCover || bUnseen))) && bShown
+            && (Prim->GetComponentVelocity().SizeSquared() > 1.0 || (Owner && Owner->GetVelocity().SizeSquared() > 1.0));
+        if (bRain) { FollowForCover(*Entry, bNew, bMoved, bHasSpeed || (bShown && bMoved && !bUnseen), bUnseen); }
         if (bAssumeNow)
         {
-            // In the present an assumed past is made of, one thing tells a passing object from a parked one: its speed.
-            if (bShown && (Prim->GetComponentVelocity().SizeSquared() > 1.0
-                           || (Owner && Owner->GetVelocity().SizeSquared() > 1.0)))
+            if (bHasSpeed)
             {
                 Entry->LastMoved_s = Now_s;
                 Entry->bMovedSinceMap = true;
@@ -142,7 +151,7 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
         {
             // Taken for parked when the past was assumed, and seen to move right after: it was passing, so the assumed
             // maps hold a shadow that never lay there. They are made again without it.
-            if (!bNew && !bAnimated && Entry->LastMoved_s == -DBL_MAX
+            if (bSuns && !bNew && !bAnimated && Entry->LastMoved_s == -DBL_MAX
                 && Now_s - Assumed_s <= RS::Thermal::ShadowMemory::MapInterval_s)
             {
                 bAssume = true;
@@ -165,6 +174,29 @@ void URsThermalShadowHistory::Follow(const UThermalWorldSubsystem& Subsystem,
         NumComponents = Components.Num();
         SceneChanges += bFirst ? 0 : 1;
     }
+    if (bRain) { bJudgeCover = false; }
+}
+
+void URsThermalShadowHistory::FollowForCover(FFollowed& Entry, const bool bNew, const bool bMoved, const bool bOnItsWay,
+                                            const bool bUnseen)
+{
+    if (bJudgeCover)
+    {
+        Entry.bMovedSinceCover = bOnItsWay;
+        Entry.MovedForCover_s = bOnItsWay ? Seconds : -DBL_MAX;
+        return;
+    }
+    if (bUnseen)
+    {
+        // The cover that is there does not hold it, so the mark stays or comes. The next one does, unless it has speed.
+        Entry.bMovedSinceCover |= bNew || bMoved || bOnItsWay;
+        Entry.MovedForCover_s = bOnItsWay ? Seconds : -DBL_MAX;
+        return;
+    }
+    if (!bNew && !bMoved) { return; }
+    bCoverWrong |= !bNew && !Entry.bAnimated && !Entry.bMovedSinceCover && Seconds - CoverGuessed_s <= CoverInterval_s;
+    Entry.bMovedSinceCover = true;
+    Entry.MovedForCover_s = Seconds;
 }
 
 bool URsThermalShadowHistory::IsLive(const FThermalPastMap& Map, const FVector& SunToward) const
@@ -174,9 +206,15 @@ bool URsThermalShadowHistory::IsLive(const FThermalPastMap& Map, const FVector& 
 
 bool URsThermalShadowHistory::IsMovedReceiver(const UPrimitiveComponent& Component) const
 {
-    const FFollowed* const Entry = Followed.Find(&Component);
+    const FFollowed* const Entry = Users.Num() > 0 ? Followed.Find(&Component) : nullptr;
     return Entry && (Entry->bAnimated || (Entry->LastMoved_s > -DBL_MAX
                                          && (Maps.IsEmpty() || Entry->LastMoved_s >= Maps.Last().Seconds)));
+}
+
+bool URsThermalShadowHistory::HasMovedSinceCover(const UPrimitiveComponent& Component) const
+{
+    const FFollowed* const Entry = RainUsers.Num() > 0 ? Followed.Find(&Component) : nullptr;
+    return Entry && (Entry->bAnimated || Entry->bMovedSinceCover);
 }
 
 bool URsThermalShadowHistory::IsHiddenFromNewMap(const UPrimitiveComponent& Component) const
@@ -189,6 +227,7 @@ void URsThermalShadowHistory::Keep(UThermalWorldSubsystem& Subsystem, const USce
                                    const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags)
 {
     using namespace RS::Thermal::ShadowMemory;
+    LastKeep_s = Seconds;
     if (!EnsureRoom()) { return; }
     const FVector Focus = Subsystem.FindSunShadowFocus(&SensorView);
     if (bAssume)
@@ -222,13 +261,53 @@ void URsThermalShadowHistory::Keep(UThermalWorldSubsystem& Subsystem, const USce
     if (RenderedFrame == GFrameCounter) { return; }
     for (FThermalPastMap& Map : Maps)
     {
-        const FVector Off = Focus - Map.Center;
-        const double Aside = (Off - Map.Forward * FVector::DotProduct(Off, Map.Forward)).Size();
-        if (Map.Slot < 0 || Aside <= 0.25 * UThermalWorldSubsystem::SunShadowOrthoWidth) { continue; }
+        if (Map.Slot < 0 || !IsOutside(Map, Focus)) { continue; }
         RenderMap(Subsystem, Focus, HiddenFromNewMap(Subsystem.GetWorld()), AdjustShowFlags, Map);
         RenderedFrame = GFrameCounter;
         return;
     }
+}
+
+bool URsThermalShadowHistory::IsOutside(const FThermalPastMap& Map, const FVector& Focus)
+{
+    const FVector Off = Focus - Map.Center;
+    return (Off - Map.Forward * FVector::DotProduct(Off, Map.Forward)).Size() > 0.25 * UThermalWorldSubsystem::SunShadowOrthoWidth;
+}
+
+void URsThermalShadowHistory::KeepCover(UThermalWorldSubsystem& Subsystem, const USceneCaptureComponent2D& SensorView,
+                                        const TFunction<void(FEngineShowFlags&)>& AdjustShowFlags)
+{
+    if (!EnsureRoom()) { return; }
+    const FVector Focus = Subsystem.FindSunShadowFocus(&SensorView);
+    const bool bFirst = !Cover.IsSet();
+    const bool bWetting = Subsystem.IsWettingLevels();
+    const bool bDue = !bFirst && bWetting && (Seconds < Cover->Seconds || Seconds - Cover->Seconds >= CoverInterval_s);
+    // NOTE: out of the footprint it is drawn again after the rain too, of what stands there now: without it a bridge the view comes to
+    // later would be wet underneath. The dry patches of cars that have gone are lost with the old footprint.
+    // NOTE: a wrong first one is drawn again in the dry too, or a car that drove through the first picture after a shower would leave a
+    // dry patch for good. The price: one that stood through the rain and leaves within CoverInterval_s of that picture leaves none.
+    if (!bFirst && !bDue && !bCoverWrong && !IsOutside(*Cover, Focus)) { return; }
+
+    // What has stood for as long as a map lasts is parked, however long ago it moved: a shower after a dry day finds it there.
+    if (bDue)
+    {
+        for (TPair<TObjectKey<UPrimitiveComponent>, FFollowed>& Pair : Followed)
+        {
+            Pair.Value.bMovedSinceCover &= Seconds - Pair.Value.MovedForCover_s <= CoverInterval_s;
+        }
+    }
+    FThermalPastMap Map;
+    Map.Id = NextId++;
+    Map.Seconds = bFirst || bDue ? Seconds : Cover->Seconds;   // drawn again out of turn: the next one is due when it was
+    Map.SunToward = FVector::UpVector;   // rain falls straight down
+    Map.Slot = CoverSlot;
+    RenderMap(Subsystem, Focus, HiddenFromNewMap(Subsystem.GetWorld(), /*bCover=*/true), AdjustShowFlags, Map);
+    Cover = Map;
+    bCoverWrong = false;
+    if (bFirst) { CoverGuessed_s = Seconds; }
+    if (!bDue) { return; }   // what moves keeps its mark, as after an assumed past
+    CoverGuessed_s = -DBL_MAX;
+    for (TPair<TObjectKey<UPrimitiveComponent>, FFollowed>& Pair : Followed) { Pair.Value.bMovedSinceCover = false; }
 }
 
 void URsThermalShadowHistory::AssumePast(UThermalWorldSubsystem& Subsystem, const FVector& Focus,
@@ -297,17 +376,17 @@ int32 URsThermalShadowHistory::FreeSlot() const
 {
     int32 Slot = 0;
     while (Maps.ContainsByPredicate([Slot](const FThermalPastMap& M) { return M.Slot == Slot; })) { ++Slot; }
-    check(Slot < TilesX * TilesY);
+    check(Slot < CoverSlot);
     return Slot;
 }
 
-URsThermalShadowHistory::FHidden URsThermalShadowHistory::HiddenFromNewMap(const UWorld* World) const
+URsThermalShadowHistory::FHidden URsThermalShadowHistory::HiddenFromNewMap(const UWorld* World, const bool bCover) const
 {
     FHidden Hidden;
     for (const TPair<TObjectKey<UPrimitiveComponent>, FFollowed>& Pair : Followed)
     {
         UPrimitiveComponent* const Prim = Pair.Key.ResolveObjectPtr();
-        if (Prim && IsHiddenFromNewMap(*Prim)) { Hidden.Components.Add(Prim); }
+        if (Prim && (bCover ? HasMovedSinceCover(*Prim) : IsHiddenFromNewMap(*Prim))) { Hidden.Components.Add(Prim); }
     }
     Hidden.NumMoving = Hidden.Components.Num();
     // A movable thing that Follow does not know (marked not a surface, an effect) may be on its way too, and casts a shadow
@@ -340,7 +419,8 @@ void URsThermalShadowHistory::RenderMap(UThermalWorldSubsystem& Subsystem, const
     FTextureRenderTargetResource* const To = Table->GameThread_GetRenderTargetResource();
     const FIntPoint Size(TileTexels / 4, TileTexels);
     const FIntPoint Corner(RS::Thermal::Branch::TableColumns + Map.Slot % TilesX * Size.X, Map.Slot / TilesX * Size.Y);
-    ENQUEUE_RENDER_COMMAND(RsThermalPastShadowMap)([From, To, Corner, Size](FRHICommandListImmediate& RHICmdList)
+    const int32 CloseHoles = Map.Slot == CoverSlot ? 1 : 0;   // the rain's: see the shader
+    ENQUEUE_RENDER_COMMAND(RsThermalPastShadowMap)([From, To, Corner, Size, CloseHoles](FRHICommandListImmediate& RHICmdList)
     {
         if (!From || !To) { return; }
         // The table was just made wider: the clear it owes is done now, not by the next scene render, over what is laid here.
@@ -353,6 +433,7 @@ void URsThermalShadowHistory::RenderMap(UThermalWorldSubsystem& Subsystem, const
         FThermalShadowMapPackPS::FParameters* const P = GraphBuilder.AllocParameters<FThermalShadowMapPackPS::FParameters>();
         P->Map = RegisterExternalTexture(GraphBuilder, Src, TEXT("RsThermalPastShadowMap"));
         P->Corner = Corner;
+        P->CloseHoles = CloseHoles;
         P->RenderTargets[0] = FRenderTargetBinding(RegisterExternalTexture(GraphBuilder, Dst, TEXT("RsThermalTable")), ERenderTargetLoadAction::ELoad);
         FPixelShaderUtils::AddFullscreenPass(GraphBuilder, Shaders, RDG_EVENT_NAME("Pack"), TShaderMapRef<FThermalShadowMapPackPS>(Shaders), P,
             FIntRect(Corner, Corner + Size));
@@ -377,8 +458,8 @@ bool URsThermalShadowHistory::EnsureRoom()
     if (URsThermalShadowHistory* const Owner = GRoomOwner.Get(); Owner && Owner != this)
     {
         UE_LOG(LogThermalWorld, Warning,
-            TEXT("Shadow memory: another world of this process has it on, and there is room for one world's maps: this world draws the ")
-            TEXT("shadows of the instant."));
+            TEXT("Shadow memory: another world of this process holds the thermal table's maps, and there is room for one world's: this ")
+            TEXT("world draws the shadows of the instant, and rain wets everything under the sky, roofed or not."));
         return false;
     }
     Table = LoadObject<UTextureRenderTarget2D>(nullptr, ValuesPath);
@@ -389,7 +470,7 @@ bool URsThermalShadowHistory::EnsureRoom()
     {
         UE_LOG(LogThermalWorld, Warning,
             TEXT("Shadow memory: the table '%s' is missing, not %d x %d RGBA32F or cannot be made %d wide (run Content/Python/thermal_scene_build.py): ")
-            TEXT("the shadows of the instant are drawn."), ValuesPath, TableColumns, TableRows, WideColumns);
+            TEXT("the shadows of the instant are drawn, and rain wets everything under the sky, roofed or not."), ValuesPath, TableColumns, TableRows, WideColumns);
         Table = nullptr;
         return false;
     }
@@ -401,10 +482,25 @@ bool URsThermalShadowHistory::EnsureRoom()
     Tile->UpdateResourceImmediate(true);
     GRoomOwner = this;
     RoomState = 1;
-    UE_LOG(LogThermalWorld, Log, TEXT("Shadow memory: on, %d past maps of %d x %d in %.0f MB more of the thermal table."),
+    UE_LOG(LogThermalWorld, Log, TEXT("Shadow memory: room for %d past suns and one cover from the rain, maps of %d x %d, in %.0f MB more of the thermal table."),
         RS::Thermal::ShadowMemory::MaxPastMaps, TileTexels, TileTexels,
         16.0 * (WideColumns - TableColumns) * TableRows / (1024.0 * 1024.0));
     return true;
+}
+
+void URsThermalShadowHistory::ForgetSuns()
+{
+    Maps.Reset();
+    bAssume = true;
+    AssumeReason = TEXT("the first capture with shadow memory");
+}
+
+void URsThermalShadowHistory::ForgetCover()
+{
+    Cover.Reset();
+    CoverGuessed_s = -DBL_MAX;
+    bCoverWrong = false;
+    bJudgeCover = true;
 }
 
 void URsThermalShadowHistory::Release()
@@ -420,4 +516,5 @@ void URsThermalShadowHistory::Release()
     Tile = nullptr;
     RoomState = 0;
     Maps.Reset();
+    ForgetCover();
 }

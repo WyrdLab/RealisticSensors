@@ -444,7 +444,6 @@ namespace
         FThermalWetTwin Twin;
         Twin.T_C                   = L.T_C;
         Twin.T_deep_C              = L.T_deep_C;
-        Twin.SolarDilution         = L.LastSolvedSolarDilution;
         Twin.AbsorptionSlope_C     = L.AbsorptionSlope_C;
         Twin.DeepAbsorptionSlope_C = L.DeepAbsorptionSlope_C;
         return Twin;
@@ -515,7 +514,7 @@ namespace
 
         const TCHAR* BadInput = FirstNonFiniteWeather(Env);
         bool bFinite = BadInput == nullptr;
-        auto Take = [&Twin, &BadInput, &bFinite, bGiven](const Wet::FResult& Step)
+        auto Take = [&Twin, &BadInput, &bFinite](const Wet::FResult& Step)
         {
             if (!FMath::IsFinite(Step.T_C) || !FMath::IsFinite(Step.Water_mm) || !FMath::IsFinite(Step.SolarDilution))
             {
@@ -526,7 +525,6 @@ namespace
             Twin.T_C      = Step.T_C;
             Twin.Water_mm = Step.Water_mm;
             Twin.WetShare = Step.Share;
-            if (!bGiven) { Twin.SolarDilution = Step.SolarDilution; }
         };
 
         if (bFinite && bSettle)
@@ -537,6 +535,7 @@ namespace
             {
                 Twin.AbsorptionSlope_C = SettleAbsorptionSlope(Settled.Balance.In, Settled.Balance.SolarPerAlphaC,
                                                                Twin.DeepAbsorptionSlope_C);
+                Twin.Sun = Wet::SettledSunFactors(Surface, Settled, L.LastSolvedSolarDilution);
             }
         }
         else if (bFinite)
@@ -555,6 +554,7 @@ namespace
                 Twin.AbsorptionSlope_C = StepAbsorptionSlope(Step.Balance.In, Step.Balance.SolarPerAlphaC, Twin.AbsorptionSlope_C,
                     Twin.T_C, Step_s, [&Step](float, float TwinWeight) { return Step.Balance.Tau_s(TwinWeight); },
                     Twin.DeepAbsorptionSlope_C);
+                Twin.Sun = Wet::StepSunFactors(Twin.Sun, Wet::SettledSunFactors(Surface, Step, L.LastSolvedSolarDilution), Step.Tau_s, Step_s);
                 // The level's own order: the ground stands still while the surface moves, then follows it.
                 Twin.T_deep_C              = RS::Thermal::StepDeep_C(Twin.T_deep_C, Twin.T_C, Step_s);
                 Twin.DeepAbsorptionSlope_C = RS::Thermal::StepDeep_C(Twin.DeepAbsorptionSlope_C, Twin.AbsorptionSlope_C, Step_s);
@@ -570,8 +570,9 @@ namespace
             return true;
         }
         Twin.bHoldingNonFinite = false;
+        Twin.bWetted = bWetted;
 
-        const bool bSame = FMath::Abs(Twin.T_C - L.T_C) < Wet::SameWithin_C
+        const bool bSame = Twin.Sun.IsDry() && FMath::Abs(Twin.T_C - L.T_C) < Wet::SameWithin_C
             && (!LevelReadsGround(L.Mat) || FMath::Abs(Twin.T_deep_C - L.T_deep_C) < Wet::SameWithin_C);
         if (!bWetted && Twin.Water_mm <= 0.0 && bSame) { L.WetTwin.Reset(); }
         else                                            { L.WetTwin = Twin; }
@@ -1905,6 +1906,7 @@ namespace
         if (O.Humidity_pct.IsSet())                    { InOut.Humidity_pct                    = O.Humidity_pct.GetValue(); }
         if (O.CloudCover_frac.IsSet())                 { InOut.CloudCover                      = O.CloudCover_frac.GetValue(); }
         if (O.PrecipitationRate_mm_per_h.IsSet())      { InOut.PrecipitationIntensity          = O.PrecipitationRate_mm_per_h.GetValue(); }
+        if (O.Wetness_frac.IsSet())                    { InOut.Wetness                         = O.Wetness_frac.GetValue(); }
         if (O.WindVelocity_m_per_s.IsSet())            { InOut.WindVelocity                    = O.WindVelocity_m_per_s.GetValue(); }
     }
 
@@ -1976,6 +1978,7 @@ namespace
         // PrecipitationType is NOT copied — it is emergent, synthesised from intensity + air temp at
         // the end of GetEnvironmentAt (ADR-0018 slice 3 / Cond 9). Presence flows through here.
         InOut.PrecipitationIntensity = Profile.PrecipitationRate_mm_per_h;
+        InOut.Wetness                = Profile.Wetness_frac;
         InOut.Humidity_pct           = Profile.Humidity_pct;
 
         // ADR-0048 "Where the overrides sit": every other override replaces the profile's value as
@@ -2111,6 +2114,7 @@ FThermalEnvOverrides UThermalWorldSubsystem::GetAuthoredEnvLayer(const AWeatherE
         Out.SolarSurfaceGain_C              = P.SolarSurfaceGain_C;
         Out.Humidity_pct                    = P.Humidity_pct;
         Out.PrecipitationRate_mm_per_h      = P.PrecipitationRate_mm_per_h;
+        Out.Wetness_frac                    = P.Wetness_frac;
         Out.WindVelocity_m_per_s            = ResolveProfileWind(P);
     };
     if (!Volume)
@@ -2127,6 +2131,7 @@ FThermalEnvOverrides UThermalWorldSubsystem::GetAuthoredEnvLayer(const AWeatherE
     if (Volume->bOverride_Wind)              { Out.WindVelocity_m_per_s       = Volume->GetResolvedWindWorld_m_per_s(); }
     if (Volume->bOverride_AirTemperature)    { Out.AirTemperature_C           = Volume->AirTemperature_C; }
     if (Volume->bOverride_PrecipitationRate) { Out.PrecipitationRate_mm_per_h = Volume->PrecipitationRate_mm_per_h; }
+    if (Volume->bOverride_Wetness)           { Out.Wetness_frac               = Volume->Wetness_frac; }
     if (Volume->bOverride_Humidity)          { Out.Humidity_pct               = Volume->Humidity_pct; }
     return Out;
 }
@@ -2163,6 +2168,7 @@ void UThermalWorldSubsystem::DumpEnvironmentDiagnostics() const
         AppendFlag(TEXT("Wind"), Vol->bOverride_Wind);
         AppendFlag(TEXT("AirTemp"), Vol->bOverride_AirTemperature);
         AppendFlag(TEXT("PrecipIntensity"), Vol->bOverride_PrecipitationRate);
+        AppendFlag(TEXT("Wetness"), Vol->bOverride_Wetness);
         AppendFlag(TEXT("Humidity"), Vol->bOverride_Humidity);
         UE_LOG(LogThermalWorld, Log, TEXT("[DumpEnv]     overrides: %s"),
             Overrides.IsEmpty() ? TEXT("(none — profile values only)") : *Overrides);
@@ -2214,8 +2220,9 @@ void UThermalWorldSubsystem::DumpEnvironmentDiagnostics() const
             case EPrecipitationType::Snow:  PrecipName = TEXT("Snow");  break;
         }
         UE_LOG(LogThermalWorld, Log,
-            TEXT("[DumpEnv]     weather: precip=%s intensity=%.2fmm/h humidity=%.0f%%"),
-            PrecipName, Env.PrecipitationIntensity, Env.Humidity_pct);
+            TEXT("[DumpEnv]     weather: precip=%s intensity=%.2fmm/h humidity=%.0f%% wetness=%s"),
+            PrecipName, Env.PrecipitationIntensity, Env.Humidity_pct,
+            Env.Wetness < 0.0f ? TEXT("from the rain") : *FString::Printf(TEXT("%.2f by hand"), Env.Wetness));
     }
 }
 
@@ -2655,6 +2662,7 @@ FThermalEnvironment UThermalWorldSubsystem::GetEnvironmentAtHour(const FVector& 
         if (Volume->bOverride_Wind)                 { Contribution.WindVelocity         = Volume->GetResolvedWindWorld_m_per_s(); }
         if (Volume->bOverride_AirTemperature)       { Contribution.AirTemperature_C     = Volume->AirTemperature_C; }
         if (Volume->bOverride_PrecipitationRate)    { Contribution.PrecipitationIntensity = Volume->PrecipitationRate_mm_per_h; }
+        if (Volume->bOverride_Wetness)              { Contribution.Wetness              = Volume->Wetness_frac; }
         if (Volume->bOverride_Humidity)             { Contribution.Humidity_pct          = Volume->Humidity_pct; }
         // ADR-0048: then the volume's runtime WEATHER overrides, so a runtime value wins over an
         // authored one. The air sets the air only, as an authored air override does; the wind is
@@ -3342,6 +3350,9 @@ UThermalWorldSubsystem::FSurfaceShaderScalars UThermalWorldSubsystem::ResolveSur
     return Out;
 }
 
+// NOTE: this is a component's rule for rain, and it stays this one by decision (RS ADR-0066): wet as long as it rains, by the rate,
+// with no water that stays and dries. A level has a film and a wet surface beside its dry one (AdvanceWetTwin); a wetness set by hand
+// (FThermalEnvironment::Wetness) is a level's too. The tags RS_SurfaceCondition and RS_WeatherShelter act here, on components only.
 TArray<FSurfaceCondition> UThermalWorldSubsystem::EvaluateSurfaceConditions(
     const UThermalObjectComponent* A,
     const FThermalEnvironment& Env,
@@ -3640,6 +3651,7 @@ uint32 UThermalWorldSubsystem::EnvFieldBakeSignature(const UTextureRenderTarget2
         FoldOpt(O->SolarBulkGain_C); FoldOpt(O->SolarSurfaceGain_C);
         FoldOpt(O->AirTemperature_C); FoldOpt(O->Humidity_pct); FoldOpt(O->CloudCover_frac);
         FoldOpt(O->PrecipitationRate_mm_per_h);
+        // Not the wetness set by hand: it wets levels, and nothing of this field reads it (RS ADR-0066).
         FoldU(Hsh, O->WindVelocity_m_per_s.IsSet() ? 1u : 0u);
         if (O->WindVelocity_m_per_s.IsSet())
         {
@@ -4276,6 +4288,7 @@ bool UThermalWorldSubsystem::PinLevel(const FThermalLevelKey& Key, float T_C)
     {
         Level.WetTwin->T_C = T_C;
         Level.WetTwin->AbsorptionSlope_C = 0.0f;
+        Level.WetTwin->Sun = RS::Thermal::Wet::FSunFactors();   // it keeps the level's own pattern
     }
     // Stamp the clock: a pin is a real, dated state. Without this, pinning and then
     // RELEASING before the first advance leaves LastThermalSeconds < 0, and the next
@@ -4941,9 +4954,19 @@ int32 UThermalWorldSubsystem::AdvanceLevels(double ThermalSecondsNow, float* Out
         return SunArc;
     };
 
+    NumWetLevels = 0;
+    bWettingLevels = false;
     for (TPair<FThermalLevelKey, FThermalLevel>& Pair : Levels)
     {
         FThermalLevel& L = Pair.Value;
+        ON_SCOPE_EXIT   // whichever way the level leaves this pass
+        {
+            if (L.WetTwin.IsSet())
+            {
+                ++NumWetLevels;
+                bWettingLevels |= L.WetTwin->bWetted;
+            }
+        };
 
         // SEED BEFORE ANY READ. `ResolveLevelInputs` reads `T_deep_C` (it is an equilibrium
         // input), so a level that reaches the released branch unseeded would blend toward the
@@ -6937,6 +6960,8 @@ bool UThermalWorldSubsystem::RenderSunDepth(const FVector& SunToward, const FVec
     if (!EnsureSunShadowCapture()) { return false; }
 
     // --- Aim the capture: look from the sun toward the scene ------------------
+    // NOTE: straight down (the rain cover) has no azimuth; FVector::Rotation then answers yaw 0, so the picture's right is world Y and
+    // its up world X. Read back below like any other, they agree with the render. Test: RealisticSensors.Thermal.RainCover.Axes.
     const FVector Forward = -SunToward;                    // view dir == light travel dir
     SunShadowCapture->SetWorldLocationAndRotation(Focus - Forward * SunShadowReach, Forward.Rotation());
     SunShadowCapture->OrthoWidth = SunShadowOrthoWidth;
@@ -6960,6 +6985,18 @@ bool UThermalWorldSubsystem::RenderSunDepth(const FVector& SunToward, const FVec
     return true;
 }
 
+namespace
+{
+    /** Take a sensor off a list of those that share the maps, and with it any that is gone. */
+    void RemoveUser(TArray<TWeakObjectPtr<const USceneCaptureComponent2D>>& Users, const USceneCaptureComponent2D& Sensor)
+    {
+        Users.RemoveAll([&Sensor](const TWeakObjectPtr<const USceneCaptureComponent2D>& U)
+        {
+            return !U.IsValid() || U.Get() == &Sensor;
+        });
+    }
+}
+
 URsThermalShadowHistory* UThermalWorldSubsystem::JoinShadowHistory(const USceneCaptureComponent2D& Sensor)
 {
     if (!ShadowHistory) { ShadowHistory = NewObject<URsThermalShadowHistory>(this); }
@@ -6970,11 +7007,29 @@ URsThermalShadowHistory* UThermalWorldSubsystem::JoinShadowHistory(const USceneC
 void UThermalWorldSubsystem::LeaveShadowHistory(const USceneCaptureComponent2D& Sensor)
 {
     if (!ShadowHistory) { return; }
-    ShadowHistory->Users.RemoveAll([&Sensor](const TWeakObjectPtr<const USceneCaptureComponent2D>& U)
-    {
-        return !U.IsValid() || U.Get() == &Sensor;
-    });
-    if (ShadowHistory->Users.Num() > 0) { return; }
+    RemoveUser(ShadowHistory->Users, Sensor);
+    if (ShadowHistory->Users.Num() == 0) { ShadowHistory->ForgetSuns(); }
+    ReleaseShadowHistoryIfUnused();
+}
+
+URsThermalShadowHistory* UThermalWorldSubsystem::JoinRainCover(const USceneCaptureComponent2D& Sensor)
+{
+    if (!ShadowHistory) { ShadowHistory = NewObject<URsThermalShadowHistory>(this); }
+    ShadowHistory->RainUsers.AddUnique(&Sensor);
+    return ShadowHistory;
+}
+
+void UThermalWorldSubsystem::LeaveRainCover(const USceneCaptureComponent2D& Sensor)
+{
+    if (!ShadowHistory) { return; }
+    RemoveUser(ShadowHistory->RainUsers, Sensor);
+    if (ShadowHistory->RainUsers.Num() == 0) { ShadowHistory->ForgetCover(); }
+    ReleaseShadowHistoryIfUnused();
+}
+
+void UThermalWorldSubsystem::ReleaseShadowHistoryIfUnused()
+{
+    if (ShadowHistory->Users.Num() > 0 || ShadowHistory->RainUsers.Num() > 0) { return; }
     ShadowHistory->Release();
     ShadowHistory = nullptr;
 }

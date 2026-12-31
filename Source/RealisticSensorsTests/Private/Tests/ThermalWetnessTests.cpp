@@ -21,6 +21,14 @@
 //     the pin's temperature.
 //   .SolvedInRain — a steady-state solve from a warm wet surface gives the one a cold start gives.
 //   .PinOnAWetLevel — a pin takes the wet surface along at once, its film stays, and then dries at the pin's temperature.
+//   .ShadeKeepsPace — a shower of 11 minutes on asphalt in the sun and on the same asphalt in the shade: the sun factor at four times,
+//     and the shade as the picture has it, which stays within 3.5 C of the shade solved by itself.
+//   .SettledSunFactors — where the factors come to rest: half-wet concrete, a smooth surface, one that takes up no sun, asphalt
+//     settled in rain.
+//   .SunFactorsOnALevel — in a world: with the clock standing they stay, ten hours of rain bring them where a cold start puts them.
+//   .GoesWithItsPattern — a twin that is as warm as its level stays until its sun pattern is the level's too.
+//   .SlopeKeepsPace — the absorption slope of a wet level is the difference between two levels of unlike absorptivity, from the first
+//     step of the rain on.
 //   .NotFinite — a humidity that is not a number holds the twin, with one Error, and the level steps on.
 //
 // HOW TO RUN
@@ -235,6 +243,29 @@ namespace RsWetnessTest
             Water_mm = Out.Last().Water_mm;
         }
         return Out;
+    }
+
+    /** The Asphalt preset under a clear summer sky, 28 C and 60 %, its ground held at 28 C; in the shade there is no sun at all. */
+    FCase SummerRoad(const bool bShade, const float Rain_mm_per_h)
+    {
+        constexpr float SunRiseC = 40.0f;
+        FCase C;
+        C.In.AirC = 28.0f; C.In.SkyC = 13.0f; C.In.FSky = 0.5f; C.In.Eps = 0.93f;
+        C.In.HcNaturalWPerM2K = 4.0f; C.In.VRelMps = 1.5f; C.In.DeltaSolarC = bShade ? 0.0f : 0.85f * SunRiseC;
+        C.In.GroundHWPerM2K = RS::Thermal::GroundConductance_W_per_m2K(1205.0f); C.In.TDeepC = 28.0f;
+        C.Surface = Wet::FSurface{ 0.25f, 0.85f, bShade ? 0.0f : SunRiseC, 1205.0f, 14400.0f };
+        C.Weather = Wet::FWeather{ Rain_mm_per_h, 60.0f, Wet::WetBulb_C(28.0f, 60.0f), -1.0f };
+        return C;
+    }
+
+    /** What the dry surface keeps of a solar rise. */
+    float DryDilution(const FCase& C)
+    {
+        FThermalEqInputs In = C.In;
+        In.TSelfC = DryAt_C(C);
+        FThermalEqDetail Detail;
+        ComputeEquilibrium_C(In, nullptr, &Detail);
+        return Detail.SolarDilution;
     }
 
     // ---- the tests in a world ----
@@ -571,6 +602,14 @@ bool FRSThermalWetnessOneHourOrTwelveStepsTest::RunTest(const FString& Parameter
     TestEqual(TEXT("the ground's"), Rained[0].T_deep_C, Rained[1].T_deep_C, 0.01f);
     TestEqual(TEXT("an hour of drying: the temperature"), Drying[0].T_C, Drying[1].T_C, 0.01f);
     TestEqual(TEXT("the film"), Drying[0].Water_mm, Drying[1].Water_mm, 0.001);
+    const FThermalWetTwin* const Hours[] = { Rained, Drying };
+    for (const FThermalWetTwin* const Runs : Hours)
+    {
+        const TCHAR* const When = Runs == Rained ? TEXT("rain") : TEXT("drying");
+        TestEqual(FString::Printf(TEXT("an hour of %s: the sun factor"), When), Runs[0].Sun.Gain, Runs[1].Sun.Gain, 0.002f);
+        TestEqual(FString::Printf(TEXT("an hour of %s: the colour's"), When), Runs[0].Sun.Colour, Runs[1].Sun.Colour, 0.002f);
+    }
+    TestTrue(TEXT("which the rain has moved"), Rained[1].Sun.Gain < 0.8f);
     TestTrue(TEXT("which has shrunk"), Drying[1].Water_mm < Rained[1].Water_mm);
     return true;
 }
@@ -658,13 +697,15 @@ bool FRSThermalWetnessPinOnAWetLevelTest::RunTest(const FString& Parameters)
     Profile->PrecipitationRate_mm_per_h = 5.0f;
     Subsys->ColdStartLevels();
     const FThermalLevel* L = Subsys->GetLevel(Key);
-    if (!TestTrue(TEXT("precondition: a wet level"), L && L->WetTwin.IsSet() && L->WetTwin->AbsorptionSlope_C > 0.0f)) { return false; }
+    if (!TestTrue(TEXT("precondition: a wet level"), L && L->WetTwin.IsSet() && L->WetTwin->AbsorptionSlope_C > 0.0f && L->WetTwin->Sun.Gain < 0.8f)) { return false; }
 
     Subsys->PinLevel(Key, 60.0f);
     L = Subsys->GetLevel(Key);
     if (!TestTrue(TEXT("pinned: still a twin"), L && L->WetTwin.IsSet())) { return false; }
     TestEqual(TEXT("at the pin's temperature at once"), L->WetTwin->T_C, 60.0f, 0.0f);
     TestEqual(TEXT("whatever it absorbs"), L->WetTwin->AbsorptionSlope_C, 0.0f, 0.0f);
+    TestEqual(TEXT("with the level's own sun pattern"), L->WetTwin->Sun.Gain, 1.0f, 0.0f);
+    TestEqual(TEXT("and its colour's"), L->WetTwin->Sun.Colour, 1.0f, 0.0f);
     TestEqual(TEXT("with its film"), L->WetTwin->Water_mm, 0.25, 0.0);
 
     // At 60 C the 0.25 mm are gone within the first 300 s. The pin gives both surfaces one temperature, so then they are the same.
@@ -672,6 +713,197 @@ bool FRSThermalWetnessPinOnAWetLevelTest::RunTest(const FString& Parameters)
     Subsys->AdvanceLevels(Subsys->GetThermalSeconds() + 600.0);
     L = Subsys->GetLevel(Key);
     TestFalse(TEXT("dry ten minutes later: no twin"), L->WetTwin.IsSet());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalWetnessShadeKeepsPaceTest, "RealisticSensors.Thermal.Wetness.ShadeKeepsPace", RsWetnessTest::TestFlags)
+bool FRSThermalWetnessShadeKeepsPaceTest::RunTest(const FString& Parameters)
+{
+    using namespace RsWetnessTest;
+    // The picture has one temperature for the level, the sunlit one here, and takes the dry sun's rise times the factor off it in the
+    // shade. With the settled factor from the first drop the shade reads 43.0 C after two minutes and 19.2 C after 45.
+    constexpr float Dt_s = 30.0f;
+    struct FRow { int32 Step; float Gain, Colour, Shown_C, Shade_C; };
+    const FRow Rows[] = {
+        { 4,   0.93569f, 0.92830f, 26.548f, 26.038f },
+        { 22,  0.64997f, 0.60245f, 27.382f, 25.129f },
+        { 90,  0.62088f, 0.55860f, 26.868f, 23.561f },
+        { 240, 0.87147f, 0.85061f, 26.450f, 23.860f },
+    };
+    const float DrySun_C = DryAt_C(SummerRoad(false, 0.0f)), DryShade_C = DryAt_C(SummerRoad(true, 0.0f)), Dilution = DryDilution(SummerRoad(false, 0.0f));
+    float Sun_C = DrySun_C, Shade_C = DryShade_C, Furthest_C = 0.0f;
+    double SunWater_mm = 0.0, ShadeWater_mm = 0.0;
+    Wet::FSunFactors Factors;
+    for (int32 i = 1; i <= 240; ++i)
+    {
+        const float Rain = i <= 22 ? 5.0f : 0.0f;
+        const FCase Sunlit = SummerRoad(false, Rain), Shaded = SummerRoad(true, Rain);
+        const Wet::FResult InSun   = Wet::StepFilm(Sunlit.In, Sunlit.Surface, Sunlit.Weather, SunWater_mm, Sun_C, 28.0f, Dt_s);
+        const Wet::FResult InShade = Wet::StepFilm(Shaded.In, Shaded.Surface, Shaded.Weather, ShadeWater_mm, Shade_C, 28.0f, Dt_s);
+        Factors = Wet::StepSunFactors(Factors, Wet::SettledSunFactors(Sunlit.Surface, InSun, Dilution), InSun.Tau_s, Dt_s);
+        Sun_C = InSun.T_C; SunWater_mm = InSun.Water_mm; Shade_C = InShade.T_C; ShadeWater_mm = InShade.Water_mm;
+        const float Shown_C = Sun_C - (DrySun_C - DryShade_C) * Factors.Gain;
+        Furthest_C = FMath::Max(Furthest_C, FMath::Abs(Shown_C - Shade_C));
+        for (const FRow& Row : Rows)
+        {
+            if (Row.Step != i) { continue; }
+            const FString When = FString::Printf(TEXT("after %.0f min: "), i * Dt_s / 60.0f);
+            TestEqual(When + TEXT("the sun factor"), Factors.Gain, Row.Gain, 0.001f);
+            TestEqual(When + TEXT("the colour's"), Factors.Colour, Row.Colour, 0.001f);
+            TestEqual(When + TEXT("the shade as shown"), Shown_C, Row.Shown_C, 0.03f);
+            TestEqual(When + TEXT("the shade by itself"), Shade_C, Row.Shade_C, 0.03f);
+        }
+    }
+    TestTrue(FString::Printf(TEXT("never more than 3.5 C off (%.2f)"), Furthest_C), Furthest_C < 3.5f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalWetnessSettledSunFactorsTest, "RealisticSensors.Thermal.Wetness.SettledSunFactors",
+                                 RsWetnessTest::TestFlags)
+bool FRSThermalWetnessSettledSunFactorsTest::RunTest(const FString& Parameters)
+{
+    using namespace RsWetnessTest;
+    // Concrete goes from 0.65 to 0.76663 wholly wet, so to 0.70832 half wet; 0.70832 x 0.6 over 0.65 x 0.8. A dry pixel that absorbs
+    // 0.01 more absorbs 0.0089320 more half wet, and 0.75 of the sun's rise is kept.
+    Wet::FResult Half;
+    Half.Balance.Share = 0.5f;
+    Half.SolarDilution = 0.6f;
+    const Wet::FSunFactors Concrete = Wet::SettledSunFactors(Wet::FSurface{ 0.4f, 0.65f, 40.0f, 0.0f, 1800.0f }, Half, 0.8f);
+    TestEqual(TEXT("half-wet concrete"), Concrete.Gain, 0.8172884f, 1.0e-5f);
+    TestEqual(TEXT("its colour"), Concrete.Colour, 0.6699012f, 1.0e-5f);
+    const Wet::FSunFactors Smooth = Wet::SettledSunFactors(Wet::FSurface{ 0.05f, 0.65f, 40.0f, 0.0f, 1800.0f }, Half, 0.8f);
+    TestEqual(TEXT("a smooth surface does not darken: what it keeps of the sun alone"), Smooth.Gain, 0.75f, 1.0e-5f);
+    TestEqual(TEXT("and as much of a colour"), Smooth.Colour, 0.75f, 1.0e-5f);
+    TestEqual(TEXT("one that takes up no sun: 1, and no 0 / 0"),
+              Wet::SettledSunFactors(Wet::FSurface{ 0.05f, 0.0f, 40.0f, 0.0f, 1800.0f }, Half, 0.8f).Gain, 1.0f);
+
+    const FCase Rained = SummerRoad(false, 5.0f);
+    const Wet::FResult Settled = Wet::SettleFilm(Rained.In, Rained.Surface, Rained.Weather, DryAt_C(Rained), 28.0f);
+    const Wet::FSunFactors Asphalt = Wet::SettledSunFactors(Rained.Surface, Settled, DryDilution(Rained));
+    TestEqual(TEXT("asphalt settled in rain"), Asphalt.Gain, 0.36439f, 0.001f);
+    TestEqual(TEXT("its colour's"), Asphalt.Colour, 0.22037f, 0.001f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalWetnessSunFactorsOnALevelTest, "RealisticSensors.Thermal.Wetness.SunFactorsOnALevel",
+                                 RsWetnessTest::TestFlags)
+bool FRSThermalWetnessSunFactorsOnALevelTest::RunTest(const FString& Parameters)
+{
+    using namespace RsWetnessTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    UThermalClimateProfile* Profile = BuildNoon(Fx.World, *Subsys);
+    const FThermalLevelKey Key = RS::Thermal::MakeTypeKey(FName(TEXT("Patterned")));
+    Subsys->RegisterLevel(Key, GetThermalPresetProperties(EThermalMaterialPreset::Wood), FVector::ZeroVector);
+    Subsys->ColdStartLevels();
+    double Now = Subsys->GetThermalSeconds();
+    FThermalWetTwin Twin;
+    auto Advance = [&](const double Dt_s)
+    {
+        Now += Dt_s;
+        Subsys->AdvanceLevels(Now);
+        const FThermalLevel* L = Subsys->GetLevel(Key);
+        if (!TestTrue(TEXT("a twin"), L && L->WetTwin.IsSet())) { return false; }
+        Twin = L->WetTwin.GetValue();
+        return true;
+    };
+
+    // Wetted by hand while the clock stands.
+    Profile->Wetness_frac = 1.0f;
+    if (!Advance(0.0)) { return false; }
+    TestEqual(TEXT("wet at once"), Twin.WetShare, 1.0f, 0.0f);
+    TestEqual(TEXT("with the dry surface's sun pattern"), Twin.Sun.Gain, 1.0f, 0.0f);
+    TestEqual(TEXT("and its colour's"), Twin.Sun.Colour, 1.0f, 0.0f);
+    if (!Advance(300.0)) { return false; }
+    const Wet::FSunFactors Moved = Twin.Sun;
+    TestTrue(TEXT("five minutes later it has begun to go"), Moved.Gain < 0.99f && Moved.Gain > 0.45f);
+    if (!Advance(0.0)) { return false; }
+    TestTrue(TEXT("and stands with the clock"), Twin.Sun.Gain == Moved.Gain && Twin.Sun.Colour == Moved.Colour);
+
+    // Wood has no ground, so ten hours of rain are as good as for ever.
+    Profile->Wetness_frac = -1.0f;
+    Profile->PrecipitationRate_mm_per_h = 5.0f;
+    for (int32 i = 0; i < 120; ++i) { if (!Advance(300.0)) { return false; } }
+    const Wet::FSunFactors Rained = Twin.Sun;
+    Subsys->ColdStartLevels();
+    const FThermalLevel* L = Subsys->GetLevel(Key);
+    if (!TestTrue(TEXT("a cold start in rain: a twin"), L && L->WetTwin.IsSet())) { return false; }
+    TestTrue(TEXT("its sun pattern is settled at once"), L->WetTwin->Sun.Gain < 0.7f);
+    TestEqual(TEXT("where ten hours of rain bring it"), L->WetTwin->Sun.Gain, Rained.Gain, 0.003f);
+    TestEqual(TEXT("and its colour's"), L->WetTwin->Sun.Colour, Rained.Colour, 0.003f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalWetnessGoesWithItsPatternTest, "RealisticSensors.Thermal.Wetness.GoesWithItsPattern",
+                                 RsWetnessTest::TestFlags)
+bool FRSThermalWetnessGoesWithItsPatternTest::RunTest(const FString& Parameters)
+{
+    using namespace RsWetnessTest;
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    UThermalClimateProfile* Profile = BuildNoon(Fx.World, *Subsys);
+    // Without sun, and in air that takes up no vapour, a wet surface is nearly as warm as a dry one, but it is darker all the same.
+    Profile->SolarBulkGain_C = 0.0f;
+    Profile->Humidity_pct    = 100.0f;
+    const FThermalLevelKey Key = RS::Thermal::MakeTypeKey(FName(TEXT("Dusk")));
+    Subsys->RegisterLevel(Key, GetThermalPresetProperties(EThermalMaterialPreset::Wood), FVector::ZeroVector);
+    Subsys->ColdStartLevels();
+    double Now = Subsys->GetThermalSeconds();
+    auto Step = [&]() { Now += 300.0; Subsys->AdvanceLevels(Now); return Subsys->GetLevel(Key); };
+
+    Profile->Wetness_frac = 1.0f;
+    for (int32 i = 0; i < 60; ++i) { Step(); }
+    const FThermalLevel* L = Subsys->GetLevel(Key);
+    if (!TestTrue(TEXT("precondition: a twin whose sun pattern is another"), L && L->WetTwin.IsSet() && FMath::Abs(L->WetTwin->Sun.Gain - 1.0f) > 0.1f)) { return false; }
+
+    Profile->Wetness_frac = 0.0f;
+    bool bStayedAsWarm = false;
+    Wet::FSunFactors Last;
+    for (int32 i = 0; i < 288 && L->WetTwin.IsSet(); ++i)
+    {
+        Last = L->WetTwin->Sun;
+        L = Step();
+        bStayedAsWarm |= L->WetTwin.IsSet() && FMath::Abs(L->WetTwin->T_C - L->T_C) < 0.01f;
+    }
+    TestTrue(TEXT("dry and as warm as the level, it is still there"), bStayedAsWarm);
+    TestFalse(TEXT("within a day it is gone"), L->WetTwin.IsSet());
+    TestTrue(TEXT("and what it leaves of its pattern is no step to see"), FMath::Abs(Last.Gain - 1.0f) < 0.004f && FMath::Abs(Last.Colour - 1.0f) < 0.004f);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalWetnessSlopeKeepsPaceTest, "RealisticSensors.Thermal.Wetness.SlopeKeepsPace", RsWetnessTest::TestFlags)
+bool FRSThermalWetnessSlopeKeepsPaceTest::RunTest(const FString& Parameters)
+{
+    using namespace RsWetnessTest;
+    constexpr float More = 0.05f;   // of the sun the second level takes up
+    RealisticSensorsTests::FControllerFixture Fx;
+    UThermalWorldSubsystem* Subsys = Fx.World ? Fx.World->GetSubsystem<UThermalWorldSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("precondition: a world with a thermal subsystem"), Subsys)) { return false; }
+    UThermalClimateProfile* Profile = BuildNoon(Fx.World, *Subsys);
+    const FThermalLevelKey Keys[] = { RS::Thermal::MakeTypeKey(FName(TEXT("Grey"))), RS::Thermal::MakeTypeKey(FName(TEXT("Darker"))) };
+    FMaterialThermal Mat = GetThermalPresetProperties(EThermalMaterialPreset::Concrete);
+    for (const FThermalLevelKey& Key : Keys)
+    {
+        Subsys->RegisterLevel(Key, Mat, FVector::ZeroVector);
+        Mat.SolarAbsorptivity += More;
+    }
+    Subsys->ColdStartLevels();
+    double Now = Subsys->GetThermalSeconds();
+    Profile->PrecipitationRate_mm_per_h = 5.0f;
+    for (int32 i = 0; i < 12; ++i)
+    {
+        Now += 300.0;
+        Subsys->AdvanceLevels(Now);
+        const FThermalLevel* Grey = Subsys->GetLevel(Keys[0]);
+        const FThermalLevel* Darker = Subsys->GetLevel(Keys[1]);
+        if (!TestTrue(TEXT("two twins"), Grey && Darker && Grey->WetTwin.IsSet() && Darker->WetTwin.IsSet())) { return false; }
+        const float Apart_C = (Darker->WetTwin->T_C - Grey->WetTwin->T_C) / More;
+        if (!TestTrue(TEXT("precondition: the sun tells them apart"), Apart_C > 1.0f)) { return false; }
+        // Not darkened, the slope is 12 % too steep after the hour; darkened at once, 20 % too flat after the first step.
+        TestEqual(FString::Printf(TEXT("after %d min: the slope over the difference of the two"), 5 * (i + 1)), Grey->WetTwin->AbsorptionSlope_C / Apart_C, 1.0f, 0.04f);
+    }
     return true;
 }
 

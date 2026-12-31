@@ -1669,11 +1669,27 @@ public:
      * @return The history, until the last sensor leaves it.
      */
     URsThermalShadowHistory* JoinShadowHistory(const USceneCaptureComponent2D& Sensor);
-    /** Leave them; with the last one the history and its memory go.
+    /** Leave them; with the last one the past suns go, and the memory too unless the rain cover still needs it.
      *  @param Sensor  A sensor that joined; any other changes nothing. */
     void LeaveShadowHistory(const USceneCaptureComponent2D& Sensor);
-    /** This world's past shadow maps.
-     *  @return The history; null while no sensor has shadow memory on. */
+    /**
+     * Join the sensors that draw wet surfaces, and so need this world's map of what the rain does not reach (RS ADR-0066). It lies
+     * beside the past shadow maps, in the same room.
+     * @param Sensor  A thermal sensor with FThermalConfig::bWetSurfaces on, while HasWetLevels; joining twice is joining once.
+     * @return What holds the maps, until the last sensor of either kind leaves it.
+     */
+    URsThermalShadowHistory* JoinRainCover(const USceneCaptureComponent2D& Sensor);
+    /** Leave them; with the last one the cover goes, and the memory too unless a sensor remembers past suns.
+     *  @param Sensor  A sensor that joined; any other changes nothing. */
+    void LeaveRainCover(const USceneCaptureComponent2D& Sensor);
+    /** Is any level wet, or not yet back to the dry surface it was (FThermalLevel::WetTwin)? As of the last AdvanceLevels.
+     *  @return False in a world that no rain fell on: nothing of a wet surface is drawn or asked for there. */
+    bool HasWetLevels() const { return NumWetLevels > 0; }
+    /** Is any of them being wetted, by rain or by a wetness set by hand? As of the last AdvanceLevels.
+     *  @return True while the cover from the rain has to be kept up to date. */
+    bool IsWettingLevels() const { return bWettingLevels; }
+    /** This world's past shadow maps and rain cover.
+     *  @return Their holder; null while no sensor needs either. */
     URsThermalShadowHistory* GetShadowHistory() const { return ShadowHistory; }
 
     /** Plugin content path of the shared sun-shadow depth render-target asset.
@@ -2266,6 +2282,10 @@ protected:
      *  state — never serialized. */
     UPROPERTY(Transient)
     TMap<FThermalLevelKey, FThermalLevel> Levels;
+
+    /** What the last AdvanceLevels saw of the levels' wet twins (HasWetLevels, IsWettingLevels): asked at every capture. */
+    int32 NumWetLevels = 0;
+    bool bWettingLevels = false;
 
     /** Live registry of thermal-object components. Weak refs survive actor
      *  destruction without leaking. */
@@ -3054,9 +3074,12 @@ protected:
     UPROPERTY(Transient)
     TObjectPtr<USceneCaptureComponent2D> SunShadowCapture;
 
-    /** The past shadow maps of the sensors with shadow memory (RS ADR-0059); null while there is none. */
+    /** The past shadow maps of the sensors with shadow memory (RS ADR-0059) and the rain cover of those that draw wet surfaces (RS
+     *  ADR-0066); null while no sensor needs either. */
     UPROPERTY(Transient)
     TObjectPtr<URsThermalShadowHistory> ShadowHistory;
+    /** Give ShadowHistory and its memory back once neither kind of sensor uses it. */
+    void ReleaseShadowHistoryIfUnused();
 
     /** Lazily spawn + configure the sun-shadow capture (and bind its RT). Returns
      *  false if the RT asset can't be loaded (capture is then a no-op). */

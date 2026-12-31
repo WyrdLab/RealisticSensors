@@ -1165,6 +1165,11 @@ class ThermalOps:
           ``provenance.inertia`` preset and ``outputs.tau_scale`` are not used at
           all — the preset is still reported so a reader can see it is unused.
 
+        **Wet surface (RS ADR-0066, schema 2026-12-30.1).** A level entry carries ``wet``
+        (``water_mm``, ``wet_share`` 0-1, ``t_c``) while rain or a ``wetness_frac`` set by hand has
+        wet it and until it has dried; a dry level's entry has no such key. ``inputs`` and
+        ``outputs`` stay those of the dry surface.
+
         Parameters
         ----------
         actor : Optional[str]
@@ -1209,13 +1214,16 @@ class ThermalOps:
                      clear_sky_model ("humidity" | "fixed"), clear_sky_temperature_c,
                      convection_coefficient_w_per_m2k, solar_bulk_gain_c, solar_surface_gain_c
             weather  air_temperature_c, humidity_pct, cloud_cover_frac (0-1),
-                     precipitation_rate_mm_per_h, wind_velocity_m_per_s ([x, y, z], world)
+                     precipitation_rate_mm_per_h, wetness_frac (0-1 by hand, -1 from the rain),
+                     wind_velocity_m_per_s ([x, y, z], world)
 
         The overrides are never written to an asset and live and die with the world. The world
         layer sits under every volume: to set the weather where an unbound volume with a profile
         applies, name that volume. Rain or snow follows the composed air temperature (ADR-0018);
         precipitation also closes the sky's cloud deck (ADR-0030 decision 2b; light drizzle ~0.5
-        mm/h, steady rain ~5, heavy ~25). Surface temperatures are not touched: call
+        mm/h, steady rain ~5, heavy ~25). Rain also wets the surfaces of thermal levels, which then dry
+        (RS ADR-0066); ``wetness_frac`` holds them that wet instead, with no rain and the sky as it is.
+        Surface temperatures are not touched: call
         :meth:`thermal_diurnal_spinup` or :meth:`cold_start_levels` afterwards for a settled scene.
 
         The server checks the whole document before applying any of it: an unknown volume name,

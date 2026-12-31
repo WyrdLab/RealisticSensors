@@ -96,6 +96,7 @@ asset. One JSON format, with the same field names, is used everywhere: by a run 
    | weather | `humidity_pct` | `Humidity_pct` | relative humidity |
    | weather | `cloud_cover_frac` | `CloudCover_frac` | cloud cover, 0–1 |
    | weather | `precipitation_rate_mm_per_h` | `PrecipitationRate_mm_per_h` | precipitation rate |
+   | weather | `wetness_frac` | `Wetness_frac` | how wet the ground is, set by hand, 0–1; -1 (the default) = from the rain (added 2026-12-30, ADR-0066) |
    | weather | `wind_velocity_m_per_s` | `WindVelocity_m_per_s` | wind, a world vector `[x, y, z]` |
 
    **Deleted:** fog density, visibility and droplet size, and `EPrecipitationType::Fog`. Fog comes back as

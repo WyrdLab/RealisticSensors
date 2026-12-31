@@ -62,6 +62,8 @@ namespace RS::ThermalInputs
      *  skip it, but "what would this key equilibrate to if released" is precisely
      *  what an inspector is asked for. `outputs.pinned` / `outputs.fixed` say which
      *  branch the advance actually takes.
+     *  They describe the dry surface. A level that rain has wetted gets a `wet` object
+     *  beside them (RS ADR-0066): its film in mm, the share that is wet and its temperature.
      *  @param TWS       The world's thermal subsystem whose resolvers are read.
      *  @param Key       The level's registry key.
      *  @param Level     The level's stored state (temperature, material, pin).

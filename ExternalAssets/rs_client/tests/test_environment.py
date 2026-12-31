@@ -56,6 +56,14 @@ def test_set_environment_sends_the_document_as_given(monkeypatch):
     assert calls == [("set_environment", doc)]
 
 
+def test_wetness_frac_goes_out_and_is_cleared_beside_the_rain(monkeypatch):
+    # RS ADR-0066: 0 (dry whatever rains) and null (from the rain again) are two different answers.
+    dry = _envelope_body(monkeypatch, lambda rs: rs.thermal.set_environment({"world": {"weather": {"wetness_frac": 0.0}}}))
+    assert dry["params"] == {"world": {"weather": {"wetness_frac": 0.0}}}
+    back = _envelope_body(monkeypatch, lambda rs: rs.thermal.set_environment({"world": {"weather": {"wetness_frac": None}}}))
+    assert back["params"] == {"world": {"weather": {"wetness_frac": None}}}
+
+
 def test_none_reaches_the_wire_as_null(monkeypatch):
     # The clear is the point: a None stripped on the way would leave the override in place.
     body = _envelope_body(monkeypatch, lambda rs: rs.thermal.set_environment(
