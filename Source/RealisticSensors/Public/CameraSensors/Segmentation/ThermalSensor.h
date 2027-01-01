@@ -302,14 +302,14 @@ struct REALISTICSENSORS_API FThermalConfig
      *  car in a wet road with its roof, wheels and windows, a person who walks, and all that stands there, not 64 boxes of it. Needs
      *  Direct3D 12 (so Windows), a graphics card that traces rays and a project built for it (r.RayTracing); where rays cannot be
      *  traced the mirrors show the boxes, the log says so once, and mirrors_from in sensor_config.json says which it was. The rays
-     *  scatter as the surface's roughness does, so few of them leave grain. Costs graphics time and video memory. Needs
-     *  bMirrorNeighbours. (RS ADR-0067.) */
+     *  scatter as the surface's roughness does; a filter takes out most of the grain that few of them leave. Costs graphics time and
+     *  video memory. Needs bMirrorNeighbours. (RS ADR-0067.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (DisplayName = "Mirror With Rays", EditCondition = "SourceMode == EThermalSourceMode::Material && bMirrorNeighbours"))
     bool bMirrorRays = false;
 
     /** How many rays each mirroring pixel sends with bMirrorRays, 1 to 64. Twice as many cost about twice the rays' time and leave
-     *  about 0.7 times the grain. (RS ADR-0067.) */
+     *  about two thirds of what grain is left. (RS ADR-0067.) */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (ClampMin = "1", ClampMax = "64", DisplayName = "Mirror Rays Per Pixel",
                 EditCondition = "SourceMode == EThermalSourceMode::Material && bMirrorNeighbours && bMirrorRays"))
@@ -2408,8 +2408,8 @@ private:
     /** Config.ShineStrength as it is used. @return 0 to 1; 0 where it is no number. */
     float ShineInForce() const;
     /** Where the mirrors of a picture taken now come from.
-     *  @return "rays"; "boxes"; "boxes_no_ray_tracing", rays asked for that cannot be traced here; "sky_and_ground"; "nothing", for
-     *  with ShineStrength 0 no surface mirrors. */
+     *  @return "rays"; "rays_no_filter", with the grain left in for a test; "boxes"; "boxes_no_ray_tracing", rays asked for that cannot
+     *  be traced here; "sky_and_ground"; "nothing", for with ShineStrength 0 no surface mirrors. */
     const TCHAR* MirrorsFrom() const;
     /** Whether this capture's mirrors come from rays, with MirrorRays there for it; when they were asked for and cannot be traced, the
      *  log says so once. */

@@ -287,9 +287,10 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "mirror_neighbours": true,           // material mode only: whether they mirror what stands around them too
     "mirror_rays": false,                // material mode only: whether rays were asked for to find it
     "mirror_rays_per_pixel": 1,
-    "mirrors_from": "boxes",             // where this recording's mirrors came from: "rays", "boxes", "boxes_no_ray_tracing"
-                                         // (rays were asked for, this computer cannot trace them), "sky_and_ground", or
-                                         // "nothing" (shine_strength is 0)
+    "mirrors_from": "boxes",             // where this recording's mirrors came from: "rays", "rays_no_filter" (the grain was
+                                         // left in for a test: rs.Debug.MirrorFilter 0), "boxes", "boxes_no_ray_tracing" (rays
+                                         // were asked for, this computer cannot trace them), "sky_and_ground", or "nothing"
+                                         // (shine_strength is 0)
     "wet_surfaces": true,                // material mode only: "Rain: wet ground and dry patches"
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
@@ -741,9 +742,9 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   updating from a version without this, or a mesh is mirrored as its collision shapes or its bounds.
 - **`Config.bMirrorRays` mirrors things in their true shape** (RS ADR-0067; off by default). Each mirroring pixel sends
   `Config.MirrorRaysPerPixel` rays (1 to 64) through the engine's ray tracing scene in place of the search of the boxes, and
-  mirrors what they meet: the car with its wheels and windows, a person in the pose of the same picture. The picture is
-  grainy, most of all on rough wet ground: more rays a pixel make it less so (four times the rays, half the grain) and
-  cost more. It needs `Config.bMirrorNeighbours`, Direct3D 12 and so Windows, a graphics card that traces rays, and
+  mirrors what they meet: the car with its wheels and windows, a person in the pose of the same picture. A filter takes out most
+  of the grain that few rays leave; on rough wet ground a little is left, about 0.1 °C with one ray a pixel, as fine spots that
+  change from picture to picture. Twice the rays leave about two thirds of it and cost more. It needs `Config.bMirrorNeighbours`, Direct3D 12 and so Windows, a graphics card that traces rays, and
   `r.RayTracing=True` in the project; a computer that cannot trace, **a Linux one always**, shows the boxes and says so once in
   its log. So it is with the console variables that keep rays
   from a capture (`r.RayTracing.Enable`, `.SceneCaptures`, `.AllowPipeline` or `.ForceAllRayTracingEffects` at 0) and with

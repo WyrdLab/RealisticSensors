@@ -16,12 +16,17 @@
 //   .Surfaces — on a graphics card. Each half of a mesh with two materials is mirrored with its own; a mesh bent along a spline, whose
 //     level of detail is not known, is mirrored with its first. A rough floor below 0 C mirrors as much of a disc above it as the law
 //     of its facets says. Animated meshes that the engine leaves out of what rays meet are told of, once.
+//   .Filter — on a graphics card. On a floor as smooth as a wet road the filter takes out most of the grain of one ray a pixel and keeps
+//     the mean of many rays, place by place; a perfect mirror it leaves as it is, from afar in a parallel view too. sensor_config.json
+//     says when the grain was left in.
+//   .Edges — on a graphics card. The filter brings nothing over an edge: from a rougher floor beside a smooth one, from the floor behind a
+//     step, from the floor before a ramp.
 //   .ShaderNumbers — the numbers and terms the shader and the C++ share are the same.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal.MirrorRays; Quit"
-// With -nullrhi .World and .Surfaces warn that they checked nothing.
+// With -nullrhi .World, .Surfaces, .Filter and .Edges warn that they checked nothing.
 
 #include "Misc/AutomationTest.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalMirrorRays.h"
@@ -172,17 +177,22 @@ namespace RsMirrorRaysTest
     constexpr float Fov_deg = 60.0f, Pitch_deg = -12.0f;
     const FVector Eye(0.0, 0.0, 200.0);
 
+    /** The switch that leaves the grain in. */
+    constexpr const TCHAR* FilterSwitch = TEXT("rs.Debug.MirrorFilter");
+
+    /** Where the camera sees a place, pixels. */
+    FVector2D PixelOf(const FVector& At)
+    {
+        const double Focal = 0.5 * Width / FMath::Tan(FMath::DegreesToRadians(0.5 * Fov_deg));
+        const FVector P = FTransform(FRotator(Pitch_deg, 0.0, 0.0), Eye).InverseTransformPosition(At);
+        return FVector2D(0.5 * Width + Focal * P.Y / P.X, 0.5 * Height - Focal * P.Z / P.X);
+    }
+
     /** What a picture shows of the box at these corners: 1 inside its outline, 0 outside, -1 within two pixels of it. */
     TArray<int8> Outline(const TArray<FVector>& Corners)
     {
-        const FTransform View(FRotator(Pitch_deg, 0.0, 0.0), Eye);
-        const double Focal = 0.5 * Width / FMath::Tan(FMath::DegreesToRadians(0.5 * Fov_deg));
-        TArray<FVector2D> At, Hull;
-        for (const FVector& Corner : Corners)
-        {
-            const FVector P = View.InverseTransformPosition(Corner);
-            At.Emplace(0.5 * Width + Focal * P.Y / P.X, 0.5 * Height - Focal * P.Z / P.X);
-        }
+        TArray<FVector2D> At;
+        for (const FVector& Corner : Corners) { At.Add(PixelOf(Corner)); }
         // Inside is behind every line through two corners that has all the others on one side.
         TArray<int8> Out;
         Out.SetNumUninitialized(Width * Height);
@@ -213,6 +223,9 @@ namespace RsMirrorRaysTest
         }
         return Out;
     }
+
+    /** Each pixel's mean over some pictures, and how far they scatter round it, C. */
+    struct FSeen { TArray<double> Mean, Spread; };
 
     /** A mirror as the floor, perfect unless it is told otherwise, its top at height 0, under a cold sky; a thermal camera over it that
      *  looks along +X; and warm things. */
@@ -326,6 +339,23 @@ namespace RsMirrorRaysTest
             TArray<float> Out;
             const TArray<const FSensorOutputRecord*> Frames = Fake->Frames(TEXT("raw"));
             if (Frames.Num() == 1) { for (const FLinearColor& Pixel : Frames[0]->Payload->GetHdr()) { Out.Add(Pixel.R); } }
+            return Out;
+        }
+
+        /** What this many pictures with this many rays a pixel show, from the same first frame each time. */
+        FSeen Watch(const int32 Rays, const int32 Pictures)
+        {
+            Sensor->Config.MirrorRaysPerPixel = Rays;
+            FSeen Out;
+            Out.Mean.SetNumZeroed(Width * Height);
+            Out.Spread.SetNumZeroed(Width * Height);
+            TArray<double> Squares = Out.Mean;
+            for (int32 k = 0; k < Pictures; ++k)
+            {
+                const TArray<float> Picture = LookAt(1000 + k);
+                for (int32 i = 0; i < Picture.Num(); ++i) { Out.Mean[i] += Picture[i] / Pictures; Squares[i] += FMath::Square<double>(Picture[i]) / Pictures; }
+            }
+            for (int32 i = 0; i < Width * Height; ++i) { Out.Spread[i] = FMath::Sqrt(FMath::Max(Squares[i] - FMath::Square(Out.Mean[i]), 0.0)); }
             return Out;
         }
     };
@@ -729,6 +759,150 @@ bool FRSThermalMirrorRaysSurfacesTest::RunTest(const FString& Parameters)
     const double Own = (Before - Sent()) / (T4(-20.0) - T4(-40.0));
     AddInfo(FString::Printf(TEXT("the floor sends %.4f of its own, by the law 0.5"), Own));
     TestEqual(TEXT("the floor itself 20 C colder: what it sends of its own"), Own, 0.5, 0.01);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorRaysFilterTest, "RealisticSensors.Thermal.MirrorRays.Filter", RsMirrorRaysTest::TestFlags)
+bool FRSThermalMirrorRaysFilterTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorRaysTest;
+    if (!FApp::CanEverRender())
+    {
+        AddWarning(TEXT("Not run: a ray needs a graphics card (-nullrhi)."));
+        return true;
+    }
+    if (!CanTraceRays())
+    {
+        AddWarning(TEXT("Not run: this graphics card or project traces no rays."));
+        return true;
+    }
+    {
+        // A floor as smooth as a wet road, and a warm cube that stands on it.
+        FMirrorWorld W(0.25f);
+        W.AddCube(FVector(900.0, 0.0, 50.0));
+        W.Start(true);
+        const FSeen Filtered = W.Watch(1, 16);
+        TestTrue(TEXT("sensor_config.json says rays"), ConfigText(*W.Sensor).Contains(TEXT("\"mirrors_from\": \"rays\"")));
+        const FScopedVariable NoFilter(FilterSwitch, 0);
+        TestTrue(TEXT("and that the grain was left in"), ConfigText(*W.Sensor).Contains(TEXT("\"mirrors_from\": \"rays_no_filter\"")));
+        const FSeen Grainy = W.Watch(1, 16), True = W.Watch(64, 16);
+        // Where there was grain: the mirror image of the cube and what is round it, and the sky's all over the floor.
+        double Before = 0.0, After = 0.0, Off = 0.0, OffSquare = 0.0;
+        int32 Num = 0;
+        for (int32 i = 0; i < Width * Height; ++i)
+        {
+            if (Grainy.Spread[i] < 0.5) { continue; }
+            ++Num;
+            Before += FMath::Square(Grainy.Spread[i]);
+            After += FMath::Square(Filtered.Spread[i]);
+            Off += Filtered.Mean[i] - True.Mean[i];
+            OffSquare += FMath::Square(Filtered.Mean[i] - True.Mean[i]);
+        }
+        if (!TestTrue(TEXT("precondition: the floor is grainy without the filter"), Num > Width * Height / 4)) { return false; }
+        Before = FMath::Sqrt(Before / Num);
+        After = FMath::Sqrt(After / Num);
+        AddInfo(FString::Printf(TEXT("grain of one ray a pixel %.3f C, filtered %.3f C; the mean off by %+.3f C, root mean square %.3f C; %d pixels"),
+            Before, After, Off / Num, FMath::Sqrt(OffSquare / Num), Num));
+        TestTrue(TEXT("a rough floor: the filter leaves less than a tenth of the grain"), After < Before / 10.0);
+        TestEqual(TEXT("and keeps the mean"), Off / Num, 0.0, 0.1);
+        TestTrue(TEXT("in each place too, the outline of the cube's image and its foot among them"), FMath::Sqrt(OffSquare / Num) < Before / 10.0);
+    }
+    // A perfect mirror, from 9 m; and in a parallel view from 60 m, where all of a floor looks the same way, one almost as smooth too.
+    for (const TPair<float, bool>& Case : { TPair<float, bool>(0.0f, false), TPair<float, bool>(0.0f, true), TPair<float, bool>(0.02f, true) })
+    {
+        FMirrorWorld W(Case.Key);
+        // So wide that the engine keeps it among what rays meet from 60 m too; its left end is in the middle of the picture.
+        W.AddCube(FVector(900.0, 300.0, 50.0))->SetWorldScale3D(FVector(1.0, 6.0, 1.0));
+        W.Start(true);
+        if (Case.Value)
+        {
+            W.Sensor->ProjectionType = ECameraProjectionMode::Orthographic;
+            W.Sensor->OrthoWidth = 300.0f;
+            const FRotator Down(-20.0, 0.0, 0.0);
+            W.Sensor->SetWorldLocationAndRotation(FVector(850.0, 0.0, 0.0) - 6000.0 * Down.Vector(), Down);
+            W.Look();
+        }
+        const FSeen Filtered = W.Watch(1, 8);
+        const FScopedVariable NoFilter(FilterSwitch, 0);
+        const FSeen Grainy = W.Watch(1, 8);
+        // The edge of the image is a step: what a pixel there took from its neighbour would show as its share of that, all along it.
+        int32 Changed = 0;
+        double Most = 0.0, Warmest = -1000.0, Coldest = 1000.0;
+        for (int32 i = Width * Height / 2; i < Width * Height; ++i)
+        {
+            const double By = FMath::Abs(Filtered.Mean[i] - Grainy.Mean[i]);
+            Changed += By > 0.3 ? 1 : 0;
+            Most = FMath::Max(Most, By);
+            Warmest = FMath::Max(Warmest, Grainy.Mean[i]);
+            Coldest = FMath::Min(Coldest, Grainy.Mean[i]);
+        }
+        const FString What = FString::Printf(TEXT("a mirror of roughness %.2f%s"), Case.Key, Case.Value ? TEXT(" in a parallel view") : TEXT(""));
+        AddInfo(FString::Printf(TEXT("%s: the filter changes %d pixels, none by more than %.3f C, over a step of %.1f C"),
+            *What, Changed, Most, Warmest - Coldest));
+        TestTrue(*FString::Printf(TEXT("%s: precondition: the warm thing is mirrored"), *What), Warmest - Coldest > 50.0);
+        // One that is almost smooth has single rays that go astray, and where they meet the sky the filter takes that out.
+        TestTrue(*FString::Printf(TEXT("%s: it stays as it is, its edges too"), *What), Changed <= (Case.Key > 0.0f ? Width * Height / 1000 : 0));
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorRaysEdgesTest, "RealisticSensors.Thermal.MirrorRays.Edges", RsMirrorRaysTest::TestFlags)
+bool FRSThermalMirrorRaysEdgesTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorRaysTest;
+    if (!FApp::CanEverRender())
+    {
+        AddWarning(TEXT("Not run: a ray needs a graphics card (-nullrhi)."));
+        return true;
+    }
+    if (!CanTraceRays())
+    {
+        AddWarning(TEXT("Not run: this graphics card or project traces no rays."));
+        return true;
+    }
+    // A floor as smooth as a wet road with three things on it, each with a warm cube behind it that one side of its edge mirrors and the
+    // other does not, or much less.
+    FMirrorWorld W(0.25f);
+    UMaterial* const Smooth = MakePreparedMaterial(TEXT("RsMirrorRaysTestSmooth"), 0.25f);
+    // To the left it ends and a rougher one lies beside it.
+    W.Floor->SetWorldLocation(FVector(2000.0, 925.0, -50.0));
+    W.Floor->SetWorldScale3D(FVector(40.0, 21.5, 1.0));
+    W.Add<UStaticMeshComponent>(FVector(2000.0, -1075.0, -50.0), 10.0f, 0.1f, MakePreparedMaterial(TEXT("RsMirrorRaysTestRougher"), 0.6f), Cube())
+        ->SetWorldScale3D(FVector(40.0, 18.5, 1.0));
+    W.AddCube(FVector(900.0, -200.0, 50.0));
+    // In the middle a step, 50 cm high: over its far edge the floor behind it is seen.
+    W.Add<UStaticMeshComponent>(FVector(450.0, 0.0, 0.0), 10.0f, 0.1f, Smooth, Cube())->SetWorldScale3D(FVector(3.0, 1.6, 1.0));
+    W.AddCube(FVector(950.0, 0.0, 50.0))->SetWorldScale3D(FVector(1.0, 2.0, 1.0));
+    // To the right a ramp, 15 degrees steep.
+    const FRotator Steep(15.0, 0.0, 0.0);
+    UStaticMeshComponent* const Ramp = W.Add<UStaticMeshComponent>(
+        FVector(600.0, 160.0, 0.0) + Steep.RotateVector(FVector(100.0, 0.0, -1.0)), 10.0f, 0.1f, Smooth, Cube());
+    Ramp->SetWorldScale3D(FVector(2.0, 1.2, 0.02));
+    Ramp->SetWorldRotation(Steep);
+    W.AddCube(FVector(900.0, 225.0, 90.0))->SetWorldScale3D(FVector(1.0, 1.5, 1.0));
+    W.Start(true);
+    const FSeen Filtered = W.Watch(1, 32);
+    const FScopedVariable NoFilter(FilterSwitch, 0);
+    const FSeen True = W.Watch(64, 16);
+    const struct { const TCHAR* What; FVector From, To; } Edges[] = {
+        { TEXT("a smooth floor beside a rougher one"), FVector(600.0, -150.0, 0.0), FVector(800.0, -150.0, 0.0) },
+        { TEXT("the edge of a step"), FVector(600.0, -50.0, 50.0), FVector(600.0, 50.0, 50.0) },
+        { TEXT("the foot of a ramp"), FVector(600.0, 120.0, 0.0), FVector(600.0, 200.0, 0.0) } };
+    for (const auto& Edge : Edges)
+    {
+        const FVector2D A = PixelOf(Edge.From), B = PixelOf(Edge.To);
+        double Square = 0.0;
+        int32 Num = 0;
+        for (int32 i = 0; i < Width * Height; ++i)
+        {
+            const FVector2D Pixel(i % Width + 0.5, i / Width + 0.5);
+            if (FVector2D::Distance(Pixel, FMath::ClosestPointOnSegment2D(Pixel, A, B)) > 2.0) { continue; }
+            ++Num;
+            Square += FMath::Square(Filtered.Mean[i] - True.Mean[i]);
+        }
+        AddInfo(FString::Printf(TEXT("%s: the filtered mean is off by %.2f C, root mean square, in %d pixels along it"), Edge.What, FMath::Sqrt(Square / Num), Num));
+        TestTrue(*FString::Printf(TEXT("%s: nothing comes over from the other side"), Edge.What), Num > 50 && FMath::Sqrt(Square / Num) < 1.5);
+    }
     return true;
 }
 

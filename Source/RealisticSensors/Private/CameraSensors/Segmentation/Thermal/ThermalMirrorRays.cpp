@@ -36,6 +36,7 @@
 
 DECLARE_GPU_STAT_NAMED(RsThermalMirrorSurface, TEXT("RsThermalMirrorSurface"));
 DECLARE_GPU_STAT_NAMED(RsThermalMirrorRays, TEXT("RsThermalMirrorRays"));
+DECLARE_GPU_STAT_NAMED(RsThermalMirrorFilter, TEXT("RsThermalMirrorFilter"));
 DECLARE_GPU_STAT_NAMED(RsThermalMirrorPicture, TEXT("RsThermalMirrorPicture"));
 
 namespace RS::Thermal::Mirror
@@ -43,11 +44,26 @@ namespace RS::Thermal::Mirror
     namespace
     {
         constexpr int32 GroupX = 8, GroupY = 4;
-        /** The distance that stands for a ray that met nothing, cm: 1 km. */
-        constexpr float Nothing_cm = 100000.0f;
         /** The picture and the camera's own ray see the same surface when they are no further apart than this, cm, and this share of
          *  the distance. A mesh may be coarser for rays than in the picture. */
         constexpr float Near_cm = 2.0f, NearShare = 0.002f;
+
+        /** In how many ways of a mirror's lobe the sky and the ground are looked up for their mean. */
+        constexpr int32 SkyWays = 32;
+        /** The filter of the grain: how many pixels it reaches to each side; how wide its bell is, pixels; and how far a neighbour may be
+         *  out of a pixel's plane, as a share of the distance. In a parallel view, how far what is mirrored is taken to stand from the
+         *  mirror, cm: what is nearer is softened a little, what is farther keeps a little more grain. */
+        constexpr int32 FilterReach = 3;
+        constexpr float FilterSigma = 2.0f, FilterPlane = 0.01f, FilterPath_cm = 200.0f;
+
+        TAutoConsoleVariable<int32> CVarFilter(
+            TEXT("rs.Debug.MirrorFilter"),
+            1,
+            TEXT("TEST INSTRUMENT. 0 leaves the grain of Config.bMirrorRays in the picture: the mean of each pixel's own rays, which the "
+                 "filter is measured against; mirrors_from in sensor_config.json says rays_no_filter then. 1 (default): the filter of RS "
+                 "ADR-0067."),
+            // NOTE: not ECVF_Cheat, as rs.Debug.PoisonRecycledArrays: the engine refuses a cheat variable from the command line.
+            ECVF_Default);
 
         uint32 BucketOf(const uint32 Component) { return (Component * 2654435761u) >> 7; }   // ThermalMirrorRays.usf, ObjectOf
 
@@ -139,6 +155,8 @@ namespace RS::Thermal::Mirror
                 SHADER_PARAMETER(uint32, RaysPerPixel)
                 SHADER_PARAMETER(uint32, Frame)
                 SHADER_PARAMETER(FVector2f, Ends)
+                SHADER_PARAMETER(uint32, Filter)
+                SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, OutPlain)
                 SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, OutRays)
             END_SHADER_PARAMETER_STRUCT()
             static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return ProjectTraces(Parameters.Platform); }
@@ -146,9 +164,34 @@ namespace RS::Thermal::Mirror
             {
                 FGlobalShader::ModifyCompilationEnvironment(Parameters, Env);
                 SetEnvironment(Env, FPermutationDomain(Parameters.PermutationId).Get<FSceneDim>(), TEXT("PASS_RAYS"));
-                Env.SetDefine(TEXT("NOTHING_CM"), Nothing_cm);
+                Env.SetDefine(TEXT("SKY_WAYS"), SkyWays);
                 Env.SetDefine(TEXT("PLACE_FIRST_C"), FMirrorRays::PlaceFirst_C);
                 Env.SetDefine(TEXT("PLACE_ENTRIES"), FMirrorRays::PlaceEntries);
+            }
+        };
+
+        class FFilterCS : public FGlobalShader
+        {
+        public:
+            DECLARE_GLOBAL_SHADER(FFilterCS);
+            SHADER_USE_PARAMETER_STRUCT(FFilterCS, FGlobalShader);
+            BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+                SHADER_PARAMETER_STRUCT_INCLUDE(FPictureParameters, Of)
+                SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, NormalTex)
+                SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PlainTex)
+                SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, RaysTex)
+                SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, OutPlace)
+            END_SHADER_PARAMETER_STRUCT()
+            static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return ProjectTraces(Parameters.Platform); }
+            static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& Env)
+            {
+                FGlobalShader::ModifyCompilationEnvironment(Parameters, Env);
+                SetEnvironment(Env, false, TEXT("PASS_FILTER"));
+                Env.SetDefine(TEXT("SCENE"), 0);
+                Env.SetDefine(TEXT("FILTER_REACH"), FilterReach);
+                Env.SetDefine(TEXT("FILTER_SIGMA"), FilterSigma);
+                Env.SetDefine(TEXT("FILTER_PLANE"), FilterPlane);
+                Env.SetDefine(TEXT("FILTER_PATH_CM"), FilterPath_cm);
             }
         };
 
@@ -161,7 +204,7 @@ namespace RS::Thermal::Mirror
                 SHADER_PARAMETER_STRUCT_INCLUDE(FPictureParameters, Of)
                 SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, NormalTex)
                 SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, FlatTex)
-                SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, RaysTex)
+                SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, PlaceTex)
                 SHADER_PARAMETER(float, Knee)
                 SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutPicture)
             END_SHADER_PARAMETER_STRUCT()
@@ -176,6 +219,7 @@ namespace RS::Thermal::Mirror
 
         IMPLEMENT_GLOBAL_SHADER(FSurfaceCS, "/RealisticSensors/Private/ThermalMirrorRays.usf", "SurfaceCS", SF_Compute);
         IMPLEMENT_GLOBAL_SHADER(FRaysCS, "/RealisticSensors/Private/ThermalMirrorRays.usf", "RaysCS", SF_Compute);
+        IMPLEMENT_GLOBAL_SHADER(FFilterCS, "/RealisticSensors/Private/ThermalMirrorRays.usf", "FilterCS", SF_Compute);
         IMPLEMENT_GLOBAL_SHADER(FPictureCS, "/RealisticSensors/Private/ThermalMirrorRays.usf", "PictureCS", SF_Compute);
 
         /** True while the render thread draws a picture that wants rays: what the engine's question is answered with. */
@@ -212,6 +256,8 @@ namespace RS::Thermal::Mirror
         // Otherwise a Nanite mesh's triangles are in buffers of Nanite's own, without the sections and vertices of the mesh.
         return Nanite::GetRayTracingMode() == Nanite::ERayTracingMode::Fallback;
     }
+
+    bool FiltersGrain() { return CVarFilter.GetValueOnGameThread() != 0; }
 
     const FRayTable::FObject* FRayTable::Find(const uint32 Component) const
     {
@@ -318,7 +364,9 @@ namespace RS::Thermal::Mirror
             };
             const FRDGTextureRef Normal = Make(PF_A32B32G32R32F, TEXT("RsThermal.Mirror.Normal"));
             const FRDGTextureRef Flat = Make(PF_FloatRGBA, TEXT("RsThermal.Mirror.Flat"));
+            const FRDGTextureRef Plain = Make(PF_R32_FLOAT, TEXT("RsThermal.Mirror.Plain"));
             const FRDGTextureRef Rays = Make(PF_G32R32F, TEXT("RsThermal.Mirror.Rays"));
+            const FRDGTextureRef Place = Make(PF_R32_FLOAT, TEXT("RsThermal.Mirror.Place"));
             {
                 RDG_EVENT_SCOPE_STAT(GraphBuilder, RsThermalMirrorSurface, "RsThermalMirrorSurface");
                 FSurfaceCS::FParameters* const P = GraphBuilder.AllocParameters<FSurfaceCS::FParameters>();
@@ -342,8 +390,20 @@ namespace RS::Thermal::Mirror
                 P->RaysPerPixel = Next.Picture.RaysPerPixel;
                 P->Frame = static_cast<uint32>(Next.Picture.Frame);
                 P->Ends = Next.Picture.Ends;
+                P->Filter = Next.Picture.bFilter ? 1 : 0;
+                P->OutPlain = GraphBuilder.CreateUAV(Plain);
                 P->OutRays = GraphBuilder.CreateUAV(Rays);
                 FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("RsThermalMirrorRays %d", Next.Picture.RaysPerPixel), TShaderMapRef<FRaysCS>(Shaders, Permutation), P, Groups);
+            }
+            {
+                RDG_EVENT_SCOPE_STAT(GraphBuilder, RsThermalMirrorFilter, "RsThermalMirrorFilter");
+                FFilterCS::FParameters* const P = GraphBuilder.AllocParameters<FFilterCS::FParameters>();
+                P->Of = Of;
+                P->NormalTex = Normal;
+                P->PlainTex = Plain;
+                P->RaysTex = Rays;
+                P->OutPlace = GraphBuilder.CreateUAV(Place);
+                FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("RsThermalMirrorFilter"), TShaderMapRef<FFilterCS>(Shaders), P, Groups);
             }
             {
                 RDG_EVENT_SCOPE_STAT(GraphBuilder, RsThermalMirrorPicture, "RsThermalMirrorPicture");
@@ -353,7 +413,7 @@ namespace RS::Thermal::Mirror
                 P->Of = Of;
                 P->NormalTex = Normal;
                 P->FlatTex = Flat;
-                P->RaysTex = Rays;
+                P->PlaceTex = Place;
                 P->Knee = Next.Picture.Knee;
                 P->OutPicture = GraphBuilder.CreateUAV(Out);
                 FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("RsThermalMirrorPicture"), TShaderMapRef<FPictureCS>(Shaders), P, Groups);

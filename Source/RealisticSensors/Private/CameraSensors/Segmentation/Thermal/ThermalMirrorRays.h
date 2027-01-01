@@ -2,7 +2,7 @@
 // (FThermalConfig::bMirrorRays; RS ADR-0067).
 //
 // The list of boxes (ThermalNeighbourList.h) is not made then. The thermal pass draws as ever, but a pixel that mirrors hands over
-// its roughness, and three compute passes in the same capture put in what the rays from there bring back
+// its roughness, and four compute passes in the same capture put in what the rays from there bring back
 // (Shaders/Private/ThermalMirrorRays.usf).
 //
 // A ray reads the surface it meets with the thermal pixel's own function. The engine knows the triangle and the object's row; the
@@ -32,6 +32,9 @@ namespace RS::Thermal::Mirror
      *  the command line or the console has it off, and Nanite meshes are in the rays' scene as their fallback meshes
      *  (r.RayTracing.Nanite.Mode 0), the only triangles that FRayTable knows. */
     REALISTICSENSORS_API bool CanTraceRays();
+
+    /** Whether the filter takes the grain out of the rays' picture: always, but for a test (rs.Debug.MirrorFilter). Game thread. */
+    bool FiltersGrain();
 
     /** What a ray looks up of what it met. The shader reads the arrays as they are (ThermalMirrorRays.usf). */
     struct FRayTable
@@ -92,6 +95,8 @@ namespace RS::Thermal::Mirror
             FTextureRenderTargetResource* Shadow = nullptr;
             FTextureRenderTargetResource* Pictures = nullptr;
             int32 RaysPerPixel = 1;
+            /** FiltersGrain(), as sensor_config.json says it. */
+            bool bFilter = true;
             /** The recorded frame's number: it alone, with the pixel, says where the rays go. */
             int64 Frame = 0;
             /** The place where the stored one bends (Branch::FShineValues::ReflectedKnee). */

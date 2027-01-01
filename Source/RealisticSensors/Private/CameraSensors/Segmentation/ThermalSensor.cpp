@@ -7276,7 +7276,8 @@ const TCHAR* UThermalSensor::MirrorsFrom() const
     if (ShineInForce() <= 0.0f) { return TEXT("nothing"); }
     if (!Config.bMirrorNeighbours) { return TEXT("sky_and_ground"); }
     if (!Config.bMirrorRays) { return TEXT("boxes"); }
-    return RS::Thermal::Mirror::CanTraceRays() ? TEXT("rays") : TEXT("boxes_no_ray_tracing");
+    if (!RS::Thermal::Mirror::CanTraceRays()) { return TEXT("boxes_no_ray_tracing"); }
+    return RS::Thermal::Mirror::FiltersGrain() ? TEXT("rays") : TEXT("rays_no_filter");
 }
 
 bool UThermalSensor::ReadyMirrorRays()
@@ -7405,6 +7406,7 @@ void UThermalSensor::AimMirrorRays(TArrayView<float> Values, const RS::Thermal::
     Picture.Shadow = MirrorRaysShadowRT->GameThread_GetRenderTargetResource();
     Picture.Pictures = PictureSheetRT->GameThread_GetRenderTargetResource();
     Picture.RaysPerPixel = FMath::Clamp(Config.MirrorRaysPerPixel, 1, MaxRaysPerPixel);
+    Picture.bFilter = FiltersGrain();
     Picture.Frame = Frame;
     Picture.Knee = Shine.ReflectedKnee;
     Picture.Ends = FVector2f(PlaceOf(Least), PlaceOf(Most));
