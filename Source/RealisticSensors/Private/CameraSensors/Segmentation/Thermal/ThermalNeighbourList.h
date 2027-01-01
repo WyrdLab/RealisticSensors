@@ -34,6 +34,20 @@ namespace RS::Thermal::Mirror
         bool operator==(const FLineShare&) const = default;
     };
 
+    /** The most a pixel may lose by not looking for what stands around, °C. */
+    inline constexpr float LeastChange_C = 0.02f;
+
+    /**
+     * Move the surroundings onto the scale that takes in what a mirror can show, and work out what is worth looking for on it.
+     * @param Shine     In: the surroundings as ResolveShine gave them. Out: the same on the new scale, with where its stored places
+     *                  bend and the least change of a place that is worth it (ReflectedKnee, NeighbourLeast).
+     * @param Radiance  The sensor's radiance model.
+     * @param Air_C     The air.
+     * @param Cold      The least radiance a mirror can show, the surroundings' own included.
+     * @param Hottest   The greatest.
+     */
+    void FitScale(Branch::FShineValues& Shine, const FThermalRadianceModel& Radiance, float Air_C, float Cold, float Hottest);
+
     class REALISTICSENSORS_API FNeighbourList
     {
     public:

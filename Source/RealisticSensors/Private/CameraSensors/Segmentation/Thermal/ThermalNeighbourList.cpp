@@ -47,8 +47,6 @@ namespace RS::Thermal::Mirror
         constexpr double SameSun_deg = 0.25;
         /** A warm spot is listed when it is this much warmer than its side, °C. */
         constexpr float SpotRise_C = 3.0f;
-        /** The most a pixel may lose by not searching the list, °C. */
-        constexpr float LeastChange_C = 0.02f;
 
         /** The triangles of each slot of a mesh, of its finest level of detail that is loaded. A mesh still being built is waited for:
          *  what the first list holds must not depend on how far the building was. */
@@ -1229,6 +1227,18 @@ namespace RS::Thermal::Mirror
         }
     }
 
+    void FitScale(Branch::FShineValues& Shine, const FThermalRadianceModel& Radiance, const float Air_C, const float Cold, const float Hottest)
+    {
+        const float Ground_C = Radiance.ApparentTempC(FMath::Lerp(Shine.ReflectedCold, Shine.ReflectedWarm, Shine.Ground));
+        const float Read_C = FMath::Min(Air_C, Ground_C);
+        const auto [Warm, Knee] = WarmEnd(Cold, Shine.ReflectedWarm, Hottest, RadiancePerC(Radiance, Read_C));
+        Rescale(Shine, Cold, Warm);
+        Shine.ReflectedKnee = Knee;
+        // A pixel reads its change of radiance over how much a degree is worth where it reads. The colder, the less: so where a wet
+        // surface on a clear night reads, 15 degrees below the air.
+        Shine.NeighbourLeast = LeastChange_C * RadiancePerC(Radiance, Read_C - 15.0f) / FMath::Max(Warm - Cold, 1.0e-6f * Warm);
+    }
+
     void FNeighbourList::UseBand(const bool bRBand, const float Low_um, const float High_um)
     {
         const FVector2f Band = bRBand ? FVector2f(Low_um, High_um) : FVector2f::ZeroVector;
@@ -1334,16 +1344,9 @@ namespace RS::Thermal::Mirror
         }
         SortBySize(List);
 
-        const float Ground_C = Radiance.ApparentTempC(FMath::Lerp(Own.ReflectedCold, Own.ReflectedWarm, Own.Ground));
-        const float Read_C = FMath::Min(In.Air_C, Ground_C);
-        const auto [Warm, Knee] = WarmEnd(Cold, Own.ReflectedWarm, Hottest, RadiancePerC(Radiance, Read_C));
-        Rescale(Shine, Cold, Warm);
-        Shine.ReflectedKnee = Knee;
+        FitScale(Shine, Radiance, In.Air_C, Cold, Hottest);
         Shine.NeighbourLine = Branch::FirstMirrorLine;
-        // A pixel reads its change of radiance over how much a degree is worth where it reads. The colder, the less: so where a wet
-        // surface on a clear night reads, 15 degrees below the air.
-        Shine.NeighbourLeast = LeastChange_C * RadiancePerC(Radiance, Read_C - 15.0f) / FMath::Max(Warm - Cold, 1.0e-6f * Warm);
-        return PackBoxes(List, In.Camera, Cold, Warm);
+        return PackBoxes(List, In.Camera, Shine.ReflectedCold, Shine.ReflectedWarm);
     }
 
     FString FNeighbourList::TakeReport() { return MoveTemp(Report); }

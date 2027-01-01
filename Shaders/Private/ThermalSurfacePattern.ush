@@ -76,10 +76,15 @@ float RsThermalSunPattern(float3 N, float3 SunDirToward, float SunVis, float Sha
     return GainC * SunVis * (saturate(dot(N, SunDirToward)) * ShadowVis - PatternMean);
 }
 
+// How far the normal turns to the next pixels. A compute shader has no such pixels and defines its own before this file.
+#ifndef RS_THERMAL_STEP_OF_NORMAL
+#define RS_THERMAL_STEP_OF_NORMAL(N) fwidth(N)
+#endif
+
 // Curvature layer: exactly 0 on flat pixels, positive in creases. See DEBT 2 above.
 float RsThermalCurvature(float3 N, float CurvatureGain)
 {
-    return CurvatureGain * saturate(length(fwidth(N)) * 4.0);
+    return CurvatureGain * saturate(length(RS_THERMAL_STEP_OF_NORMAL(N)) * 4.0);
 }
 
 // World-position value noise, already zero-mean: amp * (2a - 1), a in [0,1].

@@ -454,6 +454,38 @@ float RsThermalNeighbours(Texture2D ValuesTex, int Head, float3 WorldPos, float3
     return Place + Left * Beyond;
 }
 
+// How much smoother than matt a surface is, and Schlick's rise of its reflected share toward a grazing view.
+// Ref: Schlick 1994, "An inexpensive BRDF model for physically-based rendering".
+float RsThermalGloss(float Strength, float R) { return Strength * (1.0 - R) * (1.0 - R); }
+float RsThermalGrazingRise(float3 N, float3 V)
+{
+    float Grazing = 1.0 - saturate(abs(dot(N, V)));
+    return Grazing * Grazing * Grazing * Grazing * Grazing;
+}
+
+// Sky and ground as a matt surface sees them, and as they lie in one direction: places on the scale of RsThermalShine.
+//   HalfWidth  how far the horizon is blurred, degrees each way
+float RsThermalDiffusePlace(Texture2D ValuesTex, float Ground, float FSky)
+{
+    const int ShineTiltTexel = 57;        // ThermalBranchTable.h
+    const int TiltEntries = 37;           // ThermalSky.h
+    const float TiltStepDeg = 5.0;        // ThermalSky.h
+    float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
+    return lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
+}
+float RsThermalSkyPlace(Texture2D ValuesTex, float Ground, float3 M, float HalfWidth, float Openness)
+{
+    const int ShineDirectionTexel = 67;   // ThermalBranchTable.h
+    const int DirectionEntries = 181;     // ThermalSky.h
+    const float DirectionStepDeg = 0.5;   // ThermalSky.h
+    float ElevationDeg = degrees(asin(clamp(M.z, -1.0, 1.0)));
+    float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);
+    float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);
+    return lerp(Ground, Sky, Above * saturate(Openness));
+}
+static const float HorizonHalfWidthDeg = 2.0;
+static const float HorizonRoughWidthDeg = 30.0;
+
 // How a smooth surface mirrors its surroundings (RS ADR-0060).
 //   Strength      the sensor's shine strength
 //   Roughness     the material's own, 0..1. NOTE: it is the VISIBLE roughness; how it maps to one at 10 um is a choice
@@ -470,36 +502,22 @@ float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
                       float3 V, float3 WorldPos, int Row)
 {
     const int ShineTexel = 56;            // ThermalBranchTable.h
-    const int ShineTiltTexel = 57;        // ThermalBranchTable.h
-    const int ShineDirectionTexel = 67;   // ThermalBranchTable.h
-    const int TiltEntries = 37;           // ThermalSky.h
-    const float TiltStepDeg = 5.0;        // ThermalSky.h
-    const int DirectionEntries = 181;     // ThermalSky.h
-    const float DirectionStepDeg = 0.5;   // ThermalSky.h
-    const float HorizonHalfWidthDeg = 2.0;
-    const float HorizonRoughWidthDeg = 30.0;
 
     float R = saturate(Roughness);
-    float Gloss = Strength * (1.0 - R) * (1.0 - R);
-    // Schlick's rise of the reflected share toward a grazing view, from the surface's own 1 - Eps.
-    // Ref: Schlick 1994, "An inexpensive BRDF model for physically-based rendering".
-    float Grazing = 1.0 - saturate(abs(dot(N, V)));
-    float S = Grazing * Grazing * Grazing * Grazing * Grazing;
+    float Gloss = RsThermalGloss(Strength, R);
+    // From the surface's own 1 - Eps toward 1.
+    float S = RsThermalGrazingRise(N, V);
     float Rho0 = 1.0 - Eps;
     float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;
-    float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
 
     float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));   // the ground; the neighbours' first line, 0 without; Least; the bend
+    float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
     float Ground = Around.x;
-    float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
-    float Diffuse = lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
+    float Diffuse = RsThermalDiffusePlace(ValuesTex, Ground, FSky);
 
     float3 M = 2.0 * dot(N, V) * N - V;
-    float ElevationDeg = degrees(asin(clamp(M.z, -1.0, 1.0)));
     float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;
-    float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);
-    float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);
-    float Mirror = lerp(Ground, Sky, Above * saturate(Openness));
+    float Mirror = RsThermalSkyPlace(ValuesTex, Ground, M, HalfWidth, Openness);
     [branch] if (Around.y > 0.5)
     {
         // The most that anything in the list could change this pixel, against what is worth a search: a matt wall seen from
@@ -757,6 +775,18 @@ int RsThermalIndex(Texture2D ValuesTex, int2 Cell)
     return (int)floor(ValuesTex.Load(int3(IndexTexel + Cell.x, Cell.y, 0)).r + 0.5);
 }
 
+struct FRsThermalSurface
+{
+    bool bDrawn;            // false: the cell names no line or the line was never written, and the rest is 0
+    float Eps, T_C;
+    float FSky, Openness;   // its sky view 0..1; the surface's own sky openness, not yet limited by its lean
+    float Roughness;        // in force; below 0: never said
+    float3 N;               // the mesh's normal, on the side that is seen
+    int Row;
+    float MaterialTypeId, EmitMaterialId, ShineStrength;
+};
+
+// What a surface is at a point: the thermal pixel before it is encoded.
 //   ValuesTex     the values (line 0 = the scene line, lines 1.. = value sets), the index, the past suns' shadow maps and the rain's
 //   Column, Row   the material's column; the object's row (custom primitive data, 0 when it has none). A quarter on top
 //                 of the row marks an object that moved within the kept times: it takes the sun of this instant alone.
@@ -776,12 +806,12 @@ int RsThermalIndex(Texture2D ValuesTex, int2 Cell)
 //   PixelCm       how wide the pixel is at the surface's distance, cm, across the line of sight
 //   MeshUV        the mesh's UV 0; UVBeside, UVBelow: how far it moves to the next pixel to the right and down (the material's
 //                 own DDX and DDY nodes, outside every branch, and in Nanite's compute pass the engine's own derivatives)
-// Returns the encoded pixel, or (0,0,0) (background) where the cell names no line or the line was never written.
-float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
+FRsThermalSurface RsThermalSurfaceAt(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
                      float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
                      float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera,
                      Texture2D PictureTex, float PixelCm, float2 MeshUV, float2 UVBeside, float2 UVBelow)
 {
+    FRsThermalSurface Surface = (FRsThermalSurface)0;
     // NOTE: the mesh's own normal, not the pixel normal. Material mode reads PixelNormalWS in M_ThermalPass, which
     // replaces the scene material, so the scene's normal map never reaches it there. Here the scene material's own normal
     // map would reach PixelNormalWS and bend the sun and sky terms: a normal-mapped surface then differed from material
@@ -792,7 +822,7 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     const float3 N = normalize(ShadowNormal) * FacingSign;
     int2 Cell = int2(floor(Column + 0.5), floor(Row + 0.5));
     int Line = RsThermalIndex(ValuesTex, Cell);
-    if (Cell.x < 0 || Cell.x >= HeatColumn || Cell.y < 0 || Line < 1) { return float3(0.0, 0.0, 0.0); }
+    if (Cell.x < 0 || Cell.x >= HeatColumn || Cell.y < 0 || Line < 1) { return Surface; }
 
     float4 S0 = ValuesTex.Load(int3(0, 0, 0));   // Sun_Direction_Toward.xyz, Sun_Visibility
     float4 S1 = ValuesTex.Load(int3(1, 0, 0));   // SunShadow_Enabled, EmitMaterialId, shine strength, written
@@ -804,7 +834,7 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     float4 V5 = ValuesTex.Load(int3(5, Line, 0));   // MaterialTypeId, bEmitMaterialId, the wet surface's gain for the pixel's colour
     float4 V6 = ValuesTex.Load(int3(6, Line, 0));   // written, has a memory, its mean sum, the gain before the oldest
     float4 V7 = ValuesTex.Load(int3(7, Line, 0));   // AbsorptionSlope_C, detail strength, detail limit, 1 + the wet share or 0
-    if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return float3(0.0, 0.0, 0.0); }
+    if (!(V6.x > 0.5) || !(S1.w > 0.5)) { return Surface; }
 
     float ShadowVis = RsThermalSideShadowVis(ShadowPos, ShadowNormal * FacingSign, ShadowTex, ShadowTexSampler, S1.x,
         ValuesTex.Load(int3(2, 0, 0)), ValuesTex.Load(int3(3, 0, 0)), ValuesTex.Load(int3(4, 0, 0)),
@@ -875,14 +905,39 @@ float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState Shad
     float FSkyPixel = saturate((1.0 + dot(N, float3(0.0, 0.0, 1.0))) * 0.5);
     float FSky = min(V1.z, 1.0 * FSkyPixel);
 
-    float3 Encoded = RsThermalEncodePixel(Eps, T_C, saturate(FSky));
+    Surface.bDrawn = true;
+    Surface.Eps = Eps;
+    Surface.T_C = T_C;
+    Surface.FSky = saturate(FSky);
+    Surface.Openness = V1.z;
+    Surface.Roughness = Roughness;
+    Surface.N = N;
+    Surface.Row = Cell.y;
+    Surface.MaterialTypeId = V5.x;
+    Surface.EmitMaterialId = S1.y;
+    Surface.ShineStrength = S1.z;
+    return Surface;
+}
+
+// The thermal pixel of that surface, encoded; (0,0,0), background, where nothing is drawn. Its inputs are RsThermalSurfaceAt's.
+float3 RsThermalSide(Texture2D ValuesTex, Texture2D ShadowTex, SamplerState ShadowTexSampler,
+                     float Column, float Row, float3 WorldPos, float3 ShadowPos, float3 ShadowNormal, float FacingSign,
+                     float TexR, float3 OwnColour, float ColourMean, float OwnRoughness, float3 ToCamera,
+                     Texture2D PictureTex, float PixelCm, float2 MeshUV, float2 UVBeside, float2 UVBelow)
+{
+    const FRsThermalSurface Surface = RsThermalSurfaceAt(ValuesTex, ShadowTex, ShadowTexSampler, Column, Row, WorldPos, ShadowPos,
+        ShadowNormal, FacingSign, TexR, OwnColour, ColourMean, OwnRoughness, ToCamera, PictureTex, PixelCm, MeshUV, UVBeside, UVBelow);
+    if (!Surface.bDrawn) { return float3(0.0, 0.0, 0.0); }
+
+    float3 Encoded = RsThermalEncodePixel(Surface.Eps, Surface.T_C, Surface.FSky);
     // Roughness below 0: how smooth the surface is was never said. It mirrors nothing.
-    [branch] if (S1.z > 0.0 && Roughness >= 0.0)
+    [branch] if (Surface.ShineStrength > 0.0 && Surface.Roughness >= 0.0)
     {
-        float4 Shine = RsThermalShine(ValuesTex, S1.z, Roughness, Eps, saturate(FSky), V1.z, N, ToCamera, WorldPos, Cell.y);
-        if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, T_C, Shine.y, Shine.w); }
+        float4 Shine = RsThermalShine(ValuesTex, Surface.ShineStrength, Surface.Roughness, Surface.Eps, Surface.FSky, Surface.Openness,
+                                      Surface.N, ToCamera, WorldPos, Surface.Row);
+        if (Shine.z > 0.0) { Encoded = RsThermalEncodeMirrorPixel(Shine.x, Surface.T_C, Shine.y, Shine.w); }
     }
-    return lerp(Encoded, V5.x, S1.y);
+    return lerp(Encoded, Surface.MaterialTypeId, Surface.EmitMaterialId);
 }
 
 #endif // RS_THERMAL_SIDE_USH
