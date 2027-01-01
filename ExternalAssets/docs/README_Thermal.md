@@ -711,7 +711,9 @@ rs.attach_sensor(actor, "ThermalSensor", config={
 
 In material mode a smooth surface mirrors: it reflects more the flatter it is seen, and what it reflects is the sky, the
 ground, or the wall, car or person that stands in one direction. A clear sky is cold, so a windscreen, a bonnet or a wet
-road looks colder than it is (RS ADR-0060). How smooth a surface is, is the roughness of its own material. It is on by default; `Config.ShineStrength` 0
+road looks colder than it is (RS ADR-0060). How smooth a surface is, is the roughness of its own material: the rougher it is, the wider
+is the part of the sky it mirrors. At a flat view most of that part is higher up, where the sky is colder; from above it takes in
+more of the low, warmer sky. It is on by default; `Config.ShineStrength` 0
 turns it off, and every surface then reflects as a matt one.
 
 ```python
@@ -728,7 +730,10 @@ On the test street, camera at 1.6 m, clear sky, the temperature the camera sees 
 | Side window | 41.4 → 40.9 | 22.0 → 21.3 | 14.3 → 13.5 |
 | Wet strip of road (roughness 0.05), 4 to 14 m ahead | 42.6 → 37.7 | 27.0 → 24.8 | 17.9 → 14.9 |
 
-The door mirrors the horizon, whose sky is near the air's temperature, so it hardly changes.
+The door mirrors the horizon, whose sky is near the air's temperature, so it hardly changes. (Measured before 2027-01-01. Since then a
+mirror shows the mean of the sky over all it looks at, and not the sky of one direction: surfaces as smooth as these change little, a
+rough one seen at a flat angle reads colder, a road after rain by up to about 4 °C near the horizon, and one seen from above a little
+warmer. A recording does not say which it has.)
 
 - **Off (strength 0) is the picture without the feature**, byte for byte. `shine_strength` in `sensor_config.json` is the
   strength the sensor was set to (at most 1); an older recording lacks the key, which means 0.
@@ -778,7 +783,8 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
 - **Cost**, on one desktop computer: no difference in GPU time beyond the spread between runs (7.1 ms with and without, the
   test street at 1920 × 1080, three runs each way). About 0.2 ms of the game thread per sensor in a capture before which the
   air, the sky or the ground's temperature changed, so in every capture while the thermal clock runs (four runs each way; the
-  work does not depend on the picture size); none under a still one. The neighbours cost 0.7 ms more on the card, at 1920 × 1080
+  work does not depend on the picture size); none under a still one. The sky's mean takes 0.5 ms on the card at 1920 × 1080 where
+  a wet road and cars fill most of the picture. The neighbours cost 0.7 ms more on the card, at 1920 × 1080
   over a wet road with 64 boxes listed, and 0.3 to 1.4 ms of the game thread in a city block (RS ADR-0065).
 
 ### Rain: wet ground and dry patches

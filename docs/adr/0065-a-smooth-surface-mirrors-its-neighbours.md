@@ -71,11 +71,16 @@ to the joining and 2.4 for the choice. It took 5.0 before boxes faded in.
 
 ## Limits
 
-- **At a roughness of 0.3 and more the mirrored sky decides, not the boxes.** The sky's own softness near the horizon is the
-  fixed step of ADR-0060, narrower and simpler than what such a surface really does. On the first
-  scene a road of roughness 0.3 is 2.2 °C off with neighbours and 2.8 without; one of 0.5 is 1.6 off with them and 1.5
-  without. The road is too warm there: the neighbours are right, and the cold sky such a road mirrors from higher up is
-  still missing.
+- **Rough mirrors were too warm until 2027-01-01**, for the sky was looked up in the one mirrored direction: on the first
+  scene a road of roughness 0.3 was 2.2 °C off with neighbours and 2.8 without, one of 0.5 1.6 off with them and 1.5
+  without. Since then the sky behind the boxes is its mean over the surface's lobe (ADR-0060, decision 2). That scene was not computed
+  again, and the table above is from before too. The boxes' own soft edge is as it was: one even lobe in place of the true one.
+- **The sky beside a box is the mean of the whole sky, the part behind the box too.** A wall hides the low, warm sky, so what is left
+  over it should be colder than the mean: a wet road before a wall reads too warm, by 0.2 to 0.5 °C on the test scene, half of its error
+  there. Something that hangs over the road hides the high, cold sky, and there the road reads too cold: before the test scene's bridge
+  by 0.6 °C on average and up to 1.7 where it is worst, on one pixel in sixteen of that view. Until 2027-01-01 those pixels were right
+  by chance, for two errors stood against each other; the view as a whole is closer to the rays than it was (0.3 °C, root mean square, and
+  0.8 before). The mean over only those ways that miss the boxes would mend it; it is not built. Rays do not have this error.
 - **A hole is not seen.** An open door or a gateway is part of the wall it is cut into. Nor is what stands back in one: where the
   wall is one mesh with openings, a window or a door behind its face is no patch and only shifts the side's mean.
 - **Windows on several sides of one solid block** reach into each other: what a side sends between its own windows still counts those of

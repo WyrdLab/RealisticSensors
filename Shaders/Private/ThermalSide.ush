@@ -36,6 +36,7 @@
 #ifndef RS_THERMAL_SIDE_USH
 #define RS_THERMAL_SIDE_USH
 
+#include "/Engine/Private/MonteCarlo.ush"
 #include "/RealisticSensors/Private/ThermalSurfacePattern.ush"
 #include "/RealisticSensors/Private/ThermalPixelEncode.ush"
 
@@ -467,7 +468,6 @@ float RsThermalGrazingRise(float3 N, float3 V)
 }
 
 // Sky and ground as a matt surface sees them, and as they lie in one direction: places on the scale of RsThermalShine.
-//   HalfWidth  how far the horizon is blurred, degrees each way
 float RsThermalDiffusePlace(Texture2D ValuesTex, float Ground, float FSky)
 {
     const int ShineTiltTexel = 57;        // ThermalBranchTable.h
@@ -476,18 +476,67 @@ float RsThermalDiffusePlace(Texture2D ValuesTex, float Ground, float FSky)
     float TiltDeg = degrees(acos(clamp(2.0 * FSky - 1.0, -1.0, 1.0)));
     return lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);
 }
-float RsThermalSkyPlace(Texture2D ValuesTex, float Ground, float3 M, float HalfWidth, float Openness)
+float RsThermalSkyPlace(Texture2D ValuesTex, float Ground, float3 M, float Openness)
 {
+    const float HorizonHalfWidthDeg = 2.0;   // how far the horizon is blurred, each way
     const int ShineDirectionTexel = 67;   // ThermalBranchTable.h
     const int DirectionEntries = 181;     // ThermalSky.h
     const float DirectionStepDeg = 0.5;   // ThermalSky.h
     float ElevationDeg = degrees(asin(clamp(M.z, -1.0, 1.0)));
-    float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);
+    float Above = smoothstep(-HorizonHalfWidthDeg, HorizonHalfWidthDeg, ElevationDeg);
     float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);
     return lerp(Ground, Sky, Above * saturate(Openness));
 }
-static const float HorizonHalfWidthDeg = 2.0;
-static const float HorizonRoughWidthDeg = 30.0;
+
+// GGX's alpha of a roughness. At the least one the lobe is a hundredth of a degree wide and no pixel shows it: a perfect mirror.
+static const float PerfectAlpha = 0.0001;
+float RsThermalMirrorAlpha(float R) { return max(R * R, PerfectAlpha); }
+
+// The lobe of a pixel's mirror: the visible normals of a GGX surface.
+//   N, NFlat  where the surface faces; the normal of the flat triangle, where that is known (else N again)
+//   V         the unit vector toward the camera
+struct FRsThermalLobe { float3 V; float3 NFlat; float3x3 Basis; float3 VT; float Alpha; };
+FRsThermalLobe RsThermalLobe(float3 N, float3 NFlat, float3 V, float R)
+{
+    FRsThermalLobe Lobe;
+    Lobe.V = V;
+    Lobe.NFlat = NFlat;
+    Lobe.Basis = GetTangentBasis(N);
+    const float3 VT = mul(Lobe.Basis, V);
+    Lobe.VT = float3(VT.xy, max(VT.z, 0.001));
+    Lobe.Alpha = RsThermalMirrorAlpha(R);
+    return Lobe;
+}
+
+// A way of the lobe, by two numbers from 0 to 1; a perfect mirror's is the one way. Drawn from so narrow a lobe too, one ray in
+// 16000 went more than a degree astray, for GGX has long tails: a single wrong speck in a picture that has no other grain.
+// Ref: Heitz 2018, "Sampling the GGX distribution of visible normals". Each way counts the same here: what other facets hide of it on its
+// way out is left out, so a rough surface at a very flat view reads too warm (RS ADR-0060, "How right it is").
+float3 RsThermalWayOf(FRsThermalLobe Lobe, float2 E)
+{
+    const float3 Facet = Lobe.Alpha > PerfectAlpha ? ImportanceSampleVisibleGGX(E, Lobe.Alpha, Lobe.VT).xyz : float3(0.0, 0.0, 1.0);
+    const float3 Half = mul(Facet, Lobe.Basis);
+    const float3 L = 2.0 * dot(Lobe.V, Half) * Half - Lobe.V;
+    // A way into the surface itself goes along it instead: a rounded normal on a flat triangle gives such at a low angle.
+    const float Into = dot(L, Lobe.NFlat);
+    return Into < 0.005 ? normalize(L + Lobe.NFlat * (0.005 - Into)) : L;
+}
+
+// Sky and ground as the mirror shows them: the mean over its lobe (RS ADR-0060, decision 2). The same few ways in every pixel, a golden
+// spiral over the lobe, so it has no grain. Seen at a flat angle a rough mirror looks mostly higher up than a perfect one, where the sky
+// is colder. A perfect mirror looks the one way.
+float RsThermalMirroredSky(Texture2D ValuesTex, float Ground, FRsThermalLobe Lobe, float Openness)
+{
+    const int SkyWays = 32;
+    [branch] if (Lobe.Alpha <= PerfectAlpha) { return RsThermalSkyPlace(ValuesTex, Ground, RsThermalWayOf(Lobe, 0.0), Openness); }
+    float Place = 0.0;
+    [loop] for (int k = 0; k < SkyWays; ++k)
+    {
+        const float2 E = float2(frac(0.5 + k * 0.6180339887), (k + 0.5) / float(SkyWays));
+        Place += RsThermalSkyPlace(ValuesTex, Ground, RsThermalWayOf(Lobe, E), Openness) / float(SkyWays);
+    }
+    return Place;
+}
 
 // How a smooth surface mirrors its surroundings (RS ADR-0060).
 //   Strength      the sensor's shine strength
@@ -517,13 +566,12 @@ float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));   // the ground; the neighbours' first line, 0 without, below 0 rays; Least; the bend
     [branch] if (Around.y < -0.5) { return float4(1.0 - Rho, R, Gloss > 0.0 ? 1.0 : 0.0, 1.0); }
 
-    float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
     float Ground = Around.x;
     float Diffuse = RsThermalDiffusePlace(ValuesTex, Ground, FSky);
+    [branch] if (!(Gloss > 0.0)) { return float4(1.0 - Rho, Diffuse, 0.0, Around.w); }
 
-    float3 M = 2.0 * dot(N, V) * N - V;
-    float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;
-    float Mirror = RsThermalSkyPlace(ValuesTex, Ground, M, HalfWidth, Openness);
+    float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
+    float Mirror = RsThermalMirroredSky(ValuesTex, Ground, RsThermalLobe(N, N, V, R), Openness);
     [branch] if (Around.y > 0.5)
     {
         // The most that anything in the list could change this pixel, against what is worth a search: a matt wall seen from
@@ -532,11 +580,12 @@ float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
         const float2 Ends = ValuesTex.Load(int3(1, Head, 0)).xy;   // the least and the greatest place in the list
         [branch] if (Rho * Mirrored * max(Mirror - Ends.x, Ends.y - Mirror) > Around.z)
         {
+            const float3 M = 2.0 * dot(N, V) * N - V;
             Mirror = RsThermalNeighbours(ValuesTex, Head, WorldPos, M, N, Row, MirrorLobeReach * R * R, Mirror);
         }
     }
 
-    return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0, Around.w);
+    return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), 1.0, Around.w);
 }
 
 // A mirroring pixel as the thermal pass hands it over to the rays, read back (C++ copy: RS::Thermal::Mirror::ReadHandedOver).

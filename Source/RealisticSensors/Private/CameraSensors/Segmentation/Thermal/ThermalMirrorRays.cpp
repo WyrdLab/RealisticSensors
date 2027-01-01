@@ -48,8 +48,6 @@ namespace RS::Thermal::Mirror
          *  the distance. A mesh may be coarser for rays than in the picture. */
         constexpr float Near_cm = 2.0f, NearShare = 0.002f;
 
-        /** In how many ways of a mirror's lobe the sky and the ground are looked up for their mean. */
-        constexpr int32 SkyWays = 32;
         /** The filter of the grain: how many pixels it reaches to each side; how wide its bell is, pixels; and how far a neighbour may be
          *  out of a pixel's plane, as a share of the distance. In a parallel view, how far what is mirrored is taken to stand from the
          *  mirror, cm: what is nearer is softened a little, what is farther keeps a little more grain. */
@@ -164,7 +162,6 @@ namespace RS::Thermal::Mirror
             {
                 FGlobalShader::ModifyCompilationEnvironment(Parameters, Env);
                 SetEnvironment(Env, FPermutationDomain(Parameters.PermutationId).Get<FSceneDim>(), TEXT("PASS_RAYS"));
-                Env.SetDefine(TEXT("SKY_WAYS"), SkyWays);
                 Env.SetDefine(TEXT("PLACE_FIRST_C"), FMirrorRays::PlaceFirst_C);
                 Env.SetDefine(TEXT("PLACE_ENTRIES"), FMirrorRays::PlaceEntries);
             }

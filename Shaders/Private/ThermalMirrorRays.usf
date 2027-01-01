@@ -20,7 +20,6 @@
 #include "/Engine/Private/SceneData.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"
 #include "/Engine/Private/SceneTexturesCommon.ush"
-#include "/Engine/Private/MonteCarlo.ush"
 #include "/Engine/Private/PathTracing/Utilities/PathTracingRandomSequence.ush"
 #if SCENE
 #include "/Engine/Private/RayTracing/RayTracingCommon.ush"
@@ -39,10 +38,6 @@ Texture2D<float4> Picture;        // the thermal pixels as they were drawn
 
 float Strength() { return ValuesTex.Load(int3(1, 0, 0)).z; }
 float GroundPlace() { return ValuesTex.Load(int3(56, 0, 0)).x; }   // ThermalBranchTable.h, ShineTexel
-
-// GGX's alpha of a roughness. At the least one the lobe is a hundredth of a degree wide and no pixel shows it: a perfect mirror.
-static const float PerfectAlpha = 0.0001;
-float MirrorAlpha(float R) { return max(R * R, PerfectAlpha); }
 
 struct FPixelRay { float3 Origin, Dir; float Start; };
 
@@ -311,22 +306,6 @@ float PlaceMet(FTraceRayInlineResult R, float3 Origin, float3 Dir, float Before)
     if (!Surface.bDrawn) { return Ground; }
     return lerp(RsThermalDiffusePlace(ValuesTex, Ground, Surface.FSky), PlaceOf(Surface.T_C), Surface.Eps);
 }
-
-// The lobe of a pixel's mirror: the visible normals of a GGX surface.
-struct FLobe { float3 V; float3 NFlat; float3x3 Basis; float3 VT; float Alpha; };
-
-// A way a ray of the lobe goes, by two numbers from 0 to 1; a perfect mirror's is the one way. Drawn from so narrow a lobe too, one ray in
-// 16000 went more than a degree astray, for GGX has long tails: a single wrong speck in a picture that has no other grain.
-// Ref: Heitz 2018, "Sampling the GGX distribution of visible normals": such a ray weighs as much as any other.
-float3 WayOf(FLobe Lobe, float2 E)
-{
-    const float3 Facet = Lobe.Alpha > PerfectAlpha ? ImportanceSampleVisibleGGX(E, Lobe.Alpha, Lobe.VT).xyz : float3(0.0, 0.0, 1.0);
-    const float3 Half = mul(Facet, Lobe.Basis);
-    const float3 L = 2.0 * dot(Lobe.V, Half) * Half - Lobe.V;
-    // A way into the surface itself goes along it instead: a rounded normal on a flat triangle gives such at a low angle.
-    const float Into = dot(L, Lobe.NFlat);
-    return Into < 0.005 ? normalize(L + Lobe.NFlat * (0.005 - Into)) : L;
-}
 #endif
 
 [numthreads(GROUP_X, GROUP_Y, 1)]
@@ -341,11 +320,13 @@ void RaysCS(uint2 Id : SV_DispatchThreadID)
     {
         const float4 FlatAt = FlatTex.Load(int3(Id, 0));
         const FPixelRay Ray = RayOf(int2(Id));
-        const float3 N = NormalAt.xyz, V = -Ray.Dir, M = 2.0 * dot(N, V) * N - V;
+        const float3 N = NormalAt.xyz, V = -Ray.Dir;
         const float4 Pixel = RsThermalHandedOver(Picture.Load(int3(int2(Id) + PictureMin, 0)).rgb, Strength(), N, V);
         const float R = saturate(Pixel.x), Ground = GroundPlace();
-        // The mirror of sky and ground alone, by the law of a picture without rays.
-        Plain = RsThermalSkyPlace(ValuesTex, Ground, M, HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R, FlatAt.w);
+        // Sky and ground need no rays: a picture without rays has the same mean of them over the lobe, and it has no grain. So the rays
+        // are left to say what stands before them, and most of the grain of a wet road, which was the sky's, is never made.
+        const FRsThermalLobe Lobe = RsThermalLobe(N, FlatAt.xyz, V, R);
+        Plain = RsThermalMirroredSky(ValuesTex, Ground, Lobe, FlatAt.w);
 #if SCENE
         // What is worth a ray, as it is worth a search of the list of boxes (RsThermalShine).
         BRANCH
@@ -353,27 +334,6 @@ void RaysCS(uint2 Id : SV_DispatchThreadID)
         {
             // Clear of the surface by what the numbers of its place round to.
             const float3 Origin = Ray.Origin + Ray.Dir * NormalAt.w + FlatAt.xyz * (0.05 + 0.0001 * NormalAt.w);
-            FLobe Lobe;
-            Lobe.V = V;
-            Lobe.NFlat = FlatAt.xyz;
-            Lobe.Basis = GetTangentBasis(N);
-            const float3 VT = mul(Lobe.Basis, V);
-            Lobe.VT = float3(VT.xy, max(VT.z, 0.001));
-            Lobe.Alpha = MirrorAlpha(R);
-
-            // Sky and ground need no rays: the same few ways of the lobe in every pixel give their mean, without grain. So the rays
-            // are left to say what stands before them, and most of the grain of a wet road, which was the sky's, is never made.
-            Plain = 0.0;
-            BRANCH
-            if (Filter > 0)
-            {
-                LOOP
-                for (uint k = 0; k < SKY_WAYS; ++k)
-                {
-                    const float2 E = float2(frac(0.5 + k * 0.6180339887), (k + 0.5) / float(SKY_WAYS));   // a golden spiral over the lobe
-                    Plain += RsThermalSkyPlace(ValuesTex, Ground, WayOf(Lobe, E), HorizonHalfWidthDeg, FlatAt.w) / float(SKY_WAYS);
-                }
-            }
             // A pixel's rays and its neighbours' fill the lobe together, without gaps and heaps: the engine deals one scrambled Sobol
             // sequence out along a curve through the picture, another stretch of it for each frame number. Its curve fills 256 x 256
             // pixels and then begins again, so each such tile is turned its own way, or the grain would repeat from tile to tile.
@@ -383,8 +343,8 @@ void RaysCS(uint2 Id : SV_DispatchThreadID)
             for (uint i = 0; i < RaysPerPixel; ++i)
             {
                 FRandomSequence Numbers = RandomSequenceCreate(uint3(Place, Frame), i, RaysPerPixel);
-                const float3 L = WayOf(Lobe, Numbers.Get2D());
-                const float Sky = RsThermalSkyPlace(ValuesTex, Ground, L, HorizonHalfWidthDeg, FlatAt.w);
+                const float3 L = RsThermalWayOf(Lobe, Numbers.Get2D());
+                const float Sky = RsThermalSkyPlace(ValuesTex, Ground, L, FlatAt.w);
                 const FTraceRayInlineResult T = Trace(Origin, L, 0.0);
                 float Met = Sky;
                 BRANCH
@@ -422,7 +382,7 @@ void FilterCS(uint2 Id : SV_DispatchThreadID)
     const float2 Own = RaysTex.Load(int3(Id, 0));
     float Sum = Own.x, Weight = 1.0;
     const float4 At = NormalTex.Load(int3(Id, 0));
-    const float Alpha = MirrorAlpha(Own.y), LobePixels = Alpha * (IsOrthoProjection() ? FILTER_PATH_CM : At.w) / PixelCmAt(At.w);
+    const float Alpha = RsThermalMirrorAlpha(Own.y), LobePixels = Alpha * (IsOrthoProjection() ? FILTER_PATH_CM : At.w) / PixelCmAt(At.w);
     const float FallOff = 0.5 / Square(FILTER_SIGMA) + 0.5 / Square(LobePixels);
     BRANCH
     if (Own.y >= 0.0 && FallOff < 8.0)
@@ -447,7 +407,7 @@ void FilterCS(uint2 Id : SV_DispatchThreadID)
                 // GGX of the half way between, over GGX of the normal. 1 - (N.H)^2 from the cross product: near 1 a float has no digits left.
                 const float3 H = normalize(V + M), Off = cross(N, H);
                 const float Away = dot(Off, Off), Share = A2 / (A2 * (1.0 - Away) + Away);
-                const float Like = min(Alpha, MirrorAlpha(Theirs.y)) / max(Alpha, MirrorAlpha(Theirs.y));
+                const float Like = min(Alpha, RsThermalMirrorAlpha(Theirs.y)) / max(Alpha, RsThermalMirrorAlpha(Theirs.y));
                 const float W = Square(Share * Like) * exp(-FallOff * dot(Step, Step));
                 Sum += W * Theirs.x;
                 Weight += W;

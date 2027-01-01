@@ -280,7 +280,7 @@ struct REALISTICSENSORS_API FThermalConfig
     bool bShadowMemory = false;
 
     /** How strongly smooth surfaces mirror (material mode): a wet road, a windscreen or a polished bonnet seen at a low
-     *  angle reflects the cold sky, or the ground, of the one direction it mirrors, and reflects more of it than from
+     *  angle reflects the cold sky, or the ground, that lies the way it mirrors (the rougher it is, the wider), and more of it than from
      *  above. How smooth a surface is, is its material's own roughness: the mirrored share is this times (1 - roughness)
      *  squared, so 1 (the default) = by the surface law alone. 0 = off: every surface reflects as a matt one. Surface
      *  temperatures do not change. A mirror shows sky and ground, and with bMirrorNeighbours what stands beside it. Needs

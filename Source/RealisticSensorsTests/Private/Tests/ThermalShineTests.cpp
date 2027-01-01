@@ -5,7 +5,7 @@
 //   .SurfaceLaw — ThermalSide.ush's RsThermalShine as a C++ copy reading the packed scene line: water at 80 degrees from
 //     overhead reflects 0.39; a rough surface, and a strength of 0, mirror nothing; a matt view from straight above keeps
 //     its emissivity; the mirrored radiance runs through the horizon without a step; no place leaves 0..1; mixing places
-//     is mixing radiances.
+//     is mixing radiances. A rough floor shows the sky's mean over its lobe, as a fine sum over the law of its facets has it.
 //   .ShaderNumbers — the positions, sizes and widths the shader names again are the C++ ones, and every term of its formula,
 //     the call of it included, reads as the C++ copy does.
 //   .SurroundingsAreTheCaptures — the environment changes between two captures: each picture's pixel, drawn with its own
@@ -17,8 +17,8 @@
 //   .OwnRoughnessWire — WireOwnRoughnessToSide wires the very output the switch takes into the thermal side, once; while
 //     the strength is above 0 the walk counts the materials without that wire in one Warning, once, and still draws them.
 //     The strength is 1 by default, and sensor_config.json carries it always.
-// What the shader itself draws needs a GPU, and no test here has one: it was read off rendered frames of the testbed's map
-// Content/Scratch/ThermalStreet/L_ThermalShine by a recount in Python (2026-12-25, largest difference 0.054 C).
+// What the shader itself draws needs a GPU, and no test here has one: RealisticSensors.Thermal.MirrorRays.Sky holds its picture to the
+// mean of many rays.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended -nullrhi \
@@ -53,13 +53,55 @@ namespace RsShineTest
     constexpr EAutomationTestFlags TestFlags =
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 
-    constexpr float HorizonHalfWidthDeg = 2.0f, HorizonRoughWidthDeg = 30.0f;
+    constexpr float HorizonHalfWidthDeg = 2.0f;
+    constexpr int32 SkyWays = 32;
+    constexpr float PerfectAlpha = 0.0001f;
 
     /** One texel table of the scene line at a fractional position (RsThermalSceneTable). */
     float Table(const FLine& L, const int32 First, const float Pos, const int32 Entries)
     {
         const int32 Lo = FMath::Clamp(FMath::FloorToInt(Pos), 0, Entries - 2);
         return FMath::Lerp(L.V[First * 4 + Lo], L.V[First * 4 + Lo + 1], FMath::Clamp(Pos - Lo, 0.0f, 1.0f));
+    }
+
+    /** The place of sky or ground one way (RsThermalSkyPlace). */
+    float SkyPlace(const FLine& L, const FVector3f& M, const float Openness)
+    {
+        const float ElevationDeg = FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(M.Z, -1.0f, 1.0f)));
+        const float Above = FMath::SmoothStep(-HorizonHalfWidthDeg, HorizonHalfWidthDeg, ElevationDeg);
+        const float Sky = Table(L, ShineDirectionTexel, FMath::Max(ElevationDeg, 0.0f) / SkyDirectionStepDeg, SkyDirectionEntries);
+        return FMath::Lerp(L.V[ShineTexel * 4], Sky, Above * FMath::Clamp(Openness, 0.0f, 1.0f));
+    }
+
+    /** The mean of it over the lobe of a mirror of this roughness (RsThermalLobe, RsThermalWayOf, RsThermalMirroredSky), with the
+     *  engine's GetTangentBasis and ImportanceSampleVisibleGGX. */
+    float MirroredSky(const FLine& L, const FVector3f& N, const FVector3f& V, const float R, const float Openness)
+    {
+        const float Alpha = FMath::Max(R * R, PerfectAlpha);
+        const auto Look = [&](const FVector3f& Half)
+        {
+            const FVector3f Way = 2.0f * (V | Half) * Half - V;
+            const float Into = Way | N;
+            return SkyPlace(L, Into < 0.005f ? (Way + N * (0.005f - Into)).GetSafeNormal() : Way, Openness);
+        };
+        if (Alpha <= PerfectAlpha) { return Look(N); }
+        const float Sign = N.Z >= 0.0f ? 1.0f : -1.0f, A = -1.0f / (Sign + N.Z), B = N.X * N.Y * A;
+        const FVector3f X(1.0f + Sign * A * N.X * N.X, Sign * B, -Sign * N.X), Y(B, Sign + A * N.Y * N.Y, -N.Y);
+        const FVector3f VT(V | X, V | Y, FMath::Max(V | N, 0.001f));
+        const FVector3f Stretched = FVector3f(Alpha * VT.X, Alpha * VT.Y, VT.Z).GetSafeNormal();
+        const float S2 = FMath::Square(1.0f + FMath::Sqrt(VT.X * VT.X + VT.Y * VT.Y)), A2 = Alpha * Alpha;
+        const float Bound = (S2 - A2 * S2) / (S2 + A2 * VT.Z * VT.Z);
+        float Place = 0.0f;
+        for (int32 k = 0; k < SkyWays; ++k)
+        {
+            const float Phi = 2.0f * UE_PI * FMath::Frac(0.5f + k * 0.6180339887f);
+            const float Z = FMath::Lerp(1.0f, -Bound * Stretched.Z, (k + 0.5f) / SkyWays);
+            const float SinTheta = FMath::Sqrt(FMath::Clamp(1.0f - Z * Z, 0.0f, 1.0f));
+            const FVector3f H = FVector3f(SinTheta * FMath::Cos(Phi), SinTheta * FMath::Sin(Phi), Z) + Stretched;
+            const FVector3f Facet = FVector3f(Alpha * H.X, Alpha * H.Y, FMath::Max(H.Z, 0.0f)).GetSafeNormal();
+            Place += Look(Facet.X * X + Facet.Y * Y + Facet.Z * N) / SkyWays;
+        }
+        return Place;
     }
 
     struct FShinePixel
@@ -82,12 +124,7 @@ namespace RsShineTest
         const float Ground = L.V[ShineTexel * 4];
         const float TiltDeg = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(2.0f * FSky - 1.0f, -1.0f, 1.0f)));
         const float Diffuse = FMath::Lerp(Ground, Table(L, ShineTiltTexel, TiltDeg / TiltTableStepDeg, TiltTableEntries), FSky);
-        const FVector3f M = 2.0f * FVector3f::DotProduct(N, V) * N - V;
-        const float ElevationDeg = FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(M.Z, -1.0f, 1.0f)));
-        const float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;
-        const float Above = FMath::SmoothStep(-HalfWidth, HalfWidth, ElevationDeg);
-        const float Sky = Table(L, ShineDirectionTexel, FMath::Max(ElevationDeg, 0.0f) / SkyDirectionStepDeg, SkyDirectionEntries);
-        const float Mirror = FMath::Lerp(Ground, Sky, Above * FMath::Clamp(Openness, 0.0f, 1.0f));
+        const float Mirror = MirroredSky(L, N, V, R, Openness);
         return { 1.0f - Rho, FMath::Lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0f };
     }
 
@@ -120,6 +157,36 @@ namespace RsShineTest
         Scene.Shine = Values;
         Scene.EmitMaterialId = EmitMaterialId;
         return PackSceneLine(Scene);
+    }
+
+    /** The same mean for a surface that faces N, seen from V, by the law of its facets and not by ways drawn from them: a fine
+     *  sum over all facets that send the view off the surface, each for as much of it as is seen.
+     *  Ref: Walter et al. 2007, "Microfacet models for refraction through rough surfaces" (GGX). */
+    double LobeMean(const FLine& L, const FVector3f& Facing, const FVector3f& SeenFrom, const double R)
+    {
+        constexpr int32 Leans = 2000, Turns = 720;
+        const double A2 = FMath::Pow(R, 4.0);
+        const FVector3d N(Facing), V(SeenFrom);
+        FVector3d X, Y;
+        N.FindBestAxisVectors(X, Y);
+        double Sum = 0.0, Weight = 0.0;
+        for (int32 i = 0; i < Leans; ++i)
+        {
+            // Even steps of the share of all facets that lean less: tan^2 = a^2 u / (1 - u), each as much of the floor as any other.
+            const double U = (i + 0.5) / Leans, Tan2 = A2 * U / (1.0 - U), Cos = 1.0 / std::sqrt(1.0 + Tan2), Sin = std::sqrt(1.0 - Cos * Cos);
+            for (int32 j = 0; j < Turns; ++j)
+            {
+                const double Turn = 2.0 * UE_DOUBLE_PI * (j + 0.5) / Turns;
+                const FVector3d H = Sin * std::cos(Turn) * X + Sin * std::sin(Turn) * Y + Cos * N;
+                const double Seen = V | H;
+                const FVector3d Way = 2.0 * Seen * H - V;
+                if (Seen <= 0.0 || (Way | N) <= 0.0) { continue; }
+                // D cos dH is the same for each; what is seen of a facet is V.H / cos.
+                Sum += Seen / Cos * SkyPlace(L, FVector3f(Way), 1.0f);
+                Weight += Seen / Cos;
+            }
+        }
+        return Sum / Weight;
     }
 
     double Kelvin4(const double T_C) { return std::pow(T_C + 273.15, 4.0); }
@@ -199,6 +266,22 @@ bool FRSThermalShineSurfaceLawTest::RunTest(const FString& Parameters)
         BuildSkyDirectionTable(0.80f, 0.55f, 0.0f, 27.0f).WindowEmissivity[SkyDirectionEntries - 1], 27.0f));
     TestEqual(TEXT("places mix as radiances"), Radiance / (0.5 * (Zenith + Kelvin4(48.0))), 1.0, 1.0e-4);
 
+    // A rough floor at a flat angle looks mostly higher up than its mirrored way, and sees a colder sky there.
+    for (const float FromOverheadDeg : { 60.0f, 80.0f, 86.0f })
+    {
+        // Level, and leaning 15 degrees to one side: only there does it matter which way round the surface's own axes are used.
+        for (const float LeanDeg : { 0.0f, 15.0f })
+        {
+            const float Lean = FMath::DegreesToRadians(LeanDeg), From = FMath::DegreesToRadians(FromOverheadDeg);
+            const FVector3f N(0.0f, FMath::Sin(Lean), FMath::Cos(Lean)), V = FMath::Sin(From) * FVector3f(1.0f, 0.0f, 0.0f) + FMath::Cos(From) * N;
+            const float Law = static_cast<float>(LobeMean(Line, N, V, 0.25)), Ways = MirroredSky(Line, N, V, 0.25f, 1.0f);
+            const FString What = FString::Printf(TEXT("a floor of roughness 0.25 that leans %.0f degrees, seen %.0f degrees from its normal: the mean over its lobe"),
+                LeanDeg, FromOverheadDeg);
+            AddInfo(FString::Printf(TEXT("%s is %.4f, by the ways %.4f, one way %.4f"), *What, Law, Ways, MirroredSky(Line, N, V, 0.0f, 1.0f)));
+            TestEqual(*What, Ways, Law, 0.01f);
+        }
+    }
+
     // A standing mirror, the view tilting through the horizon: from the ground's radiance to the sky's without a step.
     for (const float Roughness : { 0.0f, 0.3f, 0.8f })
     {
@@ -240,7 +323,8 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         FString::Printf(TEXT("const float TiltStepDeg = %.1f;"), TiltTableStepDeg),
         FString::Printf(TEXT("const float DirectionStepDeg = %.1f;"), SkyDirectionStepDeg),
         FString::Printf(TEXT("const float HorizonHalfWidthDeg = %.1f;"), HorizonHalfWidthDeg),
-        FString::Printf(TEXT("const float HorizonRoughWidthDeg = %.1f;"), HorizonRoughWidthDeg),
+        FString::Printf(TEXT("const int SkyWays = %d;"), SkyWays),
+        FString::Printf(TEXT("static const float PerfectAlpha = %.4f;"), PerfectAlpha),
         // The terms of the copy above, as the shader writes them.
         TEXT("float RsThermalGloss(float Strength, float R) { return Strength * (1.0 - R) * (1.0 - R); }"),
         TEXT("float Gloss = RsThermalGloss(Strength, R);"),
@@ -253,7 +337,7 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         TEXT("return lerp(Ground, RsThermalSceneTable(ValuesTex, ShineTiltTexel, TiltDeg / TiltStepDeg, TiltEntries), FSky);"),
         TEXT("float Diffuse = RsThermalDiffusePlace(ValuesTex, Ground, FSky);"),
         TEXT("float ElevationDeg = degrees(asin(clamp(M.z, -1.0, 1.0)));"),
-        TEXT("float Above = smoothstep(-HalfWidth, HalfWidth, ElevationDeg);"),
+        TEXT("float Above = smoothstep(-HorizonHalfWidthDeg, HorizonHalfWidthDeg, ElevationDeg);"),
         TEXT("float Sky = RsThermalSceneTable(ValuesTex, ShineDirectionTexel, max(ElevationDeg, 0.0) / DirectionStepDeg, DirectionEntries);"),
         TEXT("int Lo = clamp((int)floor(Pos), 0, Entries - 2);"),
         TEXT("int Hi = Lo + 1;"),
@@ -269,11 +353,21 @@ bool FRSThermalShineShaderNumbersTest::RunTest(const FString& Parameters)
         TEXT("float S = RsThermalGrazingRise(N, V);"),
         TEXT("float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;"),
         TEXT("float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));"),
-        TEXT("float3 M = 2.0 * dot(N, V) * N - V;"),
-        TEXT("float HalfWidth = HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R;"),
+        TEXT("float RsThermalMirrorAlpha(float R) { return max(R * R, PerfectAlpha); }"),
+        TEXT("Lobe.Basis = GetTangentBasis(N);"),
+        TEXT("const float3 VT = mul(Lobe.Basis, V);"),
+        TEXT("Lobe.VT = float3(VT.xy, max(VT.z, 0.001));"),
+        TEXT("Lobe.Alpha > PerfectAlpha ? ImportanceSampleVisibleGGX(E, Lobe.Alpha, Lobe.VT).xyz : float3(0.0, 0.0, 1.0);"),
+        TEXT("const float3 Half = mul(Facet, Lobe.Basis);"),
+        TEXT("const float3 L = 2.0 * dot(Lobe.V, Half) * Half - Lobe.V;"),
+        TEXT("return Into < 0.005 ? normalize(L + Lobe.NFlat * (0.005 - Into)) : L;"),
+        TEXT("[branch] if (Lobe.Alpha <= PerfectAlpha) { return RsThermalSkyPlace(ValuesTex, Ground, RsThermalWayOf(Lobe, 0.0), Openness); }"),
+        TEXT("const float2 E = float2(frac(0.5 + k * 0.6180339887), (k + 0.5) / float(SkyWays));"),
+        TEXT("Place += RsThermalSkyPlace(ValuesTex, Ground, RsThermalWayOf(Lobe, E), Openness) / float(SkyWays);"),
         TEXT("return lerp(Ground, Sky, Above * saturate(Openness));"),
-        TEXT("float Mirror = RsThermalSkyPlace(ValuesTex, Ground, M, HalfWidth, Openness);"),
-        TEXT("return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0, Around.w);"),
+        TEXT("float Mirror = RsThermalMirroredSky(ValuesTex, Ground, RsThermalLobe(N, N, V, R), Openness);"),
+        TEXT("[branch] if (!(Gloss > 0.0)) { return float4(1.0 - Rho, Diffuse, 0.0, Around.w); }"),
+        TEXT("return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), 1.0, Around.w);"),
         TEXT("RsThermalEncodeMirrorPixel(Shine.x, Surface.T_C, Shine.y, Shine.w);"),
     };
     for (const FString& Want : Wants)

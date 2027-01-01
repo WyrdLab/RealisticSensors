@@ -34,11 +34,12 @@ It is off unless a sensor asks for it, and off is the picture of before, byte fo
    both): the value line, sun and shade, rain, warm spots and prints, noise. Only what a pixel gets from its own material is
    looked up: the line by the object's number and the mesh section, in a table that follows every change of an object,
    and the triangle in the engine's own buffers of this picture. So a mirror image is never a picture late.
-5. **The rays follow the surface's roughness** (the visible normals of a GGX surface), not the soft edge of ADR-0065 nor the
-   simpler blur of ADR-0060's sky. Up to roughness 0.01 a surface is a perfect mirror: all its rays go the one way. Drawn from
+5. **The rays follow the surface's roughness** (the visible normals of a GGX surface), as ADR-0060's sky does, and not the soft
+   edge of ADR-0065. Up to roughness 0.01 a surface is a perfect mirror: all its rays go the one way. Drawn from
    even so narrow a lobe, one ray in 16,000 went more than a degree astray, a single wrong speck.
 6. **Sky and ground are not left to the rays.** The sky's law is known and smooth, so 32 fixed ways over the lobe, the same in
-   each pixel, give its mean. A ray then brings back only how much more or less than the sky behind it the thing it met sends, and
+   each pixel, give its mean. It is the mean that a picture without rays has (ADR-0060, decision 2: one function), so a pixel not worth
+   a ray shows the same sky as one beside it that sends some. A ray then brings back only how much more or less than the sky behind it the thing it met sends, and
    nothing where it met nothing. Most of the grain of a wet road was the sky's own, and is never made.
 7. **The filter takes the rays of the pixels around**, 7 x 7 of them, each by how dense this pixel's lobe is the way the other
    one's mirror points, by how alike they are in roughness, and by a bell 2 pixels wide. It reaches no further than the lobe is
@@ -110,6 +111,9 @@ On the card, one camera at 1920 × 1080, one workstation card of 2020 with its c
 | the mean of sky and ground, whatever the number of rays | 0.4 | 0.3 |
 | the filter, whatever the number of rays | 0.7 | 0.5 |
 
+Since 2027-01-01 the picture with boxes takes the mean of the sky too (ADR-0060) and costs more, 1.8 and 4.0 ms; the picture with rays
+costs what it did. So 1 ray a pixel is now +1.8 and +1.2 over the boxes. The other rows are as measured before.
+
 The whole capture, timed from outside, gives the same within its own scatter of 1 ms. Every camera with rays has
 the engine build its scene again. A first version took 64 MiB more video memory; not measured again. The filter's two pictures add
 16 MB at this size (computed).
@@ -148,8 +152,8 @@ the engine build its scene again. A first version took 64 MiB more video memory;
 - **A ray reads no texture of a material.** A temperature picture of a material's own is mirrored as the middle of its range, and a
   surface's colour as its mean. A leaf with holes is met as if it had none (read in the engine's source, not measured).
 - **A mirror in a mirror is not followed**, as in ADR-0065.
-- **The mean of a rough mirror is not that of the boxes**: where a wet road mirrors nothing but sky the two differ by 1.6 °C,
-  root mean square, for the boxes use ADR-0060's simpler blur of the sky.
+- **Where a rough mirror shows a thing, rays and boxes differ**, in its shape and in how soft its edge is (ADR-0065). Where it shows
+  nothing but sky and ground they are alike since 2027-01-01; before, a wet road was 1.6 °C warmer with boxes, root mean square.
 - **A crease that a ray meets is not warmer** than what is round it, as a pixel's is.
 - **Where the camera's ray and the picture do not meet the same surface**, at some edges and where a mesh is coarser for rays,
   the pixel's place and normal come from the depth, so a rounded surface is flat there.

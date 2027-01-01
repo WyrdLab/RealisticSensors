@@ -21,12 +21,14 @@
 //     says when the grain was left in.
 //   .Edges — on a graphics card. The filter brings nothing over an edge: from a rougher floor beside a smooth one, from the floor behind a
 //     step, from the floor before a ramp.
+//   .Sky — on a graphics card. A floor as smooth as a wet road with nothing around it, level and leaning to one side: the picture without
+//     rays shows the mean of sky and ground that many rays bring back, from a flat view to a steep one.
 //   .ShaderNumbers — the numbers and terms the shader and the C++ share are the same.
 //
 // HOW TO RUN
 //   UnrealEditor-Cmd.exe <Project.uproject> -unattended \
 //     -ExecCmds="Automation RunTests RealisticSensors.Thermal.MirrorRays; Quit"
-// With -nullrhi .World, .Surfaces, .Filter and .Edges warn that they checked nothing.
+// With -nullrhi .World, .Surfaces, .Filter, .Edges and .Sky warn that they checked nothing.
 
 #include "Misc/AutomationTest.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalMirrorRays.h"
@@ -902,6 +904,59 @@ bool FRSThermalMirrorRaysEdgesTest::RunTest(const FString& Parameters)
         }
         AddInfo(FString::Printf(TEXT("%s: the filtered mean is off by %.2f C, root mean square, in %d pixels along it"), Edge.What, FMath::Sqrt(Square / Num), Num));
         TestTrue(*FString::Printf(TEXT("%s: nothing comes over from the other side"), Edge.What), Num > 50 && FMath::Sqrt(Square / Num) < 1.5);
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRSThermalMirrorRaysSkyTest, "RealisticSensors.Thermal.MirrorRays.Sky", RsMirrorRaysTest::TestFlags)
+bool FRSThermalMirrorRaysSkyTest::RunTest(const FString& Parameters)
+{
+    using namespace RsMirrorRaysTest;
+    if (!FApp::CanEverRender())
+    {
+        AddWarning(TEXT("Not run: a ray needs a graphics card (-nullrhi)."));
+        return true;
+    }
+    if (!CanTraceRays())
+    {
+        AddWarning(TEXT("Not run: this graphics card or project traces no rays."));
+        return true;
+    }
+    FMirrorWorld W(0.25f);
+    W.Start(true);
+    for (const float Roll_deg : { 0.0f, 15.0f })
+    {
+        W.Floor->SetWorldRotation(FRotator(0.0, 0.0, Roll_deg));
+        W.Look();
+        const FVector N = W.Floor->GetUpVector(), On = W.Floor->GetComponentLocation() + 50.0 * N;
+        W.Sensor->Config.bMirrorRays = true;
+        const FScopedVariable NoFilter(FilterSwitch, 0);
+        const FSeen Rays = W.Watch(64, 16);
+        W.Sensor->Config.bMirrorRays = false;
+        W.Look();
+        const TArray<float> Picture = W.Look();
+        TestTrue(TEXT("sensor_config.json says boxes"), ConfigText(*W.Sensor).Contains(TEXT("\"mirrors_from\": \"boxes\"")));
+        for (const FVector2D& Band : { FVector2D(3.0, 6.0), FVector2D(6.0, 12.0), FVector2D(12.0, 20.0), FVector2D(20.0, 30.0) })
+        {
+            double Square = 0.0, Sum = 0.0;
+            int32 Num = 0;
+            for (int32 i = 0; i < Picture.Num(); ++i)
+            {
+                const FVector Way = FRotator(Pitch_deg, 0.0, 0.0).RotateVector(FVector(0.5 * Width / FMath::Tan(FMath::DegreesToRadians(0.5 * Fov_deg)),
+                    i % Width + 0.5 - 0.5 * Width, 0.5 * Height - (i / Width + 0.5))).GetSafeNormal();
+                const double Into = -(Way | N), Flat_deg = FMath::RadiansToDegrees(FMath::Asin(Into));
+                if (Flat_deg < Band.X || Flat_deg > Band.Y) { continue; }
+                // On the floor, half a metre inside its edges.
+                const FVector At = W.Floor->GetComponentTransform().InverseTransformPosition(Eye + Way * (((Eye - On) | N) / Into));
+                if (FMath::Max(FMath::Abs(At.X), FMath::Abs(At.Y)) > 49.0) { continue; }
+                ++Num;
+                Sum += Picture[i] - Rays.Mean[i];
+                Square += FMath::Square(Picture[i] - Rays.Mean[i]);
+            }
+            const FString What = FString::Printf(TEXT("a floor that leans %.0f degrees, seen at %.0f to %.0f degrees"), Roll_deg, Band.X, Band.Y);
+            AddInfo(FString::Printf(TEXT("%s: off the mean of many rays by %+.3f C, root mean square %.3f C, %d pixels"), *What, Sum / Num, FMath::Sqrt(Square / Num), Num));
+            TestTrue(*FString::Printf(TEXT("%s: the sky of its whole lobe is mirrored"), *What), Num > 500 && FMath::Sqrt(Square / Num) < 0.3);
+        }
     }
     return true;
 }
