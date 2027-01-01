@@ -71,6 +71,9 @@ namespace RS::Thermal::Branch
     inline constexpr int32 MirrorLines = 12;
     /** The first of them: value sets are lines 1 up to this one. */
     inline constexpr int32 FirstMirrorLine = FirstHeatLine - MirrorLines;
+    /** What the scene line names instead of FirstMirrorLine where rays find what stands around (RS ADR-0067): a mirroring pixel then
+     *  hands over its roughness. */
+    inline constexpr int32 RaysLine = -1;
     /** The scene line's number in the values picture; value sets are lines 1 and up. */
     inline constexpr int32 SceneLine = 0;
 
@@ -126,7 +129,7 @@ namespace RS::Thermal::Branch
     inline constexpr int32 PastSunTexel = 11;
 
     /** The scene line's surroundings, for a surface that mirrors (RS ADR-0060): texel ShineTexel = (the ground, the first line of
-     *  the neighbours' list or 0, the least change of a place worth its search, where the stored place bends); then the sky by
+     *  the neighbours' list, 0 or RaysLine, the least change of a place worth its search, where the stored place bends); then the sky by
      *  tilt and by direction (FShineValues), four entries to a texel. */
     inline constexpr int32 ShineTexel = PastSunTexel + 1 + 4 * (MaxSuns - 1);
     inline constexpr int32 ShineTiltTexel = ShineTexel + 1;
@@ -279,7 +282,8 @@ namespace RS::Thermal::Branch
         /** The place where a pixel's stored one bends, for something hot around (Mirror::WarmEnd); 1: nowhere. The values here
          *  and the list's are never bent. */
         float ReflectedKnee = 1.0f;
-        /** The first line of the list of what stands around (FirstMirrorLine), 0: a mirror shows sky and ground alone. */
+        /** The first line of the list of what stands around (FirstMirrorLine), RaysLine: rays find it, 0: a mirror shows sky and ground
+         *  alone. */
         int32 NeighbourLine = 0;
         /** A pixel whose reflected place no neighbour could change by more than this does not search the list. */
         float NeighbourLeast = 0.0f;

@@ -13,6 +13,9 @@
 //   SideRadiance what one side sends, from the values its pixels are drawn with.
 //   InsetsOn     the doors and windows of a joined wall that look unlike it: spots on its side.
 //   WarmEnd      how far the scale the reflected radiance travels on may stretch for a hot thing, and where its steps turn coarse.
+//   ReachOf      with rays in place of the list (FThermalConfig::bMirrorRays; RS ADR-0067), which can meet anything that is drawn:
+//                the coldest and the hottest a value set's pixels can be, for the same scale.
+//   ReadHandedOver   what a mirroring pixel hands over to the rays, read back; a copy of the shader's, for the tests.
 //   PackBoxes    the list, as lines of the values picture; Neighbours is the shader's search over them, for the tests.
 //
 // One rule, one place: the sensor packs with these functions, the shader reads the same positions (a change here is a change
@@ -381,6 +384,50 @@ namespace RS::Thermal::Mirror
      * @param Warm   The new warm end, not below the old one.
      */
     REALISTICSENSORS_API void Rescale(Branch::FShineValues& Shine, float Cold, float Warm);
+
+    /** The coldest and the hottest that something can be, °C. */
+    struct FReach
+    {
+        float Coldest_C = 0.0f;
+        float Hottest_C = 0.0f;
+    };
+
+    /**
+     * How cold and how hot a pixel of a value set can be, whatever part of the surface it shows: facing the sun or away from it, lit
+     * or shaded, wet or dry, any colour of its temperature picture, next to a heat source or far from it.
+     * NOTE: heat sources warm it to the hottest of them at most, or cool it to the coldest. The pixel's sum of several sources, each
+     * at its nearest, could be more; it is then mirrored as hot as this.
+     * @param Values         The value set's line, packed whole.
+     * @param SunVisibility  FSun::Visibility.
+     * @return The two temperatures, without the heat of use (Use::FDrawnSpot).
+     */
+    REALISTICSENSORS_API FReach ReachOf(const Branch::FLine& Values, float SunVisibility);
+
+    /** The emissivity of a value set's pixels where the rain reaches them: a film of water sends more than most dry surfaces.
+     *  @param Values  The value set's line, packed whole. @return It; the dry one's where the line has no wet surface. */
+    REALISTICSENSORS_API float WetEmissivityOf(const Branch::FLine& Values);
+
+    /** What a mirroring pixel hands over to the rays (ThermalSide.ush, RsThermalHandedOver). */
+    struct FHandedOver
+    {
+        /** The roughness in force, with the rain; -1: the pixel mirrors nothing. */
+        float Roughness = -1.0f;
+        /** The share of what falls on it that it reflects at this angle. */
+        float Reflected = 0.0f;
+        /** How much of that it mirrors; the rest it scatters. */
+        float Mirrored = 0.0f;
+        float T_C = 0.0f;
+    };
+
+    /**
+     * Read a pixel that was handed over: the emissivity in force in R, |T| in G, and in B the roughness in force where a finished
+     * pixel has the place of what it mirrors (ThermalPixelDecode.h). A copy of the shader's, for the tests.
+     * @param Pixel      The pixel.
+     * @param Strength   The shine strength.
+     * @param CosToView  The cosine between the mesh's normal and the way to the camera.
+     * @return What it says.
+     */
+    REALISTICSENSORS_API FHandedOver ReadHandedOver(const FVector3f& Pixel, float Strength, float CosToView);
 
     /** A box is lengthened by this much, cm, into one that goes on where it ends. */
     inline constexpr double SeamLap_cm = 100.0;

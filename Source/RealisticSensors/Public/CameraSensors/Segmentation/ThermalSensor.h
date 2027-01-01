@@ -36,7 +36,9 @@ namespace RS::Thermal
 
 namespace RS::Thermal::Mirror
 {
-    // Private/CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h: what stands around, for the surfaces that mirror it.
+    // What stands around, for the surfaces that mirror it: found by rays (Private/CameraSensors/Segmentation/Thermal/ThermalMirrorRays.h),
+    // or listed as boxes (ThermalNeighbourList.h beside it).
+    class FMirrorRays;
     class FNeighbourList;
 }
 
@@ -295,6 +297,23 @@ struct REALISTICSENSORS_API FThermalConfig
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
         meta = (DisplayName = "Mirror Neighbours", EditCondition = "SourceMode == EThermalSourceMode::Material"))
     bool bMirrorNeighbours = true;
+
+    /** Those mirrors show the true shape of what stands around, found by rays, and not a box for it (material mode, off by default): a
+     *  car in a wet road with its roof, wheels and windows, a person who walks, and all that stands there, not 64 boxes of it. Needs
+     *  Direct3D 12 (so Windows), a graphics card that traces rays and a project built for it (r.RayTracing); where rays cannot be
+     *  traced the mirrors show the boxes, the log says so once, and mirrors_from in sensor_config.json says which it was. The rays
+     *  scatter as the surface's roughness does, so few of them leave grain. Costs graphics time and video memory. Needs
+     *  bMirrorNeighbours. (RS ADR-0067.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (DisplayName = "Mirror With Rays", EditCondition = "SourceMode == EThermalSourceMode::Material && bMirrorNeighbours"))
+    bool bMirrorRays = false;
+
+    /** How many rays each mirroring pixel sends with bMirrorRays, 1 to 64. Twice as many cost about twice the rays' time and leave
+     *  about 0.7 times the grain. (RS ADR-0067.) */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Thermal|Appearance",
+        meta = (ClampMin = "1", ClampMax = "64", DisplayName = "Mirror Rays Per Pixel",
+                EditCondition = "SourceMode == EThermalSourceMode::Material && bMirrorNeighbours && bMirrorRays"))
+    int32 MirrorRaysPerPixel = 1;
 
     /** Rain wets what the sensor sees (material mode, on by default): while the climate or a weather volume has rain, or a Wetness_frac set
      *  by hand, what faces the sky and has nothing over it cools, darkens, gets smoother and so mirrors, and dries again after. Under
@@ -1952,6 +1971,7 @@ private:
     friend class FRSThermalShineOwnRoughnessWireTest;
     friend class FRSThermalShineSurroundingsTest;   // the scene line's surroundings beside the frame's copy
     friend class FRSThermalMirrorFrameScaleTest;    // the list of what stands around beside the frame's copy
+    friend class FRSThermalMirrorRaysFallbackTest;   // whether rays can be traced, asked without a picture
     friend class FRSThermalWetPixelSensorLinesTest;   // the lines of wet levels
     friend class FRSThermalWetPixelMarksTest;         // the marks on the rows of what moves in the rain
     friend class FRSThermalWetPixelKeepsTheRoomTest;  // from past suns to rain in one capture
@@ -2371,6 +2391,33 @@ private:
      *  @return The list's lines, line i for RS::Thermal::Branch::FirstMirrorLine + i; empty when nothing is listed. */
     TArray<float> ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
                                  const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, int64 Frame);
+    /** The rays that find what stands around instead of the list: null until a capture mirrors by rays, and again after one that
+     *  does not. */
+    TSharedPtr<RS::Thermal::Mirror::FMirrorRays> MirrorRays;
+    /** The resolve its table was gathered at. */
+    uint32 MirrorRaysResolve = 0;
+    /** True once the Warning that rays were asked for and cannot be traced was given. */
+    bool bSaidNoRays = false;
+    /** True once the Error that the sun's shadow map is missing for them was given. */
+    bool bSaidNoRaysShadow = false;
+    /** True once the Warning that the engine keeps animated meshes from them was given. */
+    bool bSaidNoAnimated = false;
+    /** The sun's shadow map, read by the rays; loaded with the first of them. */
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> MirrorRaysShadowRT;
+    /** Config.ShineStrength as it is used. @return 0 to 1; 0 where it is no number. */
+    float ShineInForce() const;
+    /** Where the mirrors of a picture taken now come from.
+     *  @return "rays"; "boxes"; "boxes_no_ray_tracing", rays asked for that cannot be traced here; "sky_and_ground"; "nothing", for
+     *  with ShineStrength 0 no surface mirrors. */
+    const TCHAR* MirrorsFrom() const;
+    /** Whether this capture's mirrors come from rays, with MirrorRays there for it; when they were asked for and cannot be traced, the
+     *  log says so once. */
+    bool ReadyMirrorRays();
+    /** Make this capture's rays ready, and move the scene line's surroundings, and the frame's copy that its pixels are decoded
+     *  with, onto the scale that takes in the coldest and the hottest thing drawn. The parameters are ListNeighbours'. */
+    void AimMirrorRays(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
+                       const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, int64 Frame);
     /** This capture's past sun shadow maps: the world's (RS ADR-0059), null while Config.bShadowMemory is off. */
     TWeakObjectPtr<class URsThermalShadowHistory> ShadowHistory;
     /** The same holder for its map of what the rain does not reach (RS ADR-0066); null while Config.bWetSurfaces is off, and while no
@@ -2557,6 +2604,10 @@ private:
     };
     /** Every component of the world as the last resolve left it, by component. */
     TMap<TObjectKey<UPrimitiveComponent>, FBranchComponentState> BranchStates;
+    /** Every drawn mesh the last resolve left, terrain excepted: what a mirror may show beside sky and ground.
+     *  @param Visit  Called for each, with its key, its actor and its state. */
+    void ForEachMirroredMesh(TFunctionRef<void(const TObjectKey<UPrimitiveComponent>& Key, UMeshComponent& Mesh, const AActor& Owner,
+                                               const FBranchComponentState& State)> Visit) const;
     /** Each actor's components in BranchStates. */
     TMap<TObjectKey<AActor>, TArray<TObjectKey<UPrimitiveComponent>>> BranchActorStates;
     /** Each actor's part of the world's hash as the last resolve left it (SceneActorHashes): compared at every capture

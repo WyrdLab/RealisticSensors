@@ -67,7 +67,7 @@ sees of it.
 
 ## Consequences and limits
 
-- **The objects around a mirror are in it since ADR-0065**, as boxes. Before that, and with `Config.bMirrorNeighbours` off, a
+- **The objects around a mirror are in it since ADR-0065**, as boxes, or by rays in their true shape (ADR-0067). Before that, and with `Config.bMirrorNeighbours` off, a
   mirror holds sky and ground alone: the side of a car beside a warm wall mirrors the horizon, not the wall.
 - **Normal maps are not used**: ripples on water and grain in paint do not break the mirror up.
 - **The roughness is the one the eye sees.** A surface is smoother to a wave 20 times longer, so this is on the careful side.

@@ -45,6 +45,11 @@ public class RealisticSensors : ModuleRules
             }
         );
 
+        // Rays for the mirrors (Private/CameraSensors/Segmentation/Thermal/ThermalMirrorRays.cpp, the one file that needs it):
+        // the delegate by which a plugin says that it needs the ray tracing scene is in a private header of the renderer.
+        PrivateIncludePaths.Add(Path.Combine(GetModuleDirectory("Renderer"), "Private"));
+        PrivateIncludePaths.Add(Path.Combine(GetModuleDirectory("Renderer"), "Internal"));
+
         // The scene tool's measure of a material's mean colour (Private/Thermal/ThermalColourMeasure.cpp, MeanOwnColour):
         // the baking is an editor-only module, loaded when first asked for, so nothing is linked to it; the mesh it draws on
         // is made of the other two.

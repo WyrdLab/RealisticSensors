@@ -2,6 +2,7 @@
 #include "Thermal/ThermalMirror.h"
 
 #include "Async/ParallelFor.h"
+#include "Thermal/ThermalWetness.h"
 
 namespace RS::Thermal::Mirror
 {
@@ -989,6 +990,80 @@ namespace RS::Thermal::Mirror
         for (float& Place : Shine.SkyByDirection) { Move(Place); }
         Shine.ReflectedCold = Cold;
         Shine.ReflectedWarm = Warm;
+    }
+
+    float WetEmissivityOf(const Branch::FLine& Values)
+    {
+        const float Dry = FMath::Clamp(Values.V[0], 0.0f, 1.0f), Mark = Values.V[Branch::LineWetFloat];
+        return Mark > 0.0f ? FMath::Lerp(Dry, Wet::WaterEmissivity, Mark - 1.0f) : Dry;   // ThermalSide.ush, RsThermalSurfaceAt: Film
+    }
+
+    FReach ReachOf(const Branch::FLine& Values, const float SunVisibility)
+    {
+        // The positions are SurfaceScalarNames' and ThermalBranchTable.h's. The terms are ThermalSide.ush's, RsThermalSurfaceAt.
+        using namespace Branch;
+        const float* const V = Values.V;
+        // The sun pattern of a unit of absorptivity: nothing of the sun, and all of it.
+        float Shaded = -V[5] * SunVisibility * V[7], Lit = V[5] * SunVisibility * (1.0f - V[7]);
+        if (V[LineMemoryFloat] > 0.5f)
+        {
+            Shaded = -V[LineMemoryMeanFloat];
+            Lit = Shaded + V[LineMemoryTailFloat];
+            for (int32 k = 0; k < MaxSuns; ++k) { Lit += V[(SunGainTexel + k / 3) * 4 + 1 + k % 3]; }
+        }
+        const float* const Detail = V + AbsorptionDetailTexel * 4;   // slope, strength, limit
+        const float MostSun = FMath::Max(FMath::Abs(Shaded), FMath::Abs(Lit));
+        // One surface's range: its level, its gain for the sun, how much a colour may move it; then what stands in for all that.
+        auto Range = [&](const float Level_C, const float Gain, const float Colour_C)
+        {
+            auto At = [&](const float Pattern, const float Texture_C) { return FMath::Lerp(FMath::Lerp(Level_C + V[1] * Gain * Pattern, V[2], V[3]), Texture_C, V[12]); };
+            return FReach{ FMath::Min(At(Shaded, V[15] + FMath::Min(V[13], V[14])), At(Lit, V[15] + FMath::Min(V[13], V[14]))) - Colour_C,
+                           FMath::Max(At(Shaded, V[15] + FMath::Max(V[13], V[14])), At(Lit, V[15] + FMath::Max(V[13], V[14]))) + Colour_C };
+        };
+        const bool bDetail = Detail[1] > 0.0f;
+        FReach Out = Range(V[4], 1.0f, bDetail ? Detail[2] * (FMath::Abs(Detail[0]) + MostSun) : 0.0f);
+        if (V[LineWetFloat] > 0.0f)
+        {
+            const float* const Wet = V + WetTexel * 4 + 1;   // less than dry, gain, slope
+            const FReach Under = Range(V[4] + Wet[0], Wet[1], bDetail ? Detail[2] * (FMath::Abs(Wet[2]) + MostSun * V[LineWetColourFloat]) : 0.0f);
+            Out = { FMath::Min(Out.Coldest_C, Under.Coldest_C), FMath::Max(Out.Hottest_C, Under.Hottest_C) };
+        }
+        const float Noise_C = V[9] > 0.0f ? FMath::Max(V[10], 0.0f) : 0.0f;
+        Out.Coldest_C -= Noise_C;
+        Out.Hottest_C += Noise_C;
+
+        // The heat sources, each as near as the pixel's sum lets it come.
+        constexpr float Zero_K = 273.15f, StefanBoltzmann = 5.670374419e-8f;
+        float Warms_C = 0.0f, Cools_C = 0.0f, Warmest_C = Out.Hottest_C, Coolest_C = Out.Coldest_C;
+        const int32 Sources = FMath::Min(static_cast<int32>(V[16]), HeatSourceSlots);
+        for (int32 i = 0; i < Sources; ++i)
+        {
+            const float T_K = V[(ScalarTexels + i) * 4 + 3], Seen = V[(ScalarTexels + HeatSourceSlots + i) * 4];
+            if (T_K < 1.0f) { continue; }
+            const float PerK4 = V[0] * StefanBoltzmann * V[17] * V[11] * Seen / FMath::Max(V[18] * V[18], 1.0e-6f);
+            Warms_C += PerK4 * FMath::Max(FMath::Pow(T_K, 4.0f) - FMath::Pow(Out.Coldest_C + Zero_K, 4.0f), 0.0f);
+            Cools_C += PerK4 * FMath::Max(FMath::Pow(Out.Hottest_C + Zero_K, 4.0f) - FMath::Pow(T_K, 4.0f), 0.0f);
+            Warmest_C = FMath::Max(Warmest_C, T_K - Zero_K);
+            Coolest_C = FMath::Min(Coolest_C, T_K - Zero_K);
+        }
+        Out.Hottest_C = FMath::Min(Out.Hottest_C + Warms_C, Warmest_C) - V[19];
+        Out.Coldest_C = FMath::Max(Out.Coldest_C - Cools_C, Coolest_C) - V[19];
+        return Out;
+    }
+
+    FHandedOver ReadHandedOver(const FVector3f& Pixel, const float Strength, const float CosToView)
+    {
+        FHandedOver Out;
+        const bool bMirrors = Pixel.Z >= 3.5f, bBelowZero = bMirrors ? Pixel.Z >= 8.0f : Pixel.Z >= 2.0f;
+        Out.T_C = bBelowZero ? -Pixel.Y : Pixel.Y;
+        Out.Reflected = 1.0f - Pixel.X;
+        if (!bMirrors) { return Out; }
+        Out.Roughness = bBelowZero ? (Pixel.Z - 8.0f) / 8.0f : (Pixel.Z - 4.0f) / 4.0f;
+        const float Gloss = Strength * FMath::Square(1.0f - Out.Roughness);
+        const float Rise = Gloss * FMath::Pow(1.0f - FMath::Clamp(FMath::Abs(CosToView), 0.0f, 1.0f), 5.0f);
+        const float Own = FMath::Clamp((Out.Reflected - Rise) / FMath::Max(1.0f - Rise, 0.000001f), 0.0f, Out.Reflected);
+        Out.Mirrored = FMath::Clamp(1.0f - Own * (1.0f - Gloss) / FMath::Max(Out.Reflected, 0.000001f), 0.0f, 1.0f);
+        return Out;
     }
 
     TArray<TPair<int32, int32>> CloseSeams(TArrayView<FListed> Boxes, TFunctionRef<bool(int32 A, int32 B)> Alike)

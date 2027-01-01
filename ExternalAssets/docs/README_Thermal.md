@@ -285,6 +285,11 @@ T_celsius = T_normalized * (MaxDisplayTemp - MinDisplayTemp) + MinDisplayTemp
     "shadow_memory": false,              // whether it is in force: "Shadows that fade"
     "shine_strength": 1.0,               // material mode only: "Smooth surfaces that mirror"
     "mirror_neighbours": true,           // material mode only: whether they mirror what stands around them too
+    "mirror_rays": false,                // material mode only: whether rays were asked for to find it
+    "mirror_rays_per_pixel": 1,
+    "mirrors_from": "boxes",             // where this recording's mirrors came from: "rays", "boxes", "boxes_no_ray_tracing"
+                                         // (rays were asked for, this computer cannot trace them), "sky_and_ground", or
+                                         // "nothing" (shine_strength is 0)
     "wet_surfaces": true,                // material mode only: "Rain: wet ground and dry patches"
     "class_list": [
       { "class_id": 1, "class_name": "Road", "emissivity": 0.93,
@@ -734,6 +739,20 @@ The door mirrors the horizon, whose sky is near the air's temperature, so it har
   At most the 64 boxes that show most from the camera are mirrored. The log says once how many things stand around and how
   many are listed. A packaged game takes a mesh's boxes from the baked sun tables (RS ADR-0038): bake them again after
   updating from a version without this, or a mesh is mirrored as its collision shapes or its bounds.
+- **`Config.bMirrorRays` mirrors things in their true shape** (RS ADR-0067; off by default). Each mirroring pixel sends
+  `Config.MirrorRaysPerPixel` rays (1 to 64) through the engine's ray tracing scene in place of the search of the boxes, and
+  mirrors what they meet: the car with its wheels and windows, a person in the pose of the same picture. The picture is
+  grainy, most of all on rough wet ground: more rays a pixel make it less so (four times the rays, half the grain) and
+  cost more. It needs `Config.bMirrorNeighbours`, Direct3D 12 and so Windows, a graphics card that traces rays, and
+  `r.RayTracing=True` in the project; a computer that cannot trace, **a Linux one always**, shows the boxes and says so once in
+  its log. So it is with the console variables that keep rays
+  from a capture (`r.RayTracing.Enable`, `.SceneCaptures`, `.AllowPipeline` or `.ForceAllRayTracingEffects` at 0) and with
+  `r.RayTracing.Nanite.Mode` other than 0. `mirrors_from` in `sensor_config.json` says what a
+  recording's mirrors came from; one without the key had boxes, or what `mirror_neighbours` says. **People and other animated
+  meshes need `r.RayTracing.Geometry.SkeletalMeshes` at 1**: the engine's Global Illumination quality Medium sets it to 0, and
+  then no mirror shows them; the log says so once. Terrain is mirrored as plain
+  ground, a thing with a temperature picture of its own as one even temperature, a leaf with holes as if it had none, and the
+  engine leaves out what is far and small (ADR-0067, Limits).
 - **Surface temperatures do not change** (`debug_surface_temp`), nor the energy balance.
 - **Materials must be prepared by a scene tool of this version.** One prepared earlier does not mirror and is drawn as
   before; the sensor says once how many it met (editor runs; a packaged game cannot tell).

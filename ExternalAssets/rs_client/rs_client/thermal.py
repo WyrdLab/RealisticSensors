@@ -529,7 +529,8 @@ class ThermalOps:
         ADR-0060) has NaN in ``debug_sky_view_factor``: there ``L_env`` is
         ``B(debug_reflected_env_temp)``, a channel that holds the same for every other surface
         pixel. With ``Config.bMirrorNeighbours`` (on by default, ADR-0065) that is also a wall,
-        a car or a person that the pixel mirrors, not sky and ground alone. (A matt pixel of emissivity 0.99 or
+        a car or a person that the pixel mirrors, not sky and ground alone; with
+        ``Config.bMirrorRays`` (off by default, ADR-0067) in its true shape. (A matt pixel of emissivity 0.99 or
         more reads its surface temperature, with no reflected part.)
 
         ONE CAVEAT, on the wire because it cannot be seen from it: the tilt is recovered

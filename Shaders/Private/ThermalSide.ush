@@ -22,7 +22,10 @@
 // temperature, its emissivity and its roughness, before the mirror and before the heat of use.
 // Where the scene line's shine strength (texel 1's third channel, FThermalConfig::ShineStrength) is above 0 and the
 // material's own roughness reaches this function, a smooth surface mirrors: its pixel is RsThermalShine's (RS ADR-0060). It
-// mirrors what stands around it too where the scene line names the list of that (FThermalConfig::bMirrorNeighbours).
+// mirrors what stands around it too where the scene line names the list of that (FThermalConfig::bMirrorNeighbours). Where that
+// place says rays (FThermalConfig::bMirrorRays; RS ADR-0067), the pixel hands over its roughness in force instead of what it
+// mirrors, and ThermalMirrorRays.usf puts that in once everything is drawn. There a ray reads the surface it meets with
+// RsThermalSurfaceAt, the same function as the pixels here.
 // Where the object's row names a heat line (the index's last column; an object in use, RS ADR-0061), T is raised
 // by the warmest of its spots at the pixel, RsThermalHeatFromUse; a spot's shape can be a picture, a tile of the picture
 // sheet (ThermalPictures.h). Then the object's prints pull T toward what touched it, the oldest first (RS ADR-0063).
@@ -496,7 +499,8 @@ static const float HorizonRoughWidthDeg = 30.0;
 //   WorldPos, Row the pixel's place, and the row of its object: for what stands around it
 // Returns (the emissivity in force, the reflected radiance's place between the picture's coldest and warmest surroundings,
 // 1 = it mirrors, where the stored place bends: RsThermalEncodeMirrorPixel). Every surrounding is a place on that same scale, so
-// mixing places mixes radiances: mixing sky shares instead was up to 4.5 C wrong.
+// mixing places mixes radiances: mixing sky shares instead was up to 4.5 C wrong. Where rays look for what it mirrors, the place
+// is the roughness itself (RsThermalHandedOver reads it back), and nothing bends.
 // Test: RealisticSensors.Thermal.Shine.ShaderNumbers holds the numbers here to the C++ copy its formula is tested with.
 float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, float Eps, float FSky, float Openness, float3 N,
                       float3 V, float3 WorldPos, int Row)
@@ -510,7 +514,9 @@ float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     float Rho0 = 1.0 - Eps;
     float Rho = Rho0 + Gloss * (1.0 - Rho0) * S;
 
-    float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));   // the ground; the neighbours' first line, 0 without; Least; the bend
+    float4 Around = ValuesTex.Load(int3(ShineTexel, 0, 0));   // the ground; the neighbours' first line, 0 without, below 0 rays; Least; the bend
+    [branch] if (Around.y < -0.5) { return float4(1.0 - Rho, R, Gloss > 0.0 ? 1.0 : 0.0, 1.0); }
+
     float Mirrored = saturate(Gloss * (Rho0 + (1.0 - Rho0) * S) / max(Rho, 0.000001));
     float Ground = Around.x;
     float Diffuse = RsThermalDiffusePlace(ValuesTex, Ground, FSky);
@@ -531,6 +537,23 @@ float4 RsThermalShine(Texture2D ValuesTex, float Strength, float Roughness, floa
     }
 
     return float4(1.0 - Rho, lerp(Diffuse, Mirror, Mirrored), Gloss > 0.0 ? 1.0 : 0.0, Around.w);
+}
+
+// A mirroring pixel as the thermal pass hands it over to the rays, read back (C++ copy: RS::Thermal::Mirror::ReadHandedOver).
+//   Pixel     the emissivity in force; |T|, deg C; the roughness in force, in the ranges of a mirrored place (RsThermalEncodeMirrorPixel)
+//   Strength  the shine strength
+//   N, V      the mesh's normal and the unit vector toward the camera, as RsThermalShine had them
+// Returns (roughness in force or -1 where the pixel mirrors nothing, the reflected share Rho, how much of it is mirrored and not
+// diffuse, T deg C).
+float4 RsThermalHandedOver(float3 Pixel, float Strength, float3 N, float3 V)
+{
+    if (Pixel.b < 3.5) { return float4(-1.0, 1.0 - Pixel.r, 0.0, Pixel.b >= 2.0 ? -Pixel.g : Pixel.g); }
+    const bool bBelowZero = Pixel.b >= 8.0;
+    const float R = bBelowZero ? (Pixel.b - 8.0) / 8.0 : (Pixel.b - 4.0) / 4.0;
+    const float Gloss = RsThermalGloss(Strength, R), Rise = Gloss * RsThermalGrazingRise(N, V), Rho = 1.0 - Pixel.r;
+    // Rho = Rho0 + Rise (1 - Rho0), so Rho0 comes back; what is mirrored of it is all but the matt part, (1 - Gloss) Rho0.
+    const float Rho0 = clamp((Rho - Rise) / max(1.0 - Rise, 0.000001), 0.0, Rho);
+    return float4(R, Rho, saturate(1.0 - Rho0 * (1.0 - Gloss) / max(Rho, 0.000001)), bBelowZero ? -Pixel.g : Pixel.g);
 }
 
 static const int PictureTileTexels = 256;   // RS::Thermal::Pictures::TileTexels

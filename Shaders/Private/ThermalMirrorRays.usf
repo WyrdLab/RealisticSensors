@@ -1,0 +1,383 @@
+// ThermalMirrorRays.usf — what a smooth surface mirrors, found by rays through the engine's ray tracing scene (RS ADR-0067).
+//
+// Three passes over the thermal picture, after everything is drawn and in the same capture (ThermalMirrorRays.cpp queues them):
+//   SurfaceCS  for each pixel that handed over its roughness (RsThermalShine): its place, its mesh's normal and how open its surface
+//              is to the sky, by the camera's own ray, or from the depth where that ray and the picture do not agree
+//   RaysCS     rays of the mirror's lobe from there; the mean radiance of what they meet, as a place on the picture's scale
+//   PictureCS  that place mixed with the matt share and encoded, where the roughness was
+// The textures between them hold what a filter of the grain needs: place, distance of what was met, normal, distance of the pixel.
+// The roughness stays in the picture until the last pass, which leaves none.
+//
+// A ray reads what it meets as a pixel does (RsThermalSurfaceAt). What a pixel gets from its material a ray looks up: the row on the
+// object, in the engine's own data of it; the material's column by the slot of the mesh section it met; the triangle in the engine's
+// buffers of this picture, so a moving or animated mesh is met where it is drawn.
+//   SCENE 0    there is no ray tracing scene for this picture: every mirroring pixel shows sky and ground
+//
+// The same frame number gives the same rays, and nothing is kept from one picture to the next.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/SceneData.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+#include "/Engine/Private/SceneTexturesCommon.ush"
+#include "/Engine/Private/MonteCarlo.ush"
+#if SCENE
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+#include "/Engine/Private/RayTracing/TraceRayInline.ush"
+#include "/Engine/Public/BindlessResources.ush"
+#endif
+
+#define RS_THERMAL_STEP_OF_NORMAL(N) 0.0   // a ray has no pixel beside it: a crease met by a ray is not warmer
+#include "/RealisticSensors/Private/ThermalSide.ush"
+
+int2 PictureMin;                  // the view's corner in the picture
+int2 PictureSize;
+float3 ToWorld;                   // from the renderer's shifted world to the world, cm
+Texture2D ValuesTex;              // the table (ThermalBranchTable.h)
+Texture2D<float4> Picture;        // the thermal pixels as they were drawn
+
+float Strength() { return ValuesTex.Load(int3(1, 0, 0)).z; }
+float GroundPlace() { return ValuesTex.Load(int3(56, 0, 0)).x; }   // ThermalBranchTable.h, ShineTexel
+
+struct FPixelRay { float3 Origin, Dir; float Start; };
+
+// The ray a pixel looks along, from the camera, or from the near plane in a parallel view.
+FPixelRay RayOf(int2 Pixel)
+{
+    const float3 Near = SvPositionToTranslatedWorld(float4(float2(Pixel + PictureMin) + 0.5, 1.0, 1.0));
+    FPixelRay Ray;
+    const bool bParallel = IsOrthoProjection();
+    Ray.Origin = bParallel ? Near : View.TranslatedWorldCameraOrigin;
+    Ray.Dir = bParallel ? View.ViewForward : normalize(Near - Ray.Origin);
+    Ray.Start = bParallel ? 0.0 : length(Near - Ray.Origin);
+    return Ray;
+}
+
+#if SCENE
+RaytracingAccelerationStructure TLAS;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+uint RowSlot;                     // the float of an object's custom primitive data that holds its row
+
+// What the engine does not know of an object, by its component (FRayTable, ThermalMirrorRays.h).
+struct FRayObject { uint Component; uint FirstSlot; uint NumSlots; uint FirstLod; uint NumLods; int Skinned; float FirstColumn; };
+struct FRayLod { uint FirstSection; uint NumSections; uint NumUVs; uint NumVertices; };
+StructuredBuffer<uint> Buckets;      // 1 + the object, found by the component's number; 0 = none. A power of two of them
+uint BucketMask;
+StructuredBuffer<FRayObject> Objects;
+StructuredBuffer<float> Columns;     // of each object's material slots; below 0: no thermal material
+StructuredBuffer<FRayLod> Lods;      // of each mesh's levels of detail
+StructuredBuffer<uint> Sections;     // the material slot of each section of a level of detail
+StructuredBuffer<uint> SkinnedLods;  // the level of detail each animated object is drawn with for rays in this picture
+FResourceCollection MeshBuffers;     // three of each level of detail: its vertices' tangents, texture layouts and positions, as they were made
+
+struct FMet
+{
+    bool bKnown;          // it is drawn by the thermal side
+    float3 P;             // in the world, cm
+    float3 N, NFlat;      // the mesh's normal as its vertices have it; the triangle's own, on the side the ray came from
+    float2 UV;
+    float Column, Row, Facing;
+};
+
+int ObjectOf(uint Component)
+{
+    LOOP
+    for (uint At = (Component * 2654435761u) >> 7, i = 0; i <= BucketMask; ++At, ++i)
+    {
+        const uint Object = Buckets[At & BucketMask];
+        if (Object == 0) { return -1; }
+        if (Objects[Object - 1].Component == Component) { return (int)(Object - 1); }
+    }
+    return -1;
+}
+
+FTraceRayInlineResult Trace(float3 Origin, float3 Dir, float From)
+{
+    RayDesc Ray;
+    Ray.Origin = Origin;
+    Ray.Direction = Dir;
+    Ray.TMin = From;
+    Ray.TMax = 1000000.0;
+    // Glass too: the thermal picture draws it solid. Not the back of a one-sided surface: the picture does not draw it either.
+    return TraceRayInline(TLAS, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, RAY_TRACING_MASK_OPAQUE | RAY_TRACING_MASK_TRANSLUCENT, Ray,
+                          CreateTraceRayInlineContext());
+}
+
+float3 PositionOf(Buffer<float> Positions, uint Vertex)
+{
+    return float3(Positions[3 * Vertex], Positions[3 * Vertex + 1], Positions[3 * Vertex + 2]);
+}
+
+FMet MetBy(FTraceRayInlineResult R, float3 Origin, float3 Dir)
+{
+    FMet Met = (FMet)0;
+    Met.P = Origin + Dir * R.HitT + ToWorld;
+    // The engine lets a ray meet a back only of what it draws from both sides.
+    Met.Facing = R.bIsFrontFace ? 1.0 : -1.0;
+
+    const FTriangleBaseAttributes Triangle = LoadInlineRayTracingTriangleAttributes(RayTracingSceneMetadata,
+        R.InstanceContributionToHitGroupIndex, RAY_TRACING_NUM_SHADER_SLOTS, R.GeometryIndex, R.PrimitiveIndex);
+    const uint3 I = Triangle.Indices;
+    const float3 A = Triangle.LocalPositions[0], E1 = Triangle.LocalPositions[1] - A, E2 = Triangle.LocalPositions[2] - A;
+    const float3 Weights = float3(1.0 - R.Barycentrics.x - R.Barycentrics.y, R.Barycentrics.x, R.Barycentrics.y);
+    const float3x3 ToObject = (float3x3)R.WorldToObject3x4;
+    Met.NFlat = normalize(mul(cross(E1, E2), ToObject));
+    if (dot(Met.NFlat, Dir) > 0.0) { Met.NFlat = -Met.NFlat; }
+    Met.N = Met.NFlat * Met.Facing;
+
+    const FPrimitiveSceneData Primitive = GetPrimitiveData(GetInstanceSceneData(DecodeRayTracingInstanceId(R.InstanceID).GPUSceneInstanceId).PrimitiveId);
+    const int Which = ObjectOf(Primitive.PrimitiveComponentId);
+    if (Which < 0) { return Met; }
+    const FRayObject Object = Objects[Which];
+    Met.Row = Primitive.CustomPrimitiveData[RowSlot >> 2][RowSlot & 3];
+
+    // Which level of detail the triangle is of: the one whose vertices have these places. None has where the mesh is bent, by its
+    // bones or its material; then it is the one the engine says, or the only one there is.
+    int Lod = -1;
+    bool bBent = true;
+    if (Object.Skinned >= 0) { Lod = (int)SkinnedLods[Object.Skinned]; }
+    else
+    {
+        LOOP
+        for (uint i = 0; i < Object.NumLods && bBent; ++i)
+        {
+            const uint L = Object.FirstLod + i;
+            if (any(I >= Lods[L].NumVertices)) { continue; }
+            const Buffer<float> Positions = GetSRVFromHeap(Buffer<float>, GetResourceIndexFromResourceCollection(MeshBuffers, 3 * L + 2));
+            if (all(PositionOf(Positions, I.x) == A) && all(PositionOf(Positions, I.y) == Triangle.LocalPositions[1])
+                && all(PositionOf(Positions, I.z) == Triangle.LocalPositions[2]))
+            {
+                Lod = (int)i;
+                bBent = false;
+            }
+        }
+        if (bBent && Object.NumLods == 1) { Lod = 0; }
+    }
+    Met.Column = Object.FirstColumn;   // where the section is not known
+    if (Lod >= 0 && (uint)Lod < Object.NumLods && all(I < Lods[Object.FirstLod + Lod].NumVertices))
+    {
+        const uint L = Object.FirstLod + Lod;
+        const FRayLod Mesh = Lods[L];
+        const Buffer<float4> Tangents = GetSRVFromHeap(Buffer<float4>, GetResourceIndexFromResourceCollection(MeshBuffers, 3 * L));
+        float3 N = Tangents[2 * I.x + 1].xyz * Weights.x + Tangents[2 * I.y + 1].xyz * Weights.y + Tangents[2 * I.z + 1].xyz * Weights.z;
+        BRANCH
+        if (bBent)
+        {
+            // The normal leans on the bent triangle as it does on the one that was made: the same products with its two edges and
+            // its own normal.
+            const Buffer<float> Positions = GetSRVFromHeap(Buffer<float>, GetResourceIndexFromResourceCollection(MeshBuffers, 3 * L + 2));
+            const float3 A0 = PositionOf(Positions, I.x), F1 = PositionOf(Positions, I.y) - A0, F2 = PositionOf(Positions, I.z) - A0;
+            const float3 Was = cross(F1, F2), Is = cross(E1, E2);
+            const float WasSize = length(Was), IsSize = length(Is);
+            if (WasSize > 0.0 && IsSize > 0.0)
+            {
+                const float3 Up = Is / IsSize;
+                N = (dot(N, F1) * cross(E2, Up) + dot(N, F2) * cross(Up, E1)) / IsSize + dot(N, Was) / WasSize * Up;
+            }
+        }
+        // The normal is turned with the object and not squashed with it, as the engine's vertex factories do.
+        const float3x3 Turn = float3x3(normalize(ToObject[0]), normalize(ToObject[1]), normalize(ToObject[2]));
+        N = mul(N, Turn);
+        const float Size = length(N);
+        if (Size > 0.0) { Met.N = N / Size; }
+        if (Mesh.NumUVs > 0)
+        {
+            const Buffer<float2> UVs = GetSRVFromHeap(Buffer<float2>, GetResourceIndexFromResourceCollection(MeshBuffers, 3 * L + 1));
+            Met.UV = UVs[I.x * Mesh.NumUVs] * Weights.x + UVs[I.y * Mesh.NumUVs] * Weights.y + UVs[I.z * Mesh.NumUVs] * Weights.z;
+        }
+        if (R.GeometryIndex < Mesh.NumSections)
+        {
+            const uint Slot = Sections[Mesh.FirstSection + R.GeometryIndex];
+            Met.Column = Slot < Object.NumSlots ? Columns[Object.FirstSlot + Slot] : -1.0;
+        }
+    }
+    Met.bKnown = Met.Column >= 0.0;
+    return Met;
+}
+#endif // SCENE
+
+#if PASS_SURFACE
+RWTexture2D<float4> OutNormal;    // the mesh's normal on the side that is seen; how far the pixel is along its ray, cm; 0: it mirrors nothing
+RWTexture2D<float4> OutFlat;      // the triangle's own normal, which a ray leaves along; the surface's sky openness
+
+// Where the picture's own surface is along a pixel's ray, cm; 0: nothing there. A see-through surface writes no depth of the
+// scene: what of it is thermal writes the custom depth.
+float DepthAlong(int2 Pixel, FPixelRay Ray)
+{
+    const int3 At = int3(clamp(Pixel, 0, PictureSize - 1) + PictureMin, 0);
+    const float DeviceZ = max(SceneTexturesStruct.SceneDepthTexture.Load(At).r, SceneTexturesStruct.CustomDepthTexture.Load(At).r);
+    if (DeviceZ <= 0.0) { return 0.0; }
+    return dot(SvPositionToTranslatedWorld(float4(float2(At.xy) + 0.5, DeviceZ, 1.0)) - Ray.Origin, Ray.Dir);
+}
+
+// The picture's surface as a plane through a pixel and its neighbours: on each side the one nearer in depth, so not over an edge.
+float3 NormalFromDepth(int2 Pixel, float3 P, float Along, FPixelRay Ray)
+{
+    float3 Step[2];
+    UNROLL
+    for (int Axis = 0; Axis < 2; ++Axis)
+    {
+        const int2 Way = Axis == 0 ? int2(1, 0) : int2(0, 1);
+        const FPixelRay Before = RayOf(Pixel - Way), After = RayOf(Pixel + Way);
+        const float B = DepthAlong(Pixel - Way, Before), F = DepthAlong(Pixel + Way, After);
+        const bool bBack = B > 0.0 && any(Pixel - Way >= 0) && (F <= 0.0 || any(Pixel + Way >= PictureSize) || abs(B - Along) < abs(F - Along));
+        Step[Axis] = bBack ? P - (Before.Origin + Before.Dir * B) : (After.Origin + After.Dir * F) - P;
+    }
+    const float3 N = cross(Step[0], Step[1]);
+    const float Size = length(N);
+    if (!(Size > 0.0)) { return -Ray.Dir; }
+    return dot(N, Ray.Dir) > 0.0 ? -N / Size : N / Size;
+}
+
+[numthreads(GROUP_X, GROUP_Y, 1)]
+void SurfaceCS(uint2 Id : SV_DispatchThreadID)
+{
+    if (any(Id >= uint2(PictureSize))) { return; }
+    float4 Normal = 0.0, Flat = 0.0;
+    BRANCH
+    if (Picture.Load(int3(int2(Id) + PictureMin, 0)).b >= 3.5)
+    {
+        const FPixelRay Ray = RayOf(int2(Id));
+        const float Along = DepthAlong(int2(Id), Ray);
+#if SCENE
+        const FTraceRayInlineResult R = Trace(Ray.Origin, Ray.Dir, Ray.Start);
+        BRANCH
+        if (R.HitT > 0.0 && (Along <= 0.0 || abs(R.HitT - Along) <= NEAR_CM + NEAR_SHARE * Along))
+        {
+            // The same surface. The mirrored rays start where the rays' own scene has it: its mesh may be a coarser one than the
+            // picture's, and from a point behind that they would meet the surface itself.
+            const FMet Met = MetBy(R, Ray.Origin, Ray.Dir);
+            const int Line = Met.bKnown ? RsThermalIndex(ValuesTex, int2(floor(float2(Met.Column, Met.Row) + 0.5))) : 0;
+            Normal = float4(Met.N * Met.Facing, R.HitT);
+            Flat = float4(Met.NFlat, Line > 0 ? ValuesTex.Load(int3(1, Line, 0)).z : 1.0);
+        }
+        else
+#endif
+        {
+            Normal = float4(NormalFromDepth(int2(Id), Ray.Origin + Ray.Dir * Along, Along, Ray), max(Along, 1.0));
+            Flat = float4(Normal.xyz, 1.0);
+        }
+    }
+    OutNormal[Id] = Normal;
+    OutFlat[Id] = Flat;
+}
+#endif // PASS_SURFACE
+
+#if PASS_RAYS
+Texture2D<float4> NormalTex;
+Texture2D<float4> FlatTex;
+Texture2D ShadowTex;                  // the sun's shadow map
+SamplerState ShadowTexSampler;
+Texture2D PictureTex;                 // the picture sheet (ThermalPictures.h)
+StructuredBuffer<float> PlaceOfT;     // the place of a black surface's radiance, by its temperature: PLACE_ENTRIES of them, 1 degree apart
+uint RaysPerPixel;
+uint Frame;                           // the recorded frame's number
+float2 Ends;                          // the least and the greatest place that anything drawn may send
+RWTexture2D<float2> OutRays;          // the mean place of what the rays met; how far that is on average, cm, 0: no ray was sent
+
+float PlaceOf(float T_C)
+{
+    const float At = clamp(T_C - PLACE_FIRST_C, 0.0, float(PLACE_ENTRIES - 1));
+    const uint Lo = min(uint(At), uint(PLACE_ENTRIES - 2));
+    return lerp(PlaceOfT[Lo], PlaceOfT[Lo + 1], At - float(Lo));
+}
+
+#if SCENE
+// How wide a pixel is at the end of a path, cm: what a warm spot's picture is blurred by.
+float PixelCmAt(float Along)
+{
+    const float Wide = 2.0 / (abs(View.ViewToClip[0][0]) * float(PictureSize.x));
+    return IsOrthoProjection() ? Wide : Wide * Along;
+}
+
+// The place of the radiance a ray brings back from what it met. What the table does not know is the ground, as a mirror that looks
+// down has it.
+float PlaceMet(FTraceRayInlineResult R, float3 Origin, float3 Dir, float Before)
+{
+    const FMet Met = MetBy(R, Origin, Dir);
+    const float Ground = GroundPlace();
+    if (!Met.bKnown) { return Ground; }
+    // The middle of a temperature picture's range stands for all of it, and the mean of a surface's colours for each: a ray reads no
+    // texture of a material. What is mirrored mirrors nothing itself.
+    const FRsThermalSurface Surface = RsThermalSurfaceAt(ValuesTex, ShadowTex, ShadowTexSampler, Met.Column, Met.Row, Met.P, Met.P, Met.N,
+        Met.Facing, 0.5, -1.0, -1.0, -1.0, -Dir, PictureTex, PixelCmAt(Before + R.HitT), Met.UV, 0.0, 0.0);
+    if (!Surface.bDrawn) { return Ground; }
+    return lerp(RsThermalDiffusePlace(ValuesTex, Ground, Surface.FSky), PlaceOf(Surface.T_C), Surface.Eps);
+}
+#endif
+
+[numthreads(GROUP_X, GROUP_Y, 1)]
+void RaysCS(uint2 Id : SV_DispatchThreadID)
+{
+    if (any(Id >= uint2(PictureSize))) { return; }
+    float2 Out = 0.0;
+    const float4 NormalAt = NormalTex.Load(int3(Id, 0));
+    BRANCH
+    if (NormalAt.w > 0.0)
+    {
+        const float4 FlatAt = FlatTex.Load(int3(Id, 0));
+        const FPixelRay Ray = RayOf(int2(Id));
+        const float3 N = NormalAt.xyz, V = -Ray.Dir, M = 2.0 * dot(N, V) * N - V;
+        const float4 Pixel = RsThermalHandedOver(Picture.Load(int3(int2(Id) + PictureMin, 0)).rgb, Strength(), N, V);
+        const float R = saturate(Pixel.x), Ground = GroundPlace();
+        // The mirror of sky and ground alone, by the law of a picture without rays.
+        Out.x = RsThermalSkyPlace(ValuesTex, Ground, M, HorizonHalfWidthDeg + HorizonRoughWidthDeg * R * R, FlatAt.w);
+#if SCENE
+        // What is worth a ray, as it is worth a search of the list of boxes (RsThermalShine).
+        BRANCH
+        if (Pixel.y * Pixel.z * max(Out.x - Ends.x, Ends.y - Out.x) > ValuesTex.Load(int3(56, 0, 0)).z)
+        {
+            // Clear of the surface by what the numbers of its place round to.
+            const float3 Origin = Ray.Origin + Ray.Dir * NormalAt.w + FlatAt.xyz * (0.05 + 0.0001 * NormalAt.w);
+            const float3x3 Basis = GetTangentBasis(N);
+            const float3 VT = mul(Basis, V);
+            const float Alpha = max(R * R, 0.0001);
+            float2 Sum = 0.0;
+            LOOP
+            for (uint i = 0; i < RaysPerPixel; ++i)
+            {
+                // Ref: Heitz 2018, "Sampling the GGX distribution of visible normals": such a ray weighs as much as any other.
+                const float2 E = float2(Rand3DPCG16(int3(Id, i + Frame * 1024u)).xy) / 65536.0;
+                const float3 Half = mul(ImportanceSampleVisibleGGX(E, Alpha, float3(VT.xy, max(VT.z, 0.001))).xyz, Basis);
+                float3 L = 2.0 * dot(V, Half) * Half - V;
+                // A way into the surface itself goes along it instead: a rounded normal on a flat triangle gives such at a low angle.
+                const float Into = dot(L, FlatAt.xyz);
+                if (Into < 0.005) { L = normalize(L + FlatAt.xyz * (0.005 - Into)); }
+                const FTraceRayInlineResult T = Trace(Origin, L, 0.0);
+                BRANCH
+                if (T.HitT >= 0.0) { Sum += float2(PlaceMet(T, Origin, L, NormalAt.w), T.HitT); }
+                else { Sum += float2(RsThermalSkyPlace(ValuesTex, Ground, L, HorizonHalfWidthDeg, FlatAt.w), NOTHING_CM); }
+            }
+            Out = Sum / float(RaysPerPixel);
+        }
+#endif
+    }
+    OutRays[Id] = Out;
+}
+#endif // PASS_RAYS
+
+#if PASS_PICTURE
+Texture2D<float4> NormalTex;
+Texture2D<float4> FlatTex;
+Texture2D<float2> RaysTex;
+float Knee;                       // where the stored place bends (RsThermalEncodeMirrorPixel)
+RWTexture2D<float4> OutPicture;
+
+[numthreads(GROUP_X, GROUP_Y, 1)]
+void PictureCS(uint2 Id : SV_DispatchThreadID)
+{
+    if (any(Id >= uint2(PictureSize))) { return; }
+    const int2 At = int2(Id) + PictureMin;
+    float4 Pixel = Picture.Load(int3(At, 0));
+    const float4 NormalAt = NormalTex.Load(int3(Id, 0));
+    BRANCH
+    if (NormalAt.w > 0.0)
+    {
+        const float3 N = NormalAt.xyz;
+        const float4 Given = RsThermalHandedOver(Pixel.rgb, Strength(), N, -RayOf(int2(Id)).Dir);
+        const float FSky = saturate(min(FlatTex.Load(int3(Id, 0)).w, saturate((1.0 + N.z) * 0.5)));
+        const float Diffuse = RsThermalDiffusePlace(ValuesTex, GroundPlace(), FSky);
+        Pixel.rgb = RsThermalEncodeMirrorPixel(Pixel.r, Given.w, lerp(Diffuse, RaysTex.Load(int3(Id, 0)).x, Given.z), Knee);
+    }
+    OutPicture[At] = Pixel;
+}
+#endif // PASS_PICTURE

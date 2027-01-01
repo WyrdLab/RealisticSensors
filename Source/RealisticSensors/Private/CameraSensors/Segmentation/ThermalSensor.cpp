@@ -2,6 +2,7 @@
 #include "Serialization/ObjectWriter.h"   // BranchSettingsHash
 #include "Hash/CityHash.h"
 #include "CameraSensors/Segmentation/Thermal/ThermalFrameCompute.h"   // one frame's computing, on the frame worker
+#include "CameraSensors/Segmentation/Thermal/ThermalMirrorRays.h"     // the same by rays (RS ADR-0067)
 #include "CameraSensors/Segmentation/Thermal/ThermalNeighbourList.h"  // what stands around, for the surfaces that mirror it
 #include "CameraSensors/Segmentation/Thermal/ThermalTerrain.h"        // the terrain it stands on
 #include "Control/ThermalObjectComponent.h"
@@ -5435,6 +5436,7 @@ void UThermalSensor::ResetBranchRows()
     BranchHeatTexels.Reset();
     BranchHeatSlots.Reset();
     Neighbours.Reset();
+    MirrorRays.Reset();
     RS::Thermal::Pictures::SetUsesPictures(*this, false);
     BranchStates.Reset();
     BranchActorStates.Reset();
@@ -7146,7 +7148,8 @@ void UThermalSensor::EnqueueBranchTableWrite(const float EmitMaterialId, const i
 
     // What stands around, for the surfaces that mirror it: last, for it reads the value lines and the spots just packed.
     TArray<float> Around;
-    if (bNeighbours) { Around = ListNeighbours(Values, Scene, SpotsOf, Frame); }
+    if (bNeighbours && MirrorRays) { AimMirrorRays(Values, Scene, SpotsOf, Frame); }
+    else if (bNeighbours) { Around = ListNeighbours(Values, Scene, SpotsOf, Frame); }
     else if (!Config.bMirrorNeighbours) { Neighbours.Reset(); }
 
     // The index picture: when it was built again, or when another sensor's went in since this sensor's last write.
@@ -7192,6 +7195,20 @@ void UThermalSensor::EnqueueBranchTableWrite(const float EmitMaterialId, const i
         });
 }
 
+void UThermalSensor::ForEachMirroredMesh(TFunctionRef<void(const TObjectKey<UPrimitiveComponent>& Key, UMeshComponent& Mesh,
+                                                           const AActor& Owner, const FBranchComponentState& State)> Visit) const
+{
+    for (const TPair<TObjectKey<UPrimitiveComponent>, FBranchComponentState>& Pair : BranchStates)
+    {
+        const FBranchComponentState& State = Pair.Value;
+        UMeshComponent* const Mesh = Cast<UMeshComponent>(State.Prim.Get());
+        const AActor* const Owner = Mesh ? Mesh->GetOwner() : nullptr;
+        // A landscape's grass is the ground's, and a mirror shows the ground already.
+        if (!Owner || !State.bDrawn || State.bHidden || State.SlotLines.Num() == 0 || Owner->IsA<ALandscapeProxy>()) { continue; }
+        Visit(Pair.Key, *Mesh, *Owner, State);
+    }
+}
+
 TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
                                              const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, const int64 Frame)
 {
@@ -7206,19 +7223,14 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
         NeighboursResolve = BranchResolves;
         NeighboursGeneration = Shared.Rows.GetGeneration();
         TArray<FNeighbourList::FSource> Sources;
-        for (const TPair<TObjectKey<UPrimitiveComponent>, FBranchComponentState>& Pair : BranchStates)
+        ForEachMirroredMesh([&](const TObjectKey<UPrimitiveComponent>& Key, UMeshComponent& Mesh, const AActor& Owner, const FBranchComponentState& State)
         {
-            const FBranchComponentState& State = Pair.Value;
-            UMeshComponent* const Mesh = Cast<UMeshComponent>(State.Prim.Get());
-            const AActor* const Owner = Mesh ? Mesh->GetOwner() : nullptr;
-            // A landscape's grass is the ground's, and a mirror shows the ground already.
-            if (!Owner || !State.bDrawn || State.bHidden || State.SlotLines.Num() == 0 || Owner->IsA<ALandscapeProxy>()) { continue; }
             FNeighbourList::FSource& Source = Sources.AddDefaulted_GetRef();
-            Source.Mesh = Mesh;
-            Source.Row = Shared.Rows.RowOfObject(Pair.Key);
-            Source.bInUse = BranchHeatSlotOf(*Owner) != INDEX_NONE;
+            Source.Mesh = &Mesh;
+            Source.Row = Shared.Rows.RowOfObject(Key);
+            Source.bInUse = BranchHeatSlotOf(Owner) != INDEX_NONE;
             Source.SlotLines.Append(State.SlotLines);
-        }
+        });
         Neighbours->Gather(Sources);
     }
 
@@ -7252,6 +7264,153 @@ TArray<float> UThermalSensor::ListNeighbours(TArrayView<float> Values, const RS:
     TArray<float> Out;
     Out.Append(Lines[0].V, Lines.Num() * LineFloats);
     return Out;
+}
+
+float UThermalSensor::ShineInForce() const
+{
+    return FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f;
+}
+
+const TCHAR* UThermalSensor::MirrorsFrom() const
+{
+    if (ShineInForce() <= 0.0f) { return TEXT("nothing"); }
+    if (!Config.bMirrorNeighbours) { return TEXT("sky_and_ground"); }
+    if (!Config.bMirrorRays) { return TEXT("boxes"); }
+    return RS::Thermal::Mirror::CanTraceRays() ? TEXT("rays") : TEXT("boxes_no_ray_tracing");
+}
+
+bool UThermalSensor::ReadyMirrorRays()
+{
+    using namespace RS::Thermal::Mirror;
+    if (!CanTraceRays())
+    {
+        if (!bSaidNoRays)
+        {
+            bSaidNoRays = true;
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: Config.bMirrorRays is on, but rays cannot be traced here (no Direct3D 12, as on "
+                     "Linux; the graphics card; a project without r.RayTracing; a switch that has it off, r.RayTracing.SceneCaptures 0 "
+                     "too; or r.RayTracing.Nanite.Mode other than 0); its mirrors show boxes (said once)."), *GetName());
+        }
+        return false;
+    }
+    if (!MirrorRaysShadowRT) { MirrorRaysShadowRT = LoadObject<UTextureRenderTarget2D>(nullptr, UThermalWorldSubsystem::SunShadowRTPath); }
+    if (!MirrorRaysShadowRT)
+    {
+        if (!bSaidNoRaysShadow)
+        {
+            bSaidNoRaysShadow = true;
+            UE_LOG(LogRealisticSensors, Error, TEXT("ThermalSensor[material] %s: %s is missing; its mirrors show boxes (said once)."), *GetName(), UThermalWorldSubsystem::SunShadowRTPath);
+        }
+        return false;
+    }
+    if (!bSaidNoAnimated)
+    {
+        const IConsoleVariable* const Animated = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Geometry.SkeletalMeshes"));
+        if (Animated && Animated->GetInt() == 0)
+        {
+            bSaidNoAnimated = true;
+            UE_LOG(LogRealisticSensors, Warning,
+                TEXT("ThermalSensor[material] %s: r.RayTracing.Geometry.SkeletalMeshes is 0 (the engine's Global Illumination quality Medium "
+                     "sets it so), so no ray meets a person or another animated mesh: its mirrors do not show them (said once)."), *GetName());
+        }
+    }
+    if (!MirrorRays)
+    {
+        MirrorRays = MakeShared<FMirrorRays>();
+        MirrorRaysResolve = BranchResolves - 1;   // not gathered yet
+    }
+    Neighbours.Reset();
+    return true;
+}
+
+void UThermalSensor::AimMirrorRays(TArrayView<float> Values, const RS::Thermal::Branch::FSceneValues& Scene,
+                                   const TMap<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Spots, const int64 Frame)
+{
+    using namespace RS::Thermal::Branch;
+    using namespace RS::Thermal::Mirror;
+    if (MirrorRaysResolve != BranchResolves)
+    {
+        MirrorRaysResolve = BranchResolves;
+        TArray<FMirrorRays::FSource> Sources;
+        ForEachMirroredMesh([&Sources](const TObjectKey<UPrimitiveComponent>&, UMeshComponent& Mesh, const AActor&, const FBranchComponentState& State)
+        {
+            FMirrorRays::FSource& Source = Sources.AddDefaulted_GetRef();
+            Source.Mesh = &Mesh;
+            Source.SlotLines.Append(State.SlotLines);
+        });
+        MirrorRays->Gather(Sources);
+    }
+
+    // The scale: a ray can meet anything that is drawn, so it takes in every value set, and the warm spots and prints on their objects.
+    FThermalRadianceModel Radiance;
+    if (Config.SpectralMode == EThermalSpectralMode::RBand) { Radiance.InitRBand(Config.BandLowMicrons, Config.BandHighMicrons); }
+    else { Radiance.InitRGrey(); }
+    const FShineValues& Own = Scene.Shine;
+    const int32 NumLines = Values.Num() / LineFloats;
+    TArray<FReach> Reaches;
+    Reaches.SetNum(NumLines);
+    float Least = FMath::Lerp(Own.ReflectedCold, Own.ReflectedWarm, Own.Ground), Most = Least;   // of what a ray may bring back: a ray that meets terrain brings the ground
+    auto Take = [&](const FLine& Line, const FReach& Reach)
+    {
+        for (const float Eps : { FMath::Clamp(Line.V[0], 0.0f, 1.0f), WetEmissivityOf(Line) })
+        {
+            Least = FMath::Min(Least, FMath::Lerp(Own.ReflectedCold, Radiance.EnvEndpoint(FMath::Max(Reach.Coldest_C, FMirrorRays::PlaceFirst_C)), Eps));
+            Most = FMath::Max(Most, FMath::Lerp(Own.ReflectedWarm, Radiance.EnvEndpoint(Reach.Hottest_C), Eps));
+        }
+    };
+    auto LineAt = [&Values](const int32 Line) -> const FLine& { return *reinterpret_cast<const FLine*>(&Values[Line * LineFloats]); };
+    for (int32 k = 1; k < NumLines; ++k)
+    {
+        if (LineAt(k).V[LineWrittenFloat] <= 0.5f) { continue; }
+        Reaches[k] = ReachOf(LineAt(k), Scene.SunVisibility);
+        Take(LineAt(k), Reaches[k]);
+    }
+    for (const TPair<const AActor*, TArray<RS::Thermal::Use::FDrawnSpot>>& Pair : Spots)
+    {
+        const TArray<TObjectKey<UPrimitiveComponent>>* const Keys = BranchActorStates.Find(Pair.Key);
+        for (const TObjectKey<UPrimitiveComponent>& Key : Keys ? *Keys : TArray<TObjectKey<UPrimitiveComponent>>())
+        {
+            const FBranchComponentState* const State = BranchStates.Find(Key);
+            if (!State) { continue; }
+            for (const TPair<int32, FCell>& Slot : State->SlotLines)
+            {
+                if (Slot.Value.Line < 1 || Slot.Value.Line >= NumLines || LineAt(Slot.Value.Line).V[LineWrittenFloat] <= 0.5f) { continue; }
+                FReach Reach = Reaches[Slot.Value.Line];
+                float Rise_C = 0.0f;
+                for (const RS::Thermal::Use::FDrawnSpot& Spot : Pair.Value) { if (!Spot.bPrint) { Rise_C = FMath::Max(Rise_C, Spot.Rise_C); } }
+                Reach.Hottest_C += Rise_C;
+                for (const RS::Thermal::Use::FDrawnSpot& Spot : Pair.Value)
+                {
+                    if (Spot.bPrint) { Reach = { FMath::Min(Reach.Coldest_C, Spot.Touch_C), FMath::Max(Reach.Hottest_C, Spot.Touch_C) }; }
+                }
+                Take(LineAt(Slot.Value.Line), Reach);
+            }
+        }
+    }
+    FShineValues Shine = Own;   // a copy: the sensor's own stay on their own scale, for the next capture
+    FitScale(Shine, Radiance, CapturedEnvironment.AirTemperature_C, FMath::Min(Own.ReflectedCold, Least), FMath::Max(Own.ReflectedWarm, Most));
+    Shine.NeighbourLine = RaysLine;
+    PackSurroundings(Values.Left(LineFloats), Shine);
+    EditCapturedFrame(Frame, [&Shine](FThermalFrameSettings& Captured)
+    {
+        Captured.ReflectedCold = Shine.ReflectedCold;
+        Captured.ReflectedWarm = Shine.ReflectedWarm;
+        Captured.ReflectedKnee = Shine.ReflectedKnee;
+    });
+
+    auto PlaceOf = [&Shine](const float Sends) { return (Sends - Shine.ReflectedCold) / FMath::Max(Shine.ReflectedWarm - Shine.ReflectedCold, UE_SMALL_NUMBER); };
+    FMirrorRays::FPicture Picture;
+    Picture.Values = BranchValuesRT->GameThread_GetRenderTargetResource();
+    Picture.Shadow = MirrorRaysShadowRT->GameThread_GetRenderTargetResource();
+    Picture.Pictures = PictureSheetRT->GameThread_GetRenderTargetResource();
+    Picture.RaysPerPixel = FMath::Clamp(Config.MirrorRaysPerPixel, 1, MaxRaysPerPixel);
+    Picture.Frame = Frame;
+    Picture.Knee = Shine.ReflectedKnee;
+    Picture.Ends = FVector2f(PlaceOf(Least), PlaceOf(Most));
+    Picture.PlaceOfT.SetNumUninitialized(FMirrorRays::PlaceEntries);
+    for (int32 i = 0; i < FMirrorRays::PlaceEntries; ++i) { Picture.PlaceOfT[i] = PlaceOf(Radiance.EnvEndpoint(FMirrorRays::PlaceFirst_C + i)); }
+    MirrorRays->Aim(MoveTemp(Picture));
 }
 
 uint64 UThermalSensor::ComponentHash(const UPrimitiveComponent& Prim)
@@ -7803,13 +7962,24 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         }
         DrainGpuIntoStage(RS::Thermal::EStage::GpuShadow);
     }
+    // Rays or boxes for this picture's mirrors. NOTE: the ray tracing scene of a capture hangs on its view state, which is then kept from
+    // one picture to the next; the id pass below keeps it too, or the engine would throw it away there.
+    const bool bSavedPersist = bAlwaysPersistRenderingState;
+    if (Config.bMirrorNeighbours && Config.bMirrorRays && BranchShine.Strength > 0.0f && ReadyMirrorRays())
+    {
+        bAlwaysPersistRenderingState = true;
+        // Every render is a camera cut (RenderCapturePass), which ignores what an earlier one found hidden: do not wait for the card to say it.
+        ShowFlags.SetDisableOcclusionQueries(true);
+    }
+    else { MirrorRays.Reset(); }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, BranchTable);
         EnqueueBranchTableWrite(0.0f, TimingInfo.FrameNumber);   // after the shadow map: it sets the SunShadow_* values the scene line reads
     }
     {
         RS_THERMAL_STAGE_SCOPE(StageClock, CaptureThermal);
-        RenderCapturePass();
+        if (MirrorRays) { MirrorRays->Draw(*this, [this] { RenderCapturePass(); }); }
+        else { RenderCapturePass(); }
     }
     DrainGpuIntoStage(RS::Thermal::EStage::GpuThermal);
 
@@ -7836,6 +8006,7 @@ void UThermalSensor::CaptureBranchPass(const FSensorTimingInfo& TimingInfo)
         EnqueueSlotReadback(*ThermalDataAsyncReadback, ThermalDataRT, TimingInfo);
     }
 
+    bAlwaysPersistRenderingState = bSavedPersist;
     ShowFlags = SavedShowFlags;
     PrimitiveRenderMode = SavedPRM;
     TextureTarget = SavedTarget;
@@ -8152,10 +8323,13 @@ void UThermalSensor::PopulateConfigMetadata(FSensorMetadataBuilder& Builder) con
         ThermalObj->SetBoolField(TEXT("shadow_memory"),
             CanRememberShadows() && GetWorld() && URsThermalShadowHistory::HasRoomFor(*GetWorld()));
         // ADR-0060: smooth surfaces mirror, at the strength ResolveShine uses. Written always, 0 = off.
-        ThermalObj->SetNumberField(TEXT("shine_strength"),
-            FMath::IsFinite(Config.ShineStrength) ? FMath::Clamp(Config.ShineStrength, 0.0f, 1.0f) : 0.0f);
+        ThermalObj->SetNumberField(TEXT("shine_strength"), ShineInForce());
         // Those mirrors show what stands around them too. Written always.
         ThermalObj->SetBoolField(TEXT("mirror_neighbours"), Config.bMirrorNeighbours);
+        // ADR-0067: by rays, or as boxes. Both what was asked for and, as with the shadow memory above, what is in force. Written always.
+        ThermalObj->SetBoolField(TEXT("mirror_rays"), Config.bMirrorRays);
+        ThermalObj->SetNumberField(TEXT("mirror_rays_per_pixel"), FMath::Clamp(Config.MirrorRaysPerPixel, 1, RS::Thermal::Mirror::MaxRaysPerPixel));
+        ThermalObj->SetStringField(TEXT("mirrors_from"), MirrorsFrom());
         // ADR-0066: rain wets what the sensor draws. Written always.
         ThermalObj->SetBoolField(TEXT("wet_surfaces"), Config.bWetSurfaces);
     }

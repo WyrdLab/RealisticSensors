@@ -108,7 +108,7 @@ to the joining and 2.4 for the choice. It took 5.0 before boxes faded in.
 ## Considered
 
 - **Ray tracing.** The complete answer. It needs the hardware, a second scene of the temperatures, and many rays a pixel
-  for a soft picture.
+  for a soft picture. Since ADR-0067 a sensor can ask for it in place of the boxes.
 - **Mirroring the picture itself.** What a wet road mirrors is often outside the picture, and the underside of things always is.
 - **A picture of the surroundings (a cube) at the camera.** Right for a far wall, wrong by metres for a car beside a puddle.
 - **Smaller squares for joining.** Half the time after a change, and a tenth of the rays wrong in place of a twentieth,
